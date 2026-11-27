@@ -7,7 +7,7 @@
 //! never touches the network); the result arrives as a toast (UI_SPEC.md
 //! §11).
 //!
-//! Every color, font, spacing, and radius comes from `selora-tokens`
+//! Every color, font, spacing, and radius comes from `skarn-tokens`
 //! (DESIGN_TOKENS.md §12). The version string is handed in at construction
 //! (the app's `CARGO_PKG_VERSION` — RELEASE.md §5).
 
@@ -84,7 +84,7 @@ impl AboutDialog {
             .corner_radius(radius::R2)
             .inner_margin(egui::Margin::same(space::S5 as i8));
 
-        let modal = egui::Modal::new(egui::Id::new("selora-about-dialog"))
+        let modal = egui::Modal::new(egui::Id::new("skarn-about-dialog"))
             .backdrop_color(color::SCRIM)
             .frame(frame)
             .show(ctx, |ui| {
@@ -119,7 +119,7 @@ impl AboutDialog {
         ui.painter().text(
             egui::pos2(center_x, cursor + type_scale::LG / 2.0),
             egui::Align2::CENTER_CENTER,
-            "Selora IDE",
+            "Skarn",
             egui::FontId::new(type_scale::LG, font::family_sans_semibold()),
             color::FG_DEFAULT,
         );

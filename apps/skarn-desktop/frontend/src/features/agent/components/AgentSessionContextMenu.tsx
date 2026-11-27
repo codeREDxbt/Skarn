@@ -1,4 +1,4 @@
-// Selora IDE — agent session tab context menu.
+// Skarn — agent session tab context menu.
 //
 // Right-clicking a session tab opens this fixed-position menu anchored at the
 // pointer. Items are target-scoped: they apply to the clicked session, not the

@@ -1,5 +1,5 @@
-// The Selora orbital brand mark, rendered in code (DESIGN §9 — never a
-// raster). Geometry ported from crates/selora-ui/src/brand.rs's 32px
+// The Skarn orbital brand mark, rendered in code (DESIGN §9 — never a
+// raster). Geometry ported from crates/skarn-ui/src/brand.rs's 32px
 // reference construction: 8px core orb, 16×4 ring tilted 20°, 2px satellite
 // at the ring's far end (theta = 0 — the static pose), 1px ring stroke.
 export function SkarnMark({ size }: { size: number }) {

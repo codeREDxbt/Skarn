@@ -50,19 +50,19 @@ describe('cargo build notifications', () => {
     terminalStore.handleCreated(created);
     terminalStore.handleOutput({
       terminal_id: 'term-1',
-      data: 'error: could not compile `selora-app` (bin "selora") due to 2 previous errors\n',
+      data: 'error: could not compile `skarn-app` (bin "skarn") due to 2 previous errors\n',
     });
 
     expect(toastMocks.pushLocal).toHaveBeenCalledTimes(1);
     expect(toastMocks.pushLocal).toHaveBeenCalledWith(
       'error',
-      'Cargo build failed: error: could not compile `selora-app` (bin "selora") due to 2 previous errors',
+      'Cargo build failed: error: could not compile `skarn-app` (bin "skarn") due to 2 previous errors',
     );
   });
 
   it('ignores unrelated compiler output and unknown terminals', () => {
     terminalStore.handleCreated(created);
-    terminalStore.handleOutput({ terminal_id: 'term-1', data: 'Compiling selora-app v0.1.0\n' });
+    terminalStore.handleOutput({ terminal_id: 'term-1', data: 'Compiling skarn-app v1.0.0\n' });
     terminalStore.handleOutput({ terminal_id: 'missing', data: 'error: could not compile x\n' });
 
     expect(toastMocks.pushLocal).not.toHaveBeenCalled();

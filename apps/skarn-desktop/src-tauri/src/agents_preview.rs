@@ -234,7 +234,7 @@ fn git_preview(
     if !matches!(baseline, "index" | "working_tree") {
         return Err("Unknown Git preview baseline.".into());
     }
-    // selora-git uses libgit2 pathspecs. Reject magic rather than allowing one
+    // skarn-git uses libgit2 pathspecs. Reject magic rather than allowing one
     // filename to match other files; ordinary filenames remain exact paths.
     if path.contains(['[', ']']) {
         return Err("Git previews do not support pathspec characters in filenames.".into());

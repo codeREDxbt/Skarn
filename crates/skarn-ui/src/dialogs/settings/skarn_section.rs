@@ -1,4 +1,4 @@
-//! The Settings dialog's Selora section (UI_SPEC.md §6) — Phase 4a's file.
+//! The Settings dialog's Skarn section (UI_SPEC.md §6) — Phase 4a's file.
 //!
 //! The real Connect flow (ROADMAP.md Phase 4): a password-masked key
 //! input, a "Connect" button that emits [`SettingsEvent::Connect`] with
@@ -11,8 +11,8 @@
 //! [`SettingsEvent::Disconnect`].
 //!
 //! Layout lives in the parent (`settings::mod`) — this file paints the
-//! right-hand pane for `Section::Selora` only. Every color comes from
-//! `selora-tokens`; the only saturated uses are `--ok` (connected) and
+//! right-hand pane for `Section::Skarn` only. Every color comes from
+//! `skarn-tokens`; the only saturated uses are `--ok` (connected) and
 //! `--err` (error), both semantic (DESIGN_TOKENS.md §12).
 
 use crate::theme::{color, font, radius, space, type_scale};
@@ -24,14 +24,14 @@ use super::{field_gap, label_style, note_style, value_style, SettingsDialog, Set
 /// hand-painted with `Ui::interact` and explicit ids (the repo's
 /// git-panel button idiom) so the headless tests can find and click them
 /// via `Context::read_response`.
-const CONNECT_ID: &str = "selora-settings-connect";
+const CONNECT_ID: &str = "skarn-settings-connect";
 
 /// Absolute widget id of the "Disconnect" button.
-const DISCONNECT_ID: &str = "selora-settings-disconnect";
+const DISCONNECT_ID: &str = "skarn-settings-disconnect";
 
 /// Absolute widget id of the masked API key input. Explicit (not auto) so
 /// its focus behavior is deterministic and the tests can drive it.
-const API_KEY_INPUT_ID: &str = "selora-settings-api-key";
+const API_KEY_INPUT_ID: &str = "skarn-settings-api-key";
 
 /// Button height — the settings row height (comfortable on the 4px grid).
 const BUTTON_HEIGHT: f32 = 28.0;
@@ -43,13 +43,13 @@ const BUTTON_HEIGHT: f32 = 28.0;
 /// the only saturated colors in this pane, both semantic.
 pub(super) fn status_line(status: &SkarnStatus) -> (String, egui::Color32) {
     match status {
-        SkarnStatus::Disconnected => ("○ selora disconnected".to_owned(), color::FG_MUTED),
+        SkarnStatus::Disconnected => ("○ skarn disconnected".to_owned(), color::FG_MUTED),
         // In-flight validation feedback (the Phase 4a brief: "connecting…"
         // while validation runs, the gateway's own words on completion).
-        SkarnStatus::Connecting => ("○ selora connecting…".to_owned(), color::FG_MUTED),
+        SkarnStatus::Connecting => ("○ skarn connecting…".to_owned(), color::FG_MUTED),
         SkarnStatus::Connected { model, latency_ms } => (
             format!(
-                "● selora connected · {} · {}ms",
+                "● skarn connected · {} · {}ms",
                 model.as_deref().unwrap_or("no model"),
                 latency_ms
             ),
@@ -57,11 +57,11 @@ pub(super) fn status_line(status: &SkarnStatus) -> (String, egui::Color32) {
         ),
         // The message is the gateway's own error string — printed
         // verbatim, never paraphrased (PLAN.md §8).
-        SkarnStatus::Error(message) => (format!("✕ selora error — {message}"), color::ERR),
+        SkarnStatus::Error(message) => (format!("✕ skarn error — {message}"), color::ERR),
     }
 }
 
-/// Paint the Selora pane: live status line, Connect flow, Base URL, and
+/// Paint the Skarn pane: live status line, Connect flow, Base URL, and
 /// the read-only Active Model.
 pub(super) fn pane_skarn(dialog: &mut SettingsDialog, ui: &mut egui::Ui) {
     // -- status line -------------------------------------------------------
@@ -231,17 +231,17 @@ mod tests {
     fn temp_dir() -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-settings-selora-section-test-{}-{}",
+            "skarn-settings-skarn-section-test-{}-{}",
             std::process::id(),
             n
         ))
     }
 
-    /// A dialog on the Selora section, saving into a scratch directory.
+    /// A dialog on the Skarn section, saving into a scratch directory.
     fn skarn_dialog() -> SettingsDialog {
         let dir = temp_dir();
         let mut dialog = SettingsDialog::with_save_dir(Settings::default(), Some(dir));
-        dialog.section = Section::Selora;
+        dialog.section = Section::Skarn;
         dialog
     }
 
@@ -329,31 +329,31 @@ mod tests {
     #[test]
     fn status_line_covers_all_four_states() {
         let (text, color) = status_line(&SkarnStatus::Disconnected);
-        assert_eq!(text, "○ selora disconnected");
+        assert_eq!(text, "○ skarn disconnected");
         assert_eq!(color, color::FG_MUTED);
 
         let (text, color) = status_line(&SkarnStatus::Connecting);
-        assert_eq!(text, "○ selora connecting…");
+        assert_eq!(text, "○ skarn connecting…");
         assert_eq!(color, color::FG_MUTED);
 
         let (text, color) = status_line(&SkarnStatus::Connected {
             model: Some("opus-5-5".into()),
             latency_ms: 142,
         });
-        assert_eq!(text, "● selora connected · opus-5-5 · 142ms");
+        assert_eq!(text, "● skarn connected · opus-5-5 · 142ms");
         assert_eq!(color, color::OK);
 
         let (text, _color) = status_line(&SkarnStatus::Connected {
             model: None,
             latency_ms: 0,
         });
-        assert_eq!(text, "● selora connected · no model · 0ms");
+        assert_eq!(text, "● skarn connected · no model · 0ms");
 
         // The gateway's own error words, verbatim (PLAN.md §8).
         let (text, color) = status_line(&SkarnStatus::Error(
             "HTTP 401 Unauthorized: invalid key".into(),
         ));
-        assert_eq!(text, "✕ selora error — HTTP 401 Unauthorized: invalid key");
+        assert_eq!(text, "✕ skarn error — HTTP 401 Unauthorized: invalid key");
         assert_eq!(color, color::ERR);
     }
 

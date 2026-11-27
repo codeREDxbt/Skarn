@@ -31,7 +31,7 @@ describe('SettingsPanelView assistant providers', () => {
 
     expect(screen.getByText('Assistant providers')).toBeTruthy();
     expect(screen.getByText('7 of 7 enabled')).toBeTruthy();
-    expect(screen.queryByLabelText('Enable Selora API Gateway')).toBeNull();
+    expect(screen.queryByLabelText('Enable Selora API Gateway')).toBeNull(); // skarn-allow-legacy-fixture
     expect(screen.getByLabelText('Enable Anthropic Claude')).toBeTruthy();
     expect(screen.getByLabelText('Enable DeepSeek')).toBeTruthy();
     expect(screen.getByLabelText('Enable Custom Provider')).toBeTruthy();

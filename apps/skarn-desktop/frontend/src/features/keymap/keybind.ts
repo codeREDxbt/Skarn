@@ -1,6 +1,6 @@
-// Selora IDE — Phase Z2 keybind parsing.
+// Skarn — Phase Z2 keybind parsing.
 //
-// Mirrors `Keybind::parse` in crates/selora-settings/src/keybind.rs so a
+// Mirrors `Keybind::parse` in crates/skarn-settings/src/keybind.rs so a
 // stored egui-side rebind parses identically in the web shell
 // (ARCHITECTURE §7.1): case-insensitive, whitespace-tolerant, modifiers in
 // any order, alias spellings for Ctrl/Alt, exactly one key, `null` for

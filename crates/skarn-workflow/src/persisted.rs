@@ -2,7 +2,7 @@
 //!
 //! Completed calls replay without host IO. An interrupted `world.run` is
 //! ambiguous and cannot resume: its effects may already have happened.
-//! A per-run tool-effect ledger (`.selora/workflow-runs/{run_id}/tool-effects.jsonl`)
+//! A per-run tool-effect ledger (`.selora/workflow-runs/{run_id}/tool-effects.jsonl`) // skarn-v1-migration-compat
 //! records `started`/`finished` pairs around side-effecting ask tools. A
 //! `started` attempt without `finished`, a failed attempt, or an effect owned by
 //! an unfinished ask makes the run non-resumable until

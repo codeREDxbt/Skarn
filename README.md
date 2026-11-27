@@ -32,15 +32,14 @@ Most AI coding tools either bolt chat onto an editor without real execution boun
 - **Unsaved buffers are not persisted**: Open file tabs restore after restart, but unsaved editor contents do not.
 - **Limited LSP coverage**: Language intelligence currently targets Rust and TypeScript; other languages rely on syntax highlighting only.
 - **Limited keybinding customization**: Only four shortcuts are currently rebindable.
-- **Active migration**: The codebase is still mid-migration from Selora IDE (`skarn/migration-baseline`); some internal docs and legacy naming are still being cleaned up.
 
 ---
 
-## Currently Implemented (Stages 0–3)
+## Currently Implemented (Stages 0–4)
 
 ### Stage 0–2: Foundation, Rebrand & UI Cleanup
-- Isolated updater and removed legacy Selora gateway.
-- Mechanical rename (`selora` → `skarn`) and v1.0.0 identity.
+- Isolated updater and removed legacy gateway.
+- Completed rename to Skarn and v1.0.0 identity.
 - Consolidated stylesheets, repaired `tokens.css` craft constitution, enforced region routing, and removed duplicate home views.
 
 ### Stage 3: Decision Kernel & 4-Mode Workbench

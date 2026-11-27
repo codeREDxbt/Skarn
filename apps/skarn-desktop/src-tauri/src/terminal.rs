@@ -28,7 +28,7 @@
 //! # Environment
 //!
 //! `CommandBuilder::env_clear` starts the child with nothing inherited. Only
-//! [`ENV_ALLOWLIST`] names are copied from Selora's environment, and a name
+//! [`ENV_ALLOWLIST`] names are copied from Skarn's environment, and a name
 //! that looks like a credential (`*_API_KEY`, `*TOKEN*`, `*SECRET*`, ...) is
 //! dropped even if it was allowlisted. Gateway keys are never exported to a
 //! PTY.
@@ -84,7 +84,7 @@ pub(crate) type Emit = Arc<dyn Fn(FrontendEvent) + Send + Sync>;
 // ---------------------------------------------------------------------------
 
 /// Names a shell needs to run its startup path. Everything else is denied:
-/// in particular the gateway key, which lives only in `selora-settings`.
+/// in particular the gateway key, which lives only in `skarn-settings`.
 pub(crate) const ENV_ALLOWLIST: &[&str] = &[
     "SystemRoot",
     "SystemDrive",
@@ -151,7 +151,7 @@ pub(crate) fn allowed_environment() -> Vec<(String, String)> {
     }
     values.push(("TERM".into(), "xterm-256color".into()));
     values.push(("COLORTERM".into(), "truecolor".into()));
-    values.push(("TERM_PROGRAM".into(), "Selora".into()));
+    values.push(("TERM_PROGRAM".into(), "Skarn".into()));
     values
 }
 
@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn workspace_cwd_rejects_a_missing_root() {
         let missing = std::env::temp_dir().join(format!(
-            "selora-terminal-missing-{}-{}",
+            "skarn-terminal-missing-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1203,9 +1203,9 @@ mod tests {
             }
         }
         manager
-            .input(&created.terminal_id, "Write-Output 'selora-cwd-probe'\r")
+            .input(&created.terminal_id, "Write-Output 'skarn-cwd-probe'\r")
             .expect("input accepted");
-        wait_for_output(&events, "selora-cwd-probe", Duration::from_secs(20));
+        wait_for_output(&events, "skarn-cwd-probe", Duration::from_secs(20));
         assert!(
             manager.size(&created.terminal_id).is_some(),
             "the pty is live"
@@ -1221,13 +1221,13 @@ mod tests {
         let manager = TerminalManager::new();
         let created = create(&manager, &emit, workspace.path(), &events);
         manager
-            .input(&created.terminal_id, "Write-Output 'selora-echo-ok'\r")
+            .input(&created.terminal_id, "Write-Output 'skarn-echo-ok'\r")
             .expect("input accepted");
-        let text = wait_for_output_count(&events, "selora-echo-ok", 2, Duration::from_secs(20));
+        let text = wait_for_output_count(&events, "skarn-echo-ok", 2, Duration::from_secs(20));
         // Two occurrences: the ConPTY echo of the typed line and the shell's
         // actual output. That proves the write reached the shell, not only the
         // console's input path.
-        assert!(text.matches("selora-echo-ok").count() >= 2, "{text}");
+        assert!(text.matches("skarn-echo-ok").count() >= 2, "{text}");
         manager.close_all();
     }
 
@@ -1310,8 +1310,8 @@ mod tests {
     #[test]
     fn child_environment_has_no_api_keys_and_no_ambient_secrets() {
         let workspace = workspace();
-        let sentinel = format!("selora-terminal-secret-{}", std::process::id());
-        // A credential-shaped variable in Selora's own environment must not
+        let sentinel = format!("skarn-terminal-secret-{}", std::process::id());
+        // A credential-shaped variable in Skarn's own environment must not
         // reach the PTY.
         std::env::set_var("OPENAI_API_KEY", &sentinel);
         let (emit, events) = collector();
@@ -1391,9 +1391,12 @@ mod tests {
         let manager = TerminalManager::new();
         let created = create(&manager, &emit, workspace.path(), &events);
         // Start a grandchild that would outlive the shell, and record its pid.
+        // Spawn a child shell instance (the same pattern `workflows_process`
+        // uses) because Windows 11 ConPTY launches `cmd.exe` outside the
+        // shell's Job Object via console delegation.
         let script = format!(
-            "$p = Start-Process -FilePath \"$env:SystemRoot\\System32\\cmd.exe\" \
-             -ArgumentList '/c','ping -n 120 127.0.0.1 > NUL' -PassThru; \
+            "$p = Start-Process -FilePath (Get-Process -Id $PID).Path \
+             -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120' -PassThru; \
              Set-Content -LiteralPath {} -Value $p.Id\r",
             ps_literal(&pid_file)
         );
@@ -1421,8 +1424,8 @@ mod tests {
         let first = create(&manager, &emit, workspace.path(), &events);
         let second = create(&manager, &emit, workspace.path(), &events);
         let script = format!(
-            "$p = Start-Process -FilePath \"$env:SystemRoot\\System32\\cmd.exe\" \
-             -ArgumentList '/c','ping -n 120 127.0.0.1 > NUL' -PassThru; \
+            "$p = Start-Process -FilePath (Get-Process -Id $PID).Path \
+             -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120' -PassThru; \
              Set-Content -LiteralPath {} -Value $p.Id\r",
             ps_literal(&pid_file)
         );

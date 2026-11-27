@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 primary sidebar (DESIGN §3.3, ARCHITECTURE §8.1).
+// Skarn — Phase Z2 primary sidebar (DESIGN §3.3, ARCHITECTURE §8.1).
 //
 // --ink-low surface with a 1px right hairline, 24px header carrying the
 // active view's uppercase label. The Z2 activity set is files / search /

@@ -3,7 +3,7 @@
 //! The frontend never touches the filesystem directly. This module owns the
 //! canonical workspace root, the open-buffer table, and the optional git
 //! handle, and it converts every result into the versioned DTOs from
-//! selora-protocol.
+//! skarn-protocol.
 
 use std::{
     collections::BTreeMap,
@@ -2262,10 +2262,10 @@ mod tests {
         {
             let mut config = repo.config().expect("config");
             config
-                .set_str("user.name", "Selora Test")
+                .set_str("user.name", "Skarn Test")
                 .expect("user.name");
             config
-                .set_str("user.email", "test@selora.invalid")
+                .set_str("user.email", "test@skarn.invalid")
                 .expect("user.email");
         }
         {
@@ -2277,7 +2277,7 @@ mod tests {
             let tree_id = index.write_tree().expect("write tree");
             let tree = repo.find_tree(tree_id).expect("find tree");
             let signature =
-                git2::Signature::now("Selora Test", "test@selora.invalid").expect("signature");
+                git2::Signature::now("Skarn Test", "test@skarn.invalid").expect("signature");
             repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
                 .expect("initial commit");
         }

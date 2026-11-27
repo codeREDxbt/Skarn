@@ -2,7 +2,7 @@
 //!
 //! The journal is the run's memory: every step, `ask` result, `world.run`
 //! outcome and world read appends a line to
-//! `.selora/workflow-runs/{run_id}/journal.jsonl` **before** the run proceeds,
+//! `.selora/workflow-runs/{run_id}/journal.jsonl` **before** the run proceeds, // skarn-v1-migration-compat
 //! so a crash or Stop leaves an inspectable, resumable run.
 //!
 //! Two layers live here:
@@ -10,7 +10,7 @@
 //! * [`Journal`] — the in-memory buffer 8a records into while the engine runs
 //!   (the stub's shape, unchanged: `seq` + `kind` + opaque `payload`).
 //! * [`JournalWriter`] — the durable append handle: [`Journal::open`] creates
-//!   the run directory, seeds `.selora/.gitignore`, continues an existing
+//!   the run directory, seeds `.selora/.gitignore`, continues an existing // skarn-v1-migration-compat
 //!   run's sequence, and writes one line per [`JournalEvent`] with a single
 //!   write + flush + `sync_data`.
 //!
@@ -42,7 +42,7 @@ use serde_json::Value;
 use crate::RunId;
 
 /// Workspace-relative directory holding every run (ROADMAP.md Phase 8).
-pub const JOURNAL_DIR: &str = ".selora/workflow-runs";
+pub const JOURNAL_DIR: &str = ".selora/workflow-runs"; // skarn-v1-migration-compat
 /// The journal file inside one run's directory.
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
@@ -51,7 +51,7 @@ const MAX_RUN_ID_LEN: usize = 128;
 /// How much of a damaged line the report keeps.
 const CORRUPT_PREVIEW_CHARS: usize = 160;
 
-/// The directory of one run: `{workspace}/.selora/workflow-runs/{run_id}`.
+/// The directory of one run: `{workspace}/.selora/workflow-runs/{run_id}`. // skarn-v1-migration-compat
 #[must_use]
 pub fn run_dir(workspace: &Path, run_id: &RunId) -> PathBuf {
     workspace.join(JOURNAL_DIR).join(run_id.as_str())
@@ -794,12 +794,12 @@ fn validate_run_id(run_id: &str) -> Result<(), JournalError> {
     }
 }
 
-/// Seed `.selora/.gitignore` with `*` when the workspace has none.
+/// Seed `.selora/.gitignore` with `*` when the workspace has none. // skarn-v1-migration-compat
 ///
 /// Best effort: failing the append because an ignore file could not be
 /// created would be the wrong trade — the journal itself is the contract.
 fn ensure_skarn_gitignored(workspace: &Path) {
-    let dir = workspace.join(".selora");
+    let dir = workspace.join(".selora"); // skarn-v1-migration-compat
     let ignore = dir.join(".gitignore");
     if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(ignore) {
         let _ = file.write_all(b"*\n");
@@ -818,7 +818,7 @@ pub(crate) fn checked_run_dir(
         source,
     })?;
     let mut dir = root.clone();
-    for name in [".selora", "workflow-runs", run_id.as_str()] {
+    for name in [".selora", "workflow-runs", run_id.as_str()] { // skarn-v1-migration-compat
         dir.push(name);
         if create && !dir.exists() {
             fs::create_dir(&dir).map_err(|source| JournalError::CreateDir {
@@ -1197,7 +1197,7 @@ mod tests {
     impl TempWorkspace {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
-                "selora-wf-journal-{}-{}",
+                "skarn-wf-journal-{}-{}",
                 std::process::id(),
                 uuid::Uuid::new_v4()
             ));
@@ -1500,12 +1500,12 @@ mod tests {
     }
 
     #[test]
-    fn open_gitignores_the_selora_directory() {
+    fn open_gitignores_the_compat_dot_dir() {
         let workspace = TempWorkspace::new();
         let _journal = Journal::open(workspace.path(), "run-ignore").expect("open");
-        let ignore = workspace.path().join(".selora").join(".gitignore");
+        let ignore = workspace.path().join(".selora").join(".gitignore"); // skarn-v1-migration-compat
         assert_eq!(
-            fs::read_to_string(ignore).expect("read .selora/.gitignore"),
+            fs::read_to_string(ignore).expect("read .selora/.gitignore"), // skarn-v1-migration-compat
             "*\n"
         );
     }
@@ -1516,11 +1516,11 @@ mod tests {
         let run = RunId::from("abc");
         assert_eq!(
             journal_path(workspace, &run),
-            Path::new("C:/project/.selora/workflow-runs/abc/journal.jsonl")
+            Path::new("C:/project/.selora/workflow-runs/abc/journal.jsonl") // skarn-v1-migration-compat
         );
         assert_eq!(
             run_dir(workspace, &run),
-            Path::new("C:/project/.selora/workflow-runs/abc")
+            Path::new("C:/project/.selora/workflow-runs/abc") // skarn-v1-migration-compat
         );
     }
 

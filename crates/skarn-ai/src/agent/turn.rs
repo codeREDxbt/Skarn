@@ -3714,7 +3714,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-ai-agent-turn-{label}-{}-{n}",
+            "skarn-ai-agent-turn-{label}-{}-{n}",
             std::process::id()
         ))
     }

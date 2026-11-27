@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z3 Agent Store
+// Skarn — Phase Z3 Agent Store
 //
 // Manages agent sessions, messages, tool executions, approval gates,
 // backend-authoritative todos, and hero composer interactions.
@@ -1745,7 +1745,7 @@ export const agentStore = {
     // The bootstrap's `chat.messages` fills each session below. Keep what this
     // process already streamed: a snapshot taken mid-turn can lag behind it.
     const previousTranscripts = state.transcripts;
-    // Durable sessions come from `.selora/agent-sessions` — a read-only
+    // Durable sessions come from `.selora/agent-sessions` — a read-only // skarn-v1-migration-compat
     // projection Rust owns. Never synthesized locally.
     const resumableSessions: ResumableAgentSession[] = (bootstrap.agent_sessions ?? []).map(
       (session) => ({

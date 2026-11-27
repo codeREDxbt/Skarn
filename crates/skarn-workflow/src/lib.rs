@@ -1,4 +1,4 @@
-//! Selora Workflows — the engine core (ARCHITECTURE.md §18, ROADMAP.md 8a).
+//! Skarn Workflows — the engine core (ARCHITECTURE.md §18, ROADMAP.md 8a).
 //!
 //! A workflow is a small JavaScript script, authored by the chat agent (via
 //! the `run_workflow` tool) or pasted by the user, that orchestrates
@@ -74,7 +74,7 @@ pub use sandbox::{
 pub use schema::{Schema, SchemaError};
 
 /// Identifier of one workflow run. Also the directory name under
-/// `.selora/workflow-runs/` (ARCHITECTURE.md §18.3).
+/// `.selora/workflow-runs/` (ARCHITECTURE.md §18.3). // skarn-v1-migration-compat
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RunId(String);
@@ -613,8 +613,8 @@ pub struct GitCommit {
 ///
 /// The trait is **blocking** on purpose: the engine runs on a
 /// `spawn_blocking` worker and boa never sees a future (§18.4). The app shell
-/// implements this over `selora-ai`'s agent loop, the §17.5 bash spawn,
-/// `selora-fs`, and `selora-git`. All methods are `&self`, so implementations
+/// implements this over `skarn-ai`'s agent loop, the §17.5 bash spawn,
+/// `skarn-fs`, and `skarn-git`. All methods are `&self`, so implementations
 /// are expected to be cheap to share (`Arc<dyn Host>`).
 ///
 /// `files.*` and `git.*` are read-only by contract: there is no write method

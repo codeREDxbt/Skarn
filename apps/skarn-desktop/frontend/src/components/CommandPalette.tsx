@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 command palette (Raycast / Spotlight Elevated).
+// Skarn — Phase Z2 command palette (Raycast / Spotlight Elevated).
 //
 // ARCHITECTURE §7.2 / UI_SPEC §5: Sleek backdrop blur, hairline border with
 // subtle accent glow, categorized sections (Recent, View & Layout, File Actions,
@@ -6,7 +6,7 @@
 // navigation (↑/↓/Home/End/Enter; Esc closes), proper dialog/combobox/listbox
 // ARIA roles, and focus restoration to the invoking control on close (DESIGN §7).
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
-import { filterCommands, paletteCommands, type CommandSpec } from '../features/keymap/commands';
+import { filterCommands, normalizeCommandId, paletteCommands, type CommandSpec } from '../features/keymap/commands';
 import { Icon, type IconName } from './Icon';
 
 export type CommandPaletteProps = {
@@ -24,31 +24,31 @@ type CategoryMeta = {
 };
 
 const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
-  'selora.togglePrimarySidebar': { id: 'view', label: 'View & Layout' },
-  'selora.toggleAgentDock': { id: 'agent', label: 'Agent Tools' },
-  'selora.toggleBottomDock': { id: 'view', label: 'View & Layout' },
-  'selora.showFiles': { id: 'files', label: 'File Actions' },
-  'selora.showSearch': { id: 'files', label: 'File Actions' },
-  'selora.showGit': { id: 'files', label: 'File Actions' },
-  'selora.showProblems': { id: 'agent', label: 'Agent Tools' },
-  'selora.showSettings': { id: 'view', label: 'View & Layout' },
-  'selora.showTerminal': { id: 'view', label: 'View & Layout' },
-  'selora.showDecisions': { id: 'agent', label: 'Agent Tools' },
-  'selora.saveLayout': { id: 'view', label: 'View & Layout' },
+  'skarn.togglePrimarySidebar': { id: 'view', label: 'View & Layout' },
+  'skarn.toggleAgentDock': { id: 'agent', label: 'Agent Tools' },
+  'skarn.toggleBottomDock': { id: 'view', label: 'View & Layout' },
+  'skarn.showFiles': { id: 'files', label: 'File Actions' },
+  'skarn.showSearch': { id: 'files', label: 'File Actions' },
+  'skarn.showGit': { id: 'files', label: 'File Actions' },
+  'skarn.showProblems': { id: 'agent', label: 'Agent Tools' },
+  'skarn.showSettings': { id: 'view', label: 'View & Layout' },
+  'skarn.showTerminal': { id: 'view', label: 'View & Layout' },
+  'skarn.showDecisions': { id: 'agent', label: 'Agent Tools' },
+  'skarn.saveLayout': { id: 'view', label: 'View & Layout' },
 };
 
 const COMMAND_ICONS: Record<string, IconName> = {
-  'selora.togglePrimarySidebar': 'file',
-  'selora.toggleAgentDock': 'chat',
-  'selora.toggleBottomDock': 'command',
-  'selora.showFiles': 'file',
-  'selora.showSearch': 'search',
-  'selora.showGit': 'git-branch',
-  'selora.showProblems': 'error',
-  'selora.showSettings': 'settings',
-  'selora.showTerminal': 'command',
-  'selora.showDecisions': 'lock',
-  'selora.saveLayout': 'check',
+  'skarn.togglePrimarySidebar': 'file',
+  'skarn.toggleAgentDock': 'chat',
+  'skarn.toggleBottomDock': 'command',
+  'skarn.showFiles': 'file',
+  'skarn.showSearch': 'search',
+  'skarn.showGit': 'git-branch',
+  'skarn.showProblems': 'error',
+  'skarn.showSettings': 'settings',
+  'skarn.showTerminal': 'command',
+  'skarn.showDecisions': 'lock',
+  'skarn.saveLayout': 'check',
 };
 
 const CATEGORY_TABS: Array<{ key: CategoryKey; label: string; icon: IconName }> = [
@@ -105,7 +105,10 @@ export function CommandPalette({ open, commands, onRun, onClose }: CommandPalett
   const [recentIds, setRecentIds] = useState<string[]>(() => {
     try {
       const stored = localStorage.getItem('skarn:recent-commands');
-      return stored ? JSON.parse(stored) : [];
+      if (!stored) return [];
+      const parsed: unknown = JSON.parse(stored);
+      if (!Array.isArray(parsed)) return [];
+      return [...new Set(parsed.filter((item): item is string => typeof item === 'string').map(normalizeCommandId))]; // skarn-v1-migration-compat
     } catch {
       return [];
     }

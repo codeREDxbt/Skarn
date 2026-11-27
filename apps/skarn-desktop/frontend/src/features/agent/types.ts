@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z3 Agentic Window Types
+// Skarn — Phase Z3 Agentic Window Types
 // Traceable to DESIGN_TOKENS.md, ROADMAP.md Phase 5/9, and ZCode benchmark.
 
 import type {
@@ -221,7 +221,7 @@ export type AgentSession = {
 };
 
 /**
- * Phase 9d — a durable session found under `.selora/agent-sessions/{id}/`.
+ * Phase 9d — a durable session found under `.selora/agent-sessions/{id}/`. // skarn-v1-migration-compat
  * Only ever populated from the Rust bootstrap; the UI never invents one.
  */
 export type ResumableAgentSession = {

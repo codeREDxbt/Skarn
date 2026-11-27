@@ -1,4 +1,4 @@
-//! Selora Editor — the custom-rendered editor pane.
+//! Skarn Editor — the custom-rendered editor pane.
 //!
 //! Responsibility (PLAN.md §5): editor widget — text paint, cursor,
 //! selection, scroll, gestures, ghost text overlay, gutter, syntax

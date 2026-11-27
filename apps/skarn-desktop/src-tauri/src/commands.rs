@@ -85,7 +85,7 @@ pub async fn get_agents_snapshot(
 pub async fn pick_folder() -> Result<Option<String>, ProtocolErrorDto> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
-            .set_title("Open Folder in Selora")
+            .set_title("Open Folder in Skarn")
             .pick_folder()
     })
     .await
@@ -944,7 +944,7 @@ mod tests {
                     Some(v) => std::env::set_var("SKARN_API_KEY", v),
                     None => std::env::remove_var("SKARN_API_KEY"),
                 }
-                match &self.selora {
+                match &self.selora { // skarn-v1-migration-compat
                     Some(v) => std::env::set_var("SELORA_API_KEY", v), // skarn-v1-migration-compat
                     None => std::env::remove_var("SELORA_API_KEY"), // skarn-v1-migration-compat
                 }

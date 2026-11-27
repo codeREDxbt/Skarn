@@ -1,4 +1,4 @@
-//! Selora gateway data model (ARCHITECTURE.md §11).
+//! Skarn gateway data model (ARCHITECTURE.md §11).
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -551,7 +551,7 @@ impl ChatRequest {
         self
     }
 
-    /// Builder-style override of reasoning effort, normalizing Selora UI labels
+    /// Builder-style override of reasoning effort, normalizing Skarn UI labels
     /// (`quick`, `standard`, `max`) to OpenAI-compatible wire values.
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
         self.reasoning_effort = reasoning_effort

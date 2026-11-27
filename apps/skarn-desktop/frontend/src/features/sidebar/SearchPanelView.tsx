@@ -1,4 +1,4 @@
-// Selora IDE — Live workspace search (DESIGN §3.3)
+// Skarn — Live workspace search (DESIGN §3.3)
 import {
   useEffect,
   useMemo,

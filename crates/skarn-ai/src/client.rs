@@ -1,4 +1,4 @@
-//! `SkarnClient` — the HTTP client for the Selora gateway (ARCHITECTURE.md §6).
+//! `SkarnClient` — the HTTP client for the Skarn gateway (ARCHITECTURE.md §6).
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -57,7 +57,7 @@ const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// The user-facing class of a gateway failure.
 ///
-/// `selora-core`'s [`SkarnError`] is a shared contract (it has no timeout
+/// `skarn-core`'s [`SkarnError`] is a shared contract (it has no timeout
 /// variant), so this classification is the typed view the shells map onto
 /// protocol error codes. It never inspects secrets: only variants and the
 /// bounded, already-redacted message text.
@@ -516,7 +516,7 @@ async fn sleep_within(deadline: tokio::time::Instant, delay: Duration) -> bool {
     true
 }
 
-/// Client for the Selora gateway.
+/// Client for the Skarn gateway.
 ///
 /// The API key is only ever sent in the `Authorization` header. It never
 /// appears in error messages or `Debug` output: error bodies are redacted and
@@ -1375,7 +1375,7 @@ fn send_event(tx: &mpsc::UnboundedSender<ChatEvent>, event: ChatEvent) -> Result
 }
 
 /// `SkarnError` is not `Clone` (it wraps `io::Error`, which is not either),
-/// and `selora-core` is not ours to change. The stream needs the same error
+/// and `skarn-core` is not ours to change. The stream needs the same error
 /// twice — once on the channel, once as the return value — so we duplicate it
 /// here, preserving the variant and the message. The `Io` variant is the only
 /// lossy one: it re-wraps as a plain message-bearing `io::Error`.
@@ -2532,7 +2532,7 @@ mod tests {
         let user_prompt = "Read src/main.rs and add an entry-point comment.";
         let read_args = r#"{"path":"src/main.rs"}"#;
         let write_args = r#"{"path":"src/lib.rs","content":"// entry point\n"}"#;
-        let read_result = "fn main() { println!(\"hello, selora\"); }";
+        let read_result = "fn main() { println!(\"hello, skarn\"); }";
         let write_result = "wrote 25 bytes to src/lib.rs";
 
         let read_call = ToolCall {

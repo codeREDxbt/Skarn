@@ -50,7 +50,7 @@ if (-not (Test-Path -LiteralPath $RepoRoot)) {
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$logDir = Join-Path $env:TEMP ("selora-phase9-soak-" + $stamp)
+$logDir = Join-Path $env:TEMP ("skarn-phase9-soak-" + $stamp)
 $null = New-Item -ItemType Directory -Path $logDir -Force
 
 $checks = New-Object System.Collections.ArrayList
@@ -106,26 +106,26 @@ Push-Location $RepoRoot
 try {
     Test-RustSuite `
         -Id 'agent-turn-crash' `
-        -Package 'selora-ai' `
+        -Package 'skarn-ai' `
         -TestName 'phase9_agent_crash' `
         -Detail 'stream/park/execute kills, stale decisions, event order, auto-approve locality'
 
     Test-RustSuite `
         -Id 'subagent-soak' `
-        -Package 'selora-workflow' `
+        -Package 'skarn-workflow' `
         -TestName 'phase9_subagent_soak' `
         -Detail 'same-agent FIFO, concurrency cap, failure/panic rollback, torn-tail soak'
 
     Test-RustSuite `
         -Id 'workflow-process-crash' `
-        -Package 'selora-workflow' `
+        -Package 'skarn-workflow' `
         -TestName 'phase9_workflow_crash' `
         -Detail 'real child killed mid-ask; restart dispatches once and accounts once'
 
     if ($Full) {
         Test-RustSuite `
             -Id 'durable-replay-regression' `
-            -Package 'selora-workflow' `
+            -Package 'skarn-workflow' `
             -TestName 'persisted_execution' `
             -Detail 'existing durable replay suite'
     } else {
@@ -164,8 +164,8 @@ Write-Host ''
 Write-Host 'PENDING (no API on integration; owner branch must add the test)' -ForegroundColor Yellow
 Write-Host '-----------------------------------------------------------------' -ForegroundColor Yellow
 $pending = @(
-    'background subagent kill / completion notification  -> Phase 9c/9e (selora-p3-background)',
-    'parked subagent child cancellation                  -> Phase 9c (selora-p3-subagent)',
+    'background subagent kill / completion notification  -> Phase 9c/9e (skarn-p3-background)',
+    'parked subagent child cancellation                  -> Phase 9c (skarn-p3-subagent)',
     'parent cancellation of a cooperative subagent      -> Phase 9c',
     'late subagent result after cancellation            -> Phase 9c',
     'question-card park / kill                          -> Phase 9c (ask_user_question)',

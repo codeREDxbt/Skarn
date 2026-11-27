@@ -36,7 +36,7 @@
 //! ([`crate::picker::model_picker`]) — Phase R0 wired it into the header
 //! (the parallel-build inline dropdown was deleted), gaining its filter
 //! input and keyboard navigation. Persistence of the last 20 turns and of
-//! panel visibility lives in `selora-app` (`workspace.json`); this module
+//! panel visibility lives in `skarn-app` (`workspace.json`); this module
 //! exposes the data via [`ChatPanel::snapshot_turns`] and
 //! [`ChatPanel::restore_turns`].
 //!
@@ -799,7 +799,7 @@ impl ChatPanel {
     }
 
     /// Set the active model (the shell applies
-    /// `settings.selora.active_model` on boot, and status-bar /
+    /// `settings.skarn.active_model` on boot, and status-bar /
     /// command-palette model switches).
     pub fn set_model(&mut self, model: impl Into<ModelId>) {
         let model = model.into();
@@ -869,7 +869,7 @@ impl ChatPanel {
     }
 
     /// Open the model picker dropdown (the command palette's
-    /// "Selora: Switch Model…" command lands here).
+    /// "Skarn: Switch Model…" command lands here).
     pub fn open_model_picker(&mut self) {
         self.picker.open();
     }
@@ -990,7 +990,7 @@ impl ChatPanel {
     }
 
     /// The transcript as a plain-text transcript ("You: …" /
-    /// "Selora: …" blocks) — the overflow menu's "Copy transcript"
+    /// "Skarn: …" blocks) — the overflow menu's "Copy transcript"
     /// payload. Bubbles only: the cards' detail is the loop's business.
     pub fn transcript(&self) -> String {
         self.entries
@@ -2601,7 +2601,7 @@ fn turn_into_message(turn: ChatTurn) -> Message {
 fn role_label(role: Role) -> &'static str {
     match role {
         Role::User => "You",
-        Role::Assistant => "Selora",
+        Role::Assistant => "Skarn",
         Role::System => "System",
         // Tool results render as cards (Phase 5d), never as bubbles —
         // this label never appears for them.
@@ -3771,7 +3771,7 @@ mod tests {
         let mut panel = ChatPanel::new();
         panel.set_composer_text("go");
         let id = send(&mut panel).expect("send");
-        panel.push_assistant_delta(id, "see [docs](https://selora.dev) now");
+        panel.push_assistant_delta(id, "see [docs](https://skarn.dev) now");
         panel.complete_stream(id);
         let ctx = egui::Context::default();
         crate::theme::set_fonts(&ctx);
@@ -3835,7 +3835,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(opened.as_deref(), Some("https://selora.dev"));
+        assert_eq!(opened.as_deref(), Some("https://skarn.dev"));
     }
 
     #[test]
@@ -4345,7 +4345,7 @@ mod tests {
         match &outcome.events[0] {
             ChatPanelEvent::CopyTranscript(text) => {
                 assert!(text.contains("You: hello"));
-                assert!(text.contains("Selora: world"));
+                assert!(text.contains("Skarn: world"));
             }
             other => panic!("expected CopyTranscript, got {other:?}"),
         }
@@ -5776,7 +5776,7 @@ mod tests {
         assert_eq!(panel.snapshot_turns().len(), 2);
         let transcript = panel.transcript();
         assert!(transcript.contains("You: fix it"));
-        assert!(transcript.contains("Selora: the answer."));
+        assert!(transcript.contains("Skarn: the answer."));
         assert!(
             !transcript.contains("call_read_file"),
             "cards never enter the transcript: {transcript}"

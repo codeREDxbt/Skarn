@@ -1,9 +1,9 @@
-//! Selora IDE design tokens.
+//! Skarn design tokens.
 //! Single source of truth — every UI component reads from here.
 //!
-//! The constants live in the leaf crate `selora-tokens` (the typed
+//! The constants live in the leaf crate `skarn-tokens` (the typed
 //! DESIGN_TOKENS.md §11 contract) and are re-exported below, so that both
-//! `selora-ui` (chrome) and `selora-editor` (the pane `selora-ui` depends on)
+//! `skarn-ui` (chrome) and `skarn-editor` (the pane `skarn-ui` depends on)
 //! share one source of truth instead of mirrors. This module additionally
 //! owns the pieces that need the egui context and the bundled font files:
 //! [`set_fonts`] and [`set_visuals`], both called once on app boot.
@@ -116,7 +116,7 @@ fn build_fonts() -> egui::FontDefinitions {
     fonts
 }
 
-/// Apply the Selora dark visuals to the context. Called once on app boot.
+/// Apply the Skarn dark visuals to the context. Called once on app boot.
 ///
 /// Every value below is a token from [`color`] — nothing is invented here.
 /// Surfaces not yet painted (menus, dropdowns, toasts) inherit these so they

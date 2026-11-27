@@ -1,6 +1,6 @@
 [package]
 name = "skarn-protocol"
-description = "Versioned, safe DTOs for the Selora desktop shell bridge"
+description = "Versioned, safe DTOs for the Skarn desktop shell bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

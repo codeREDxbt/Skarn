@@ -1,8 +1,8 @@
-// Selora IDE — Phase Z2 icon set.
+// Skarn — Phase Z2 icon set.
 //
 // Inline SVG per icon (DESIGN §10): 16×16 viewBox, no fill, `currentColor`,
 // 1.5px stroke, square caps, miter joins. Paths are ported from the egui
-// sprite set (crates/selora-ui/src/sidebar/icons.rs) — ported, not redrawn.
+// sprite set (crates/skarn-ui/src/sidebar/icons.rs) — ported, not redrawn.
 // The Z2 subset is ARCHITECTURE §9's (file, search, git-branch, error,
 // settings, chat, close, check, command) plus the three window-control
 // glyphs DESIGN §3.1 adds, plus the toast severity glyphs UI_SPEC §13

@@ -71,7 +71,7 @@ fn load(_app: &tauri::AppHandle) -> Result<AgentPreferences, String> {
     load_from_path(&path(_app)?)
 }
 
-/// Persist preferences atomically through the shared `selora-settings` atomic writer
+/// Persist preferences atomically through the shared `skarn-settings` atomic writer
 /// (temp file in the same directory, flush/sync, replace-safe rename).
 pub(crate) fn save_to_path(path: &Path, preferences: &AgentPreferences) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(preferences).map_err(|error| error.to_string())?;

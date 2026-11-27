@@ -220,7 +220,7 @@ impl WorkflowTools {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let worker_control = control.clone();
             let spawned = std::thread::Builder::new()
-                .name("selora-workflow-tool".to_owned())
+                .name("skarn-workflow-tool".to_owned())
                 .spawn(move || {
                     // Signal only after the router future (and with it the bash
                     // child) has really stopped.
@@ -546,7 +546,7 @@ impl WorkflowHost {
         // on cancellation instead of abandoning a paid turn's receipt.
         let (mut report, approval_error) = std::thread::scope(|scope| {
             std::thread::Builder::new()
-                .name("selora-workflow-agent".to_owned())
+                .name("skarn-workflow-agent".to_owned())
                 .spawn_scoped(scope, || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -1047,7 +1047,7 @@ mod tests {
         let (handler, cards) = cards();
         let ledger_path = root
             .path()
-            .join(".selora/workflow-runs/run-1/tool-effects.jsonl");
+            .join(".selora/workflow-runs/run-1/tool-effects.jsonl"); // skarn-v1-migration-compat
         let config = script
             .config()
             .with_approval_handler(handler)
@@ -1087,7 +1087,7 @@ mod tests {
         let (handler, cards) = cards();
         let ledger_path = root
             .path()
-            .join(".selora/workflow-runs/run-1/tool-effects.jsonl");
+            .join(".selora/workflow-runs/run-1/tool-effects.jsonl"); // skarn-v1-migration-compat
         let ledger =
             skarn_workflow::ToolEffectLedger::open_path(ledger_path.clone(), "run-1".into())
                 .expect("ledger");

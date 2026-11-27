@@ -7,7 +7,7 @@
 //! [`SettingsEvent`] the shell turns into a "Settings saved" toast. There
 //! are no Apply/Cancel buttons. Esc closes (emits [`SettingsEvent::Close`]).
 //!
-//! The Selora section's Connect flow is live as of Phase 4a
+//! The Skarn section's Connect flow is live as of Phase 4a
 //! (`skarn_section.rs`): the "Connect" button emits
 //! [`SettingsEvent::Connect`] carrying the pasted key — the *shell*
 //! validates it with `SkarnClient::list_models` and writes the OS keyring
@@ -19,7 +19,7 @@
 //! paints exactly the state it is handed, including the gateway's own
 //! error words, verbatim.
 //!
-//! Every color, font, and spacing value comes from `selora-tokens`
+//! Every color, font, and spacing value comes from `skarn-tokens`
 //! (DESIGN_TOKENS.md §12: the no-decoration rule).
 
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ use crate::theme::{color, font, radius, space, type_scale};
 use skarn_ai::SkarnStatus;
 use skarn_settings::{find_on_path, Keybind, Settings, SETTINGS_FILE_NAME};
 
-/// The Selora section's pane — Phase 4a's file (`skarn_section.rs`).
+/// The Skarn section's pane — Phase 4a's file (`skarn_section.rs`).
 mod skarn_section;
 
 /// Modal size (UI_SPEC.md §6): 720×520.
@@ -83,7 +83,7 @@ enum Section {
     General,
     Editor,
     Ui,
-    Selora,
+    Skarn,
     Agent,
     Lsp,
     Keybinds,
@@ -94,7 +94,7 @@ impl Section {
         (Section::General, "General"),
         (Section::Editor, "Editor"),
         (Section::Ui, "UI"),
-        (Section::Selora, "Selora"),
+        (Section::Skarn, "Skarn"),
         (Section::Agent, "Agent"),
         (Section::Lsp, "LSP"),
         (Section::Keybinds, "Keybinds"),
@@ -192,7 +192,7 @@ pub struct SettingsDialog {
     /// The last state written to disk (implicit-save change detection).
     snapshot: Settings,
     section: Section,
-    /// Where to write. `None` = the real `%APPDATA%\selora-ide` (via
+    /// Where to write. `None` = `%APPDATA%\skarn` (with v1 fallback from `selora-ide`, via // skarn-v1-migration-compat
     /// `Settings::default_path`). The override exists so tests (and
     /// sandboxed shells) never touch the user's real settings.
     save_dir: Option<PathBuf>,
@@ -202,9 +202,9 @@ pub struct SettingsDialog {
     /// the shell) is the key's only home. Cleared the moment the key is
     /// emitted in a [`SettingsEvent::Connect`] event.
     api_key: String,
-    /// The live Selora connection state, handed in by the shell via
+    /// The live Skarn connection state, handed in by the shell via
     /// [`SettingsDialog::set_skarn_status`]. Painted verbatim by the
-    /// Selora section's status line.
+    /// Skarn section's status line.
     skarn_status: SkarnStatus,
     /// Which keybind row (if any) is waiting for the user to press a key.
     keybind_capture: Option<KeybindField>,
@@ -259,11 +259,11 @@ impl SettingsDialog {
         &self.settings
     }
 
-    /// Jump to the Selora section (the status bar's "○ selora disconnected
+    /// Jump to the Skarn section (the status bar's "○ skarn disconnected
     /// · connect" click affordance promises the Connect form, not a
     /// generic settings page). Cancels any armed keybind capture.
     pub fn open_skarn_section(&mut self) {
-        self.section = Section::Selora;
+        self.section = Section::Skarn;
         self.keybind_capture = None;
     }
 
@@ -277,7 +277,7 @@ impl SettingsDialog {
 
     /// Hand the dialog the live connection state (the shell calls this
     /// whenever it changes — e.g. on a `SkarnStatusChanged` message — or
-    /// once per frame right before `show`). The Selora section's status
+    /// once per frame right before `show`). The Skarn section's status
     /// line paints exactly this state, including the gateway's own error
     /// words in [`SkarnStatus::Error`], verbatim.
     ///
@@ -331,7 +331,7 @@ impl SettingsDialog {
             .corner_radius(radius::R2)
             .inner_margin(egui::Margin::same(space::S5 as i8));
 
-        let modal = egui::Modal::new(egui::Id::new("selora-settings-dialog"))
+        let modal = egui::Modal::new(egui::Id::new("skarn-settings-dialog"))
             .backdrop_color(color::SCRIM)
             .frame(frame)
             .show(ctx, |ui| {
@@ -432,7 +432,7 @@ impl SettingsDialog {
             Section::General => self.pane_general(ui),
             Section::Editor => self.pane_editor(ui),
             Section::Ui => self.pane_ui(ui),
-            Section::Selora => skarn_section::pane_skarn(self, ui),
+            Section::Skarn => skarn_section::pane_skarn(self, ui),
             Section::Agent => self.pane_agent(ui),
             Section::Lsp => self.pane_lsp(ui),
             Section::Keybinds => self.pane_keybinds(ui),
@@ -440,7 +440,7 @@ impl SettingsDialog {
     }
 
     /// General (Phase R5, real at last): the motion discipline. The
-    /// theme stays in UI (only selora-dark exists).
+    /// theme stays in UI (only skarn-dark exists).
     fn pane_general(&mut self, ui: &mut egui::Ui) {
         let resp = ui.checkbox(
             &mut self.settings.ui.reduce_motion,
@@ -844,7 +844,7 @@ mod tests {
     fn temp_dir() -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-settings-dialog-test-{}-{}",
+            "skarn-settings-dialog-test-{}-{}",
             std::process::id(),
             n
         ))
@@ -858,7 +858,7 @@ mod tests {
         dialog.keybind_capture = Some(KeybindField::Save);
 
         dialog.open_skarn_section();
-        assert_eq!(dialog.section, Section::Selora);
+        assert_eq!(dialog.section, Section::Skarn);
         assert_eq!(dialog.keybind_capture, None);
 
         let _ = std::fs::remove_dir_all(dir);
@@ -902,7 +902,7 @@ mod tests {
             Section::General,
             Section::Editor,
             Section::Ui,
-            Section::Selora,
+            Section::Skarn,
             Section::Agent,
             Section::Lsp,
             Section::Keybinds,
@@ -1107,7 +1107,7 @@ mod geometry_probe2 {
     /// TEMPORARY: the real body inside the bare scope (no Modal).
     #[test]
     fn scope_max_rect_probe() {
-        let dir = std::env::temp_dir().join(format!("selora-geom2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skarn-geom2-{}", std::process::id()));
         let mut dialog = SettingsDialog::with_save_dir(Settings::default(), Some(dir.clone()));
         let ctx = egui::Context::default();
         crate::theme::set_fonts(&ctx);

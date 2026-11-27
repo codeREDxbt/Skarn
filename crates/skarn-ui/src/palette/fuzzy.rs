@@ -13,7 +13,7 @@
 //! results from [`skarn_fs::fuzzy::fuzzy_find`] as the query changes.
 //!
 //! Every color, font, and spacing value comes from `crate::theme` (the
-//! typed DESIGN_TOKENS.md §11 contract re-exported from `selora-tokens`);
+//! typed DESIGN_TOKENS.md §11 contract re-exported from `skarn-tokens`);
 //! no value is hardcoded here (DESIGN_TOKENS.md §12: the no-decoration
 //! rule).
 

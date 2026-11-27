@@ -2,7 +2,7 @@
 //!
 //! The editor-side half of the ghost-text flow (PLAN.md §6.4): the shell
 //! debounces edit input for 350 ms, sends the up-to-caret prefix to
-//! `selora-ai::ghost_complete`, and hands the reply to
+//! `skarn-ai::ghost_complete`, and hands the reply to
 //! [`crate::Editor::set_ghost`] when it lands. From there this module owns
 //! everything:
 //!
@@ -241,7 +241,7 @@ fn with_alpha(base: Color32, alpha: f32) -> Color32 {
 }
 
 /// Evaluate a cubic-bezier easing curve (DESIGN_TOKENS.md §7.1). The
-/// evaluator lives in `skarn_tokens::motion` (shared with selora-ui's
+/// evaluator lives in `skarn_tokens::motion` (shared with skarn-ui's
 /// animated widgets); this alias keeps the module's call sites and tests
 /// reading locally.
 fn ease_bezier(curve: (f32, f32, f32, f32), p: f32) -> f32 {

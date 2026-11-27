@@ -1,4 +1,4 @@
-// Selora IDE — one-shot request that the Files tree reveal a path.
+// Skarn — one-shot request that the Files tree reveal a path.
 // The tree only mounts while the Files activity view is active, so the
 // request is queued and consumed on mount.
 

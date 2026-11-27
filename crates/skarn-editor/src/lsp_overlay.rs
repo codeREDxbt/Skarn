@@ -3,7 +3,7 @@
 //! The editor-side half of the Phase 3a language intelligence:
 //!
 //! - **data** — plain diagnostic / completion types mirroring
-//!   `selora-lsp`'s event payloads (this crate sits *below* `selora-lsp` in
+//!   `skarn-lsp`'s event payloads (this crate sits *below* `skarn-lsp` in
 //!   the dependency graph, so the types are duplicated rather than shared;
 //!   the app converts `LspEvent` → these when it applies them to an
 //!   [`Editor`]);

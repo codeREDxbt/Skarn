@@ -2,7 +2,7 @@
 //!
 //! Contract (ROADMAP.md Phase 4b): live model list on app boot, refresh on
 //! demand (a button in the picker header), cached in
-//! `settings.selora.active_model` for offline display, search/filter
+//! `settings.skarn.active_model` for offline display, search/filter
 //! inside the dropdown. The list comes in as `&[Model]` from
 //! `AppMessage::ModelsLoaded` (the shell owns the fetch); the picker is a
 //! pure widget — it emits a `ModelPickerEvent` (select / refresh / close)
@@ -23,7 +23,7 @@
 //! Data flow (the Phase 2 effect/message pattern): the shell fetches
 //! `GET /v1/models` on boot and on [`ModelPickerEvent::Refresh`], pushes
 //! the list in with [`ModelPicker::set_models`], and applies
-//! [`ModelPickerEvent::Select`] by writing `settings.selora.active_model`
+//! [`ModelPickerEvent::Select`] by writing `settings.skarn.active_model`
 //! (an echo back through [`ModelPicker::set_active_model`] is welcome but
 //! idempotent — the widget flips its own active row immediately so the UI
 //! never lags the settings write).
@@ -95,7 +95,7 @@ const ROWS_SCROLL_ID: &str = "skarn_model_picker_rows";
 /// What the picker tells the shell each frame.
 ///
 /// - [`ModelPickerEvent::Select`] — the shell writes
-///   `settings.selora.active_model` (and uses it as the chat request model).
+///   `settings.skarn.active_model` (and uses it as the chat request model).
 /// - [`ModelPickerEvent::Refresh`] — the shell re-runs `GET /v1/models`;
 ///   the dropdown stays open and installs the reply via
 ///   [`ModelPicker::set_models`].
@@ -104,7 +104,7 @@ const ROWS_SCROLL_ID: &str = "skarn_model_picker_rows";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelPickerEvent {
     /// A model row was selected — apply it (write
-    /// `settings.selora.active_model`).
+    /// `settings.skarn.active_model`).
     Select(String),
     /// The refresh button was pressed — refetch the model list.
     Refresh,
@@ -145,7 +145,7 @@ pub struct PickerGeometry {
 /// [`ModelPicker::set_active_model`] and out through
 /// [`ModelPickerEvent`].
 pub struct ModelPicker {
-    /// The active model id (`settings.selora.active_model`; the shell owns
+    /// The active model id (`settings.skarn.active_model`; the shell owns
     /// the persisted copy, the picker mirrors it).
     active_model: Option<String>,
     /// The model list, as last pushed by the shell (live or cached).
@@ -167,7 +167,7 @@ pub struct ModelPicker {
 }
 
 impl ModelPicker {
-    /// A picker over `active_model` (the cached `settings.selora.active_model`,
+    /// A picker over `active_model` (the cached `settings.skarn.active_model`,
     /// if any) with an empty model list — the shell pushes the list in when
     /// the boot fetch (or the offline cache) lands.
     pub fn new(active_model: Option<&str>) -> Self {
@@ -198,7 +198,7 @@ impl ModelPicker {
     }
 
     /// Set the active model id (the shell's echo of
-    /// `settings.selora.active_model` — on boot, on a settings change, or
+    /// `settings.skarn.active_model` — on boot, on a settings change, or
     /// after applying a [`ModelPickerEvent::Select`]; idempotent, the
     /// picker has already flipped its own row).
     pub fn set_active_model(&mut self, id: Option<&str>) {
@@ -216,7 +216,7 @@ impl ModelPicker {
     }
 
     /// Open the dropdown programmatically (the command palette's
-    /// "Selora: Switch Model…" path).
+    /// "Skarn: Switch Model…" path).
     pub fn open(&mut self) {
         self.open = true;
     }
@@ -1002,7 +1002,7 @@ mod tests {
         assert_eq!(events, vec![ModelPickerEvent::Select("gpt-5.1".to_owned())]);
         assert!(!picker.is_open());
         // The widget flipped its active row immediately; the shell persists
-        // the id (settings.selora.active_model) and may echo it back.
+        // the id (settings.skarn.active_model) and may echo it back.
         assert_eq!(picker.active_model(), Some("gpt-5.1"));
     }
 

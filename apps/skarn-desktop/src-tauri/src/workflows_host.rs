@@ -1,18 +1,18 @@
 //! The desktop [`Host`] implementation for the workflow engine (Phase 8, 8c).
 //!
-//! `selora-workflow` is deliberately outside-in: the engine owns the boa realm,
+//! `skarn-workflow` is deliberately outside-in: the engine owns the boa realm,
 //! the facade, the schema validator and the caps, and talks to the machine
 //! only through the blocking [`Host`] trait. This module is the trusted half of
 //! that seam for the desktop shell. Its facade is blocking and synchronous;
 //! subagent turns stream on dedicated runtime threads, with approval-gated tools:
 //!
-//! * `files.*` walk and read the workspace root through `selora-fs`
+//! * `files.*` walk and read the workspace root through `skarn-fs`
 //!   ([`build_tree`], [`search_in_files`]). Every path is validated as a
 //!   workspace-relative path and canonicalized before use, so `..`, absolute
 //!   paths and symlinks that escape the root are rejected. There is no write
 //!   method to implement. Matching the sidebar's engines means hidden entries
 //!   (`.github/…`, `.git/…`) and `.gitignore`d files are **not** searched.
-//! * `git.*` are read-only over `selora-git` (`GitRepo::status`,
+//! * `git.*` are read-only over `skarn-git` (`GitRepo::status`,
 //!   `diff_index`, `diff_workdir`). Results are filtered to the workspace root
 //!   when the workspace is a subdirectory of a larger repository.
 //! * `world_run` is a PowerShell child (`pwsh` when present, else
@@ -84,10 +84,10 @@
 //! * The legacy `with_chat` synchronous fake is cooperative only around the
 //!   closure. Real turns cancel HTTP, parked approvals and running tools promptly.
 //! * `git.log` and any `git.*` call with a `base` use the `git` CLI, because
-//!   `selora-git`'s Lite surface has no revwalk and no base-to-worktree diff
+//!   `skarn-git`'s Lite surface has no revwalk and no base-to-worktree diff
 //!   yet. Fixed argv, no shell, read-only commands; a typed error when `git`
 //!   is not on PATH. `git.status`, `git.changedFiles(None)` and `git.diff`
-//!   without a base stay on `selora-git`.
+//!   without a base stay on `skarn-git`.
 //!
 //! # Threading
 //!
@@ -154,7 +154,7 @@ pub const MAX_GIT_LOG_COUNT: usize = 100;
 /// The environment the `world.run` child is allowed to inherit.
 ///
 /// Nothing else crosses the boundary: in particular the gateway key
-/// (`SELORA_API_KEY` / `OPENAI_API_KEY`) is never in the child's environment,
+/// (`SKARN_API_KEY` / legacy `SELORA_API_KEY` / `OPENAI_API_KEY`) is never in the child's environment, // skarn-v1-migration-compat
 /// because the child is built with `env_clear` and then these names are copied
 /// one by one. `PATH` is required to resolve the confirmed command;
 /// `SystemRoot`/`TEMP`/`TMP`/`APPDATA`/`LOCALAPPDATA`/`USERPROFILE` are what
@@ -755,7 +755,7 @@ impl WorkflowHost {
 
     fn system_prompt(&self, agent: &str, persona: Option<&str>) -> String {
         let mut prompt = format!(
-            "You are the `{agent}` subagent inside a Selora IDE workflow run.\n\
+            "You are the `{agent}` subagent inside a Skarn workflow run.\n\
              \n\
              Workspace root: {root}\n\
              \n\
@@ -1626,7 +1626,7 @@ fn strip_extended_prefix(text: &str) -> &str {
 
 /// Validate and normalize a workspace-relative file path: forward slashes, no
 /// `.`/`..` segments, no absolute form, no drive letters (the rule
-/// `selora-protocol` uses for every workspace path crossing the bridge).
+/// `skarn-protocol` uses for every workspace path crossing the bridge).
 fn workspace_relative_path(value: &str) -> Result<String, HostError> {
     let mut relative = value.trim().replace('\\', "/");
     while let Some(rest) = relative.strip_prefix("./") {
@@ -1998,9 +1998,9 @@ mod tests {
         let repo = git2::Repository::init_opts(root, &options).expect("git init");
         {
             let mut config = repo.config().expect("repo config");
-            config.set_str("user.name", "Selora Test").expect("name");
+            config.set_str("user.name", "Skarn Test").expect("name");
             config
-                .set_str("user.email", "selora-test@example.com")
+                .set_str("user.email", "skarn-test@example.com")
                 .expect("email");
         }
         repo
@@ -2046,18 +2046,18 @@ mod tests {
         write_file(
             workspace.path(),
             ".gitattributes",
-            "*.txt diff=selora-test\n",
+            "*.txt diff=skarn-test\n",
         );
         commit_paths(&repo, &["file.txt", ".gitattributes"], "initial");
         write_file(workspace.path(), "file.txt", "after\n");
         let mut settings = repo.config().unwrap();
         settings
-            .set_str("diff.external", "selora-must-not-execute-diff-helper")
+            .set_str("diff.external", "skarn-must-not-execute-diff-helper")
             .unwrap();
         settings
             .set_str(
-                "diff.selora-test.textconv",
-                "selora-must-not-execute-textconv-helper",
+                "diff.skarn-test.textconv",
+                "skarn-must-not-execute-textconv-helper",
             )
             .unwrap();
         let host = WorkflowHost::new(workspace.path().to_owned(), config());
@@ -2258,7 +2258,7 @@ mod tests {
                     Some(v) => std::env::set_var("SKARN_API_KEY", v),
                     None => std::env::remove_var("SKARN_API_KEY"),
                 }
-                match &self.selora {
+                match &self.selora { // skarn-v1-migration-compat
                     Some(v) => std::env::set_var("SELORA_API_KEY", v), // skarn-v1-migration-compat
                     None => std::env::remove_var("SELORA_API_KEY"), // skarn-v1-migration-compat
                 }

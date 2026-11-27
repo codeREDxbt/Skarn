@@ -1,4 +1,4 @@
-//! Selora Git — git integration via `git2` (PLAN.md §4.6, §5).
+//! Skarn Git — git integration via `git2` (PLAN.md §4.6, §5).
 //!
 //! The full daily surface (ARCHITECTURE.md §10.5 and the daily-git slice):
 //! open the repository a folder belongs to, snapshot status, stage / unstage
@@ -16,7 +16,7 @@
 //! `spawn_blocking` worker — that is how the app shell invokes it (never on
 //! the frame path).
 //!
-//! `selora-git` depends on no other workspace crate (PLAN.md §5
+//! `skarn-git` depends on no other workspace crate (PLAN.md §5
 //! inter-crate rules); its [`GitError`] is mapped to
 //! `SkarnError::Git` at the app wiring seam.
 
@@ -436,10 +436,10 @@ mod tests {
         let raw = git2::Repository::init_opts(dir.path(), &options).expect("git init");
         let mut config = raw.config().expect("config");
         config
-            .set_str("user.name", "Selora Test")
+            .set_str("user.name", "Skarn Test")
             .expect("user.name");
         config
-            .set_str("user.email", "selora-test@example.com")
+            .set_str("user.email", "skarn-test@example.com")
             .expect("user.email");
         drop(config);
         let repo = GitRepo::open(dir.path()).expect("open");
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(recent[0].summary, "three");
         assert_eq!(recent[1].summary, "two");
         assert_eq!(recent[0].short_id.len(), 7);
-        assert_eq!(recent[0].author_name, "Selora Test");
+        assert_eq!(recent[0].author_name, "Skarn Test");
         assert_eq!(recent[0].parents.len(), 1);
 
         // Path filter: only the commits that touched a.txt, still newest first.

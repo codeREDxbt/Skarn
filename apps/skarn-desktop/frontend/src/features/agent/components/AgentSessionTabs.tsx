@@ -1,4 +1,4 @@
-// Selora IDE — Phase 9a Agent session tabs (ROADMAP §"Phase 9", task 9a).
+// Skarn — Phase 9a Agent session tabs (ROADMAP §"Phase 9", task 9a).
 //
 // The tabs are a projection of `bootstrap.chat.sessions` (backend truth) and
 // nothing else. New/select dispatch the real `NewSession` / `SwitchSession`

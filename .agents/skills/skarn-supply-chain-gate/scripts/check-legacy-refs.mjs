@@ -14,7 +14,7 @@ import path from 'node:path';
 const strict = process.argv.includes('--strict');
 
 const SKIP_DIRS = new Set([
-  '.git', 'node_modules', 'target', 'dist', 'build', '.agents', '.zcode'
+  '.git', 'node_modules', 'target', 'dist', 'build', '.agents', '.claude', '.zcode', 'graphify-out'
 ]);
 
 const ALLOWLIST_PATHS = [
@@ -25,7 +25,8 @@ const ALLOWLIST_PATHS = [
   /^ZCODE_.*\.md$/i,
   /^SKARN_MASTER_.*\.md$/i,
   /^docs\/research\//i,
-  /^docs\/brand\//i
+  /^docs\/brand\//i,
+  /^docs\/SKARN_.*_(BRIEF|PLAN)\.md$/i
 ];
 
 const TEXT_EXTS = new Set([

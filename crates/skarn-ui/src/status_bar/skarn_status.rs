@@ -1,10 +1,10 @@
-//! The Selora connection status (UI_SPEC.md §1.2 right zone) — Phase 4f's
+//! The Skarn connection status (UI_SPEC.md §1.2 right zone) — Phase 4f's
 //! file.
 //!
-//! "● selora connected · <model>" or "○ selora disconnected · connect".
+//! "● skarn connected · <model>" or "○ skarn disconnected · connect".
 //! The state is [`skarn_ai::SkarnStatus`] (the shell pings every 30s via
 //! `SkarnClient::status` and hands the result here); the disconnected
-//! form is a click target for opening the Settings dialog's Selora
+//! form is a click target for opening the Settings dialog's Skarn
 //! section. On a disconnect mid-chat, in-flight chats complete — new ones
 //! get the toast (the shell's call, via `ChatError`).
 //!
@@ -14,17 +14,17 @@
 //! Per-frame API for the shell:
 //!
 //! ```ignore
-//! let events = skarn_status::show(ui, &self.state.selora, active_model);
+//! let events = skarn_status::show(ui, &self.state.skarn, active_model);
 //! // ui: the status-bar panel's Ui — the widget paints into its
 //! // max_rect(), right-aligned 12px from the right edge (the exact spot
-//! // shell.rs paints "○ selora disconnected" today).
+//! // shell.rs paints "○ skarn disconnected" today).
 //! // active_model: Option<&str> — the model of the chat sidebar's model
 //! // picker, preferred over SkarnStatus::Connected::model (the ping
 //! // itself does not know the active model).
 //! ```
 //!
 //! Handle [`StatusEvent::OpenConnect`] by opening the Settings dialog's
-//! Selora section.
+//! Skarn section.
 
 use egui::{Id, Sense, Ui};
 use skarn_ai::SkarnStatus;
@@ -60,11 +60,11 @@ pub const ACTIVITY_ZONE: f32 = ORB_INLINE + space::S2;
 /// What the shell must do in response to a click on the status run.
 ///
 /// Only the disconnected form is clickable; the click opens the Settings
-/// dialog's Selora section (4a's dialog, `Section::Selora`).
+/// dialog's Skarn section (4a's dialog, `Section::Skarn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusEvent {
-    /// "○ selora disconnected · connect" was clicked → open Settings →
-    /// Selora.
+    /// "○ skarn disconnected · connect" was clicked → open Settings →
+    /// Skarn.
     OpenConnect,
 }
 
@@ -72,11 +72,11 @@ pub enum StatusEvent {
 /// for the shell's accessible label / status reporting).
 ///
 /// - Connected with a model (the `active_model` override wins over the
-///   status's own): `"● selora connected · <model>"`, else
-///   `"● selora connected"`.
-/// - Disconnected: `"○ selora disconnected · connect"`.
-/// - Connecting: `"… selora connecting"`.
-/// - Error: `"○ selora error · <the gateway's own words>"`, elided at 64
+///   status's own): `"● skarn connected · <model>"`, else
+///   `"● skarn connected"`.
+/// - Disconnected: `"○ skarn disconnected · connect"`.
+/// - Connecting: `"… skarn connecting"`.
+/// - Error: `"○ skarn error · <the gateway's own words>"`, elided at 64
 ///   characters.
 pub fn label(status: &SkarnStatus, active_model: Option<&str>) -> String {
     match status {
@@ -85,15 +85,15 @@ pub fn label(status: &SkarnStatus, active_model: Option<&str>) -> String {
             // than the ping, which cannot see the active model.
             let model = active_model.or(model.as_deref());
             match model {
-                Some(model) => format!("{DOT_CONNECTED} selora connected · {model}"),
-                None => format!("{DOT_CONNECTED} selora connected"),
+                Some(model) => format!("{DOT_CONNECTED} skarn connected · {model}"),
+                None => format!("{DOT_CONNECTED} skarn connected"),
             }
         }
-        SkarnStatus::Disconnected => format!("{DOT_OFF} selora disconnected · connect"),
-        SkarnStatus::Connecting => format!("{DOT_CONNECTING} selora connecting"),
+        SkarnStatus::Disconnected => format!("{DOT_OFF} skarn disconnected · connect"),
+        SkarnStatus::Connecting => format!("{DOT_CONNECTING} skarn connecting"),
         SkarnStatus::Error(message) => {
             format!(
-                "{DOT_OFF} selora error · {}",
+                "{DOT_OFF} skarn error · {}",
                 elide(message, ERROR_MAX_CHARS)
             )
         }
@@ -123,11 +123,11 @@ fn elide(text: &str, max: usize) -> String {
 ///
 /// The widget paints into `ui.max_rect()` — right-aligned, 12px
 /// (`--space-3`) from the right edge, vertically centered — exactly where
-/// `shell.rs` paints its hardcoded "○ selora disconnected" today, so the
+/// `shell.rs` paints its hardcoded "○ skarn disconnected" today, so the
 /// shell swaps that block for this call inside the same panel closure.
 /// It consumes no layout space.
 ///
-/// Colors (all from `selora-tokens`): the connected run is `--ok`
+/// Colors (all from `skarn-tokens`): the connected run is `--ok`
 /// (UI_SPEC §1.2), disconnected and connecting are `--fg-muted` with the
 /// "connect" word overlaid in `--fg-default` (the click affordance), the
 /// error run's prefix is `--err` and the gateway's words stay
@@ -240,12 +240,12 @@ pub fn show(
             painter.galley(run_pos, galley, color::FG_MUTED);
         }
         // The gateway's own words (already inside the base galley via
-        // `label`) stay muted; only the "○ selora error ·" prefix runs hot
+        // `label`) stay muted; only the "○ skarn error ·" prefix runs hot
         // (--err, the one saturated use here) as an overlay — the same
         // technique as the dirty-dot overlay.
         SkarnStatus::Error(_) => {
             painter.galley(run_pos, galley, color::FG_MUTED);
-            let prefix = format!("{DOT_OFF} selora error · ");
+            let prefix = format!("{DOT_OFF} skarn error · ");
             let prefix_galley = painter.layout_no_wrap(prefix, run_font, color::ERR);
             painter.galley(
                 egui::pos2(run_pos.x, right.1 - prefix_galley.size().y / 2.0),
@@ -276,9 +276,9 @@ mod tests {
         };
         assert_eq!(
             label(&status, Some("opus-5-5")),
-            "● selora connected · opus-5-5"
+            "● skarn connected · opus-5-5"
         );
-        assert_eq!(label(&status, None), "● selora connected · ping-model");
+        assert_eq!(label(&status, None), "● skarn connected · ping-model");
     }
 
     #[test]
@@ -289,24 +289,24 @@ mod tests {
         };
         assert_eq!(
             label(&status, Some("opus-5-5")),
-            "● selora connected · opus-5-5"
+            "● skarn connected · opus-5-5"
         );
-        assert_eq!(label(&status, None), "● selora connected");
+        assert_eq!(label(&status, None), "● skarn connected");
     }
 
     #[test]
     fn label_disconnected_connecting_and_error_use_their_exact_strings() {
         assert_eq!(
             label(&SkarnStatus::Disconnected, None),
-            "○ selora disconnected · connect"
+            "○ skarn disconnected · connect"
         );
         assert_eq!(
             label(&SkarnStatus::Connecting, None),
-            "… selora connecting"
+            "… skarn connecting"
         );
         assert_eq!(
             label(&SkarnStatus::Error("401 unauthorized".into()), None),
-            "○ selora error · 401 unauthorized"
+            "○ skarn error · 401 unauthorized"
         );
     }
 
@@ -315,14 +315,14 @@ mod tests {
         let long = "x".repeat(200);
         let text = label(&SkarnStatus::Error(long), None);
         let message = text
-            .strip_prefix("○ selora error · ")
+            .strip_prefix("○ skarn error · ")
             .expect("error label keeps its prefix");
         assert_eq!(message.chars().count(), ERROR_MAX_CHARS);
         assert!(message.ends_with('…'));
         // Short errors pass through untouched.
         assert_eq!(
             label(&SkarnStatus::Error("no route".into()), None),
-            "○ selora error · no route"
+            "○ skarn error · no route"
         );
     }
 

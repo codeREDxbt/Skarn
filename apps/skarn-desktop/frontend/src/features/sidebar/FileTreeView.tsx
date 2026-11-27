@@ -1,4 +1,4 @@
-// Selora IDE — Live workspace file explorer (DESIGN §3.3)
+// Skarn — Live workspace file explorer (DESIGN §3.3)
 import {
   useEffect,
   useMemo,

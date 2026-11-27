@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Selora IDE — Phase Z2 base layer
+   Skarn — Phase Z2 base layer
    --------------------------------------------------------------------------
    Element defaults only, built entirely on ./tokens.css. Component CSS is
    the frontend developer's and must consume the tokens — never hardcode a
@@ -17,7 +17,7 @@
    Space Grotesk (UI text) and JetBrains Mono (code) ship with the app in
    public/fonts/ (copied from assets/fonts/); we never download fonts at
    runtime and the CSP already restricts font-src to 'self'
-   (apps/selora-desktop/src-tauri/tauri.conf.json:30-31).
+   (apps/skarn-desktop/src-tauri/tauri.conf.json:30-31).
 
    Licenses (SIL Open Font License 1.1, copies ship beside the files):
    - fonts/LICENSE-SpaceGrotesk.txt — Copyright 2020 The Space Grotesk

@@ -4,7 +4,7 @@
 /// Everything that can go wrong in the git surface.
 ///
 /// The app shell maps this onto `SkarnError::Git` at the wiring seam
-/// (`selora-git` deliberately depends on no other workspace crate, per the
+/// (`skarn-git` deliberately depends on no other workspace crate, per the
 /// inter-crate rules in PLAN.md §5).
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -41,7 +41,7 @@ pub enum GitError {
         seconds: u64,
         detail: String,
     },
-    /// A Selora-side precondition failed (empty commit message, a bare repo,
+    /// A Skarn-side precondition failed (empty commit message, a bare repo,
     /// no git identity configured, no remote, a conflict that needs an
     /// explicit resolution…).
     #[error("{0}")]

@@ -1,4 +1,4 @@
-// Selora IDE — Phase 8 wave 2: protocol → workflows-store wiring.
+// Skarn — Phase 8 wave 2: protocol → workflows-store wiring.
 //
 // Two responsibilities, both narrow:
 //

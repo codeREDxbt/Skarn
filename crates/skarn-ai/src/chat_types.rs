@@ -18,7 +18,7 @@
 //!   [`ToolCallAccumulator`] — the same accumulate-then-parse pattern as
 //!   content deltas. The event channel plus the accumulator are the whole
 //!   contract with the Phase 5c loop: `ChatEvent` and `ChatReceipt` are
-//!   shared with `selora-app`/`selora-ui` and stay exactly as the prep
+//!   shared with `skarn-app`/`skarn-ui` and stay exactly as the prep
 //!   defined them, so the loop reads the tool_calls-vs-stop distinction
 //!   off the drain (non-empty ⇔ `finish_reason == "tool_calls"`).
 //!

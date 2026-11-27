@@ -562,7 +562,7 @@ struct ChatSession {
     /// transcript. Tool-call/tool-result records are appended live and are
     /// not part of this count.
     durable_entries: usize,
-    /// `true` for an agent session (persisted under `.selora/agent-sessions`).
+    /// `true` for an agent session (persisted under `.selora/agent-sessions`). // skarn-v1-migration-compat
     /// Plain chat sessions stay in memory.
     durable: bool,
     /// The last successful compaction cursor (full transcript stays on disk).
@@ -658,7 +658,7 @@ pub(crate) struct SessionEngine {
     /// arrival order by the next store access; never dropped.
     pending_transcript: Mutex<Vec<PendingTranscriptRecord>>,
     /// The agent tools' root. The Z3 shell has no folder picker (that lands
-    /// in Z4 with the workbench), so `SELORA_WORKSPACE_ROOT` is the one way
+    /// in Z4 with the workbench), so `SKARN_WORKSPACE_ROOT` (or legacy `SELORA_WORKSPACE_ROOT`) is the one way // skarn-v1-migration-compat
     /// to point the tools at a real tree today; without it `SendAgent`
     /// answers the typed `no_workspace` error.
     workspace_root: Mutex<Option<PathBuf>>,
@@ -2875,7 +2875,7 @@ impl SessionEngine {
             Err(ProtocolErrorDto {
                 code: "workspace_trust_restart_required".into(),
                 message:
-                    "Workspace trust changed. Restart Selora before resuming queued agent work."
+                    "Workspace trust changed. Restart Skarn before resuming queued agent work."
                         .into(),
                 retryable: false,
             })
@@ -5931,7 +5931,7 @@ where
 {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .name("selora-capability-probe".into())
+            .name("skarn-capability-probe".into())
             .spawn_scoped(scope, || tauri::async_runtime::block_on(future))
             .map_err(|err| format!("Could not start capability validation worker: {err}"))?
             .join()
@@ -6635,7 +6635,7 @@ pub(crate) fn status_changed_with_error(
     })
 }
 
-/// A Selora error into the protocol's typed error, with the key redacted
+/// A Skarn error into the protocol's typed error, with the key redacted
 /// from the message (the client scrubs its own error bodies; this is the
 /// second seam, for anything that slipped through).
 fn to_protocol_error(error: &SkarnError, api_key: &str) -> ProtocolErrorDto {
@@ -6815,7 +6815,7 @@ fn no_workspace() -> ProtocolErrorDto {
 
 // ---------------------------------------------------------------------------
 // Tests — the Z3 vertical slice, hermetic: a loopback wiremock gateway (the
-// selora-ai test pattern), a fixed engine key (the real Credential Manager
+// skarn-ai test pattern), a fixed engine key (the real Credential Manager
 // is never touched), and tempdir workspaces. The Tauri-side seams run
 // through `tauri::test::mock_app` (the Z2 pattern), the relays through
 // `tauri::async_runtime`'s global runtime.
@@ -6936,7 +6936,7 @@ mod tests {
 
     /// A tempdir workspace with a seeded NOTES.md the tools are rooted at.
     fn temp_workspace(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("selora-z3-{label}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("skarn-z3-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("workspace dir");
         std::fs::write(root.join("NOTES.md"), "notes-body-xyz\n").expect("seed file");
@@ -8703,7 +8703,7 @@ mod tests {
         state
             .dispatch(&app, envelope(&state, delete_session_command("sess-disk")))
             .expect("delete disk-only");
-        assert!(!root.join(".selora/agent-sessions/sess-disk").exists());
+        assert!(!root.join(".selora/agent-sessions/sess-disk").exists()); // skarn-v1-migration-compat
         let after_disk = state.bootstrap();
         assert!(!after_disk
             .agent_sessions
@@ -8720,7 +8720,7 @@ mod tests {
         state
             .dispatch(&app, envelope(&state, delete_session_command("sess-open")))
             .expect("delete open");
-        assert!(!root.join(".selora/agent-sessions/sess-open").exists());
+        assert!(!root.join(".selora/agent-sessions/sess-open").exists()); // skarn-v1-migration-compat
         let after_open = state.bootstrap();
         assert!(after_open.chat.sessions.is_empty());
         assert!(after_open.agent_sessions.is_empty());
@@ -9136,7 +9136,7 @@ mod tests {
     #[test]
     fn system_prompt_includes_editor_context() {
         let payload = agent_payload(Some(EditorContextDto {
-            path: "crates/selora-ai/src/agent/turn.rs".into(),
+            path: "crates/skarn-ai/src/agent/turn.rs".into(),
             language: "rust".into(),
             selection: Some(Selection {
                 anchor: TextPosition {
@@ -9154,7 +9154,7 @@ mod tests {
 
         let prompt = system_prompt(&payload, Path::new("C:/repo"), "");
         assert!(
-            prompt.contains("Active file (workspace-relative): crates/selora-ai/src/agent/turn.rs")
+            prompt.contains("Active file (workspace-relative): crates/skarn-ai/src/agent/turn.rs")
         );
         assert!(prompt.contains("Language: rust"));
         // 0-based protocol coordinates print 1-based, like `read_file` does.
@@ -9198,7 +9198,7 @@ mod tests {
     #[test]
     fn system_prompt_omits_empty_selection() {
         let payload = agent_payload(Some(EditorContextDto {
-            path: "apps/selora-desktop/src/main.rs".into(),
+            path: "apps/skarn-desktop/src/main.rs".into(),
             language: "rust".into(),
             selection: Some(Selection {
                 anchor: TextPosition {
@@ -9220,7 +9220,7 @@ mod tests {
         assert!(!prompt.contains("Selection:"));
         assert!(!prompt.contains("Status: has unsaved edits"));
         assert!(
-            prompt.contains("Active file (workspace-relative): apps/selora-desktop/src/main.rs")
+            prompt.contains("Active file (workspace-relative): apps/skarn-desktop/src/main.rs")
         );
         assert!(prompt.contains("do not claim to have read a file you have not read in this turn"));
     }
@@ -9483,7 +9483,7 @@ mod tests {
                 .expect("session")
                 .auto_approve
         );
-        let name = ".selora/agent-sessions/sess-a/state.json";
+        let name = ".selora/agent-sessions/sess-a/state.json"; // skarn-v1-migration-compat
         let text = std::fs::read_to_string(root.join(name)).expect("state file");
         assert!(!text.contains("auto_approve"), "{name} persisted trust");
         assert!(
@@ -9820,7 +9820,7 @@ mod tests {
             retryable: true,
         });
         assert!(engine.store().is_none());
-        assert!(!root.join(".selora/agent-sessions").exists());
+        assert!(!root.join(".selora/agent-sessions").exists()); // skarn-v1-migration-compat
         *key.lock().unwrap() = Ok(Some("new-secret".into()));
         let store = engine.store().unwrap();
         store
@@ -9832,7 +9832,7 @@ mod tests {
             )
             .unwrap();
         let state =
-            std::fs::read_to_string(root.join(".selora/agent-sessions/session-1/state.json"))
+            std::fs::read_to_string(root.join(".selora/agent-sessions/session-1/state.json")) // skarn-v1-migration-compat
                 .unwrap();
         assert!(!state.contains("old-secret") && !state.contains("new-secret"));
         let _ = std::fs::remove_dir_all(root);
@@ -9893,7 +9893,7 @@ mod tests {
             .collect();
         assert_eq!(order, vec!["call", "result"]);
         let transcript = std::fs::read_to_string(
-            root.join(".selora/agent-sessions")
+            root.join(".selora/agent-sessions") // skarn-v1-migration-compat
                 .join(session_id.as_str())
                 .join("transcript.jsonl"),
         )
@@ -9924,7 +9924,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let dir = root.join(".selora/agent-sessions").join(session.as_str());
+        let dir = root.join(".selora/agent-sessions").join(session.as_str()); // skarn-v1-migration-compat
         let state_json = std::fs::read_to_string(dir.join("state.json")).expect("state");
         assert!(!state_json.contains("sk-gw-desktop-test-key"));
         assert!(state_json.contains("[REDACTED]"));

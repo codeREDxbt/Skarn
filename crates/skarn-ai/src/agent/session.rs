@@ -5,7 +5,7 @@
 //! module owns the on-disk half:
 //!
 //! ```text
-//! .selora/agent-sessions/{session_id}/
+//! .selora/agent-sessions/{session_id}/ // skarn-v1-migration-compat
 //!   transcript.jsonl   user / assistant / tool / tool_calls records
 //!   todos.json         the todo list
 //!   state.json         title, model, mode, plan, open parks, compaction
@@ -40,7 +40,7 @@ use crate::chat_types::ToolCall;
 use crate::types::{ChatEvent, ChatMessage, ChatRequest, Role};
 
 /// Root of the durable session store, workspace-relative.
-pub const AGENT_SESSIONS_DIR: &str = ".selora/agent-sessions";
+pub const AGENT_SESSIONS_DIR: &str = ".selora/agent-sessions"; // skarn-v1-migration-compat
 /// The append-only transcript file.
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 /// The todo list file.
@@ -387,7 +387,7 @@ impl std::fmt::Debug for AgentSessionStore {
 }
 
 impl AgentSessionStore {
-    /// A store at `<workspace_root>/.selora/agent-sessions`.
+    /// A store at `<workspace_root>/.selora/agent-sessions`. // skarn-v1-migration-compat
     pub fn new(workspace_root: impl AsRef<Path>) -> Self {
         Self {
             root: workspace_root.as_ref().join(AGENT_SESSIONS_DIR),
@@ -1155,7 +1155,7 @@ mod tests {
     fn temp_root() -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-agent-session-test-{}-{n}",
+            "skarn-agent-session-test-{}-{n}",
             std::process::id()
         ))
     }
@@ -1327,7 +1327,7 @@ mod tests {
 
     #[test]
     fn the_api_key_is_never_written() {
-        const KEY: &str = "sk-selora-test-key-do-not-persist";
+        const KEY: &str = "sk-skarn-test-key-do-not-persist";
         let root = temp_root();
         let store = AgentSessionStore::new(&root).with_redaction_key(KEY);
         let mut state = store

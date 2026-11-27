@@ -39,7 +39,7 @@
 //! [`HostError`] and `world_run` fails: running the command without containment
 //! would silently leave grandchildren behind, which this gate does not allow.
 //! `AssignProcessToJobObject` can fail with `ERROR_ACCESS_DENIED` when the
-//! Selora process already sits in a restrictive Job Object that rejects nested
+//! Skarn process already sits in a restrictive Job Object that rejects nested
 //! jobs; that case gets its own message instead of a generic one.
 //!
 //! After the run the caller kills the job and reads its membership back
@@ -646,7 +646,7 @@ mod windows {
                 return Err(if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
                     HostError::new(format!(
                         "cannot contain the child process: Windows refused the Job Object \
-                         assignment ({error}). Selora is itself running inside a restrictive \
+                         assignment ({error}). Skarn is itself running inside a restrictive \
                          Job Object that does not allow nested jobs, so descendant processes \
                          would survive"
                     ))

@@ -100,7 +100,7 @@ const AVATAR_SLOT: f32 = AVATAR_INLINE + space::S1;
 const STATUS_AVATAR_INSET: f32 = space::S2;
 
 /// The result-status glyphs (§4.2: "✓ in `--ok`, ✕ in `--err`"; the
-/// `✕` precedent lives in the settings dialog's selora section).
+/// `✕` precedent lives in the settings dialog's skarn section).
 const GLYPH_OK: &str = "✓";
 const GLYPH_ERR: &str = "✕";
 /// The name ─ summary separator in card headers (the §4.2 wireframes).
@@ -2406,8 +2406,8 @@ mod tests {
             "src/main.rs"
         );
         assert_eq!(
-            summarize_call(&call("bash", r#"{"command":"cargo test -p selora-core"}"#)),
-            "cargo test -p selora-core"
+            summarize_call(&call("bash", r#"{"command":"cargo test -p skarn-core"}"#)),
+            "cargo test -p skarn-core"
         );
         assert_eq!(
             summarize_call(&call("web_search", r#"{"query":"ropey crate"}"#)),

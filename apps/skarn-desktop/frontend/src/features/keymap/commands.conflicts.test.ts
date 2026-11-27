@@ -20,8 +20,8 @@ describe('validateKeymapConflicts', () => {
       {
         shortcut: 'Ctrl+B',
         commands: [
-          { id: 'selora.togglePrimarySidebar', title: 'Toggle Primary Sidebar' },
-          { id: 'selora.fileSave', title: 'Save' },
+          { id: 'skarn.togglePrimarySidebar', title: 'Toggle Primary Sidebar' },
+          { id: 'skarn.fileSave', title: 'Save' },
         ],
       },
     ]);
@@ -35,8 +35,8 @@ describe('validateKeymapConflicts', () => {
     expect(conflicts).toHaveLength(1);
     expect(conflicts[0].shortcut).toBe('Ctrl+P');
     expect(conflicts[0].commands.map((command) => command.id)).toEqual([
-      'selora.openCommandPalette',
-      'selora.editFindInFiles',
+      'skarn.openCommandPalette',
+      'skarn.editFindInFiles',
     ]);
   });
 

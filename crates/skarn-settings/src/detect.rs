@@ -50,7 +50,7 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("selora-detect-test-{}-{}", std::process::id(), n))
+        std::env::temp_dir().join(format!("skarn-detect-test-{}-{}", std::process::id(), n))
     }
 
     #[test]

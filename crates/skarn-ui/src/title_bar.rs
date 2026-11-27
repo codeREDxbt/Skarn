@@ -1,10 +1,10 @@
 //! The title strip (UI_SPEC.md §1.1): the 32px top bar — brand mark on the
-//! left, 8px from the window edge, then an 8px gap, then "Selora IDE" in
+//! left, 8px from the window edge, then an 8px gap, then "Skarn" in
 //! `--type-xl` / `--weight-semibold`, then the menu bar (File / Edit /
 //! View / Help — Phase R6 wired the §1.1 menus at last). The OS draws the
 //! native window chrome above this.
 //!
-//! Phase R0 extracted the strip from `selora-app`'s `shell.rs`; Phase R6
+//! Phase R0 extracted the strip from `skarn-app`'s `shell.rs`; Phase R6
 //! added the menus. Menu clicks come back to the shell as
 //! [`TitleBarEvent`]s — command-palette ids where a command exists, plus
 //! the app-level actions that do not (Exit).
@@ -65,7 +65,7 @@ pub fn show(ui: &mut Ui) -> TitleBarOutcome {
                     ui.allocate_exact_size(egui::vec2(MARK_SIZE, MARK_SIZE), egui::Sense::hover());
                 brand::paint_mark(ui.painter(), rect);
                 ui.add_space(TITLE_GAP);
-                let title = egui::RichText::new("Selora IDE")
+                let title = egui::RichText::new("Skarn")
                     .color(color::FG_DEFAULT)
                     .font(egui::FontId::new(
                         type_scale::XL,
@@ -152,7 +152,7 @@ pub fn show(ui: &mut Ui) -> TitleBarOutcome {
                 let help_menu = ui.menu_button("Help", |ui| {
                     menu_button_matrix(ui);
                     menu_item(ui, "Settings…", &mut event, CommandId::SettingsOpen);
-                    menu_item(ui, "About Selora IDE", &mut event, CommandId::HelpAbout);
+                    menu_item(ui, "About Skarn", &mut event, CommandId::HelpAbout);
                 });
                 outcome.event = event;
 

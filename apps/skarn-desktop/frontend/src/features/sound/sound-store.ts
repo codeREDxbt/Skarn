@@ -1,4 +1,4 @@
-// Selora IDE — persisted UI sound preference.
+// Skarn — persisted UI sound preference.
 //
 // A tiny external store in the shape React's useSyncExternalStore expects:
 // `subscribe` / `getSnapshot`, plus `setEnabled` and a `playCue` wrapper that

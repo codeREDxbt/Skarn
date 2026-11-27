@@ -101,10 +101,10 @@ const HOT_EXIT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const HOT_EXIT_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An isolated snapshot store for one hermetic test state, so no test ever
-/// writes the real `%APPDATA%\selora-ide\hot-exit` directory.
+/// writes the real `%APPDATA%\skarn\hot-exit` (or legacy `selora-ide\hot-exit`) directory. // skarn-v1-migration-compat
 #[cfg(test)]
 fn test_hot_exit_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("selora-hot-exit-state-{}", Uuid::new_v4()))
+    std::env::temp_dir().join(format!("skarn-hot-exit-state-{}", Uuid::new_v4()))
 }
 
 /// Cached digest of a file's saved baseline.
@@ -1618,7 +1618,7 @@ impl EventLog {
 // ---------------------------------------------------------------------------
 // Phase 8 wave 2 Ã¢â‚¬â€ workflow dispatch (ROADMAP 8c, ARCHITECTURE Ã‚Â§18).
 //
-// `state.rs` owns the command/event mapping only: `selora-workflow` runs the
+// `state.rs` owns the command/event mapping only: `skarn-workflow` runs the
 // script, `workflows_host.rs` implements the blocking `Host`, and the run map
 // here gives `WorkflowStop`/`WorkflowDecision` their address. The engine is a
 // blocking call and always rides `spawn_blocking` (ARCHITECTURE Ã‚Â§18.4).
@@ -3675,7 +3675,7 @@ impl DesktopState {
     /// `BootstrapState` event so every consumer re-reads.
     ///
     /// Invalid input is rejected before either disk or memory is touched.
-    /// Editor values are range-checked against the selora-settings
+    /// Editor values are range-checked against the skarn-settings
     /// constants, and each keybind must parse with the same grammar the
     /// frontend's keymap uses; accepted keybinds are stored canonically.
     pub fn apply_settings_update<R: tauri::Runtime>(
@@ -6214,7 +6214,7 @@ mod tests {
     /// `%APPDATA%` profile (the settings crate's own test pattern).
     fn temp_settings_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "selora-desktop-state-test-{label}-{}",
+            "skarn-desktop-state-test-{label}-{}",
             std::process::id()
         ))
     }
@@ -7605,10 +7605,10 @@ mod tests {
         {
             let mut config = repo.config().expect("config");
             config
-                .set_str("user.name", "Selora Test")
+                .set_str("user.name", "Skarn Test")
                 .expect("user.name");
             config
-                .set_str("user.email", "test@selora.invalid")
+                .set_str("user.email", "test@skarn.invalid")
                 .expect("user.email");
         }
         let mut index = repo.index().expect("index");
@@ -8690,7 +8690,7 @@ mod tests {
     // ------------------------------------------------------------------
     // Phase 8 wave 2 Ã¢â‚¬â€ workflow dispatch and event mapping.
     //
-    // The engine/facade contract is `selora-workflow`'s own test suite; these
+    // The engine/facade contract is `skarn-workflow`'s own test suite; these
     // tests prove the desktop seam: validation before spawn, the event mapping
     // (run -> phase/step -> finished), the exactly-once terminal event, the
     // stop/decision addressing, and the concurrency policy.
@@ -10892,7 +10892,7 @@ mod tests {
         let app = mock_app_handle();
         let state = DesktopState::with_settings(skarn_settings::Settings::default());
         let dir = open_workspace(&state, &app);
-        std::fs::write(dir.path().join(".selora"), "not a directory").unwrap();
+        std::fs::write(dir.path().join(".selora"), "not a directory").unwrap(); // skarn-v1-migration-compat
         let host = Arc::new(FakeWorkflowHost::default());
         state.install_workflow_host_factory(fake_workflow_factory(Arc::clone(&host)));
         state

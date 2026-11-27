@@ -1,10 +1,10 @@
-// Selora IDE — ThinkingStatus (Phase Z / readability pass)
+// Skarn — ThinkingStatus (Phase Z / readability pass)
 //
 // A single slim, stable row that says what the agent is doing right now.
 // It replaces the old behaviour where raw reasoning text streamed straight
 // into the transcript and pushed the reader's scroll position around.
 //
-// Layout: Selora moon (ThinkingOrb) · rotating verb · elapsed seconds.
+// Layout: Skarn moon (ThinkingOrb) · rotating verb · elapsed seconds.
 // The verb rotates slowly (4s) so the row stays calm instead of twitching.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ThinkingOrb } from './ThinkingOrb';

@@ -1,4 +1,4 @@
-//! Selora IDE — application binary.
+//! Skarn — application binary.
 //!
 //! Phase 2: the full workbench shell (PLAN.md §9 Phase 2). The merged
 //! Phase 2 components — tabs/splits, file tree, fuzzy finder, syntax
@@ -59,7 +59,7 @@ fn main() -> eframe::Result<()> {
         "Skarn",
         options,
         Box::new(move |cc| {
-            // Boot the bundled fonts and the Selora dark visuals (the typed
+            // Boot the bundled fonts and the Skarn dark visuals (the typed
             // DESIGN_TOKENS.md §11 contract) before the first frame.
             skarn_ui::theme::set_fonts(&cc.egui_ctx);
             skarn_ui::theme::set_visuals(&cc.egui_ctx);

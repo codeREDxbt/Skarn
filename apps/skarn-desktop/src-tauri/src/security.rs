@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn rejects_escape_and_accepts_existing_child() {
-        let root = std::env::temp_dir().join(format!("selora-shell-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("skarn-shell-{}", std::process::id()));
         fs::create_dir_all(root.join("src")).expect("mkdir");
         fs::write(root.join("src/main.rs"), "fn main() {}").expect("write");
         assert!(resolve_workspace_path(&root, "src/main.rs").is_ok());

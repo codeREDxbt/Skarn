@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 shell grid (DESIGN §1).
+// Skarn — Phase Z2 shell grid (DESIGN §1).
 //
 // The seven-region workbench: `grid-template-rows: titlebar 1fr statusbar`;
 // the middle row is the six-column workbench grid (activity bar | sidebar |

@@ -1,4 +1,4 @@
-// Selora IDE — Animated Prompt Suggestion Pills (Hero & In-Feed Presence)
+// Skarn — Animated Prompt Suggestion Pills (Hero & In-Feed Presence)
 //
 // Categories: "Fix Bug", "Add Tests", "Refactor Code", "Explain Flow"
 // Styled with subtle animated gradient border shimmer, category badge pills,

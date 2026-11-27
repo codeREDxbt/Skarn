@@ -1,4 +1,4 @@
-// Selora IDE — startup update prompt (UI_SPEC §11).
+// Skarn — startup update prompt (UI_SPEC §11).
 //
 // The shell checks GitHub Releases once per launch when the user has not
 // turned the automatic check off in Settings. A newer release opens this

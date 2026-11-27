@@ -1,4 +1,4 @@
-/* Selora IDE — agent workbench empty state (Phase 9a polish).
+/* Skarn — agent workbench empty state (Phase 9a polish).
    Scope: `.agent-welcome-*` plus one descendant rule on the existing
    `.agent-suggestions` group. Values come only from src/styles/tokens.css;
    no new colors, gradients, shadows, or fonts (DESIGN_TOKENS.md §12). */

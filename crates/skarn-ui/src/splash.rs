@@ -1,11 +1,11 @@
 //! The first-run splash (UI_SPEC.md §7).
 //!
 //! A full-window cover over the workbench (below the title strip) shown when
-//! the app launches with no Selora key in the OS keyring: the 64px brand mark
+//! the app launches with no Skarn key in the OS keyring: the 64px brand mark
 //! running the `orbit` animation, the wordmark, a masked key input, and
 //! Connect / Skip. Connect validation, keyring storage, and the status flip
 //! all happen in the shell (the splash is a widget — it never touches the
-//! network or the keyring, same contract as the Settings dialog's Selora
+//! network or the keyring, same contract as the Settings dialog's Skarn
 //! section).
 //!
 //! Close choreography (UI_SPEC.md §7): on `Connected` the splash fades out
@@ -14,7 +14,7 @@
 //! fade — §7.4 lists `fade` among the kept animations.
 //!
 //! Every color, font, spacing, duration, and curve comes from
-//! `selora-tokens` (DESIGN_TOKENS.md §12).
+//! `skarn-tokens` (DESIGN_TOKENS.md §12).
 
 use std::time::{Duration, Instant};
 
@@ -154,7 +154,7 @@ impl Splash {
             ctx.request_repaint_after(ORBIT_REPAINT);
         }
 
-        egui::Area::new(egui::Id::new("selora-splash"))
+        egui::Area::new(egui::Id::new("skarn-splash"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
@@ -219,7 +219,7 @@ impl Splash {
         ui.painter().text(
             egui::pos2(rect.center().x, cursor + type_scale::XXL / 2.0),
             egui::Align2::CENTER_CENTER,
-            "Selora IDE",
+            "Skarn",
             egui::FontId::new(type_scale::XXL, font::family_sans_semibold()),
             color::FG_DEFAULT,
         );
@@ -353,7 +353,7 @@ impl Splash {
         cursor += BUTTON_HEIGHT + space::S3;
 
         // The status line: the gateway's own error words, verbatim (the
-        // Settings dialog's Selora section contract); nothing while idle.
+        // Settings dialog's Skarn section contract); nothing while idle.
         if let SkarnStatus::Error(message) = &self.status {
             ui.painter().text(
                 egui::pos2(rect.center().x, cursor + type_scale::SM / 2.0),

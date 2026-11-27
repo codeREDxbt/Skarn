@@ -1,4 +1,4 @@
-// Selora IDE — turn report digest.
+// Skarn — turn report digest.
 //
 // A finished turn can run dozens of tools. The transcript keeps every card,
 // but the reader wants one deterministic summary at the end: what changed,

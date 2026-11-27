@@ -1,6 +1,6 @@
-//! The Selora orbital planet brand mark.
+//! The Skarn orbital planet brand mark.
 //!
-//! Rendered in code from the construction in `assets/icons/selora-ide-mono.svg`
+//! Rendered in code from the construction in `assets/icons/skarn-mark.svg`
 //! (DESIGN_TOKENS.md §9). The mark is monochrome white on transparent, so it
 //! reads on every ink surface. Reference geometry is the 32px construction:
 //!

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Reproducible performance harness for Selora IDE.
+    Reproducible performance harness for Skarn.
 
 .DESCRIPTION
     Measures six things and writes raw results next to the logs:
@@ -158,7 +158,7 @@ function Stop-PortOwner {
     }
 }
 
-function Stop-SeloraProcesses {
+function Stop-SkarnProcesses {
     Get-Process -Name 'skarn-desktop' -ErrorAction SilentlyContinue | ForEach-Object {
         Stop-Tree -ProcessId $_.Id
     }
@@ -241,7 +241,7 @@ function Wait-BootMark {
 function Measure-Launch {
     param([string]$Label, [string]$Exe, [int]$RunNumber)
     Remove-Item -LiteralPath $bootLog -Force -ErrorAction SilentlyContinue
-    Stop-SeloraProcesses
+    Stop-SkarnProcesses
 
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path -Parent $Exe) -PassThru
@@ -304,7 +304,7 @@ function Measure-Launch {
         idle_seconds           = $IdleSeconds
     }
     Stop-Tree -ProcessId $proc.Id
-    Stop-SeloraProcesses
+    Stop-SkarnProcesses
     return $record
 }
 
@@ -517,7 +517,7 @@ try {
         Stop-Tree -ProcessId $viteProcess.Id
         Stop-PortOwner -Port 1420
     }
-    Stop-SeloraProcesses
+    Stop-SkarnProcesses
 }
 
 # ---------------------------------------------------------------------------
@@ -566,7 +566,7 @@ $result | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $Result
 
 # Human summary
 $md = New-Object System.Collections.ArrayList
-$null = $md.Add('# Selora performance run ' + $stamp)
+$null = $md.Add('# Skarn performance run ' + $stamp)
 $null = $md.Add('')
 $null = $md.Add('- CPU: ' + $result.machine.cpu + ' (' + $result.machine.cores + 'C/' + $result.machine.logical_processors + 'T)')
 $null = $md.Add('- RAM: ' + $result.machine.ram_gb + ' GB')

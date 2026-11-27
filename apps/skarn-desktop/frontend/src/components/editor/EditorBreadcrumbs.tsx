@@ -1,4 +1,4 @@
-// Selora IDE — Editor Breadcrumbs (DESIGN §3.4)
+// Skarn — Editor Breadcrumbs (DESIGN §3.4)
 //
 // Interactive hierarchical path navigation: workspace > folders > file > symbols.
 // Includes clickable chevron dropdowns for rapid sibling switching and symbol exploration.

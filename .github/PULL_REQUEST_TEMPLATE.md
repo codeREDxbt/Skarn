@@ -18,7 +18,7 @@
 ## Design
 
 - [ ] Colors, fonts, spacing, and motion come from the design tokens in
-      `crates/selora-ui/src/theme.rs` and `frontend/src/styles/tokens.css`
+      `crates/skarn-ui/src/theme.rs` and `frontend/src/styles/tokens.css`
       (no hardcoded visual values)
 - [ ] No secrets in files or logs (the API key lives in the OS keyring only)
 

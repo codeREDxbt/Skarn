@@ -12,7 +12,7 @@
 //! - **Timeout** (§17.5): [`DEFAULT_TIMEOUT_SECS`] / [`MAX_TIMEOUT_SECS`];
 //!   on timeout the child is killed and the tool result says so.
 //! - **Environment** (§17.5): [`build_child_env`] — a fixed *allowlist*
-//!   copied from the app process, so the Selora key and any app secret
+//!   copied from the app process, so the Skarn key and any app secret
 //!   structurally cannot reach the child.
 //! - **Output** (§17.2/§17.5): 256KB combined, truncated with a notice.
 //! - **Stop** (§17.3): [`BashAbortHandle`] — 5c's Stop button kills the
@@ -46,7 +46,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 600;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// §17.5: the only environment variables the child may see. This is an
-/// allowlist, not a denylist: anything not here (the Selora key, app
+/// allowlist, not a denylist: anything not here (the Skarn key, app
 /// secrets, tokens) is *structurally* absent from the child's environment.
 /// The set is what PowerShell, git, and cargo minimally need.
 const ENV_ALLOWLIST: &[&str] = &[
@@ -226,7 +226,7 @@ pub(crate) fn resolve_shell(preferred: &str) -> String {
 }
 
 /// §17.5 environment: build the child's env from the fixed
-/// [`ENV_ALLOWLIST`] only — the Selora key and app secrets are never
+/// [`ENV_ALLOWLIST`] only — the Skarn key and app secrets are never
 /// copied. (§17.2: "the API key never leaves the client.")
 pub(crate) fn build_child_env() -> Vec<(String, String)> {
     ENV_ALLOWLIST
@@ -474,7 +474,7 @@ mod tests {
             "Get-Content".to_owned(),
         ];
         assert!(is_allowlisted("cargo test", &allow));
-        assert!(is_allowlisted("cargo test -p selora-core", &allow));
+        assert!(is_allowlisted("cargo test -p skarn-core", &allow));
         assert!(is_allowlisted("  cargo test  ", &allow));
         // Case-insensitive (PowerShell verbs).
         assert!(is_allowlisted("get-content Cargo.toml", &allow));
@@ -504,7 +504,7 @@ mod tests {
         assert!(is_allowlisted("git diff --stat", &allow));
         assert!(is_allowlisted("git diff --stat HEAD~1", &allow));
         assert!(is_allowlisted("cargo test", &allow));
-        assert!(is_allowlisted("cargo test -p selora-ai", &allow));
+        assert!(is_allowlisted("cargo test -p skarn-ai", &allow));
         assert!(is_allowlisted("cargo test\t-- --nocapture", &allow));
         // Word boundary is unchanged: `cargo testx` is not `cargo test`.
         assert!(!is_allowlisted("cargo testx", &allow));
@@ -667,13 +667,13 @@ mod tests {
         let result = run_bash(
             &ctx,
             "call_1",
-            "Write-Output 'hello from selora'",
+            "Write-Output 'hello from skarn'",
             Some(30),
             None,
         )
         .await;
         assert!(result.ok, "{}", result.content);
-        assert!(result.content.contains("hello from selora"));
+        assert!(result.content.contains("hello from skarn"));
         assert!(result.content.contains("(exit code 0)"));
         // A failing command is a successful tool run with a non-zero exit.
         let failed = run_bash(&ctx, "call_2", "exit 3", Some(30), None).await;

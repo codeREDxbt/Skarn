@@ -3,7 +3,7 @@
 //!
 //! One task owns every language session. The app's runtime dispatches
 //! [`LspEffect`]s into it (the same role `wiring.rs`'s dispatcher plays for
-//! the file/Selora effects — the orchestrator maps its own `Effect`
+//! the file/Skarn effects — the orchestrator maps its own `Effect`
 //! variants onto these; the verbatim proposal is in the crate docs); the
 //! manager replies with [`LspEvent`]s on a single unbounded channel plus a
 //! repaint-notify callback, exactly like the other workers.

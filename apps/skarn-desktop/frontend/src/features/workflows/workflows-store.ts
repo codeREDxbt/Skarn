@@ -1,4 +1,4 @@
-// Selora IDE — Phase 8d Workflows store.
+// Skarn — Phase 8d Workflows store.
 //
 // A small, protocol-ready store for the Workflows panel. It renders only what
 // the engine reports: the seed is empty, an event for an unknown run is

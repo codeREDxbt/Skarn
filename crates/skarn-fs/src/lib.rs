@@ -1,4 +1,4 @@
-//! Selora FS — file tree, fuzzy finder, search.
+//! Skarn FS — file tree, fuzzy finder, search.
 //!
 //! Responsibility (PLAN.md §5): file tree traversal (with `.gitignore`
 //! support via the `ignore` crate), fuzzy find, search-in-files.

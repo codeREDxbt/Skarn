@@ -1212,12 +1212,12 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let dir =
-            std::env::temp_dir().join(format!("selora-lsp-client-cmd-{}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-lsp-client-cmd-{}", std::process::id()));
         let spaced = dir.join("dir with space");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&spaced).expect("mkdir");
         let script = spaced.join("probe.cmd");
-        std::fs::write(&script, "@echo off\r\necho selora-cmd-ok\r\n").expect("write script");
+        std::fs::write(&script, "@echo off\r\necho skarn-cmd-ok\r\n").expect("write script");
 
         let spec = ServerSpec {
             name: "probe".into(),
@@ -1229,7 +1229,7 @@ mod tests {
         let mut output = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut chunk = [0u8; 128];
-            while !String::from_utf8_lossy(&output).contains("selora-cmd-ok") {
+            while !String::from_utf8_lossy(&output).contains("skarn-cmd-ok") {
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(read) => output.extend_from_slice(&chunk[..read]),
@@ -1240,7 +1240,7 @@ mod tests {
         .expect("timed out reading the cmd script's output");
 
         let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("selora-cmd-ok"), "output: {text:?}");
+        assert!(text.contains("skarn-cmd-ok"), "output: {text:?}");
         // Dropping the child (kill_on_drop) must not orphan `cmd.exe`.
         drop(launched.child);
 

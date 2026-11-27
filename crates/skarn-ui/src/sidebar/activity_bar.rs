@@ -167,7 +167,7 @@ impl ActivityBar {
                     Activity::Search => "Search (Ctrl+Shift+F)",
                     Activity::Problems => "Problems (Ctrl+Shift+M)",
                     Activity::Git => "Source Control (Ctrl+Shift+G)",
-                    Activity::Chat => "Selora Agent (Ctrl+L)",
+                    Activity::Chat => "Skarn Agent (Ctrl+L)",
                 };
                 let response = response.on_hover_text(tooltip);
 

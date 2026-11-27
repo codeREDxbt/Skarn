@@ -1,4 +1,4 @@
-// Selora IDE — tab-strip clipboard helpers.
+// Skarn — tab-strip clipboard helpers.
 //
 // The protocol addresses buffers with workspace-relative, forward-slash paths
 // (`WorkspacePath`). These helpers turn one into the three path flavours the
@@ -30,7 +30,7 @@ export function relativePathFor(path: string): string {
   return target;
 }
 
-/** The path Selora's breadcrumbs show: workspace label plus relative path. */
+/** The path Skarn's breadcrumbs show: workspace label plus relative path. */
 export function breadcrumbsPathFor(
   workspaceName: string | null,
   root: string | null,

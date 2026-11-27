@@ -19,7 +19,7 @@
 //!    the runtime via the `Effect` channel (dispatched by
 //!    [`crate::wiring::spawn_dispatcher`]).
 //!
-//! Keybinds (UI_SPEC.md §15) are routed through `selora-settings`'
+//! Keybinds (UI_SPEC.md §15) are routed through `skarn-settings`'
 //! [`Keybind`] with `settings.keybinds` as the source for the rebindable
 //! four; the rest of the Phase 2 table is fixed. While any palette or
 //! dialog is open — or any text edit (the tree's inline rename, a palette
@@ -69,9 +69,9 @@ const PANEL_MAX_HEIGHT_FRAC: f32 = 0.5;
 /// How long the first stroke of `Ctrl+K …` stays armed (UI_SPEC.md §15
 /// chords).
 const CHORD_WINDOW: Duration = Duration::from_millis(500);
-/// The Selora connection ping cadence (Phase 4f, ROADMAP.md: "live ping
+/// The Skarn connection ping cadence (Phase 4f, ROADMAP.md: "live ping
 /// every 30s").
-const SELORA_PING_INTERVAL: Duration = Duration::from_secs(30);
+const SKARN_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// The ghost-text idle threshold (Phase 4d, ROADMAP.md: "debounce 350ms
 /// idle") — seconds on the egui frame clock.
 const GHOST_IDLE_SECS: f64 = 0.350;
@@ -136,10 +136,10 @@ pub struct SkarnApp {
     lsp_shapes: BTreeMap<PathBuf, BufferShape>,
     /// When the `Ctrl+K` chord stroke was pressed, if armed.
     chord_ctrl_k: Option<Instant>,
-    /// When the last Selora ping effect left (Phase 4f): `None` until
+    /// When the last Skarn ping effect left (Phase 4f): `None` until
     /// settings arrive (the base URL is theirs), then every
-    /// [`SELORA_PING_INTERVAL`].
-    last_selora_ping: Option<Instant>,
+    /// [`SKARN_PING_INTERVAL`].
+    last_skarn_ping: Option<Instant>,
     /// The last ghost-text request key (Phase 4d): `(path, caret, prefix)`.
     /// A steady-state idle editor re-requests nothing — only a change of
     /// prefix or caret (i.e. an edit) triggers the next request.
@@ -312,7 +312,7 @@ impl SkarnApp {
             restore_queue: VecDeque::new(),
             restore_in_flight: None,
             last_tree_width: None,
-            last_selora_ping: None,
+            last_skarn_ping: None,
             ghost_last_request: None,
             show_chat: false,
             splash: SplashState::Pending,
@@ -546,7 +546,7 @@ impl SkarnApp {
         );
     }
 
-    /// §2 stage 2 (Selora half): the 30s connection ping loop (Phase 4f)
+    /// §2 stage 2 (Skarn half): the 30s connection ping loop (Phase 4f)
     /// and the cost meter's day boundary (Phase 4e). The first ping leaves
     /// as soon as settings arrive — the base URL is theirs — so the status
     /// bar reflects reality within one reply, not after 30s. Sending the
@@ -565,10 +565,10 @@ impl SkarnApp {
             return;
         }
         let due = self
-            .last_selora_ping
-            .is_none_or(|last| last.elapsed() >= SELORA_PING_INTERVAL);
+            .last_skarn_ping
+            .is_none_or(|last| last.elapsed() >= SKARN_PING_INTERVAL);
         if due {
-            self.last_selora_ping = Some(Instant::now());
+            self.last_skarn_ping = Some(Instant::now());
             self.state.skarn_status = skarn_ai::SkarnStatus::Connecting;
             let _ = self.effect_tx.send(Effect::SkarnPing);
         }
@@ -1145,7 +1145,7 @@ impl SkarnApp {
     /// The 24px status bar (UI_SPEC.md §1.2): the workbench zones (left:
     /// git branch + per-server LSP status; center: cursor + language +
     /// progress — the `workbench_zone` widget, Phase R0) and the right
-    /// zone (the cost meter + Selora status widgets).
+    /// zone (the cost meter + Skarn status widgets).
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status_bar")
             .exact_size(status_bar::HEIGHT)
@@ -1202,7 +1202,7 @@ impl SkarnApp {
                     }
                 }
 
-                // Right: the live Selora connection (Phase 4f) at the very
+                // Right: the live Skarn connection (Phase 4f) at the very
                 // edge, the `Σ today` cost meter (Phase 4e) left of it.
                 // The active model from settings wins over the ping's own
                 // (the ping cannot see the picker's choice).
@@ -1771,9 +1771,9 @@ impl SkarnApp {
         }
     }
 
-    /// The status bar's "○ selora disconnected · connect" affordance
+    /// The status bar's "○ skarn disconnected · connect" affordance
     /// (UI_SPEC.md §1.2): the click must land on the Connect form, not a
-    /// generic settings page — jump to (or open on) the Selora section.
+    /// generic settings page — jump to (or open on) the Skarn section.
     fn open_settings_to_skarn(&mut self) {
         match self.settings_dialog.as_mut() {
             Some(dialog) => dialog.open_skarn_section(),
@@ -1789,7 +1789,7 @@ impl SkarnApp {
         let Some(dialog) = self.settings_dialog.as_mut() else {
             return;
         };
-        // The Selora section paints the live connection state (Phase 4a):
+        // The Skarn section paints the live connection state (Phase 4a):
         // hand it over before every paint — it's cheap, and a transition
         // to Connected clears the dialog's masked key buffer.
         dialog.set_skarn_status(self.state.skarn_status.clone());
@@ -1824,7 +1824,7 @@ impl SkarnApp {
         }
         if let Some(settings) = adopt {
             // The dialog wrote the file itself; this only refreshes the
-            // dispatcher's Selora base URL (without it, every Selora
+            // dispatcher's Skarn base URL (without it, every Skarn
             // effect keeps the boot-time URL until the app restarts).
             let _ = self.effect_tx.send(Effect::SettingsSynced {
                 base_url: settings.skarn.base_url.clone(),
@@ -2019,7 +2019,7 @@ impl SkarnApp {
                 self.state
                     .toast("go to definition lands in Phase 3", Severity::Info);
             }
-            // Phase 4: the Selora UI.
+            // Phase 4: the Skarn UI.
             CommandId::ViewToggleChatSidebar => self.toggle_chat(),
             CommandId::SkarnSwitchModel => {
                 // The palette route: open the sidebar with its picker
@@ -2167,7 +2167,7 @@ impl SkarnApp {
         // §2 stage 1: drain worker messages before any painting.
         self.drain_messages();
         // Stage 2: timeouts (the 5s workspace autosave; toast expiry happens
-        // in `toasts` below, which owns their clock; the Selora ping loop
+        // in `toasts` below, which owns their clock; the Skarn ping loop
         // and the cost meter's day boundary live here too).
         self.maybe_save_workspace();
         self.drive_skarn_ping();
@@ -2702,7 +2702,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let main_rs =
-            std::env::temp_dir().join(format!("selora-app-shell-lsp-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-shell-lsp-{}-{n}", std::process::id()));
         std::fs::write(&main_rs, "fn main() {}\n").expect("write temp file");
 
         let raw = egui::RawInput {
@@ -3049,7 +3049,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let root =
-            std::env::temp_dir().join(format!("selora-app-shell-agent-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-shell-agent-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&root).expect("mkdir");
         let main_rs = root.join("main.rs");
         std::fs::write(&main_rs, "fn main() {}\n").expect("write");
@@ -3276,7 +3276,7 @@ mod tests {
         let mut app = agent_app(&ctx);
 
         let main_rs =
-            std::env::temp_dir().join(format!("selora-app-shell-agent-lsp-{}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-shell-agent-lsp-{}", std::process::id()));
         std::fs::write(&main_rs, "aaa\n").expect("write");
 
         // Open the file; the first paint sends didOpen.
@@ -3462,7 +3462,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir =
-            std::env::temp_dir().join(format!("selora-app-boot-sess-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-boot-sess-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let sessions = vec![ChatSession {
             id: uuid::Uuid::new_v4(),
@@ -3536,10 +3536,10 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let root =
-            std::env::temp_dir().join(format!("selora-app-boot-root-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-boot-root-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&root).expect("mkdir");
         let dir =
-            std::env::temp_dir().join(format!("selora-app-boot-cfg-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-boot-cfg-{}-{n}", std::process::id()));
         persistence::save(
             &dir,
             &WorkspaceState {
@@ -3635,7 +3635,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let root =
-            std::env::temp_dir().join(format!("selora-app-shell-deny-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("skarn-app-shell-deny-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&root).expect("mkdir");
         let main_rs = root.join("main.rs");
         std::fs::write(&main_rs, "fn main() {}\n").expect("write");

@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b reduced-motion reader for imperative surfaces.
+// Skarn — Phase Z5b reduced-motion reader for imperative surfaces.
 //
 // CSS already freezes loops through base.css; canvas/WebGL surfaces need the
 // same answer in JavaScript so they can mount paused rather than animate.

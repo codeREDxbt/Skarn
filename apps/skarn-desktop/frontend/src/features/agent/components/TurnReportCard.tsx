@@ -1,4 +1,4 @@
-// Selora IDE — end-of-turn report card.
+// Skarn — end-of-turn report card.
 //
 // The transcript stays complete; this card is the digest a reader scans after
 // a turn: what changed, what ran, how much the plan advanced, and the cost.

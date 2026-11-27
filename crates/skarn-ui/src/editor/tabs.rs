@@ -608,7 +608,7 @@ mod tests {
     }
 
     // --- Paint: the full tab bar path runs headlessly (the pattern from
-    // selora-editor's editor.rs) ---
+    // skarn-editor's editor.rs) ---
 
     #[test]
     fn tab_bar_paints_headlessly_and_claims_its_height() {

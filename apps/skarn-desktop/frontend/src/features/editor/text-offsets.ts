@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4 editor text offsets.
+// Skarn — Phase Z4 editor text offsets.
 //
 // CodeMirror, the Rust buffer model, and the protocol all address text by
 // UTF-16 code units (JavaScript's native string indexing). These helpers are

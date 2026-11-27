@@ -1,4 +1,4 @@
-// Selora IDE — Editor Types and Mock Definitions
+// Skarn — Editor Types and Mock Definitions
 // Structured around DESIGN_TOKENS §1.5 syntax hierarchy, line numbers, git diffs,
 // fold indicators, breadcrumbs, diagnostics, and minimap rendering.
 
@@ -62,11 +62,11 @@ export const MOCK_TABS: EditorTabItem[] = [
   {
     id: 'tab-main-rs',
     filename: 'main.rs',
-    path: 'crates/selora-core/src/main.rs',
+    path: 'crates/skarn-core/src/main.rs',
     language: 'rust',
     isDirty: false,
     breadcrumbs: [
-      { id: 'b1', label: 'selora-core', kind: 'workspace', siblings: ['selora-core', 'selora-desktop', 'selora-ui'] },
+      { id: 'b1', label: 'skarn-core', kind: 'workspace', siblings: ['skarn-core', 'skarn-desktop', 'skarn-ui'] },
       { id: 'b2', label: 'src', kind: 'dir', siblings: ['src', 'benches', 'tests'] },
       { id: 'b3', label: 'main.rs', kind: 'file', siblings: ['main.rs', 'lib.rs', 'engine.rs', 'broker.rs'] },
       { id: 'b4', label: 'fn main', kind: 'symbol', siblings: ['struct CoreEngine', 'impl CoreEngine', 'fn main'] },
@@ -74,7 +74,7 @@ export const MOCK_TABS: EditorTabItem[] = [
     lines: [
       {
         lineNum: 1,
-        tokens: [{ text: '// Selora IDE Core Engine — Entrypoint', type: 'syn-comment' }],
+        tokens: [{ text: '// Skarn Core Engine — Entrypoint', type: 'syn-comment' }],
       },
       {
         lineNum: 2,
@@ -187,7 +187,7 @@ export const MOCK_TABS: EditorTabItem[] = [
           { text: '::', type: 'syn-punct' },
           { text: 'info', type: 'syn-fn' },
           { text: '!(', type: 'syn-punct' },
-          { text: '"Initializing Selora Core kernel v0.1.0"', type: 'syn-string' },
+          { text: '"Initializing Skarn Core kernel v1.0.0"', type: 'syn-string' },
           { text: ');', type: 'syn-punct' },
         ],
       },
@@ -351,7 +351,7 @@ export const MOCK_TABS: EditorTabItem[] = [
         tokens: [
           { text: '    println', type: 'syn-fn' },
           { text: '!(', type: 'syn-punct' },
-          { text: '"Selora IDE core initialized: {}"', type: 'syn-string' },
+          { text: '"Skarn core initialized: {}"', type: 'syn-string' },
           { text: ', engine.', type: 'syn-punct' },
           { text: 'instance_id', type: 'syn-fn' },
           { text: '());', type: 'syn-punct' },
@@ -373,11 +373,11 @@ export const MOCK_TABS: EditorTabItem[] = [
   {
     id: 'tab-shell-grid-tsx',
     filename: 'ShellGrid.tsx',
-    path: 'apps/selora-desktop/src/layout/ShellGrid.tsx',
+    path: 'apps/skarn-desktop/frontend/src/layout/ShellGrid.tsx',
     language: 'typescript',
     isDirty: true,
     breadcrumbs: [
-      { id: 'sb1', label: 'selora-desktop', kind: 'workspace', siblings: ['selora-desktop', 'selora-ui'] },
+      { id: 'sb1', label: 'skarn-desktop', kind: 'workspace', siblings: ['skarn-desktop', 'skarn-ui'] },
       { id: 'sb2', label: 'src', kind: 'dir', siblings: ['src', 'public', 'tests'] },
       { id: 'sb3', label: 'layout', kind: 'dir', siblings: ['layout', 'components', 'styles', 'app'] },
       { id: 'sb4', label: 'ShellGrid.tsx', kind: 'file', siblings: ['ShellGrid.tsx', 'TitleBar.tsx', 'EditorRegion.tsx'] },
@@ -386,7 +386,7 @@ export const MOCK_TABS: EditorTabItem[] = [
     lines: [
       {
         lineNum: 1,
-        tokens: [{ text: '// Selora IDE — Seven-region shell grid (DESIGN §1)', type: 'syn-comment' }],
+        tokens: [{ text: '// Skarn — Seven-region shell grid (DESIGN §1)', type: 'syn-comment' }],
       },
       {
         lineNum: 2,
@@ -513,11 +513,11 @@ export const MOCK_TABS: EditorTabItem[] = [
   {
     id: 'tab-tokens-css',
     filename: 'tokens.css',
-    path: 'apps/selora-desktop/src/styles/tokens.css',
+    path: 'apps/skarn-desktop/frontend/src/styles/tokens.css',
     language: 'css',
     isDirty: false,
     breadcrumbs: [
-      { id: 'tb1', label: 'selora-desktop', kind: 'workspace', siblings: ['selora-desktop'] },
+      { id: 'tb1', label: 'skarn-desktop', kind: 'workspace', siblings: ['skarn-desktop'] },
       { id: 'tb2', label: 'src', kind: 'dir', siblings: ['src', 'public'] },
       { id: 'tb3', label: 'styles', kind: 'dir', siblings: ['styles', 'layout', 'components'] },
       { id: 'tb4', label: 'tokens.css', kind: 'file', siblings: ['tokens.css', 'base.css', 'shell.css', 'editor.css'] },
@@ -526,7 +526,7 @@ export const MOCK_TABS: EditorTabItem[] = [
     lines: [
       {
         lineNum: 1,
-        tokens: [{ text: '/* Selora IDE — Phase Z2 Design Tokens */', type: 'syn-comment' }],
+        tokens: [{ text: '/* Skarn — Phase Z2 Design Tokens */', type: 'syn-comment' }],
       },
       {
         lineNum: 2,

@@ -1,4 +1,4 @@
-// Selora IDE — ZCode Parity Execution Feed (UI_SPEC §4.2, REVAMP_SPEC §4/§5)
+// Skarn — ZCode Parity Execution Feed (UI_SPEC §4.2, REVAMP_SPEC §4/§5)
 //
 // Elevated with top-tier AI IDE styling (Cursor/Windsurf parity):
 // - Reasoning Accordion with live elapsed stopwatch & checkpoint breakdown

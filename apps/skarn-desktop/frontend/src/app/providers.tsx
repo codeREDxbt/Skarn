@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 app providers.
+// Skarn — Phase Z2 app providers.
 //
 // `AppRuntime` owns the app-lifetime side effects: it starts the
 // bootstrap/replay flow once (StrictMode-safe) and routes the bridge's

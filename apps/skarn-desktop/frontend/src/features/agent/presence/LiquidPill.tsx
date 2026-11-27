@@ -1,4 +1,4 @@
-// Selora IDE — Elevated LiquidPill (PHASE_Z §8.4, KIMI_UI_PROMPT §4)
+// Skarn — Elevated LiquidPill (PHASE_Z §8.4, KIMI_UI_PROMPT §4)
 //
 // Fluid gooey-inspired mode toggle for binary states (e.g., Agent Mode, Plan Mode).
 // Enhanced with spring-like thumb glide, dynamic active glow, and reduced-motion compliance.

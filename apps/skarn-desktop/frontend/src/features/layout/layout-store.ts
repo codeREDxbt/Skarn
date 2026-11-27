@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 layout store.
+// Skarn — Phase Z2 layout store.
 //
 // The single frontend source of truth for region sizes and open state
 // (ARCHITECTURE §2.4/§3.1, DESIGN §1/§2). Hydration comes from

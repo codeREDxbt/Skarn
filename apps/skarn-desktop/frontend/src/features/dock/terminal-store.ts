@@ -1,4 +1,4 @@
-// Selora IDE — terminal session store (terminal slice).
+// Skarn — terminal session store (terminal slice).
 //
 // Holds only what the protocol actually reports: terminal ids, shell, cwd,
 // running/exited status and the exit code. Output is never stored in React

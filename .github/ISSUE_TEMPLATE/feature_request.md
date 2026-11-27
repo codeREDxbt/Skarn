@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an idea for Selora IDE
+about: Suggest an idea for Skarn
 title: ""
 labels: enhancement
 assignees: ""
@@ -16,5 +16,5 @@ What the feature does and where it lives (panel, dialog, keybind…).
 Workarounds you have tried.
 
 **Design fit**
-One sentence on why this belongs in the Selora design language, or which
+One sentence on why this belongs in the Skarn design language, or which
 existing rule it needs an exception from.

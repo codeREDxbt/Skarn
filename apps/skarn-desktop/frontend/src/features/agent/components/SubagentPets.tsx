@@ -1,4 +1,4 @@
-// Selora IDE — title-bar subagent pet worlds.
+// Skarn — title-bar subagent pet worlds.
 //
 // Every child of the active parent session gets one small world badge in the
 // title bar. A child owns a deterministic world (stable FNV-1a hash of its id),

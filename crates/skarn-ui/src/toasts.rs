@@ -2,7 +2,7 @@
 //! bar, `--ink-mid` fill, 1px `--ink-hi` hairline, radius-1, 12px padding,
 //! max 3, info dismisses after 4s / error after 8s. Phase R0: the
 //! `Toast`/`Severity` types and the stack painter moved from
-//! `selora-app`'s `app_state.rs`/`shell.rs` — the *state* (the `Vec`, the
+//! `skarn-app`'s `app_state.rs`/`shell.rs` — the *state* (the `Vec`, the
 //! expiry clock) still lives in `AppState`; this module is the
 //! presentation.
 //!

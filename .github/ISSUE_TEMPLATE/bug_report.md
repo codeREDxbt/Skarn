@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Something in Selora IDE is broken
+about: Something in Skarn is broken
 title: ""
 labels: bug
 assignees: ""
@@ -18,12 +18,12 @@ A clear description of what should have happened.
 3.
 
 **Environment**
-- Selora IDE version (About dialog, or installer filename):
+- Skarn version (About dialog, or installer filename):
 - Windows version (winver):
 - Fresh install or upgraded:
 
 **Logs / output**
-If the app panics when started from a terminal (`selora-desktop.exe`), paste the
+If the app panics when started from a terminal (`skarn-desktop.exe`), paste the
 output here. Toasts and status-bar error text help too.
 
 **Screenshots**

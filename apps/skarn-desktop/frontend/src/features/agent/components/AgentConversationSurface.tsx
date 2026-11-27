@@ -1,4 +1,4 @@
-// Selora IDE — Phase 9a Agent Workbench (ROADMAP §"Phase 9", task 9a).
+// Skarn — Phase 9a Agent Workbench (ROADMAP §"Phase 9", task 9a).
 // The dedicated agent surface: backend session tabs, transcript reuse
 // (AgentExecutionFeed's cards/thinking states), a live todo spine, structured
 // question / plan review cards inside ToolCard, the composer's Ask / Agent /

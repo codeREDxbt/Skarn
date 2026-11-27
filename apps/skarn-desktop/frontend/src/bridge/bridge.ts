@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 frontend/protocol bridge.
+// Skarn — Phase Z2 frontend/protocol bridge.
 //
 // The typed seam between the web shell and the Rust core
 // (docs/ui/PHASE_Z2_ARCHITECTURE.md §2.5). Components never hand-assemble a
@@ -244,7 +244,7 @@ export type BootstrapState = {
   turn_checkpoints?: TurnCheckpointSummaryDto[];
 };
 
-/** One durable agent session in the resume picker (`.selora/agent-sessions`). */
+/** One durable agent session in the resume picker (`.selora/agent-sessions`). */ // skarn-v1-migration-compat
 export type AgentSessionSummary = {
   session_id: Id;
   title: string;

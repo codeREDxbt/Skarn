@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b first-run onboarding store.
+// Skarn — Phase Z5b first-run onboarding store.
 //
 // A deliberately small external store (the same shape as toast-store): the
 // overlay subscribes with useSyncExternalStore, while the seen flag persists

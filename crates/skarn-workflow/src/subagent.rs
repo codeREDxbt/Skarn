@@ -18,12 +18,12 @@
 //! # Why this is blocking, and why the caps are generic
 //!
 //! This crate is a standalone workspace with no path dependencies on other
-//! Selora crates (see `Cargo.toml`), and its engine is blocking by contract
+//! Skarn crates (see `Cargo.toml`), and its engine is blocking by contract
 //! (ARCHITECTURE.md §18.4: `run_workflow` runs on a `spawn_blocking` worker,
 //! `Host` is blocking). The scheduler therefore uses `std` threads and
 //! condvars rather than tokio, and carries the §17.3 caps as an associated
 //! type: 8c instantiates [`Subagents`] with `skarn_ai::TurnCaps` without this
-//! crate depending on `selora-ai`, and the tests instantiate it with a tiny
+//! crate depending on `skarn-ai`, and the tests instantiate it with a tiny
 //! local type. [`Message`] maps one-to-one onto `skarn_ai::ChatMessage`
 //! (`role` + `content`) at the host boundary.
 //!

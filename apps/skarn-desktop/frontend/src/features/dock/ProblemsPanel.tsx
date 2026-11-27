@@ -1,4 +1,4 @@
-// Selora IDE — Live diagnostics and Problems panel (Phase Z2/Z4)
+// Skarn — Live diagnostics and Problems panel (Phase Z2/Z4)
 import { useMemo, useState, useSyncExternalStore } from 'react';
 import { getAppSnapshot, subscribeApp } from '../../app/app-store';
 import type { Diagnostic } from '../../bridge/bridge';

@@ -1,8 +1,8 @@
-// Selora IDE — editor tab context menu.
+// Skarn — editor tab context menu.
 //
 // Right-clicking a tab opens this fixed-position menu anchored at the pointer.
 // Actions are target-scoped: every item applies to the tab it was opened on,
-// not the active tab. Items mirror the VS Code tab menu for the actions Selora
+// not the active tab. Items mirror the VS Code tab menu for the actions Skarn
 // can perform; shortcut hints are display-only except Ctrl+F4 (global keymap).
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { EditorTabView } from './EditorTabBar';

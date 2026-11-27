@@ -1,4 +1,4 @@
-// Selora IDE — integrated terminal (terminal slice).
+// Skarn — integrated terminal (terminal slice).
 //
 // A real xterm.js surface wired to the TerminalCreate / TerminalInput /
 // TerminalResize / TerminalClose commands and the TerminalCreated /

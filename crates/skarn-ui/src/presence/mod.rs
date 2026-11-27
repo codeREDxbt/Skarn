@@ -2,10 +2,10 @@
 //!
 //! The six reference web libraries (thinking-orbs, bot-avatars,
 //! voice-glow, liquid-gooey, metal-fx, border-beam) are JavaScript;
-//! Selora IDE is pure egui (PLAN.md §2 non-goals — no webview, no React,
+//! Skarn is pure egui (PLAN.md §2 non-goals — no webview, no React,
 //! no JS). These modules port the libraries' *behavior* — their state
 //! sets, reaction curves, and motion semantics — as painted widgets in
-//! the Selora monochrome design language. No package is installed; the
+//! the Skarn monochrome design language. No package is installed; the
 //! libraries were reference material.
 //!
 //! Every widget here is paint-only (ARCHITECTURE.md §1: no threads, no

@@ -28,7 +28,7 @@ pub fn show(ctx: &egui::Context, rows: &[ShortcutRow]) -> bool {
         .stroke(egui::Stroke::new(1.0, color::INK_HI))
         .corner_radius(radius::R2)
         .inner_margin(egui::Margin::same(space::S4 as i8));
-    let response = egui::Modal::new(egui::Id::new("selora-shortcuts"))
+    let response = egui::Modal::new(egui::Id::new("skarn-shortcuts"))
         .backdrop_color(color::SCRIM)
         .frame(frame)
         .show(ctx, |ui| {

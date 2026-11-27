@@ -10,8 +10,8 @@
       * targeted frontend tests for the workflows panel, bridge, and card;
       * deterministic mock-host evidence for ROADMAP steps 1-9, selected by
         exact test name so a renamed or removed test cannot pass silently;
-      * the `.selora/workflow-runs/...` journal path contract, the workspace
-        `.selora/.gitignore`, and this repository's ignore rule;
+      * the `.selora/workflow-runs/...` journal path contract, the workspace # skarn-v1-migration-compat
+        `.selora/.gitignore`, and this repository's ignore rule; # skarn-v1-migration-compat
       * installer prerequisites (Inno Setup ISCC.exe, WebView2 bootstrapper).
 
     It then prints the ROADMAP Phase 8 acceptance steps 1-9 with an automated
@@ -67,7 +67,7 @@ if (-not (Test-Path -LiteralPath $RepoRoot)) {
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$logDir = Join-Path $env:TEMP ("selora-phase8-acceptance-" + $stamp)
+$logDir = Join-Path $env:TEMP ("skarn-phase8-acceptance-" + $stamp)
 $null = New-Item -ItemType Directory -Path $logDir -Force
 
 $checks = New-Object System.Collections.ArrayList
@@ -352,7 +352,7 @@ function Find-Iscc {
 }
 
 Write-Host ''
-Write-Host 'Selora IDE - Phase 8 (Workflows) headless acceptance' -ForegroundColor Cyan
+Write-Host 'Skarn - Phase 8 (Workflows) headless acceptance' -ForegroundColor Cyan
 Write-Host ("Repository : " + $RepoRoot)
 Write-Host ("Started    : " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
 Write-Host ("Logs       : " + $logDir)
@@ -422,29 +422,29 @@ else {
 Write-Host ''
 Write-Host 'Tests' -ForegroundColor Cyan
 
-$engine = Invoke-Native -FilePath 'cargo' -Arguments @('test', '-p', 'selora-workflow', '--locked') `
+$engine = Invoke-Native -FilePath 'cargo' -Arguments @('test', '-p', 'skarn-workflow', '--locked') `
     -WorkingDirectory $RepoRoot -LogName 'test-engine.log'
 $engineTotals = Get-RustTestTotals -Lines $engine.Lines
 if ($engine.ExitCode -eq 0 -and $engineTotals.Failed -eq 0 -and $engineTotals.Passed -gt 0) {
     Add-Check -Id 'test.engine' -Status 'PASS' `
-        -Detail ("cargo test -p selora-workflow: {0} passed, {1} failed, {2} ignored, {3}s" -f $engineTotals.Passed, $engineTotals.Failed, $engineTotals.Ignored, $engine.Seconds)
+        -Detail ("cargo test -p skarn-workflow: {0} passed, {1} failed, {2} ignored, {3}s" -f $engineTotals.Passed, $engineTotals.Failed, $engineTotals.Ignored, $engine.Seconds)
 }
 else {
     Add-Check -Id 'test.engine' -Status 'FAIL' `
-        -Detail ("cargo test -p selora-workflow exit {0}: {1} passed, {2} failed; see test-engine.log" -f $engine.ExitCode, $engineTotals.Passed, $engineTotals.Failed)
+        -Detail ("cargo test -p skarn-workflow exit {0}: {1} passed, {2} failed; see test-engine.log" -f $engine.ExitCode, $engineTotals.Passed, $engineTotals.Failed)
     Get-Tail -Lines $engine.Lines -Count 25 | ForEach-Object { Write-Host ("       " + $_) }
 }
 
-$protocol = Invoke-Native -FilePath 'cargo' -Arguments @('test', '-p', 'selora-protocol', '--locked', 'workflow') `
+$protocol = Invoke-Native -FilePath 'cargo' -Arguments @('test', '-p', 'skarn-protocol', '--locked', 'workflow') `
     -WorkingDirectory $RepoRoot -LogName 'test-protocol.log'
 $protocolTotals = Get-RustTestTotals -Lines $protocol.Lines
 if ($protocol.ExitCode -eq 0 -and $protocolTotals.Failed -eq 0 -and $protocolTotals.Passed -gt 0) {
     Add-Check -Id 'test.protocol' -Status 'PASS' `
-        -Detail ("cargo test -p selora-protocol workflow: {0} passed, {1} failed, {2}s" -f $protocolTotals.Passed, $protocolTotals.Failed, $protocol.Seconds)
+        -Detail ("cargo test -p skarn-protocol workflow: {0} passed, {1} failed, {2}s" -f $protocolTotals.Passed, $protocolTotals.Failed, $protocol.Seconds)
 }
 else {
     Add-Check -Id 'test.protocol' -Status 'FAIL' `
-        -Detail ("cargo test -p selora-protocol workflow exit {0}: {1} passed, {2} failed; see test-protocol.log" -f $protocol.ExitCode, $protocolTotals.Passed, $protocolTotals.Failed)
+        -Detail ("cargo test -p skarn-protocol workflow exit {0}: {1} passed, {2} failed; see test-protocol.log" -f $protocol.ExitCode, $protocolTotals.Passed, $protocolTotals.Failed)
     Get-Tail -Lines $protocol.Lines -Count 20 | ForEach-Object { Write-Host ("       " + $_) }
 }
 
@@ -464,7 +464,7 @@ else {
 # The sandbox-absence tests are the evidence for step 9. Run them by name so a
 # passing engine suite cannot hide their removal.
 $sandbox = Invoke-Native -FilePath 'cargo' `
-    -Arguments @('test', '-p', 'selora-workflow', '--locked', 'ambient_globals_are_structurally_absent') `
+    -Arguments @('test', '-p', 'skarn-workflow', '--locked', 'ambient_globals_are_structurally_absent') `
     -WorkingDirectory $RepoRoot -LogName 'test-sandbox-absence.log'
 $sandboxTotals = Get-RustTestTotals -Lines $sandbox.Lines
 if ($sandbox.ExitCode -eq 0 -and $sandboxTotals.Failed -eq 0 -and $sandboxTotals.Passed -gt 0) {
@@ -504,17 +504,17 @@ Write-Host ''
 Write-Host 'Phase 8 step evidence (deterministic mock host)' -ForegroundColor Cyan
 
 # Step 1 - confirmation payload.
-Add-NamedRustTestCheck -Id 'evidence.step1.confirmation' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step1.confirmation' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step1_confirmation_payload_matches_the_grant'
-Add-NamedRustTestCheck -Id 'evidence.step1.command-extraction' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step1.command-extraction' -Crate 'skarn-workflow' `
     -Test 'command_set_is_extracted_from_literals_only'
-Add-NamedRustTestCheck -Id 'evidence.step1.protocol-wire' -Crate 'selora-protocol' `
+Add-NamedRustTestCheck -Id 'evidence.step1.protocol-wire' -Crate 'skarn-protocol' `
     -Test 'p8_workflow_command_wire_shapes_are_stable'
 Add-NamedFrontendTestCheck -Id 'test.workflow-card' `
     -RelativePath 'src/features/agent/components/WorkflowCard.test.tsx'
 
 # Step 2 - approve -> phase graph + agent dispatch.
-Add-NamedRustTestCheck -Id 'evidence.step2.dispatch' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step2.dispatch' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step2_approval_starts_the_phase_graph_and_agent_dispatch'
 Add-NamedRustTestCheck -Id 'evidence.step2.shell-stream' -Crate 'skarn-desktop' `
     -Test 'p8_workflow_run_streams_started_then_phase_step_finished'
@@ -528,12 +528,12 @@ Add-NamedRustTestCheck -Id 'evidence.step3.decision' -Crate 'skarn-desktop' `
     -Test 'p8_workflow_approval_maps_exact_diff_and_consumes_only_matching_id'
 
 # Step 4 - resume safe / unsafe / partial effects.
-Add-NamedRustTestCheck -Id 'evidence.step4.safe-resume' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step4.safe-resume' -Crate 'skarn-workflow' `
     -Target 'persisted_execution' `
     -Test 'actual_resume_replays_paid_asks_distinct_reads_commands_and_display_events'
-Add-NamedRustTestCheck -Id 'evidence.step4.unsafe-resume' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step4.unsafe-resume' -Crate 'skarn-workflow' `
     -Target 'resume_preflight' -Test 'default_resume_is_refused_before_any_effect'
-Add-NamedRustTestCheck -Id 'evidence.step4.partial-effects' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step4.partial-effects' -Crate 'skarn-workflow' `
     -Target 'persisted_execution' `
     -Test 'interrupted_ask_redispatches_but_ambiguous_command_never_does'
 Add-NamedRustTestCheck -Id 'evidence.step4.shell-consent' -Crate 'skarn-desktop' `
@@ -542,13 +542,13 @@ Add-Check -Id 'evidence.step4.exactly-once-effects' -Status 'PENDING' `
     -Detail 'Resume re-dispatches unfinished asks; tools in the interrupted turn may already have applied effects. Safe/unsafe/partial policy is automated; exactly-once subagent effects are not claimed (STATUS.md gap 2).'
 
 # Step 5 - failing gate drives the fix-loop rounds.
-Add-NamedRustTestCheck -Id 'evidence.step5.gate-loop' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step5.gate-loop' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step5_failing_gate_drives_a_visible_fix_loop_round'
-Add-NamedRustTestCheck -Id 'evidence.step5.gate-exit-code' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step5.gate-exit-code' -Crate 'skarn-workflow' `
     -Test 'confirmed_command_runs_and_exit_code_reaches_the_script'
 
 # Step 6 - stop + process-tree death.
-Add-NamedRustTestCheck -Id 'evidence.step6.stop-engine' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step6.stop-engine' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step6_stop_before_the_next_effect_ends_the_run_stopped'
 Add-NamedRustTestCheck -Id 'evidence.step6.stop-shell' -Crate 'skarn-desktop' `
     -Test 'p8_workflow_stop_flips_the_active_host_cancel'
@@ -560,7 +560,7 @@ Add-Check -Id 'evidence.step6.job-startup-race' -Status 'PENDING' `
     -Detail 'Job assignment follows CreateProcess; a descendant spawned in that sub-startup window can escape. Kill-after-assignment is test-covered; the race is a documented limit (STATUS.md gap 1).'
 
 # Step 7 - cost/tokens + known per-phase gap.
-Add-NamedRustTestCheck -Id 'evidence.step7.usage' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step7.usage' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step7_cost_and_tokens_match_every_ask'
 Add-NamedRustTestCheck -Id 'evidence.step7.shell-summary' -Crate 'skarn-desktop' `
     -Test 'p8_workflow_completed_run_is_durable_and_resume_never_reexecutes_it'
@@ -570,7 +570,7 @@ Add-Check -Id 'evidence.step7.per-phase-cost' -Status 'PENDING' `
     -Detail 'Run totals (tokens + USD + cap) are automated; the protocol DTO carries no per-phase USD, so ROADMAP step 7 per-phase cost is not implemented in this tree.'
 
 # Step 8 - journal path/gitignore + completed history.
-Add-NamedRustTestCheck -Id 'evidence.step8.journal-path' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step8.journal-path' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step8_journal_lands_in_the_gitignored_workspace_path'
 Add-NamedRustTestCheck -Id 'evidence.step8.history' -Crate 'skarn-desktop' `
     -Test 'p8_workflow_completed_run_history_reconstructs_from_the_journal'
@@ -578,50 +578,50 @@ Add-NamedRustTestCheck -Id 'evidence.step8.multi-phase-history' -Crate 'skarn-de
     -Test 'p8_workflow_multi_phase_history_keeps_reports_phases_and_artifact_content'
 
 # Step 9 - facade fetch/fs/process denial.
-Add-NamedRustTestCheck -Id 'evidence.step9.facade-denial' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step9.facade-denial' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_step9_fetch_fs_process_fail_before_any_host_effect'
-Add-NamedRustTestCheck -Id 'evidence.step9.ambient-globals' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step9.ambient-globals' -Crate 'skarn-workflow' `
     -Test 'ambient_globals_are_structurally_absent'
-Add-NamedRustTestCheck -Id 'evidence.step9.realm-hardening' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.step9.realm-hardening' -Crate 'skarn-workflow' `
     -Test 'realm_hardening_removes_the_ambient_names'
 
 # Cross-cut: the confirmed workflow budget cap.
-Add-NamedRustTestCheck -Id 'evidence.budget.matrix' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.budget.matrix' -Crate 'skarn-workflow' `
     -Target 'phase8_matrix' -Test 'phase8_budget_cap_stops_the_run_between_steps'
-Add-NamedRustTestCheck -Id 'evidence.budget.engine' -Crate 'selora-workflow' `
+Add-NamedRustTestCheck -Id 'evidence.budget.engine' -Crate 'skarn-workflow' `
     -Test 'budget_violation_is_checked_between_steps'
 Add-NamedRustTestCheck -Id 'evidence.budget.shell' -Crate 'skarn-desktop' `
     -Test 'p9_workflow_budget_exhausted_resume_is_refused_before_worker'
 
 # ---------------------------------------------------------------------------
-# 3. Journal path contract (.selora/workflow-runs/<run_id>/journal.jsonl).
+# 3. Journal path contract (.selora/workflow-runs/<run_id>/journal.jsonl). # skarn-v1-migration-compat
 # ---------------------------------------------------------------------------
-$journalSource = Join-Path $RepoRoot 'crates\selora-workflow\src\journal.rs'
+$journalSource = Join-Path $RepoRoot 'crates\skarn-workflow\src\journal.rs'
 $journalOk = $false
 if (Test-Path -LiteralPath $journalSource) {
     $journalText = Get-Content -LiteralPath $journalSource -Raw
-    $hasDir = $journalText -match 'JOURNAL_DIR:\s*&str\s*=\s*"\.selora/workflow-runs"'
+    $hasDir = $journalText -match 'JOURNAL_DIR:\s*&str\s*=\s*"\.selora/workflow-runs"' # skarn-v1-migration-compat
     $hasFile = $journalText -match 'JOURNAL_FILE:\s*&str\s*=\s*"journal\.jsonl"'
     if ($hasDir -and $hasFile) { $journalOk = $true }
 }
 if ($journalOk) {
     Add-Check -Id 'journal.path-constants' -Status 'PASS' `
-        -Detail 'journal.rs declares .selora/workflow-runs + journal.jsonl'
+        -Detail 'journal.rs declares .selora/workflow-runs + journal.jsonl' # skarn-v1-migration-compat
 }
 else {
     Add-Check -Id 'journal.path-constants' -Status 'FAIL' `
-        -Detail 'journal.rs does not declare the expected .selora/workflow-runs/journal.jsonl constants'
+        -Detail 'journal.rs does not declare the expected .selora/workflow-runs/journal.jsonl constants' # skarn-v1-migration-compat
 }
 
-$layoutTest = Join-Path $RepoRoot 'crates\selora-workflow\tests\persisted_execution.rs'
+$layoutTest = Join-Path $RepoRoot 'crates\skarn-workflow\tests\persisted_execution.rs'
 $layoutOk = $false
 if (Test-Path -LiteralPath $layoutTest) {
     $layoutText = Get-Content -LiteralPath $layoutTest -Raw
-    if ($layoutText -match '\.selora/workflow-runs/id/journal\.jsonl') { $layoutOk = $true }
+    if ($layoutText -match '\.selora/workflow-runs/id/journal\.jsonl') { $layoutOk = $true } # skarn-v1-migration-compat
 }
 if ($layoutOk) {
     Add-Check -Id 'journal.layout-test' -Status 'PASS' `
-        -Detail 'persisted_execution covers .selora/workflow-runs/<id>/journal.jsonl'
+        -Detail 'persisted_execution covers .selora/workflow-runs/<id>/journal.jsonl' # skarn-v1-migration-compat
 }
 else {
     Add-Check -Id 'journal.layout-test' -Status 'FAIL' `
@@ -632,13 +632,13 @@ $gitignorePath = Join-Path $RepoRoot '.gitignore'
 $ignoredOk = $false
 if (Test-Path -LiteralPath $gitignorePath) {
     $ignoreText = Get-Content -LiteralPath $gitignorePath -Raw
-    if ($ignoreText -match '(?m)^/?\.selora/?\s*$') { $ignoredOk = $true }
+    if ($ignoreText -match '(?m)^/?\.selora/?\s*$') { $ignoredOk = $true } # skarn-v1-migration-compat
 }
 if ($ignoredOk) {
-    Add-Check -Id 'journal.gitignore' -Status 'PASS' -Detail '.gitignore ignores /.selora/'
+    Add-Check -Id 'journal.gitignore' -Status 'PASS' -Detail '.gitignore ignores /.selora/' # skarn-v1-migration-compat
 }
 else {
-    Add-Check -Id 'journal.gitignore' -Status 'FAIL' -Detail '.gitignore does not ignore .selora/'
+    Add-Check -Id 'journal.gitignore' -Status 'FAIL' -Detail '.gitignore does not ignore .selora/' # skarn-v1-migration-compat
 }
 
 # Prove the rule with git itself when this checkout is a repository. A textual
@@ -651,7 +651,7 @@ elseif (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
     Add-Check -Id 'journal.git-check-ignore' -Status 'SKIP' -Detail 'this checkout has no .git directory'
 }
 else {
-    $probe = '.selora/workflow-runs/probe/journal.jsonl'
+    $probe = '.selora/workflow-runs/probe/journal.jsonl' # skarn-v1-migration-compat
     $ignoreRun = Invoke-Native -FilePath 'git' -Arguments @('check-ignore', '-q', '--', $probe) `
         -WorkingDirectory $RepoRoot -LogName 'git-check-ignore.log'
     if ($ignoreRun.ExitCode -eq 0) {
@@ -664,7 +664,7 @@ else {
     }
 }
 
-$workspaceJournal = Join-Path $RepoRoot '.selora\workflow-runs'
+$workspaceJournal = Join-Path $RepoRoot '.selora\workflow-runs' # skarn-v1-migration-compat
 if (Test-Path -LiteralPath $workspaceJournal) {
     $runCount = @(Get-ChildItem -LiteralPath $workspaceJournal -Directory -ErrorAction SilentlyContinue).Count
     Add-Check -Id 'journal.workspace-runs' -Status 'PASS' `
@@ -672,7 +672,7 @@ if (Test-Path -LiteralPath $workspaceJournal) {
 }
 else {
     Add-Check -Id 'journal.workspace-runs' -Status 'SKIP' `
-        -Detail 'no local .selora/workflow-runs yet (expected until an owner test run)'
+        -Detail 'no local .selora/workflow-runs yet (expected until an owner test run)' # skarn-v1-migration-compat
 }
 
 # ---------------------------------------------------------------------------
@@ -682,7 +682,7 @@ else {
 Write-Host ''
 Write-Host 'Packaging' -ForegroundColor Cyan
 
-$issPath = Join-Path $RepoRoot 'installer\selora-ide.iss'
+$issPath = Join-Path $RepoRoot 'installer\skarn.iss'
 if (Test-Path -LiteralPath $issPath) {
     Add-Check -Id 'installer.script' -Status 'PASS' -Detail $issPath
 }
@@ -721,7 +721,7 @@ else {
 
 $installerOutput = Join-Path $RepoRoot 'installer\output'
 if (Test-Path -LiteralPath $installerOutput) {
-    $setups = @(Get-ChildItem -LiteralPath $installerOutput -Filter 'Selora-IDE-Setup-*.exe' -File -ErrorAction SilentlyContinue)
+    $setups = @(Get-ChildItem -LiteralPath $installerOutput -Filter 'Skarn-Setup-*.exe' -File -ErrorAction SilentlyContinue)
     if ($setups.Count -gt 0) {
         $latest = $setups | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         $setupHash = (Get-FileHash -LiteralPath $latest.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -729,7 +729,7 @@ if (Test-Path -LiteralPath $installerOutput) {
             -Detail ("{0} ({1} bytes, SHA256 {2})" -f $latest.FullName, $latest.Length, $setupHash)
     }
     else {
-        Add-Check -Id 'installer.artifact' -Status 'SKIP' -Detail 'installer/output has no Selora-IDE-Setup-*.exe'
+        Add-Check -Id 'installer.artifact' -Status 'SKIP' -Detail 'installer/output has no Skarn-Setup-*.exe'
     }
 }
 else {
@@ -784,9 +784,9 @@ $steps = @(
     },
     [pscustomobject]@{
         Number   = 8
-        Title    = 'Journal lands under .selora/workflow-runs/ and never in git'
+        Title    = 'Journal lands under .selora/workflow-runs/ and never in git' # skarn-v1-migration-compat
         Requires = @('journal.path-constants', 'journal.layout-test', 'journal.gitignore', 'journal.git-check-ignore', 'evidence.step8.journal-path', 'evidence.step8.history', 'evidence.step8.multi-phase-history')
-        Owner    = 'After a real run, confirm .selora/workflow-runs/<run_id>/journal.jsonl exists and git status stays clean.'
+        Owner    = 'After a real run, confirm .selora/workflow-runs/<run_id>/journal.jsonl exists and git status stays clean.' # skarn-v1-migration-compat
     },
     [pscustomobject]@{
         Number   = 9

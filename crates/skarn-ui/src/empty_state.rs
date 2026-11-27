@@ -1,6 +1,6 @@
 //! Empty states (UI_SPEC.md §12) — the workbench's two placeholder
 //! surfaces: "no folder open" and "a pane with no tab". Phase R0:
-//! extracted from `selora-app`'s `shell.rs` so the shell composes chrome
+//! extracted from `skarn-app`'s `shell.rs` so the shell composes chrome
 //! instead of hand-painting it.
 //!
 //! The pane hint's keybind chips come from the live settings — the caller

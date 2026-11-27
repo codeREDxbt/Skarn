@@ -1,6 +1,6 @@
 # icons — raster derivatives
 
-`selora-ide-mono.svg` is the hand-authored source mark. The raster
+`selora-ide-mono.svg` is the hand-authored source mark. The raster <!-- skarn-allow-legacy-fixture -->
 derivatives are generated from it, never edited directly.
 
 Generated files (committed; regenerate with the script after any SVG change):

@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 global shortcut listener.
+// Skarn — Phase Z2 global shortcut listener.
 //
 // One `keydown` listener (ARCHITECTURE §7.1). Esc and the palette chord are
 // always live (Esc closes the palette when one is open, else dismisses the
@@ -47,39 +47,39 @@ export function useShortcuts({ settings, enabled, paletteOpen, onCommand, onClos
         return;
       }
       // The palette chord works even while a text input has focus (§7.1).
-      const paletteBinding = keymap.get('selora.openCommandPalette');
+      const paletteBinding = keymap.get('skarn.openCommandPalette');
       if (paletteBinding && keybindMatches(paletteBinding, event)) {
         event.preventDefault();
-        onCommand('selora.openCommandPalette');
+        onCommand('skarn.openCommandPalette');
         return;
       }
       // Everything else is inert while a modal is open or a text input has focus.
       if (paletteOpen) return;
-      const agentsBinding = keymap.get('selora.openAgentsWindow');
+      const agentsBinding = keymap.get('skarn.openAgentsWindow');
       if (agentsBinding && keybindMatches(agentsBinding, event)) {
         event.preventDefault();
-        onCommand('selora.openAgentsWindow');
+        onCommand('skarn.openAgentsWindow');
         return;
       }
       // Agents session creation remains available from its composer.
-      const newSessionBinding = keymap.get('selora.agentsNewSession');
+      const newSessionBinding = keymap.get('skarn.agentsNewSession');
       if (newSessionBinding && keybindMatches(newSessionBinding, event)) {
         event.preventDefault();
-        onCommand('selora.agentsNewSession');
+        onCommand('skarn.agentsNewSession');
         return;
       }
       // Closing the editor stays live inside the CodeMirror surface: its
       // contenteditable would otherwise swallow Ctrl+F4, and the tab-menu hint
       // promises it works from the editor.
-      const closeBinding = keymap.get('selora.fileCloseEditor');
+      const closeBinding = keymap.get('skarn.fileCloseEditor');
       if (closeBinding && keybindMatches(closeBinding, event)) {
         event.preventDefault();
-        onCommand('selora.fileCloseEditor');
+        onCommand('skarn.fileCloseEditor');
         return;
       }
       if (isTextEntry(event.target)) return;
       for (const [id, keybind] of ordered) {
-        if (id === 'selora.openCommandPalette') continue; // handled above
+        if (id === 'skarn.openCommandPalette') continue; // handled above
         if (keybindMatches(keybind, event)) {
           event.preventDefault();
           onCommand(id);

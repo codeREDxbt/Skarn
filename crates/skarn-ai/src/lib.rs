@@ -1,8 +1,8 @@
-//! Selora AI — OpenAI/Anthropic-compatible BYOK provider client.
+//! Skarn AI — OpenAI/Anthropic-compatible BYOK provider client.
 //!
 //! Responsibility (PLAN.md §5): `GET /v1/models`,
 //! `POST /v1/chat/completions` (streaming + non-streaming), the ghost-text
-//! provider, and the cost meter. Depends only on `selora-core` (the error
+//! provider, and the cost meter. Depends only on `skarn-core` (the error
 //! contract) plus the networking stack.
 //!
 //! Phase 1b (this implementation) covers the gateway client and the SSE

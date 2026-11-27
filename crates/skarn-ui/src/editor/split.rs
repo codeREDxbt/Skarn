@@ -713,7 +713,7 @@ mod tests {
         }
     }
 
-    // --- Paint: headless, the pattern from selora-editor's editor.rs ---
+    // --- Paint: headless, the pattern from skarn-editor's editor.rs ---
 
     #[test]
     fn split_paints_two_panes_side_by_side() {

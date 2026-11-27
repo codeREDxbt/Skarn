@@ -513,7 +513,7 @@ fn read_line_slice(
     }
 }
 
-/// `list_dir(path)` — the `selora-fs` tree node for one directory (§17.1),
+/// `list_dir(path)` — the `skarn-fs` tree node for one directory (§17.1),
 /// rendered one level deep. Entries hidden or `.gitignore`d are skipped
 /// (the same walk the file-tree sidebar uses).
 pub(crate) fn list_dir(root: &Path, id: &str, path: &str) -> ToolResult {
@@ -528,7 +528,7 @@ pub(crate) fn list_dir(root: &Path, id: &str, path: &str) -> ToolResult {
     if !resolved.is_dir() {
         return ToolResult::error(id, format!("`{rel}` is not a directory"));
     }
-    // §17.1: the implementation is the selora-fs tree node — gitignore and
+    // §17.1: the implementation is the skarn-fs tree node — gitignore and
     // hidden-entry semantics come with it.
     let node = skarn_fs::tree::build_tree(&resolved);
     let mut out = String::new();

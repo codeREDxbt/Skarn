@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b brand surfaces with 3D Gyroscopic & Cosmic Visuals.
+// Skarn — Phase Z5b brand surfaces with 3D Gyroscopic & Cosmic Visuals.
 //
 // The brand mark utilizes high-performance, hardware-accelerated CSS 3D transforms
 // (perspective, preserve-3d, gyroscopic orbital rings, celestial planetary sphere

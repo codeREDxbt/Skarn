@@ -40,7 +40,7 @@ pub enum CommandId {
     ViewGoToSymbol,
     ViewCommandPalette,
 
-    // Selora
+    // Skarn
     SkarnSwitchModel,
     SkarnClearApiKey,
 
@@ -71,7 +71,7 @@ pub struct Command {
 }
 
 /// The full command registry, in wireframe order (UI_SPEC.md §5: File, Edit,
-/// View, Selora, …). Registry order is also the empty-query display order and
+/// View, Skarn, …). Registry order is also the empty-query display order and
 /// the tie-break order for equal fuzzy scores.
 pub const COMMANDS: &[Command] = &[
     Command {
@@ -195,15 +195,15 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: CommandId::SkarnSwitchModel,
-        name: "Selora: Switch Model…",
-        category: "Selora",
+        name: "Skarn: Switch Model…",
+        category: "Skarn",
         keybind_hint: None,
         tags: &["model", "switch", "ai", "chat", "gateway"],
     },
     Command {
         id: CommandId::SkarnClearApiKey,
-        name: "Selora: Clear API Key",
-        category: "Selora",
+        name: "Skarn: Clear API Key",
+        category: "Skarn",
         keybind_hint: None,
         tags: &["key", "api", "clear", "remove", "credentials", "keyring"],
     },
@@ -216,7 +216,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: CommandId::HelpAbout,
-        name: "Help: About Selora IDE",
+        name: "Help: About Skarn",
         category: "Help",
         keybind_hint: None,
         tags: &["about", "version", "license", "update", "help"],

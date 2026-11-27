@@ -11,7 +11,7 @@
 //! - **Bounded I/O** (§17.2): [`fs::MAX_READ_BYTES`] (4MB reads and writes),
 //!   [`MAX_OUTPUT_BYTES`] (256KB tool output, truncated with a notice).
 //! - **Bash env** (§17.5): [`bash::build_child_env`] — a fixed allowlist;
-//!   the Selora key and any app secret can never reach the child.
+//!   the Skarn key and any app secret can never reach the child.
 //! - **Bash timeout** (§17.5): [`bash::DEFAULT_TIMEOUT_SECS`] /
 //!   [`bash::MAX_TIMEOUT_SECS`]; on timeout the child is killed.
 
@@ -30,7 +30,7 @@ pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 #[cfg(test)]
 pub(crate) mod testutil {
     //! Shared fixtures: a unique temp workspace per test (same pattern as
-    //! `selora-fs`'s tests).
+    //! `skarn-fs`'s tests).
 
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,7 +39,7 @@ pub(crate) mod testutil {
     pub(crate) fn temp_root(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let unique = format!(
-            "selora-agent-5b-{tag}-{}-{}",
+            "skarn-agent-5b-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );

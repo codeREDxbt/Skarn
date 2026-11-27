@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4 editor store.
+// Skarn — Phase Z4 editor store.
 //
 // The protocol owns open buffers; this store is the thin, observable view of
 // `bootstrap.buffers` that the editor region renders. Two pieces of state are

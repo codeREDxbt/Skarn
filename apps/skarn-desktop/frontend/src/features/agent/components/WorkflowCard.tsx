@@ -1,4 +1,4 @@
-// Selora IDE — Workflow confirmation card (ARCHITECTURE.md §18.1, Phase 8c)
+// Skarn — Workflow confirmation card (ARCHITECTURE.md §18.1, Phase 8c)
 //
 // `run_workflow` never runs from the router: it parks the turn on this card.
 // The card is the whole grant — the script body verbatim, the extracted

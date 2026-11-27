@@ -27,7 +27,7 @@ describe('provider visibility helpers', () => {
     expect(providerIdForModel('glm-4')).toBe('glm');
     expect(providerIdForModel('llama3.2:latest')).toBe('ollama');
     expect(providerIdForModel('openrouter/auto')).toBe('openrouter');
-    expect(providerIdForModel('selora-fast')).toBeNull();
+    expect(providerIdForModel('selora-fast')).toBeNull(); // skarn-allow-legacy-fixture
     expect(providerIdForModel('mystery-model')).toBeNull();
     expect(providerIdForModel('')).toBeNull();
   });

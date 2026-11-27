@@ -1,6 +1,6 @@
 [package]
 name = "skarn-ai"
-description = "Selora gateway client: models, streaming chat, ghost text, cost meter (see PLAN.md §5)"
+description = "Skarn AI client: models, streaming chat, ghost text, cost meter (see PLAN.md §5)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

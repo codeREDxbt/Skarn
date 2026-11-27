@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4b editor-intelligence adapters.
+// Skarn — Phase Z4b editor-intelligence adapters.
 //
 // The protocol speaks 0-based lines and UTF-16 columns, while CodeMirror uses
 // UTF-16 document offsets. These helpers keep that translation (and the small

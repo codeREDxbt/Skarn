@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 root component: the shell + overlays.
+// Skarn — Phase Z2 root component: the shell + overlays.
 //
 // Screens: connecting / error while the bootstrap flow runs; the
 // seven-region shell once `bootstrap` lands, with the command palette and

@@ -1,4 +1,4 @@
-// Selora IDE — Code Canvas (DESIGN §1.5, §3.4)
+// Skarn — Code Canvas (DESIGN §1.5, §3.4)
 //
 // High-fidelity code editor canvas:
 // - Gutter with line numbers, git diffs (added/modified/deleted), and fold indicators

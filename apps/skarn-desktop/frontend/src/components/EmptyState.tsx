@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 empty states (DESIGN §6).
+// Skarn — Phase Z2 empty states (DESIGN §6).
 //
 // Tone rules: state what is true, then offer the one next action; heading
 // --type-lg --fg-default; hint --type-md --fg-muted, italic for

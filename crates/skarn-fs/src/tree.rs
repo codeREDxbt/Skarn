@@ -423,11 +423,11 @@ impl FileTreeView {
 /// Error type for the tree filesystem operations.
 ///
 /// The plan's error contract is `Result<T, SkarnError>` (PLAN.md §8), but
-/// `selora-fs` does not depend on `selora-core` (Cargo.toml is
+/// `skarn-fs` does not depend on `skarn-core` (Cargo.toml is
 /// orchestrator-owned), so the operations return this crate-local error.
 /// It implements [`std::error::Error`] and maps one-to-one onto
 /// `SkarnError::Io` / `SkarnError::Other` — see the Phase 2b report for
-/// the proposed `selora-app` wiring.
+/// the proposed `skarn-app` wiring.
 #[derive(Debug)]
 pub enum FsError {
     /// The underlying filesystem operation failed.
@@ -562,7 +562,7 @@ mod tests {
     fn temp_root(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let unique = format!(
-            "selora-fs-tree-{tag}-{}-{}",
+            "skarn-fs-tree-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );

@@ -22,7 +22,7 @@
 //!
 //! [`spawn_dispatcher`] is the single consumer task that owns the
 //! `mpsc::Receiver<Effect>` (ARCHITECTURE.md §2.2) and routes each effect to
-//! one of the `spawn_*` workers. It also owns the in-memory Selora key (the
+//! one of the `spawn_*` workers. It also owns the in-memory Skarn key (the
 //! OS keyring lands in Phase 4) and the current gateway base URL (updated
 //! whenever settings are loaded/saved).
 
@@ -227,7 +227,7 @@ pub fn spawn_settings_save(
 // Effect workers: git (Phase 3b)
 // ---------------------------------------------------------------------------
 
-/// `GitError` → `SkarnError` at the wiring seam (selora-git deliberately
+/// `GitError` → `SkarnError` at the wiring seam (skarn-git deliberately
 /// depends on no workspace crate, PLAN.md §5).
 fn git_error(error: GitError) -> SkarnError {
     SkarnError::Git(error.to_string())
@@ -489,7 +489,7 @@ pub fn spawn_pick_file(handle: &Handle, notify: &Notify, tx: &UnboundedSender<Ap
 }
 
 // ---------------------------------------------------------------------------
-// Effect workers: Selora gateway (Phase 1c network half, live until Phase 4)
+// Effect workers: Skarn gateway (Phase 1c network half, live until Phase 4)
 // ---------------------------------------------------------------------------
 
 /// Effect (§2.2): connect to the gateway and list its models.
@@ -556,7 +556,7 @@ fn spawn_disconnect(handle: &Handle, notify: &Notify, tx: UnboundedSender<AppMes
 
 /// Effect (Phase 6b): the "Check for updates" GET (UI_SPEC.md §11). The
 /// one non-gateway HTTP call in the app; the comparison against the running
-/// build's version happens in selora-ai (`check_latest_release`).
+/// build's version happens in skarn-ai (`check_latest_release`).
 fn spawn_update_check(handle: &Handle, notify: &Notify, tx: UnboundedSender<AppMessage>) {
     let notify = notify.clone();
     handle.spawn(async move {
@@ -598,7 +598,7 @@ fn spawn_ghost(
 
 /// Effect (§2.2): run a chat completion request and stream the reply.
 ///
-/// `selora-ai`'s `stream_chat` emits [`ChatEvent`]s on a channel *and*
+/// `skarn-ai`'s `stream_chat` emits [`ChatEvent`]s on a channel *and*
 /// returns a result, so this spawns two futures: the stream itself, and a
 /// relay loop that reduces the events to [`AppMessage`]s (waking the UI per
 /// message). The relay stops at the first terminal event (`Done`/`Error`);
@@ -688,7 +688,7 @@ pub fn spawn_chat(
 /// fallback, so `cost_usd` is the honest total), the relay's wall clock,
 /// `estimated: true` (an aggregate, not a gateway-verbatim receipt). The
 /// prompt/completion split is unrecoverable from the loop's summed
-/// `tokens` (selora-ai is frozen) and cosmetic for the meter, which sums
+/// `tokens` (skarn-ai is frozen) and cosmetic for the meter, which sums
 /// cost, not tokens — `completion_tokens` carries the clamped total.
 fn synthesize_receipt(
     turn_id: Uuid,
@@ -874,7 +874,7 @@ pub fn send_agent_turn_failed(
 // ---------------------------------------------------------------------------
 
 /// Spawn the single `Effect` consumer task. It routes each effect to a
-/// worker, tracks the in-memory Selora key, and follows the gateway base URL
+/// worker, tracks the in-memory Skarn key, and follows the gateway base URL
 /// from settings as they load/save. The task ends when the UI drops the
 /// effect sender (window closed).
 ///
@@ -1015,7 +1015,7 @@ pub fn spawn_dispatcher(
                         // No silent no-op (PLAN.md §8): an unconnected list
                         // request fails visibly.
                         let _ = msg_tx.send(AppMessage::ModelsLoaded(Err(SkarnError::Auth(
-                            "not connected — connect a Selora key first".into(),
+                            "not connected — connect a Skarn key first".into(),
                         ))));
                         notify();
                     }
@@ -1137,7 +1137,7 @@ pub fn spawn_dispatcher(
                             // A visible failure, never a hang (PLAN.md §8):
                             // the panel is parked on this uuid's stream.
                             let reason = match (&key, &root) {
-                                (None, _) => "no API key connected — connect a Selora key first",
+                                (None, _) => "no API key connected — connect a Skarn key first",
                                 (Some(_), None) => {
                                     "no workspace folder open — agent tools need a root"
                                 }
@@ -1231,7 +1231,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-app-wiring-{label}-{}-{n}",
+            "skarn-app-wiring-{label}-{}-{n}",
             std::process::id()
         ))
     }
@@ -1905,7 +1905,7 @@ mod tests {
 
     /// One streamed tool call: id+name on the first chunk, the arguments
     /// in one fragment, then `finish_reason: tool_calls` (the
-    /// fragment-split shapes are selora-ai's own tests' business).
+    /// fragment-split shapes are skarn-ai's own tests' business).
     fn tool_call_sse(call_id: &str, name: &str, arguments: &str) -> String {
         let escaped = arguments
             .replace('\\', "\\\\")

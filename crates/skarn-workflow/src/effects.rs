@@ -60,7 +60,7 @@
 //!
 //! # Format
 //!
-//! `.selora/workflow-runs/{run_id}/tool-effects.jsonl`, one JSON object per
+//! `.selora/workflow-runs/{run_id}/tool-effects.jsonl`, one JSON object per // skarn-v1-migration-compat
 //! line, contiguous `seq` starting at 1. Records of one attempt share
 //! `effect_id` and `attempt`; `call_id` is the model's tool-call id. `step`
 //! names the durable step/ask when the host knows it. `args` is a redacted
@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn ledger_persists_step_and_agent_on_the_started_record() {
         let root = std::env::temp_dir().join(format!(
-            "selora-workflow-effects-{}",
+            "skarn-workflow-effects-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let path = root.join("tool-effects.jsonl");

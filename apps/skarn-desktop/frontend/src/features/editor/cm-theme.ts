@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4 CodeMirror theme.
+// Skarn — Phase Z4 CodeMirror theme.
 //
 // The editor reads the design-token layer at paint time by referencing CSS
 // custom properties directly. That makes the theme a real token remap: when

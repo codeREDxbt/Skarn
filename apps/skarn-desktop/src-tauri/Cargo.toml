@@ -73,7 +73,7 @@ windows-sys = { version = "0.61", features = [
 
 # Z2 state tests drive `dispatch`'s emit path with `tauri::test::mock_app`
 # (MockRuntime); the feature is an empty gate on the tauri crate itself.
-# Z3 adds wiremock (the selora-ai test pattern): a loopback mock gateway so
+# Z3 adds wiremock (the skarn-ai test pattern): a loopback mock gateway so
 # the streaming/approval seams are proven end-to-end without a network.
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

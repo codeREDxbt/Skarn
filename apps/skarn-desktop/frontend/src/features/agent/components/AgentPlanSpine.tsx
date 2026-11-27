@@ -1,4 +1,4 @@
-// Selora IDE — Plan & Progress card (UI_SPEC §4.2, REVAMP_SPEC §8)
+// Skarn — Plan & Progress card (UI_SPEC §4.2, REVAMP_SPEC §8)
 //
 // Phase 9 session slice: this is a renderer over backend-authoritative data.
 // The todos are the session's `manage_todo` list (the only writer), and the

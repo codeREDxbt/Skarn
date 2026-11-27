@@ -1,4 +1,4 @@
-// Selora IDE — Elevated BorderBeam (REVAMP_SPEC §8, PHASE_Z §8.1)
+// Skarn — Elevated BorderBeam (REVAMP_SPEC §8, PHASE_Z §8.1)
 //
 // An animated stepped-alpha glow that travels along the composer card perimeter.
 // Elevated with dual-beam depth (crisp hairline highlight + soft atmospheric glow),

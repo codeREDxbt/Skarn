@@ -1,6 +1,6 @@
-// Selora IDE — Elevated ThinkingOrb (PHASE_Z §8.2, KIMI_UI_PROMPT §1)
+// Skarn — Elevated ThinkingOrb (PHASE_Z §8.2, KIMI_UI_PROMPT §1)
 //
-// Nine hand-tuned animated celestial states reflecting Selora's Monochrome Space Design System.
+// Nine hand-tuned animated celestial states reflecting Skarn's Monochrome Space Design System.
 // Sizes: 20px (inline status) and 64px (welcome hero).
 // High-DPI geometric precision, fluid orbital ring pulse, atmospheric moonlight halo,
 // multi-satellite orbital paths, and strict reduced-motion compliance.
@@ -97,7 +97,7 @@ export const ThinkingOrb: React.FC<ThinkingOrbProps> = ({
           />
         )}
 
-        {/* 3. Tilted orbital track ring (-18deg per Selora mark) */}
+        {/* 3. Tilted orbital track ring (-18deg per Skarn mark) */}
         {isHero && (
           <ellipse
             cx={center}

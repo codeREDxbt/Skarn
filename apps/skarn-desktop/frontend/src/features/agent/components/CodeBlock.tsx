@@ -1,4 +1,4 @@
-// Selora IDE — Premium AI IDE Code Block (Cursor/Windsurf parity)
+// Skarn — Premium AI IDE Code Block (Cursor/Windsurf parity)
 //
 // Features:
 // - Header bar with language badge (e.g. RUST, TYPESCRIPT)

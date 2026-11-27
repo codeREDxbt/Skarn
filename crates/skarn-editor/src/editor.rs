@@ -76,7 +76,7 @@ fn find_matches(buffer: &Buffer, query: &str, case_sensitive: bool) -> Vec<(Posi
 }
 
 /// The find state (Phase R6c): the query, the matches, and the active
-/// one (the cursor follows it). The find bar in `selora-ui` drives these
+/// one (the cursor follows it). The find bar in `skarn-ui` drives these
 /// methods; painting happens in the editor's paint loop.
 #[derive(Clone, Debug, Default)]
 pub struct FindState {
@@ -434,7 +434,7 @@ impl Editor {
     }
 
     // ------------------------------------------------------------------
-    // Find (Phase R6c) — the bar in `selora-ui` drives these
+    // Find (Phase R6c) — the bar in `skarn-ui` drives these
     // ------------------------------------------------------------------
 
     /// Set the find query and recompute the matches ("" clears the state).
@@ -1452,9 +1452,9 @@ those end"
         // Typing with an active selection replaces it.
         editor.anchor = Some(Position::new(0, 6));
         editor.cursor = Position::new(0, 11); // selects "brave"
-        editor.insert_text("SELORA");
-        assert_eq!(editor.text(), "hello SELORA world");
-        assert_eq!(editor.cursor(), Position::new(0, 12));
+        editor.insert_text("SKARN");
+        assert_eq!(editor.text(), "hello SKARN world");
+        assert_eq!(editor.cursor(), Position::new(0, 11));
         assert!(editor.selection().is_none());
     }
 
@@ -1604,9 +1604,7 @@ those end"
     /// (what the editor paints with), so layout produces real glyphs.
     fn run_with_bundled_mono(add_contents: impl FnMut(&mut egui::Ui)) {
         let ctx = egui::Context::default();
-        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/fonts/JetBrainsMono-Regular.ttf");
-        let bytes = std::fs::read(font_path).expect("bundled JetBrains Mono font");
+        let bytes = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
             "JetBrainsMono-Regular".to_owned(),

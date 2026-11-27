@@ -1,4 +1,4 @@
-// Selora IDE — Premium Custom Icon System
+// Skarn — Premium Custom Icon System
 //
 // Powered by Iconsax Linear/TwoTone design tokens and bespoke SVGs.
 // Strictly NO generic lucide-react or web-slop icons.

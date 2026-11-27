@@ -1,4 +1,4 @@
-// Selora IDE — Phase 9a plan review card (ROADMAP §"Phase 9", task 9a).
+// Skarn — Phase 9a plan review card (ROADMAP §"Phase 9", task 9a).
 //
 // Plan mode's structural gate lives in the runtime (9b); this card is the
 // approval surface in front of it. The steps are the backend's

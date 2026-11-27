@@ -1,6 +1,6 @@
-// Selora IDE — Phase Z2 custom title bar (DESIGN §3.1, ARCHITECTURE §7.3).
+// Skarn — Phase Z2 custom title bar (DESIGN §3.1, ARCHITECTURE §7.3).
 //
-// 32px, --ink-canvas background. Left: 16px orbital mark + "Selora IDE" + File/Edit/View/Help menus.
+// 32px, --ink-canvas background. Left: 16px orbital mark + "Skarn" + File/Edit/View/Help menus.
 // Center: Command search trigger pill + workspace session / git branch pill + workbench view mode switcher.
 // Right: Native-acting window controls with sleek micro-interactions.
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -256,7 +256,7 @@ export function TitleBar({
         <button
           type="button"
           className="titlebar-search-trigger"
-          onClick={() => onRunCommand('selora.openCommandPalette')}
+          onClick={() => onRunCommand('skarn.openCommandPalette')}
           title="Open Command Palette (Ctrl+Shift+P)"
           aria-label="Open Command Palette"
         >
@@ -331,7 +331,7 @@ export function TitleBar({
           className="titlebar-menu-button"
           title="Open Agents Window (Ctrl+Shift+Alt+A)"
           aria-label="Open Agents Window"
-          onClick={() => onRunCommand('selora.openAgentsWindow')}
+          onClick={() => onRunCommand('skarn.openAgentsWindow')}
         >
           <Bot size={15} aria-hidden="true" />
           <span>Agents</span>

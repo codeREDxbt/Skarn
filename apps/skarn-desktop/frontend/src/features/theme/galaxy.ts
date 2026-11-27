@@ -1,4 +1,4 @@
-// Selora IDE — Galaxy palette identity.
+// Skarn — Galaxy palette identity.
 //
 // The Galaxy theme is a CSS-only remap: `data-theme="galaxy"` selects the
 // selector in styles/theme-galaxy.css. This module owns the one spelling so a

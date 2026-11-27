@@ -1,4 +1,4 @@
-// Selora IDE — Chain of Thought Reasoning Accordion (Cursor/Windsurf parity)
+// Skarn — Chain of Thought Reasoning Accordion (Cursor/Windsurf parity)
 //
 // Features:
 // - Collapsible "Thinking Process" section with smooth spring height animation

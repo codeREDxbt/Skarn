@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b first-run onboarding overlay.
+// Skarn — Phase Z5b first-run onboarding overlay.
 //
 // Three short steps introduce the real merged shell: the workspace tree, the
 // CodeMirror editing surface, and the approval-gated agent. The dialog follows

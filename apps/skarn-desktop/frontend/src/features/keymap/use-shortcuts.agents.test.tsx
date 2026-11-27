@@ -14,7 +14,7 @@ describe('Agents shortcuts', () => {
     const onCommand = vi.fn();
     const { getByRole } = render(<Harness scope="editor" onCommand={onCommand} />);
     fireEvent.keyDown(getByRole('textbox'), { key: 'A', ctrlKey: true, shiftKey: true, altKey: true });
-    expect(onCommand).toHaveBeenCalledWith('selora.openAgentsWindow');
+    expect(onCommand).toHaveBeenCalledWith('skarn.openAgentsWindow');
     onCommand.mockClear();
     fireEvent.keyDown(getByRole('textbox'), { key: 'A', ctrlKey: true, shiftKey: true });
     expect(onCommand).not.toHaveBeenCalled();
@@ -24,7 +24,7 @@ describe('Agents shortcuts', () => {
     const onCommand = vi.fn();
     const { getByRole, rerender } = render(<Harness scope="agents" onCommand={onCommand} />);
     fireEvent.keyDown(getByRole('textbox'), { key: 'n', ctrlKey: true });
-    expect(onCommand).toHaveBeenCalledWith('selora.agentsNewSession');
+    expect(onCommand).toHaveBeenCalledWith('skarn.agentsNewSession');
     onCommand.mockClear();
     rerender(<Harness scope="editor" onCommand={onCommand} />);
     fireEvent.keyDown(getByRole('textbox'), { key: 'n', ctrlKey: true });

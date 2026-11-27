@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2/Z5a toast store.
+// Skarn — Phase Z2/Z5a toast store.
 //
 // The live toast stack (ARCHITECTURE §8.2, UI_SPEC §13): bottom-right above
 // the status bar, max 3 visible, 4s auto-dismiss for info/success and 8s for

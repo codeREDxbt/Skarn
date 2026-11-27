@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b WebGL capability probe.
+// Skarn — Phase Z5b WebGL capability probe.
 //
 // The visual packages are optional enhancements: if a canvas cannot create a
 // context (happy-dom, a GPU-disabled WebView, a driver blocklist), the caller

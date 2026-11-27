@@ -75,7 +75,7 @@ if (-not (Test-Path -LiteralPath $RepoRoot)) {
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$logDir = Join-Path $env:TEMP ("selora-phase9-acceptance-" + $stamp)
+$logDir = Join-Path $env:TEMP ("skarn-phase9-acceptance-" + $stamp)
 $null = New-Item -ItemType Directory -Path $logDir -Force
 
 $checks = New-Object System.Collections.ArrayList
@@ -259,7 +259,7 @@ function Test-BranchSourceProbe {
 function Test-CapabilityFilter {
     param([string]$Filter)
     $ai = Invoke-Native -FilePath 'cargo' `
-        -Arguments @('test', '-p', 'selora-ai', '--locked', $Filter) `
+        -Arguments @('test', '-p', 'skarn-ai', '--locked', $Filter) `
         -WorkingDirectory $RepoRoot -LogName ("capability-ai-" + $Filter + ".log")
     $aiTotals = Get-RustTestTotals -Lines $ai.Lines
     $passed = $aiTotals.Passed
@@ -351,7 +351,7 @@ function Add-CapabilityRow {
 }
 
 Write-Host ''
-Write-Host 'Selora IDE - Phase 9 (Agent Workbench) headless acceptance' -ForegroundColor Cyan
+Write-Host 'Skarn - Phase 9 (Agent Workbench) headless acceptance' -ForegroundColor Cyan
 Write-Host ("Repository : " + $RepoRoot)
 Write-Host ("Branch     : " + (Get-GitValue @('rev-parse', '--abbrev-ref', 'HEAD')))
 Write-Host ("HEAD       : " + (Get-GitValue @('rev-parse', 'HEAD')))
@@ -389,63 +389,63 @@ if ($BuildFrontend) {
 # ---------------------------------------------------------------------------
 Write-Host 'Phase 9 runtime capabilities' -ForegroundColor Cyan
 
-Add-CapabilityRow -Id 'plan.api' -Branch 'selora-p3-plan' -Filter 'plan_mode' `
+Add-CapabilityRow -Id 'plan.api' -Branch 'skarn-p3-plan' -Filter 'plan_mode' `
     -Expected 'enter_plan_mode/exit_plan_mode or AgentModeDto::Plan' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\router.rs'
+            Path = 'crates\skarn-ai\src\agent\router.rs'
             Pattern = 'enter_plan_mode|exit_plan_mode|plan_mode'
         },
         [pscustomobject]@{
-            Path = 'crates\selora-protocol\src\lib.rs'
+            Path = 'crates\skarn-protocol\src\lib.rs'
             Pattern = '(?s)enum AgentModeDto\s*\{(?:(?!\}).)*?\bPlan\s*,'
         }
     )
 
-Add-CapabilityRow -Id 'todos.authoritative' -Branch 'selora-p3-plan' -Filter 'todo' `
+Add-CapabilityRow -Id 'todos.authoritative' -Branch 'skarn-p3-plan' -Filter 'todo' `
     -Expected 'todo_read/todo_write tools and ChatStateDto.todos' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\router.rs'
+            Path = 'crates\skarn-ai\src\agent\router.rs'
             Pattern = 'todo_read|todo_write'
         },
         [pscustomobject]@{
-            Path = 'crates\selora-protocol\src\lib.rs'
+            Path = 'crates\skarn-protocol\src\lib.rs'
             Pattern = 'todo_read|todo_write|TodoDto|pub todos'
         }
     )
 
-Add-CapabilityRow -Id 'questions.structured' -Branch 'selora-p3-subagent' -Filter 'question' `
+Add-CapabilityRow -Id 'questions.structured' -Branch 'skarn-p3-subagent' -Filter 'question' `
     -Expected 'ask_user_question / decision_prompt on the approval channel' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\router.rs'
+            Path = 'crates\skarn-ai\src\agent\router.rs'
             Pattern = 'ask_user_question'
         },
         [pscustomobject]@{
-            Path = 'crates\selora-protocol\src\lib.rs'
+            Path = 'crates\skarn-protocol\src\lib.rs'
             Pattern = 'ask_user_question|DecisionPrompt|decision_prompt'
         }
     )
 
-Add-CapabilityRow -Id 'subagents.tool' -Branch 'selora-p3-subagent' -Filter 'subagent' `
+Add-CapabilityRow -Id 'subagents.tool' -Branch 'skarn-p3-subagent' -Filter 'subagent' `
     -Expected 'spawn_subagent plus a structural SubagentPolicy' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\subagent.rs'
+            Path = 'crates\skarn-ai\src\agent\subagent.rs'
             Pattern = 'SubagentPolicy'
         },
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\router.rs'
+            Path = 'crates\skarn-ai\src\agent\router.rs'
             Pattern = 'spawn_subagent'
         }
     )
 
-Add-CapabilityRow -Id 'sessions.resume' -Branch 'selora-p3-sessions' -Filter 'resume' `
-    -Expected '.selora/agent-sessions persistence and a resume path' `
+Add-CapabilityRow -Id 'sessions.resume' -Branch 'skarn-p3-sessions' -Filter 'resume' `
+    -Expected '.selora/agent-sessions persistence and a resume path' ` # skarn-v1-migration-compat
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\turn.rs'
+            Path = 'crates\skarn-ai\src\agent\turn.rs'
             Pattern = 'agent-sessions|resume_session|ResumeSession'
         },
         [pscustomobject]@{
@@ -454,11 +454,11 @@ Add-CapabilityRow -Id 'sessions.resume' -Branch 'selora-p3-sessions' -Filter 're
         }
     )
 
-Add-CapabilityRow -Id 'compaction.at80' -Branch 'selora-p3-sessions' -Filter 'compact' `
+Add-CapabilityRow -Id 'compaction.at80' -Branch 'skarn-p3-sessions' -Filter 'compact' `
     -Expected 'a summarize/compaction round at the 80% context budget' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\turn.rs'
+            Path = 'crates\skarn-ai\src\agent\turn.rs'
             Pattern = 'compaction|summarize_round|summarise_round|compact_round'
         },
         [pscustomobject]@{
@@ -471,7 +471,7 @@ Add-CapabilityRow -Id 'auto.session-flag' -Branch 'integration' -Filter '' `
     -Expected 'auto_approve_writes on the turn/session path' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\turn.rs'
+            Path = 'crates\skarn-ai\src\agent\turn.rs'
             Pattern = 'auto_approve_writes'
         },
         [pscustomobject]@{
@@ -480,24 +480,24 @@ Add-CapabilityRow -Id 'auto.session-flag' -Branch 'integration' -Filter '' `
         }
     )
 
-Add-CapabilityRow -Id 'background.completion' -Branch 'selora-p3-background' -Filter 'subagent' `
+Add-CapabilityRow -Id 'background.completion' -Branch 'skarn-p3-background' -Filter 'subagent' `
     -Expected 'SubagentRuntime/SubagentCompleted plus the wait tool' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-protocol\src\lib.rs'
+            Path = 'crates\skarn-protocol\src\lib.rs'
             Pattern = 'SubagentCompleted'
         },
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\subagent.rs'
+            Path = 'crates\skarn-ai\src\agent\subagent.rs'
             Pattern = 'SubagentRuntime|wait_tool_spec'
         }
     )
 
-Add-CapabilityRow -Id 'plan.write-rejection' -Branch 'selora-p3-plan' -Filter 'plan_mode' `
+Add-CapabilityRow -Id 'plan.write-rejection' -Branch 'skarn-p3-plan' -Filter 'plan_mode' `
     -Expected 'a router/session plan gate that rejects writes structurally' `
     -Probe @(
         [pscustomobject]@{
-            Path = 'crates\selora-ai\src\agent\router.rs'
+            Path = 'crates\skarn-ai\src\agent\router.rs'
             Pattern = 'plan_mode|PlanMode|plan_only'
         },
         [pscustomobject]@{
@@ -513,7 +513,7 @@ Write-Host ''
 Write-Host 'Tests' -ForegroundColor Cyan
 
 $suite = Invoke-Native -FilePath 'cargo' `
-    -Arguments @('test', '-p', 'selora-ai', '--test', 'phase9_acceptance', '--locked') `
+    -Arguments @('test', '-p', 'skarn-ai', '--test', 'phase9_acceptance', '--locked') `
     -WorkingDirectory $RepoRoot -LogName 'test-phase9-suite.log'
 $suiteTotals = Get-RustTestTotals -Lines $suite.Lines
 if ($suite.ExitCode -eq 0 -and $suiteTotals.Failed -eq 0 -and $suiteTotals.Passed -ge 5) {
@@ -549,16 +549,16 @@ function Add-RustFilterCheck {
     }
 }
 
-Add-RustFilterCheck -Id 'test.step1-plan-diff' -Package 'selora-ai' -Filter 'step1_' `
+Add-RustFilterCheck -Id 'test.step1-plan-diff' -Package 'skarn-ai' -Filter 'step1_' `
     -LogName 'test-step1.log' -Label 'step1 write/edit approval fixtures'
-Add-RustFilterCheck -Id 'test.step2-todo' -Package 'selora-ai' -Filter 'step2_' `
+Add-RustFilterCheck -Id 'test.step2-todo' -Package 'skarn-ai' -Filter 'step2_' `
     -LogName 'test-step2.log' -Label 'step2 manage_todo substrate'
-Add-RustFilterCheck -Id 'test.step6-context-budget' -Package 'selora-ai' -Filter 'step6_' `
+Add-RustFilterCheck -Id 'test.step6-context-budget' -Package 'skarn-ai' -Filter 'step6_' `
     -LogName 'test-step6.log' -Label 'step6 80% context budget substrate'
-Add-RustFilterCheck -Id 'test.step7-auto-reset' -Package 'selora-ai' -Filter 'step7_' `
+Add-RustFilterCheck -Id 'test.step7-auto-reset' -Package 'skarn-ai' -Filter 'step7_' `
     -LogName 'test-step7.log' -Label 'step7 turn-scoped auto-approve'
 
-Add-RustFilterCheck -Id 'test.protocol-agent' -Package 'selora-protocol' -Filter 'agent' `
+Add-RustFilterCheck -Id 'test.protocol-agent' -Package 'skarn-protocol' -Filter 'agent' `
     -LogName 'test-protocol-agent.log' -Label 'protocol agent wire defaults'
 
 if (Test-Path -LiteralPath $distDir) {
@@ -602,22 +602,22 @@ else {
 }
 
 # ---------------------------------------------------------------------------
-# 3. The .selora/ agent-session path contract (the 9d target).
+# 3. The .selora/ agent-session path contract (the 9d target). # skarn-v1-migration-compat
 # ---------------------------------------------------------------------------
 $gitignorePath = Join-Path $RepoRoot '.gitignore'
 $ignoredOk = $false
 if (Test-Path -LiteralPath $gitignorePath) {
     $ignoreText = Get-Content -LiteralPath $gitignorePath -Raw
-    if ($ignoreText -match '(?m)^/?\.selora/?\s*$') { $ignoredOk = $true }
+    if ($ignoreText -match '(?m)^/?\.selora/?\s*$') { $ignoredOk = $true } # skarn-v1-migration-compat
 }
 if ($ignoredOk) {
-    Add-Check -Id 'sessions.gitignore' -Status 'PASS' -Detail '.gitignore already ignores /.selora/ (agent-sessions will inherit it)'
+    Add-Check -Id 'sessions.gitignore' -Status 'PASS' -Detail '.gitignore already ignores /.selora/ (agent-sessions will inherit it)' # skarn-v1-migration-compat
 }
 else {
-    Add-Check -Id 'sessions.gitignore' -Status 'FAIL' -Detail '.gitignore does not ignore .selora/'
+    Add-Check -Id 'sessions.gitignore' -Status 'FAIL' -Detail '.gitignore does not ignore .selora/' # skarn-v1-migration-compat
 }
 
-$agentSessions = Join-Path $RepoRoot '.selora\agent-sessions'
+$agentSessions = Join-Path $RepoRoot '.selora\agent-sessions' # skarn-v1-migration-compat
 if (Test-Path -LiteralPath $agentSessions) {
     $sessionCount = @(Get-ChildItem -LiteralPath $agentSessions -Directory -ErrorAction SilentlyContinue).Count
     Add-Check -Id 'sessions.workspace' -Status 'PASS' `
@@ -625,7 +625,7 @@ if (Test-Path -LiteralPath $agentSessions) {
 }
 else {
     Add-Check -Id 'sessions.workspace' -Status 'PENDING' `
-        -Detail 'no .selora/agent-sessions yet; session persistence is the 9d slice'
+        -Detail 'no .selora/agent-sessions yet; session persistence is the 9d slice' # skarn-v1-migration-compat
 }
 
 # ---------------------------------------------------------------------------

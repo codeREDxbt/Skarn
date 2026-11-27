@@ -486,10 +486,10 @@ mod tests {
     #[test]
     fn links_parse_with_labels_and_urls() {
         assert_eq!(
-            parse_inline("see [docs](https://selora.dev) for more"),
+            parse_inline("see [docs](https://skarn.dev) for more"),
             vec![
                 Run::plain("see "),
-                link("docs", "https://selora.dev"),
+                link("docs", "https://skarn.dev"),
                 Run::plain(" for more"),
             ]
         );

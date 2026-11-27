@@ -1,4 +1,4 @@
-// Selora IDE — Interactive Settings Panel (DESIGN §3.3)
+// Skarn — Interactive Settings Panel (DESIGN §3.3)
 import { useEffect, useState, useMemo, useSyncExternalStore, type FC } from 'react';
 import { localEditorPreferences } from '../editor/local-preferences';
 import {
@@ -51,7 +51,7 @@ interface KeybindingEntry {
  * silently rewritten in the display.
  */
 
-/** Mirrors selora-settings' EDITOR_* range constants. */
+/** Mirrors skarn-settings' EDITOR_* range constants. */
 const FONT_SIZE_MIN = 8;
 const FONT_SIZE_MAX = 32;
 const TAB_SIZE_MIN = 1;

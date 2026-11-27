@@ -1,4 +1,4 @@
-// Selora IDE — synthesized UI sound engine.
+// Skarn — synthesized UI sound engine.
 //
 // Every cue is generated with the Web Audio API: no audio files, no network
 // access. Construction of the AudioContext is deferred until the first cue is

@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4 editor region.
+// Skarn — Phase Z4 editor region.
 //
 // The tab strip, breadcrumbs, CodeMirror pane, and minimap are all projections
 // of the protocol's open-buffer list. The region owns no mock documents: when

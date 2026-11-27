@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5a notification center.
+// Skarn — Phase Z5a notification center.
 //
 // The title-bar bell opens a history popover. History is owned by the toast
 // store (bounded to 50, persisted); this component only presents it and

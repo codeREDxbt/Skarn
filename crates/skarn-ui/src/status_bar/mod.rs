@@ -1,6 +1,6 @@
 //! Status-bar widgets (UI_SPEC.md §1.2): the workbench zones (left: git +
 //! LSP servers; center: cursor + progress — Phase R0), the cost meter
-//! (right zone) and the Selora connection status (right zone).
+//! (right zone) and the Skarn connection status (right zone).
 
 pub mod cost_meter;
 pub mod skarn_status;

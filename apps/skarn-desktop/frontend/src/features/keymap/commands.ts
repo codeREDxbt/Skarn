@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 command registry.
+// Skarn — Phase Z2 command registry.
 //
 // The canonical keyboard + palette command set (ARCHITECTURE §7.1). The
 // palette lists every command except openCommandPalette (the chord that
@@ -14,33 +14,43 @@ export type CommandScope = 'editor' | 'agents';
 export type AgentsCommand = 'toggle-navigation' | 'toggle-context' | 'show-files' | 'show-changes' | 'return-editor' | 'new-session';
 
 export type CommandId =
-  | 'selora.openAgentsWindow'
-  | 'selora.agentsToggleNavigation' | 'selora.agentsToggleContext'
-  | 'selora.agentsShowFiles' | 'selora.agentsShowChanges'
-  | 'selora.agentsReturnEditor' | 'selora.agentsNewSession'
-  | 'selora.togglePrimarySidebar'
-  | 'selora.toggleAgentDock'
-  | 'selora.toggleBottomDock'
-  | 'selora.showFiles'
-  | 'selora.showSearch'
-  | 'selora.showGit'
-  | 'selora.showProblems'
-  | 'selora.showSettings'
-  | 'selora.showTerminal'
-  | 'selora.showDecisions'
-  | 'selora.openCommandPalette'
-  | 'selora.showKeyboardShortcuts'
-  | 'selora.about'
-  | 'selora.saveLayout'
-  | 'selora.fileOpenFolder'
-  | 'selora.fileSave'
-  | 'selora.fileCloseEditor'
-  | 'selora.fileCloseWindow'
-  | 'selora.editUndo' | 'selora.editRedo' | 'selora.editCut' | 'selora.editCopy' | 'selora.editPaste'
-  | 'selora.editFind' | 'selora.editReplace' | 'selora.editSelectAll' | 'selora.editGoToLine'
-  | 'selora.editFindInFiles'
-  | 'selora.editCommandPalette'
-  | 'selora.helpDocumentation';
+  | 'skarn.openAgentsWindow'
+  | 'skarn.agentsToggleNavigation' | 'skarn.agentsToggleContext'
+  | 'skarn.agentsShowFiles' | 'skarn.agentsShowChanges'
+  | 'skarn.agentsReturnEditor' | 'skarn.agentsNewSession'
+  | 'skarn.togglePrimarySidebar'
+  | 'skarn.toggleAgentDock'
+  | 'skarn.toggleBottomDock'
+  | 'skarn.showFiles'
+  | 'skarn.showSearch'
+  | 'skarn.showGit'
+  | 'skarn.showProblems'
+  | 'skarn.showSettings'
+  | 'skarn.showTerminal'
+  | 'skarn.showDecisions'
+  | 'skarn.openCommandPalette'
+  | 'skarn.showKeyboardShortcuts'
+  | 'skarn.about'
+  | 'skarn.saveLayout'
+  | 'skarn.fileOpenFolder'
+  | 'skarn.fileSave'
+  | 'skarn.fileCloseEditor'
+  | 'skarn.fileCloseWindow'
+  | 'skarn.editUndo' | 'skarn.editRedo' | 'skarn.editCut' | 'skarn.editCopy' | 'skarn.editPaste'
+  | 'skarn.editFind' | 'skarn.editReplace' | 'skarn.editSelectAll' | 'skarn.editGoToLine'
+  | 'skarn.editFindInFiles'
+  | 'skarn.editCommandPalette'
+  | 'skarn.helpDocumentation';
+
+const LEGACY_COMMAND_ID_PREFIX = 'selora.'; // skarn-v1-migration-compat
+
+/** Map legacy persisted command IDs to `skarn.*` on read. */
+export function normalizeCommandId(id: string): CommandId | string {
+  if (id.startsWith(LEGACY_COMMAND_ID_PREFIX)) { // skarn-v1-migration-compat
+    return `skarn.${id.slice(LEGACY_COMMAND_ID_PREFIX.length)}`;
+  }
+  return id;
+}
 
 export type CommandAction =
   | { kind: 'open-agents-window' }
@@ -55,7 +65,7 @@ export type CommandAction =
   | { kind: 'open-palette' }
   /** Z5c: Help → Keyboard Shortcuts (open the cheat-sheet dialog). */
   | { kind: 'open-cheatsheet' }
-  /** Z5c: Help → About Selora (dispatch `skarn:about`). */
+  /** Z5c: Help → About Skarn (dispatch `skarn:about`). */
   | { kind: 'about' }
   | { kind: 'open-folder' }
   | { kind: 'save-active' }
@@ -98,65 +108,65 @@ type CommandEntry = {
 };
 
 const COMMANDS: CommandEntry[] = [
-  { id: 'selora.openAgentsWindow', title: 'Open Agents Window', action: { kind: 'open-agents-window' }, fixedBinding: 'Ctrl+Shift+Alt+A', rebindable: null },
-  { id: 'selora.agentsToggleNavigation', title: 'Agents: Toggle Navigation', action: { kind: 'agents-command', command: 'toggle-navigation' }, fixedBinding: 'Ctrl+B', rebindable: null, scope: 'agents' },
-  { id: 'selora.agentsToggleContext', title: 'Agents: Toggle Context', action: { kind: 'agents-command', command: 'toggle-context' }, fixedBinding: 'Ctrl+Alt+B', rebindable: null, scope: 'agents' },
-  { id: 'selora.agentsShowFiles', title: 'Agents: Show Files', action: { kind: 'agents-command', command: 'show-files' }, fixedBinding: null, rebindable: null, scope: 'agents' },
-  { id: 'selora.agentsShowChanges', title: 'Agents: Show Changes', action: { kind: 'agents-command', command: 'show-changes' }, fixedBinding: null, rebindable: null, scope: 'agents' },
-  { id: 'selora.agentsReturnEditor', title: 'Return to Editor', action: { kind: 'agents-command', command: 'return-editor' }, fixedBinding: null, rebindable: null, scope: 'agents' },
-  { id: 'selora.agentsNewSession', title: 'Agents: New Session', action: { kind: 'agents-command', command: 'new-session' }, fixedBinding: 'Ctrl+N', rebindable: null, scope: 'agents' },
-  { id: 'selora.togglePrimarySidebar', title: 'Toggle Primary Sidebar', action: { kind: 'toggle-activity-view' }, fixedBinding: 'Ctrl+B', rebindable: null },
-  { id: 'selora.toggleAgentDock', title: 'Toggle Agent Dock', action: { kind: 'toggle-surface', surface: 'agent' }, fixedBinding: null, rebindable: 'toggle_chat' },
-  { id: 'selora.toggleBottomDock', title: 'Toggle Bottom Dock', action: { kind: 'toggle-bottom-view' }, fixedBinding: 'Ctrl+J', rebindable: null },
-  { id: 'selora.showFiles', title: 'Show Files', action: { kind: 'toggle-surface', surface: 'files' }, fixedBinding: 'Ctrl+Shift+E', rebindable: null },
-  { id: 'selora.showSearch', title: 'Show Search', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: 'Ctrl+Shift+F', rebindable: null },
-  { id: 'selora.showGit', title: 'Show Git', action: { kind: 'toggle-surface', surface: 'git' }, fixedBinding: 'Ctrl+Shift+G', rebindable: null },
-  { id: 'selora.showProblems', title: 'Show Problems', action: { kind: 'toggle-surface', surface: 'problems' }, fixedBinding: 'Ctrl+Shift+M', rebindable: null },
-  { id: 'selora.showSettings', title: 'Show Settings', action: { kind: 'open-settings' }, fixedBinding: 'Ctrl+Comma', rebindable: null },
-  { id: 'selora.showTerminal', title: 'Show Terminal', action: { kind: 'toggle-surface', surface: 'terminal' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.showDecisions', title: 'Show Decisions', action: { kind: 'toggle-surface', surface: 'decisions' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.openCommandPalette', title: 'Open Command Palette', action: { kind: 'open-palette' }, fixedBinding: null, rebindable: 'command_palette' },
-  { id: 'selora.showKeyboardShortcuts', title: 'Keyboard Shortcuts', action: { kind: 'open-cheatsheet' }, fixedBinding: 'Ctrl+/', rebindable: null },
-  { id: 'selora.about', title: 'About Skarn', action: { kind: 'about' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.saveLayout', title: 'Save Layout', action: { kind: 'save-layout' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.fileOpenFolder', title: 'Open Folder…', action: { kind: 'open-folder' }, fixedBinding: null, rebindable: null },
-{ id: 'selora.fileSave', title: 'Save', action: { kind: 'save-active' }, fixedBinding: null, rebindable: 'save' },
-  { id: 'selora.fileCloseEditor', title: 'Close Editor', action: { kind: 'close-active' }, fixedBinding: 'Ctrl+F4', rebindable: null },
-  { id: 'selora.fileCloseWindow', title: 'Exit Skarn', action: { kind: 'close-window' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editUndo', title: 'Undo', action: { kind: 'editor-command', command: 'undo' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editRedo', title: 'Redo', action: { kind: 'editor-command', command: 'redo' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editCut', title: 'Cut', action: { kind: 'editor-command', command: 'cut' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editCopy', title: 'Copy', action: { kind: 'editor-command', command: 'copy' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editPaste', title: 'Paste', action: { kind: 'editor-command', command: 'paste' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editFind', title: 'Find', action: { kind: 'editor-command', command: 'find' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editReplace', title: 'Replace', action: { kind: 'editor-command', command: 'replace' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editSelectAll', title: 'Select All', action: { kind: 'editor-command', command: 'select-all' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editGoToLine', title: 'Go to Line…', action: { kind: 'editor-command', command: 'go-to-line' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.editFindInFiles', title: 'Find in Files', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: null, rebindable: 'fuzzy_find' },
-  { id: 'selora.editCommandPalette', title: 'Command Palette', action: { kind: 'open-palette' }, fixedBinding: null, rebindable: null },
-  { id: 'selora.helpDocumentation', title: 'Documentation', action: { kind: 'open-documentation' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.openAgentsWindow', title: 'Open Agents Window', action: { kind: 'open-agents-window' }, fixedBinding: 'Ctrl+Shift+Alt+A', rebindable: null },
+  { id: 'skarn.agentsToggleNavigation', title: 'Agents: Toggle Navigation', action: { kind: 'agents-command', command: 'toggle-navigation' }, fixedBinding: 'Ctrl+B', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsToggleContext', title: 'Agents: Toggle Context', action: { kind: 'agents-command', command: 'toggle-context' }, fixedBinding: 'Ctrl+Alt+B', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsShowFiles', title: 'Agents: Show Files', action: { kind: 'agents-command', command: 'show-files' }, fixedBinding: null, rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsShowChanges', title: 'Agents: Show Changes', action: { kind: 'agents-command', command: 'show-changes' }, fixedBinding: null, rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsReturnEditor', title: 'Return to Editor', action: { kind: 'agents-command', command: 'return-editor' }, fixedBinding: null, rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsNewSession', title: 'Agents: New Session', action: { kind: 'agents-command', command: 'new-session' }, fixedBinding: 'Ctrl+N', rebindable: null, scope: 'agents' },
+  { id: 'skarn.togglePrimarySidebar', title: 'Toggle Primary Sidebar', action: { kind: 'toggle-activity-view' }, fixedBinding: 'Ctrl+B', rebindable: null },
+  { id: 'skarn.toggleAgentDock', title: 'Toggle Agent Dock', action: { kind: 'toggle-surface', surface: 'agent' }, fixedBinding: null, rebindable: 'toggle_chat' },
+  { id: 'skarn.toggleBottomDock', title: 'Toggle Bottom Dock', action: { kind: 'toggle-bottom-view' }, fixedBinding: 'Ctrl+J', rebindable: null },
+  { id: 'skarn.showFiles', title: 'Show Files', action: { kind: 'toggle-surface', surface: 'files' }, fixedBinding: 'Ctrl+Shift+E', rebindable: null },
+  { id: 'skarn.showSearch', title: 'Show Search', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: 'Ctrl+Shift+F', rebindable: null },
+  { id: 'skarn.showGit', title: 'Show Git', action: { kind: 'toggle-surface', surface: 'git' }, fixedBinding: 'Ctrl+Shift+G', rebindable: null },
+  { id: 'skarn.showProblems', title: 'Show Problems', action: { kind: 'toggle-surface', surface: 'problems' }, fixedBinding: 'Ctrl+Shift+M', rebindable: null },
+  { id: 'skarn.showSettings', title: 'Show Settings', action: { kind: 'open-settings' }, fixedBinding: 'Ctrl+Comma', rebindable: null },
+  { id: 'skarn.showTerminal', title: 'Show Terminal', action: { kind: 'toggle-surface', surface: 'terminal' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.showDecisions', title: 'Show Decisions', action: { kind: 'toggle-surface', surface: 'decisions' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.openCommandPalette', title: 'Open Command Palette', action: { kind: 'open-palette' }, fixedBinding: null, rebindable: 'command_palette' },
+  { id: 'skarn.showKeyboardShortcuts', title: 'Keyboard Shortcuts', action: { kind: 'open-cheatsheet' }, fixedBinding: 'Ctrl+/', rebindable: null },
+  { id: 'skarn.about', title: 'About Skarn', action: { kind: 'about' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.saveLayout', title: 'Save Layout', action: { kind: 'save-layout' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.fileOpenFolder', title: 'Open Folder…', action: { kind: 'open-folder' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.fileSave', title: 'Save', action: { kind: 'save-active' }, fixedBinding: null, rebindable: 'save' },
+  { id: 'skarn.fileCloseEditor', title: 'Close Editor', action: { kind: 'close-active' }, fixedBinding: 'Ctrl+F4', rebindable: null },
+  { id: 'skarn.fileCloseWindow', title: 'Exit Skarn', action: { kind: 'close-window' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editUndo', title: 'Undo', action: { kind: 'editor-command', command: 'undo' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editRedo', title: 'Redo', action: { kind: 'editor-command', command: 'redo' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editCut', title: 'Cut', action: { kind: 'editor-command', command: 'cut' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editCopy', title: 'Copy', action: { kind: 'editor-command', command: 'copy' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editPaste', title: 'Paste', action: { kind: 'editor-command', command: 'paste' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editFind', title: 'Find', action: { kind: 'editor-command', command: 'find' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editReplace', title: 'Replace', action: { kind: 'editor-command', command: 'replace' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editSelectAll', title: 'Select All', action: { kind: 'editor-command', command: 'select-all' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editGoToLine', title: 'Go to Line…', action: { kind: 'editor-command', command: 'go-to-line' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.editFindInFiles', title: 'Find in Files', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: null, rebindable: 'fuzzy_find' },
+  { id: 'skarn.editCommandPalette', title: 'Command Palette', action: { kind: 'open-palette' }, fixedBinding: null, rebindable: null },
+  { id: 'skarn.helpDocumentation', title: 'Documentation', action: { kind: 'open-documentation' }, fixedBinding: null, rebindable: null },
 ];
 
 /** Explicit File/Edit/Help menu grouping; View lists the palette's view commands. */
 export const MENU_COMMAND_IDS: Record<'file' | 'edit' | 'help', CommandId[]> = {
   file: [
-    'selora.fileOpenFolder',
-    'selora.fileSave',
-    'selora.fileCloseEditor',
-    'selora.saveLayout',
-    'selora.fileCloseWindow',
+    'skarn.fileOpenFolder',
+    'skarn.fileSave',
+    'skarn.fileCloseEditor',
+    'skarn.saveLayout',
+    'skarn.fileCloseWindow',
   ],
   edit: [
-    'selora.editUndo', 'selora.editRedo', 'selora.editCut', 'selora.editCopy', 'selora.editPaste',
-    'selora.editFind', 'selora.editReplace', 'selora.editSelectAll', 'selora.editGoToLine',
-    'selora.editFindInFiles',
-    'selora.editCommandPalette',
-    'selora.showKeyboardShortcuts',
+    'skarn.editUndo', 'skarn.editRedo', 'skarn.editCut', 'skarn.editCopy', 'skarn.editPaste',
+    'skarn.editFind', 'skarn.editReplace', 'skarn.editSelectAll', 'skarn.editGoToLine',
+    'skarn.editFindInFiles',
+    'skarn.editCommandPalette',
+    'skarn.showKeyboardShortcuts',
   ],
   help: [
-    'selora.helpDocumentation',
-    'selora.showKeyboardShortcuts',
-    'selora.about',
+    'skarn.helpDocumentation',
+    'skarn.showKeyboardShortcuts',
+    'skarn.about',
   ],
 };
 
@@ -175,47 +185,48 @@ export const COMMAND_CATEGORY_ORDER: CommandCategory[] = [
 ];
 
 const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
-  'selora.openAgentsWindow': 'Agent Tools',
-  'selora.agentsToggleNavigation': 'View & Layout',
-  'selora.agentsToggleContext': 'View & Layout',
-  'selora.agentsShowFiles': 'Agent Tools',
-  'selora.agentsShowChanges': 'Agent Tools',
-  'selora.agentsReturnEditor': 'View & Layout',
-  'selora.agentsNewSession': 'Agent Tools',
-  'selora.togglePrimarySidebar': 'View & Layout',
-  'selora.toggleAgentDock': 'Agent Tools',
-  'selora.toggleBottomDock': 'View & Layout',
-  'selora.showFiles': 'File Actions',
-  'selora.showSearch': 'File Actions',
-  'selora.showGit': 'File Actions',
-  'selora.showProblems': 'Agent Tools',
-  'selora.showSettings': 'View & Layout',
-  'selora.showTerminal': 'View & Layout',
-  'selora.showDecisions': 'Agent Tools',
-  'selora.openCommandPalette': 'View & Layout',
-  'selora.showKeyboardShortcuts': 'Help',
-  'selora.about': 'Help',
-  'selora.saveLayout': 'View & Layout',
-  'selora.fileOpenFolder': 'File Actions',
-  'selora.fileSave': 'File Actions',
-  'selora.fileCloseEditor': 'File Actions',
-  'selora.fileCloseWindow': 'File Actions',
-  'selora.editUndo': 'File Actions',
-  'selora.editRedo': 'File Actions',
-  'selora.editCut': 'File Actions',
-  'selora.editCopy': 'File Actions',
-  'selora.editPaste': 'File Actions',
-  'selora.editFind': 'File Actions',
-  'selora.editReplace': 'File Actions',
-  'selora.editSelectAll': 'File Actions',
-  'selora.editGoToLine': 'File Actions',
-  'selora.editFindInFiles': 'File Actions',
-  'selora.editCommandPalette': 'View & Layout',
-  'selora.helpDocumentation': 'Help',
+  'skarn.openAgentsWindow': 'Agent Tools',
+  'skarn.agentsToggleNavigation': 'View & Layout',
+  'skarn.agentsToggleContext': 'View & Layout',
+  'skarn.agentsShowFiles': 'Agent Tools',
+  'skarn.agentsShowChanges': 'Agent Tools',
+  'skarn.agentsReturnEditor': 'View & Layout',
+  'skarn.agentsNewSession': 'Agent Tools',
+  'skarn.togglePrimarySidebar': 'View & Layout',
+  'skarn.toggleAgentDock': 'Agent Tools',
+  'skarn.toggleBottomDock': 'View & Layout',
+  'skarn.showFiles': 'File Actions',
+  'skarn.showSearch': 'File Actions',
+  'skarn.showGit': 'File Actions',
+  'skarn.showProblems': 'Agent Tools',
+  'skarn.showSettings': 'View & Layout',
+  'skarn.showTerminal': 'View & Layout',
+  'skarn.showDecisions': 'Agent Tools',
+  'skarn.openCommandPalette': 'View & Layout',
+  'skarn.showKeyboardShortcuts': 'Help',
+  'skarn.about': 'Help',
+  'skarn.saveLayout': 'View & Layout',
+  'skarn.fileOpenFolder': 'File Actions',
+  'skarn.fileSave': 'File Actions',
+  'skarn.fileCloseEditor': 'File Actions',
+  'skarn.fileCloseWindow': 'File Actions',
+  'skarn.editUndo': 'File Actions',
+  'skarn.editRedo': 'File Actions',
+  'skarn.editCut': 'File Actions',
+  'skarn.editCopy': 'File Actions',
+  'skarn.editPaste': 'File Actions',
+  'skarn.editFind': 'File Actions',
+  'skarn.editReplace': 'File Actions',
+  'skarn.editSelectAll': 'File Actions',
+  'skarn.editGoToLine': 'File Actions',
+  'skarn.editFindInFiles': 'File Actions',
+  'skarn.editCommandPalette': 'View & Layout',
+  'skarn.helpDocumentation': 'Help',
 };
 
-export function commandCategory(id: CommandId): CommandCategory {
-  return COMMAND_CATEGORIES[id];
+export function commandCategory(id: CommandId | string): CommandCategory {
+  const canonical = normalizeCommandId(id) as CommandId;
+  return COMMAND_CATEGORIES[canonical];
 }
 
 /** The palette's entries: every command except the chord that opens it (§7.2). */
@@ -348,8 +359,9 @@ export type CommandDeps = {
  * protocol's toggle semantics (§2.2): Ctrl+B on an open sidebar showing Files
  * closes it; on a closed sidebar it opens the last active view.
  */
-export function runCommandAction(id: CommandId, deps: CommandDeps): void {
-  const entry = COMMANDS.find((command) => command.id === id);
+export function runCommandAction(id: CommandId | string, deps: CommandDeps): void {
+  const canonical = normalizeCommandId(id);
+  const entry = COMMANDS.find((command) => command.id === canonical);
   if (!entry) return;
   const action = entry.action;
   switch (action.kind) {
@@ -417,8 +429,8 @@ export function runCommandAction(id: CommandId, deps: CommandDeps): void {
 function commandInScope(entry: CommandEntry, scope: CommandScope): boolean {
   if (entry.scope) return entry.scope === scope;
   if (scope === 'editor') return true;
-  return ['selora.openAgentsWindow', 'selora.openCommandPalette', 'selora.editCommandPalette',
-    'selora.fileOpenFolder', 'selora.fileCloseWindow', 'selora.helpDocumentation'].includes(entry.id);
+  return ['skarn.openAgentsWindow', 'skarn.openCommandPalette', 'skarn.editCommandPalette',
+    'skarn.fileOpenFolder', 'skarn.fileCloseWindow', 'skarn.helpDocumentation'].includes(entry.id);
 }
 
 /** Open the current parent/child selection without changing the editor sidebar. */

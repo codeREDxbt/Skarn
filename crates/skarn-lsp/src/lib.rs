@@ -1,9 +1,9 @@
-//! Selora LSP — the Language Server Protocol client (ARCHITECTURE.md §5).
+//! Skarn LSP — the Language Server Protocol client (ARCHITECTURE.md §5).
 //!
 //! One actor per server (rust-analyzer, typescript-language-server) over
 //! stdio JSON-RPC, built on `lsp-types` + `tokio` — no `tower-lsp` (that is
 //! server-side; the client is thin enough to hand-roll, PLAN.md §4.5).
-//! Depends only on `selora-core`.
+//! Depends only on `skarn-core`.
 //!
 //! # Layout
 //!
@@ -23,7 +23,7 @@
 //!
 //! # App wiring (the contract the orchestrator applies)
 //!
-//! The app (`selora-app`) owns the `Effect` / `AppMessage` enums; this crate
+//! The app (`skarn-app`) owns the `Effect` / `AppMessage` enums; this crate
 //! mirrors them as [`LspEffect`] / [`LspEvent`] so the runtime dispatcher can
 //! route LSP effects into [`spawn_manager`] and the frame loop can reduce
 //! `LspEvent`s into `AppState`. Concretely, in `app_state.rs`:

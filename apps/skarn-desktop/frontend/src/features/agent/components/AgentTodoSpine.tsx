@@ -1,4 +1,4 @@
-// Selora IDE — Phase 9a live todo spine (ROADMAP §"Phase 9", task 9a).
+// Skarn — Phase 9a live todo spine (ROADMAP §"Phase 9", task 9a).
 //
 // Read-only view of the session's authoritative todo list: `ChatStateDto.todos`
 // on hydrate and the real `manage_todo` tool event while a turn runs. When the

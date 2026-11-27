@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 app store: bootstrap, replay, and the event gate.
+// Skarn — Phase Z2 app store: bootstrap, replay, and the event gate.
 //
 // Implements ARCHITECTURE §3.4 exactly: bootstrap → subscribe+buffer →
 // getEventsAfter(0) replayed through the gate **seeded `lastSequence = null`**

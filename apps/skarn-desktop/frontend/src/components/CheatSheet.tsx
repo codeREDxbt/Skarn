@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5c keyboard shortcut cheat sheet.
+// Skarn — Phase Z5c keyboard shortcut cheat sheet.
 //
 // A modal dialog listing every registry command grouped by category. It
 // reuses the palette's dialog contract: --scrim + --blur-surface backdrop,

@@ -1,6 +1,6 @@
-//! Phase Z4b — the LSP bridge: `selora-lsp`'s manager behind Tauri.
+//! Phase Z4b — the LSP bridge: `skarn-lsp`'s manager behind Tauri.
 //!
-//! [`LspBridge`] owns one `selora-lsp` manager task for the open workspace
+//! [`LspBridge`] owns one `skarn-lsp` manager task for the open workspace
 //! and translates the crate's plain [`LspEvent`]s into the protocol's
 //! [`FrontendEvent`]s. The desktop shell holds it in app state, forwards
 //! editor effects ([`LspBridge::open`], [`LspBridge::change`], ...) and lets
@@ -17,7 +17,7 @@
 //!   folder drops it, shuts its servers down and invalidates any event still
 //!   in flight, so stale diagnostics/hover/definition never apply to the new
 //!   root.
-//! - `selora-lsp` speaks in absolute path buffers; the protocol speaks in
+//! - `skarn-lsp` speaks in absolute path buffers; the protocol speaks in
 //!   workspace-relative forward-slash [`WorkspacePath`]s. Every mapping
 //!   helper here converts and *drops* anything outside the workspace root,
 //!   so a server can never push a path the frontend would reject.
@@ -25,7 +25,7 @@
 //!   ([`LspBridge::bind_buffer`]); a response for an unbound path (a tab
 //!   that closed mid-flight) is dropped.
 //! - Requests arrive in protocol coordinates (0-based line, UTF-16 column)
-//!   while `selora-lsp` takes code-point columns. The bridge keeps the latest
+//!   while `skarn-lsp` takes code-point columns. The bridge keeps the latest
 //!   text per open document and converts against it, so a line containing an
 //!   astral character (`🦀` is two UTF-16 units) does not shift the request.
 //!
@@ -640,7 +640,7 @@ fn flatten_diagnostics(
     out
 }
 
-/// One completion item, trimmed to what the popup shows. `selora-lsp`'s item
+/// One completion item, trimmed to what the popup shows. `skarn-lsp`'s item
 /// carries no `insertText`, so the label is the insertion (the LSP default).
 fn completion_dto(item: &LspCompletionItem) -> CompletionItemDto {
     CompletionItemDto {

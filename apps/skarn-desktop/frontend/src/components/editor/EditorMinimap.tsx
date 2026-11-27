@@ -1,4 +1,4 @@
-// Selora IDE — Editor Minimap (DESIGN §3.4)
+// Skarn — Editor Minimap (DESIGN §3.4)
 //
 // Code silhouette preview rendering micro-bars colored according to syntax
 // tokens. The stream scales to the whole file so long documents stay an

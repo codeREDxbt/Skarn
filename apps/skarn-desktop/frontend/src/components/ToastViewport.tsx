@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 toast viewport (Elevated).
+// Skarn — Phase Z2 toast viewport (Elevated).
 //
 // The live toast stack (ARCHITECTURE §8.2, UI_SPEC §13): bottom-right above
 // the status bar, 12px from the edges, 8px gaps, max 3 visible.

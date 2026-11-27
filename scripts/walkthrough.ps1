@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Automated functional walkthrough for the Selora IDE desktop app.
+    Automated functional walkthrough for the Skarn desktop app.
 
 .DESCRIPTION
-    Launches a real Selora build (release or dev), attaches to its WebView2
+    Launches a real Skarn build (release or dev), attaches to its WebView2
     DevTools endpoint, and drives the live UI over CDP:
 
       * boot + bootstrap state
@@ -533,7 +533,7 @@ function Write-Summary {
     $summary | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $summaryJson -Encoding UTF8
 
     $lines = New-Object System.Collections.ArrayList
-    $null = $lines.Add('# Selora walkthrough - automated run ' + $stamp)
+    $null = $lines.Add('# Skarn walkthrough - automated run ' + $stamp)
     $null = $lines.Add('')
     $verdict = 'PASS (automated checks only)'
     if ($ExitCode -ne 0) { $verdict = 'FAIL' }
@@ -598,7 +598,7 @@ function Write-Summary {
 $exitCode = 0
 $summary = $null
 try {
-    Write-Host ('Selora walkthrough: ' + $Mode + ' -> ' + $ArtifactsDir) -ForegroundColor White
+    Write-Host ('Skarn walkthrough: ' + $Mode + ' -> ' + $ArtifactsDir) -ForegroundColor White
     Assert-Preconditions
     New-Fixtures
     Write-Host ('workspace: ' + $Workspace) -ForegroundColor DarkGray

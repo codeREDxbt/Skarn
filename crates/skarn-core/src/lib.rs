@@ -1,4 +1,4 @@
-//! Selora Core — the lowest layer of the Selora IDE workspace.
+//! Skarn Core — the lowest layer of the Skarn workspace.
 //!
 //! Responsibility (PLAN.md §5): `Buffer` (ropey wrapper), position types,
 //! buffer identity, and the error enum every crate above reuses. Pure logic:

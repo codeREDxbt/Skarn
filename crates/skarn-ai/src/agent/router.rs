@@ -1,7 +1,7 @@
 //! The tool router (ARCHITECTURE.md §17.1, §17.2) — Phase 5b's file.
 //!
-//! Maps a [`ToolCall`] to an implementation over `selora-core`,
-//! `selora-fs`, runtime fs, and `tokio::process`. Read-type tools
+//! Maps a [`ToolCall`] to an implementation over `skarn-core`,
+//! `skarn-fs`, runtime fs, and `tokio::process`. Read-type tools
 //! (`read_file`, `list_dir`, `fuzzy_find`, `search_files`) and
 //! allowlisted `bash` (§17.5) execute immediately →
 //! [`ToolOutcome::Ready`]. `write_file` / `edit_file` / `delete_file` /
@@ -17,7 +17,7 @@
 //! acknowledgment, not an execution result. The desktop starts the engine
 //! separately through `workflow_run`; it parses the script and checks its
 //! extracted commands against the supplied set before spawning. The engine
-//! in `crates/selora-workflow` repeats that check before execution.
+//! in `crates/skarn-workflow` repeats that check before execution.
 //!
 //! Arguments are parsed here from the call's raw JSON-arguments string
 //! against each tool's schema (§17.6: "parsed against the tool's schema
@@ -64,7 +64,7 @@ pub enum ToolOutcome {
 /// A validated `run_workflow` argument set (§18.1/§18.2): exactly what the
 /// confirmation card shows and what [`execute_approved`] re-validates on
 /// the approval reply. This router validates the payload, not JavaScript
-/// syntax or command extraction. The desktop and `crates/selora-workflow`
+/// syntax or command extraction. The desktop and `crates/skarn-workflow`
 /// independently extract script commands and reject any outside the grant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowPlan {
@@ -80,7 +80,7 @@ pub struct WorkflowPlan {
 }
 
 /// The router's slice of the `agent.*` settings (§17.5): the bash shell
-/// and the auto-approve allowlist. Mirrors `selora-settings`'s
+/// and the auto-approve allowlist. Mirrors `skarn-settings`'s
 /// `AgentSettings` shell/auto_approve_commands fields (the loop-cap
 /// fields are 5c's); the app maps its loaded settings into this at
 /// ToolContext construction. Serde defaults match §17.5 so the `agent`
@@ -2924,7 +2924,7 @@ mod tests {
             other => panic!("run_workflow must park on a workflow card, got {other:?}"),
         }
         // Nothing ran and nothing was written: the card is the confirmation.
-        assert!(!root.join(".selora").exists());
+        assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
 
         // An explicit cap reaches the card verbatim; a gate-free workflow
@@ -3102,7 +3102,7 @@ mod tests {
             execute_tool(&ctx(&root), c.clone()).await,
             ToolOutcome::NeedsApproval(ApprovalCard::Workflow { .. })
         ));
-        assert!(!root.join(".selora").exists());
+        assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
 
         // An approved call re-validates the payload and acknowledges confirmation.
         // Success here is not evidence that a script started or completed.
@@ -3138,7 +3138,7 @@ mod tests {
         );
         assert_eq!(result.id, "call_1");
         assert!(
-            !root.join(".selora").exists(),
+            !root.join(".selora").exists(), // skarn-v1-migration-compat
             "a confirmation acknowledgment must not create a run journal"
         );
         assert!(
@@ -3157,7 +3157,7 @@ mod tests {
             execute_approved(&ctx(&root), call("run_workflow", &oversized.to_string())).await;
         assert!(!result.ok);
         assert!(result.content.contains("caps it at"), "{}", result.content);
-        assert!(!root.join(".selora").exists());
+        assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-// Selora IDE — Live Git panel (DESIGN §3.3)
+// Skarn — Live Git panel (DESIGN §3.3)
 import {
   useMemo,
   useState,

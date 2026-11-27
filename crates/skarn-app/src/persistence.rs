@@ -1,7 +1,7 @@
 //! Workspace-state persistence (ARCHITECTURE.md §8.2, Phase 2 acceptance #9).
 //!
-//! `workspace.json` lives next to `settings.json` in `%APPDATA%\selora-ide\`
-//! (same settings-dir logic — `SELORA_SETTINGS_DIR` override honored) and
+//! `workspace.json` lives next to `settings.json` in `%APPDATA%\skarn\` (with v1 fallback from `selora-ide`) // skarn-v1-migration-compat
+//! (`SKARN_SETTINGS_DIR` / legacy `SELORA_SETTINGS_DIR` override honored) and // skarn-v1-migration-compat
 //! holds `{ root, open_files (tab order), active_path }`. It is written on
 //! graceful close (eframe exit) and every 5s while running, atomically
 //! (temp file + rename in the same directory). On boot the state is restored
@@ -116,7 +116,7 @@ pub fn load_sessions(dir: &Path) -> Option<Vec<ChatSession>> {
 }
 
 /// Resolve the settings directory for workspace persistence: the
-/// `SELORA_SETTINGS_DIR` override, else `%APPDATA%\selora-ide`. `None` when
+/// `SKARN_SETTINGS_DIR` override (or legacy `SELORA_SETTINGS_DIR`), else `%APPDATA%\skarn` (or legacy `selora-ide`). `None` when // skarn-v1-migration-compat
 /// neither is available (headless / tests) — persistence is then skipped,
 /// not fatal.
 pub fn state_dir() -> Option<PathBuf> {
@@ -196,7 +196,7 @@ mod tests {
     fn temp_dir() -> PathBuf {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "selora-app-persistence-test-{}-{n}",
+            "skarn-app-persistence-test-{}-{n}",
             std::process::id()
         ))
     }

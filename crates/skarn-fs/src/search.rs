@@ -310,8 +310,8 @@ pub struct SearchHit {
 
 /// Error type for the search engine.
 ///
-/// Same crate-local shape as [`crate::tree::FsError`]: `selora-fs` does
-/// not depend on `selora-core` (Cargo.toml is orchestrator-owned), so the
+/// Same crate-local shape as [`crate::tree::FsError`]: `skarn-fs` does
+/// not depend on `skarn-core` (Cargo.toml is orchestrator-owned), so the
 /// variants map one-to-one onto `SkarnError::Io` / `SkarnError::Other`.
 #[derive(Debug)]
 pub enum SearchError {
@@ -1381,7 +1381,7 @@ mod tests {
     fn temp_root(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let unique = format!(
-            "selora-fs-search-{tag}-{}-{}",
+            "skarn-fs-search-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );

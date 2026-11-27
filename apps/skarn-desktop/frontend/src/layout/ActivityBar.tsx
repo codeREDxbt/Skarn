@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 activity bar (DESIGN §3.2, ARCHITECTURE §2.2).
+// Skarn — Phase Z2 activity bar (DESIGN §3.2, ARCHITECTURE §2.2).
 //
 // 48px wide, full workbench height, 1px right hairline. 28×28 pills with
 // 16×16 icons, order files/search/git/problems/agent/workflows, settings

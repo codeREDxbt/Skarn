@@ -1,4 +1,4 @@
-// Selora IDE — Editor Tab Bar (DESIGN §3.4, ARCHITECTURE §8.1)
+// Skarn — Editor Tab Bar (DESIGN §3.4, ARCHITECTURE §8.1)
 //
 // Multi-file tabs with filetype icons, dirty-state indicators, close buttons,
 // and the active tab's bottom hairline. Tabs mirror the protocol's open buffer

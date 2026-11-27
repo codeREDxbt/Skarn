@@ -1,10 +1,10 @@
-//! Selora IDE design tokens — the leaf source of truth.
+//! Skarn design tokens — the leaf source of truth.
 //!
 //! This is the typed mirror of `DESIGN_TOKENS.md` §11, hoisted out of
-//! `selora-ui` so that `selora-editor` (which `selora-ui` depends on, per
+//! `skarn-ui` so that `skarn-editor` (which `skarn-ui` depends on, per
 //! PLAN.md §5 — a cargo cycle the other direction) can import the tokens
-//! without mirroring them. `selora-ui`'s `theme` module re-exports everything
-//! here, so the documented path `crates/selora-ui/src/theme.rs` remains the
+//! without mirroring them. `skarn-ui`'s `theme` module re-exports everything
+//! here, so the documented path `crates/skarn-ui/src/theme.rs` remains the
 //! module every UI component reads from (DESIGN_TOKENS.md §11).
 //!
 //! No component hardcodes a color, font, or spacing value. All values come
@@ -12,7 +12,7 @@
 //!
 //! Only the constants live here. The font registration (`set_fonts`) and the
 //! visuals mapping (`set_visuals`) need the egui context and the bundled font
-//! files, so they stay in `selora-ui::theme`.
+//! files, so they stay in `skarn-ui::theme`.
 
 #![forbid(unsafe_code)]
 

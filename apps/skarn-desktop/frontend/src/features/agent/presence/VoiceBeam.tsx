@@ -1,4 +1,4 @@
-// Selora IDE — Libraries.dev VoiceBeam Port (PHASE_Z §8.5, KIMI_UI_PROMPT §3)
+// Skarn — Libraries.dev VoiceBeam Port (PHASE_Z §8.5, KIMI_UI_PROMPT §3)
 //
 // Sound-reactive style glow along the composer's bottom edge driven by
 // streaming throughput (deltas/second or tool activity), NOT microphone input.

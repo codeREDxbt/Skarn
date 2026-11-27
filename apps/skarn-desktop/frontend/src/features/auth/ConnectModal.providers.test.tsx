@@ -50,7 +50,7 @@ describe('ConnectModal assistant provider filter', () => {
     );
 
     await waitFor(() => expect(harness.getApiKeyStatus).toHaveBeenCalled());
-    expect(screen.queryByRole('button', { name: /Selora API Gateway/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Selora API Gateway/ })).toBeNull(); // skarn-allow-legacy-fixture
     expect(screen.queryByRole('button', { name: /DeepSeek \(Direct\)/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Local Ollama \(Local\)/ })).toBeNull();
     expect(screen.getByRole('button', { name: /Anthropic Claude \(Direct\)/ })).toBeTruthy();

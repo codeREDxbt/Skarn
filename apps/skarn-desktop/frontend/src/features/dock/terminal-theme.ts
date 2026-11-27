@@ -1,4 +1,4 @@
-// Selora IDE — xterm theme derived from the live design tokens.
+// Skarn — xterm theme derived from the live design tokens.
 //
 // The terminal is a monochrome surface: chrome and ANSI slots read the same
 // CSS custom properties as the rest of the shell, so `data-theme="light"`

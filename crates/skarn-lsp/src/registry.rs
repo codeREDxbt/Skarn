@@ -3,7 +3,7 @@
 //! Static table for the two Lite servers, fed by the settings overrides
 //! (`lsp.rust_analyzer_path`, `lsp.typescript_server_path` — read by the
 //! app, passed here as plain strings: this crate does not depend on
-//! `selora-settings`). An unset path falls back to a PATH lookup, the
+//! `skarn-settings`). An unset path falls back to a PATH lookup, the
 //! `which`-style equivalent of the defaults below. The registry is
 //! extensible — [`LspRegistry::register`] adds a language → command mapping
 //! without touching the table — but only Rust and TypeScript/JavaScript are
@@ -271,7 +271,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "selora-lsp-registry-{label}-{}",
+            "skarn-lsp-registry-{label}-{}",
             std::process::id()
         ))
     }

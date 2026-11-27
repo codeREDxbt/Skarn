@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z5b About dialog + real update check.
+// Skarn — Phase Z5b About dialog + real update check.
 //
 // UI_SPEC §11: 400x280 modal, 48px mark, name, version, MIT, repository, and
 // a Check for updates action. The version is injected by Vite from

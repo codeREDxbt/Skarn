@@ -51,7 +51,7 @@ use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter}
 
 use crate::theme;
 
-/// The languages Selora IDE Lite highlights (ROADMAP.md Phase 2d: the 9
+/// The languages Skarn Lite highlights (ROADMAP.md Phase 2d: the 9
 /// grammars). Unknown extensions fall back to plain `SYN_DEFAULT` text (no
 /// layer at all — the editor holds `Option<SyntaxLayer>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,7 +109,7 @@ impl Language {
 /// [`SyntaxKind::italics`] so no paint site can invent a color.
 ///
 /// (`--syn-var` is `#e5e5e5` — the same value as `--syn-default` — and is
-/// not exposed by `selora-tokens`; variable captures therefore map to
+/// not exposed by `skarn-tokens`; variable captures therefore map to
 /// [`SyntaxKind::Default`], which is the same color the token defines.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SyntaxKind {
@@ -222,7 +222,7 @@ const RECOGNIZED: [(&str, SyntaxKind); 18] = [
     ("embedded", SyntaxKind::Default),
 ];
 
-/// The tree-sitter language handle for a Selora language. TOML and Markdown
+/// The tree-sitter language handle for a Skarn language. TOML and Markdown
 /// are absent on purpose — see the module docs (lexical [`fallback`]).
 fn ts_language(language: Language) -> TsLanguage {
     match language {

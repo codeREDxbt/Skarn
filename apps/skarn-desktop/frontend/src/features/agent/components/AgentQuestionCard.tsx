@@ -1,4 +1,4 @@
-// Selora IDE — Phase 9a structured question card (ROADMAP §"Phase 9", task 9a).
+// Skarn — Phase 9a structured question card (ROADMAP §"Phase 9", task 9a).
 //
 // A question parks the same turn an approval does; it is not a second waiting
 // mechanism. The card renders the backend's `AgentQuestionPrompt` verbatim and

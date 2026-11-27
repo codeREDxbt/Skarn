@@ -1,7 +1,7 @@
 //! The error model (PLAN.md §8): every fallible operation above this crate
 //! returns `Result<T, SkarnError>`. No silent failures.
 
-/// The single error type for the Selora IDE workspace.
+/// The single error type for the Skarn workspace.
 #[derive(Debug, thiserror::Error)]
 pub enum SkarnError {
     #[error("io error: {0}")]
@@ -16,7 +16,7 @@ pub enum SkarnError {
     #[error("git error: {0}")]
     Git(String),
 
-    #[error("selora gateway error: {0}")]
+    #[error("AI gateway error: {0}")]
     Ai(String),
 
     #[error("auth error: {0}")]

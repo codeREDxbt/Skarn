@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z4 CodeMirror 6 editor pane.
+// Skarn — Phase Z4 CodeMirror 6 editor pane.
 //
 // One EditorView lives for the whole pane lifetime and swaps its document,
 // language, and reveal target as the active buffer changes. Local edits are

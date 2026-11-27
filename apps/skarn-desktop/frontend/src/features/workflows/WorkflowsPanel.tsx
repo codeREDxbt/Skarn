@@ -1,4 +1,4 @@
-// Selora IDE — Phase 8d Workflows panel.
+// Skarn — Phase 8d Workflows panel.
 //
 // Self-contained, store-driven surface: run list, phase graph (one node per
 // phase with live step status), step rows, approvals, reports, artifacts

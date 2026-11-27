@@ -1,4 +1,4 @@
-// Selora IDE — ZCode Parity Tool & Approval Card (UI_SPEC §4.2, PHASE5D §A)
+// Skarn — ZCode Parity Tool & Approval Card (UI_SPEC §4.2, PHASE5D §A)
 //
 // Elevated with top-tier AI IDE styling (Cursor/Windsurf parity):
 // - Glowing status border (amber = pending, green = approved/done, blue = running, red = error)

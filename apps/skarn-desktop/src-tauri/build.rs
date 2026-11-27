@@ -13,7 +13,7 @@ fn main() {
     // (`tauri-build-2.7.1/src/static_vcruntime.rs`). Cargo propagates
     // build-script link-search paths to every doctest compiled in the same
     // workspace session, so `cargo test --workspace` links e.g.
-    // selora-editor's doctest with that path, link.exe picks the stub for
+    // skarn-editor's doctest with that path, link.exe picks the stub for
     // `/defaultlib:msvcrt`, rejects it (LNK4003 invalid library format), and
     // the real C runtime never resolves — 68 unresolved externals
     // (`__CxxFrameHandler3`, `_CxxThrowException`). Dynamic CRT instead: the

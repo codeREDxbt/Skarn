@@ -1,7 +1,7 @@
 //! The status bar's workbench zones (UI_SPEC.md §1.2): the left zone's git
 //! branch + change count + per-server LSP status, and the center zone's
 //! cursor position + language + LSP progress. Phase R0: extracted from
-//! `selora-app`'s `shell.rs` — the right zone (`cost_meter`,
+//! `skarn-app`'s `shell.rs` — the right zone (`cost_meter`,
 //! `skarn_status`) was already a widget pair; these two complete the bar.
 //!
 //! The widget is state-in/events-out like its siblings: the shell builds a

@@ -1,4 +1,4 @@
-// Selora IDE — ZCode Parity Hero Composer Card (REVAMP_SPEC §2.1, PHASE_Z §8.1, ZCode v4 parity)
+// Skarn — ZCode Parity Hero Composer Card (REVAMP_SPEC §2.1, PHASE_Z §8.1, ZCode v4 parity)
 //
 // Sacred behavior:
 // - Enter submits (when trimmed is non-empty).

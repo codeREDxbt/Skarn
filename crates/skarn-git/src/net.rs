@@ -3,7 +3,7 @@
 //! Every network action runs the real `git` CLI with a fixed argv (never a
 //! shell string), `-C <worktree>` and no terminal prompt. Authentication is
 //! left to the OS credential helper exactly as the user configured it: no
-//! token is read, stored, or passed by Selora.
+//! token is read, stored, or passed by Skarn.
 //!
 //! Errors and summaries are redacted before they leave this module — remote
 //! URLs keep their host but lose any userinfo, and credential-shaped

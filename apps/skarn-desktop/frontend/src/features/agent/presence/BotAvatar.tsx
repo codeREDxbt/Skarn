@@ -1,6 +1,6 @@
-// Selora IDE — Libraries.dev BotAvatar Port (PHASE_Z §8.3, ZCode dynamic workflow parity)
+// Skarn — Libraries.dev BotAvatar Port (PHASE_Z §8.3, ZCode dynamic workflow parity)
 //
-// 16–24px agent identity glyph reflecting Selora's Monochrome Space Design System (E:\Projects\Selora).
+// 16–24px agent identity glyph reflecting Skarn's Monochrome Space Design System.
 // Features:
 // - Official living logo-mark orbital planet for the Orchestrator/Core Agent (tilted -18deg ring, orbiting satellite, calm blinking eyes)
 // - Specialized persona antennae for subagents:
@@ -41,7 +41,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
   const isRust = normRole.includes('rust') || normRole.includes('backend');
   const isReviewer = normRole.includes('review') || normRole.includes('audit');
   const isTest = normRole.includes('test') || normRole.includes('qa');
-  const isOrchestrator = normRole.includes('orchestrator') || normRole.includes('lead') || normRole.includes('selora');
+  const isOrchestrator = normRole.includes('orchestrator') || normRole.includes('lead') || normRole.includes('skarn');
   const isOrbitalPlanet = isOrchestrator || (!isFrontend && !isRust && !isReviewer && !isTest);
 
   const gradId = `skarn-avatar-grad-${size}-${normRole.replace(/[^a-z0-9]/g, '-')}`;

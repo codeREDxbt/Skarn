@@ -1,4 +1,4 @@
-//! LSP position ↔ selora-core position conversion.
+//! LSP position ↔ skarn-core position conversion.
 //!
 //! LSP positions are (line, UTF-16 code units) — the `character` field
 //! counts UTF-16 units, *not* code points, and that is the default encoding

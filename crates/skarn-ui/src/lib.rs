@@ -1,4 +1,4 @@
-//! Selora UI — the egui chrome of Selora IDE.
+//! Skarn UI — the egui chrome of Skarn.
 //!
 //! Responsibility (PLAN.md §5): top-level egui UI — panel layout, command
 //! palette, file tree, chat sidebar, status bar, modals. Every color, font,
@@ -6,7 +6,7 @@
 //! `DESIGN_TOKENS.md`); no component hardcodes a visual value.
 //!
 //! Phase 0: design tokens, bundled font registration, the brand mark, and
-//! the Selora dark visuals. Panels and widgets arrive in later phases.
+//! the Skarn dark visuals. Panels and widgets arrive in later phases.
 
 #![forbid(unsafe_code)]
 

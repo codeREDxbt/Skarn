@@ -1,4 +1,4 @@
-// Selora IDE — Markdown Message & Code Block Parser (Cursor/Windsurf parity)
+// Skarn — Markdown Message & Code Block Parser (Cursor/Windsurf parity)
 import React from 'react';
 import { CodeBlock } from './CodeBlock';
 

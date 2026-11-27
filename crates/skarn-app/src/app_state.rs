@@ -17,7 +17,7 @@
 //!   since the previous frame OR an edit signal marks the tab dirty;
 //!   [`AppMessage::BufferSaved`] resets the baseline and clears the flag.
 //!   Shape alone cannot see same-length replacements, which is why the
-//!   keyboard signal rides along. `selora-editor` is untouched.
+//!   keyboard signal rides along. `skarn-editor` is untouched.
 //! - toasts (UI_SPEC.md §13) live here so every error path funnels through
 //!   one place (PLAN.md §8: no silent failures).
 //!
@@ -108,20 +108,20 @@ pub enum Effect {
         buffer: Arc<RwLock<Buffer>>,
     },
 
-    // Settings (selora-settings, Phase 2f)
+    // Settings (skarn-settings, Phase 2f)
     SettingsLoad,
     /// Persist [`Settings`] (ARCHITECTURE.md §2.2) — the runtime calls
     /// `Settings::save` off the frame path.
     SettingsSave(Settings),
     /// Adopt new settings that are *already on disk* (the Settings dialog
-    /// writes the file itself): refresh the dispatcher's Selora base URL
+    /// writes the file itself): refresh the dispatcher's Skarn base URL
     /// without another write and without a reply. Without this, every
-    /// Selora effect keeps the boot-time base URL until the app restarts.
+    /// Skarn effect keeps the boot-time base URL until the app restarts.
     SettingsSynced {
         base_url: String,
     },
 
-    // Selora (the Phase 1c network half — live until the Phase 4 chat UI
+    // Skarn (the Phase 1c network half — live until the Phase 4 chat UI
     // constructs them; the dispatcher and the wiremock tests exercise them).
     #[allow(dead_code)]
     SkarnConnect(String),
@@ -161,7 +161,7 @@ pub enum Effect {
         model: String,
         request_caret: Position,
     },
-    /// Hold the Selora key for this session without validation or
+    /// Hold the Skarn key for this session without validation or
     /// keyring persistence — the wiremock tests' seam (production keys
     /// enter through `SkarnConnect` / `SkarnAutoConnect`).
     #[allow(dead_code)]
@@ -221,7 +221,7 @@ pub enum Effect {
 // is delivered once at boot.
 #[allow(clippy::large_enum_variant)]
 pub enum AppMessage {
-    // Selora
+    // Skarn
     ModelsLoaded(Result<Vec<Model>, SkarnError>),
     ChatDelta(Uuid, String),
     ChatDone(Uuid, ChatReceipt),
@@ -339,7 +339,7 @@ pub enum AppMessage {
         diff: String,
     },
     // Daily git (branch / history / stash / merge / network). These events are
-    // the typed answers to the `git.*` commands in `selora-protocol`; the
+    // the typed answers to the `git.*` commands in `skarn-protocol`; the
     // backend values are small enough to own directly. The producers land with
     // the panel slice, so the reduction is exercised by tests until then.
     #[allow(dead_code)]
@@ -577,13 +577,13 @@ impl AppState {
     /// message, on the main thread.
     pub fn apply(&mut self, message: AppMessage) {
         match message {
-            // -- Selora (Phase 1c network half) --------------------------------
+            // -- Skarn (Phase 1c network half) --------------------------------
             AppMessage::ModelsLoaded(Ok(models)) => {
                 self.chat_panel.set_models(models.clone());
                 self.models = models;
             }
             AppMessage::ModelsLoaded(Err(error)) => {
-                self.toast(format!("selora: {error}"), Severity::Error);
+                self.toast(format!("skarn: {error}"), Severity::Error);
             }
             AppMessage::ChatDelta(chat_uuid, delta) => {
                 // An unknown uuid is a stale reply (the map entry left at
@@ -792,7 +792,7 @@ impl AppState {
                         ("download".to_owned(), info.html_url),
                     );
                 }
-                Ok(_) => self.toast("Selora IDE is up to date", Severity::Info),
+                Ok(_) => self.toast("Skarn is up to date", Severity::Info),
                 Err(error) => self.toast(format!("update check failed: {error}"), Severity::Error),
             },
 

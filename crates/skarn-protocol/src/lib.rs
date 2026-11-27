@@ -1,4 +1,4 @@
-//! Versioned DTOs for the Selora desktop shell boundary.
+//! Versioned DTOs for the Skarn desktop shell boundary.
 //!
 //! Rust owns files, buffers, gateway credentials and approvals. A frontend
 //! receives a safe snapshot and ordered incremental events through this crate.
@@ -375,7 +375,7 @@ pub enum RegionId {
 //
 // These constants are the single source of truth for region bounds and
 // defaults: `bootstrap.layout_constraints` carries the bounds to the frontend
-// (no bound is ever a JS literal) and `selora-settings`' `layout.*` defaults
+// (no bound is ever a JS literal) and `skarn-settings`' `layout.*` defaults
 // delegate to the same constants (§4.2). tokens.css intentionally carries no
 // region values for exactly this reason. Sources: bounds 160/480, 240/600 and
 // the 400px editor floor from UI_SPEC §2's region table; defaults 240/360/200
@@ -612,7 +612,7 @@ pub enum FrontendCommand {
         session_id: SessionId,
     },
     /// Delete a session: remove it from the dock and, for a durable agent
-    /// session, remove its `.selora/agent-sessions/{id}` store.
+    /// session, remove its `.selora/agent-sessions/{id}` store. // skarn-v1-migration-compat
     DeleteSession {
         session_id: SessionId,
     },
@@ -686,7 +686,7 @@ pub enum FrontendCommand {
     // network surface). Every path is a `WorkspacePath`, so the protocol
     // already rejects traversal and absolute paths at the parse boundary; the
     // backend re-checks containment against the real work tree.
-    // Payload field names match `apps/selora-desktop/frontend/src/bridge/
+    // Payload field names match `apps/skarn-desktop/frontend/src/bridge/
     // bridge.ts` exactly (`checkout`, `count`, `sha`, `message`, `resolution`);
     // the reply shapes live in [`GitCommandReplyDto`].
     GitBranches,
@@ -1175,7 +1175,7 @@ pub struct NewSessionResultDto {
 // ---------------------------------------------------------------------------
 // Phase 9d — durable agent sessions (ARCHITECTURE §19.1).
 //
-// The resume picker's data comes from `.selora/agent-sessions/{id}/`. It is a
+// The resume picker's data comes from `.selora/agent-sessions/{id}/`. It is a // skarn-v1-migration-compat
 // read-only projection: a switch/resume restores the transcript, todos, plan,
 // model, mode and parked cards; the session auto-approve flag has no wire
 // field because it must never survive a process or a switch.
@@ -1230,7 +1230,7 @@ pub enum ConnectionStatus {
     Disconnected,
 }
 /// Mirrors `Keybind::parse`'s default grammar spelling for the rebindable
-/// pair (the same values as selora-settings' `default_command_palette` /
+/// pair (the same values as skarn-settings' `default_command_palette` /
 /// `default_toggle_chat`, settings.rs). String constants, not settings
 /// types — the protocol crate stays settings-free.
 fn default_keybind_command_palette() -> String {
@@ -1699,7 +1699,7 @@ pub struct CommandAckDto {
     pub session_id: Option<SessionId>,
 }
 
-/// One durable run discovered under `.selora/workflow-runs/` at bootstrap.
+/// One durable run discovered under `.selora/workflow-runs/` at bootstrap. // skarn-v1-migration-compat
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowPersistedRunDto {
     pub run_id: String,
@@ -2766,7 +2766,7 @@ pub struct GitCommitReplyDto {
     pub timestamp: i64,
     /// Full commit message (never empty: `git_commit` refuses an empty one).
     pub message: String,
-    /// Unified patch, bounded by `selora-git`'s `MAX_PATCH_BYTES`.
+    /// Unified patch, bounded by `skarn-git`'s `MAX_PATCH_BYTES`.
     pub unified_diff: String,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3413,7 +3413,7 @@ mod tests {
     }
     #[test]
     fn url_policy_is_https_host_only() {
-        assert!(validate_external_url("https://selora.lol/docs").is_ok());
+        assert!(validate_external_url("https://skarn.dev/docs").is_ok());
         for value in [
             "javascript:alert(1)",
             "https:///missing-host",

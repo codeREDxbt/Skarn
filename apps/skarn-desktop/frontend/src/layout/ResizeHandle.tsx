@@ -1,4 +1,4 @@
-// Selora IDE — Phase Z2 region resize handle.
+// Skarn — Phase Z2 region resize handle.
 //
 // ARCHITECTURE §3.1 / DESIGN §4: a ≥6px hit zone that is its own grid track
 // centered on the region boundary; zero IPC during a drag (the pointermove
