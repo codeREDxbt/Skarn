@@ -110,6 +110,22 @@ pub(crate) fn is_secret_path(path: &str) -> bool {
     })
 }
 
+pub(crate) fn is_policy_path_rejection(msg: &str) -> bool {
+    msg.contains("escapes the workspace root")
+        || msg.contains("resolves through a link outside the workspace root")
+        || msg.contains("refusing to expose secret-looking path")
+        || msg.contains("refusing to operate on the workspace root itself")
+        || msg.contains("refusing to delete the workspace root")
+}
+
+fn path_or_policy_error(id: &str, msg: String) -> ToolResult {
+    if is_policy_path_rejection(&msg) {
+        ToolResult::policy_blocked(id, msg)
+    } else {
+        ToolResult::error(id, msg)
+    }
+}
+
 fn reject_secret(root: &Path, resolved: &Path) -> Result<(), String> {
     let rel = rel_display(root, resolved);
     if is_secret_path(&rel) {
@@ -331,11 +347,11 @@ pub(crate) fn read_file(
 ) -> ToolResult {
     let resolved = match resolve_rooted(root, path) {
         Ok(p) => p,
-        Err(e) => return ToolResult::error(id, e),
+        Err(e) => return path_or_policy_error(id, e),
     };
     let rel = rel_display(root, &resolved);
     if let Err(message) = reject_secret(root, &resolved) {
-        return ToolResult::error(id, message);
+        return ToolResult::policy_blocked(id, message);
     }
 
     let meta = match std::fs::metadata(&resolved) {
@@ -395,6 +411,7 @@ pub(crate) fn read_file(
             bytes.len(),
             slice.join("\n")
         ),
+        policy_blocked: false,
     }
 }
 
@@ -492,6 +509,7 @@ fn read_line_slice(
             "{} (lines {}-{} of {}, {} bytes)\n{}{}",
             rel, start, end, total, file_len, kept, notice
         ),
+        policy_blocked: false,
     }
 }
 
@@ -501,11 +519,11 @@ fn read_line_slice(
 pub(crate) fn list_dir(root: &Path, id: &str, path: &str) -> ToolResult {
     let resolved = match resolve_rooted(root, path) {
         Ok(p) => p,
-        Err(e) => return ToolResult::error(id, e),
+        Err(e) => return path_or_policy_error(id, e),
     };
     let rel = rel_display(root, &resolved);
     if let Err(message) = reject_secret(root, &resolved) {
-        return ToolResult::error(id, message);
+        return ToolResult::policy_blocked(id, message);
     }
     if !resolved.is_dir() {
         return ToolResult::error(id, format!("`{rel}` is not a directory"));
@@ -544,6 +562,7 @@ pub(crate) fn list_dir(root: &Path, id: &str, path: &str) -> ToolResult {
         } else {
             capped
         },
+        policy_blocked: false,
     }
 }
 
@@ -564,6 +583,7 @@ pub(crate) fn fuzzy_find(root: &Path, id: &str, query: &str) -> ToolResult {
             id: id.to_owned(),
             ok: true,
             content: format!("no files match `{query}`"),
+            policy_blocked: false,
         };
     }
     let mut out = String::new();
@@ -576,6 +596,7 @@ pub(crate) fn fuzzy_find(root: &Path, id: &str, query: &str) -> ToolResult {
         id: id.to_owned(),
         ok: true,
         content: format!("{} match(es)\n{}", matches.len(), capped),
+        policy_blocked: false,
     }
 }
 
@@ -618,6 +639,7 @@ pub(crate) fn search_files(root: &Path, id: &str, query: &str) -> ToolResult {
             id: id.to_owned(),
             ok: true,
             content: format!("no matches for `{query}`"),
+            policy_blocked: false,
         };
     }
     let hits: Vec<_> = hits
@@ -648,6 +670,7 @@ pub(crate) fn search_files(root: &Path, id: &str, query: &str) -> ToolResult {
         id: id.to_owned(),
         ok: true,
         content: format!("{total} match(es)\n{capped}"),
+        policy_blocked: false,
     }
 }
 
@@ -797,7 +820,7 @@ pub(crate) fn apply_write_cas(
 ) -> CasMutationResult {
     if let Err(e) = plan_write(root, path, content) {
         return CasMutationResult {
-            tool_result: ToolResult::error(id, e),
+            tool_result: path_or_policy_error(id, e),
             file_change: None,
         };
     }
@@ -805,7 +828,7 @@ pub(crate) fn apply_write_cas(
         Ok(p) => p,
         Err(e) => {
             return CasMutationResult {
-                tool_result: ToolResult::error(id, e),
+                tool_result: path_or_policy_error(id, e),
                 file_change: None,
             }
         }
@@ -833,6 +856,7 @@ pub(crate) fn apply_write_cas(
                     ),
                     None => format!("wrote {} bytes to `{rel}`", content.len()),
                 },
+                policy_blocked: false,
             },
             file_change: Some(skarn_decision::TurnFileChange {
                 rel_path: rel,
@@ -878,7 +902,7 @@ pub(crate) fn apply_edit_cas(
         Ok(p) => p,
         Err(e) => {
             return CasMutationResult {
-                tool_result: ToolResult::error(id, e),
+                tool_result: path_or_policy_error(id, e),
                 file_change: None,
             }
         }
@@ -946,6 +970,7 @@ pub(crate) fn apply_edit_cas(
                     ),
                     None => format!("edited `{rel}` ({occurrences} replacement(s))"),
                 },
+                policy_blocked: false,
             },
             file_change: Some(skarn_decision::TurnFileChange {
                 rel_path: rel,
@@ -978,7 +1003,7 @@ pub(crate) fn apply_delete_cas(
         Ok(p) => p,
         Err(e) => {
             return CasMutationResult {
-                tool_result: ToolResult::error(id, e),
+                tool_result: path_or_policy_error(id, e),
                 file_change: None,
             }
         }
@@ -986,7 +1011,10 @@ pub(crate) fn apply_delete_cas(
     let rel = rel_display(root, &resolved);
     if same_path(&resolved, root) {
         return CasMutationResult {
-            tool_result: ToolResult::error(id, "refusing to delete the workspace root".to_owned()),
+            tool_result: ToolResult::policy_blocked(
+                id,
+                "refusing to delete the workspace root".to_owned(),
+            ),
             file_change: None,
         };
     }
@@ -1023,6 +1051,7 @@ pub(crate) fn apply_delete_cas(
                 id: id.to_owned(),
                 ok: true,
                 content: format!("deleted `{rel}`"),
+                policy_blocked: false,
             },
             file_change: Some(skarn_decision::TurnFileChange {
                 rel_path: rel,

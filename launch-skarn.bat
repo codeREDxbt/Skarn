@@ -20,11 +20,25 @@ if errorlevel 1 (
 
 set "TARGET_DIR=target"
 if defined CARGO_TARGET_DIR set "TARGET_DIR=%CARGO_TARGET_DIR%"
+set "TARGET_DIR=%TARGET_DIR:"=%"
+set "TARGET_DIR=%TARGET_DIR:/=\%"
+:trim_target
+if "%TARGET_DIR:~-1%"=="\" (
+    set "TARGET_DIR=%TARGET_DIR:~0,-1%"
+    goto :trim_target
+)
+if "%TARGET_DIR:~-1%"==" " (
+    set "TARGET_DIR=%TARGET_DIR:~0,-1%"
+    goto :trim_target
+)
 
 set "APP_EXE=%TARGET_DIR%\release\skarn-desktop.exe"
+set "EXPECTED_EXE=%CD%\%APP_EXE%"
+if "%TARGET_DIR:~1,1%"==":" set "EXPECTED_EXE=%APP_EXE%"
+if "%TARGET_DIR:~0,1%"=="\" set "EXPECTED_EXE=%APP_EXE%"
 if not exist "%APP_EXE%" (
     echo launch-skarn: skarn-desktop.exe is not built yet 1>&2
-    echo launch-skarn: expected "%CD%\%APP_EXE%" 1>&2
+    echo launch-skarn: expected "%EXPECTED_EXE%" 1>&2
     echo launch-skarn: 1>&2
     echo launch-skarn: build it first: 1>&2
     echo launch-skarn:   npm --prefix apps\skarn-desktop\frontend run build 1>&2

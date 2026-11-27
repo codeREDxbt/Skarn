@@ -111,6 +111,7 @@ async fn toctou_mid_inference_disk_mutation_aborts_stale_with_zero_writes() {
                 latency_ms: 20,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         )
         .with_delay(Duration::from_millis(80))
@@ -198,6 +199,7 @@ async fn toctou_mid_inference_dirty_buffer_and_trust_revocation_abort_stale() {
                 latency_ms: 15,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         )
         .with_delay(Duration::from_millis(60))
@@ -275,6 +277,7 @@ async fn toctou_mid_inference_dirty_buffer_and_trust_revocation_abort_stale() {
                 latency_ms: 15,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         )
         .with_delay(Duration::from_millis(60))
@@ -341,6 +344,7 @@ async fn cancel_mid_flight_returns_cancelled_with_zero_dangling_tasks() {
                 latency_ms: 5000,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         )
         .with_delay(Duration::from_secs(5))
@@ -441,6 +445,7 @@ async fn tier2_deadline_timeout_escalates_within_hop_cap() {
                 latency_ms: 500,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         )
         .with_delay(Duration::from_millis(300)),

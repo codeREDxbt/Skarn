@@ -390,6 +390,7 @@ mod tests {
                 id: "call_1".into(),
                 ok: true,
                 content: "edited".into(),
+                policy_blocked: false,
             }),
             decided: Some(AgentDecision::Approve),
             expanded: true,

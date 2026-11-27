@@ -156,6 +156,30 @@ pub struct ToolDecisionTrace {
     pub risk: RiskLevel,
     pub phase: DecisionPhase,
     pub explanation: RoutingExplanation,
+    pub candidate_probabilities: Vec<skarn_decision::CandidateProbability>,
+    pub evidence_items: Vec<skarn_decision::EvidenceItem>,
+    pub validation_errors: Vec<skarn_decision::ValidationError>,
+}
+
+impl ToolDecisionTrace {
+    pub fn simple(
+        call_id: impl Into<String>,
+        action_id: impl Into<String>,
+        risk: RiskLevel,
+        phase: DecisionPhase,
+        explanation: RoutingExplanation,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            action_id: action_id.into(),
+            risk,
+            phase,
+            explanation,
+            candidate_probabilities: Vec::new(),
+            evidence_items: Vec::new(),
+            validation_errors: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -818,6 +842,7 @@ fn build_tier1_explanation(
         trace_id: format!("trace-{}", uuid::Uuid::new_v4()),
         selected_tier: ExecutionTier::Tier1Deterministic,
         candidate_tiers: vec![ExecutionTier::Tier1Deterministic],
+        candidate_providers: vec!["tier1-deterministic".to_owned()],
         provider_id: Some("tier1-deterministic".to_owned()),
         model_id: Some("deterministic-ide".to_owned()),
         hop_count: 0,
@@ -826,6 +851,8 @@ fn build_tier1_explanation(
         calibrated_threshold: None,
         raw_confidence: Some(1.0),
         fsm_path,
+        usage: None,
+        latency_ms: 0,
     }
 }
 
@@ -855,16 +882,16 @@ fn evaluate_ctx_policy(
 
 async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String> {
     if ctx.cancel_token.is_cancelled() {
-        ctx.push_trace(ToolDecisionTrace {
-            call_id: call.id.clone(),
-            action_id: call.name.clone(),
-            risk: RiskLevel::Low,
-            phase: DecisionPhase::Cancelled,
-            explanation: build_tier1_explanation(
+        ctx.push_trace(ToolDecisionTrace::simple(
+            call.id.clone(),
+            call.name.clone(),
+            RiskLevel::Low,
+            DecisionPhase::Cancelled,
+            build_tier1_explanation(
                 "cancelled_before_routing",
                 vec![DecisionPhase::Cancelled],
             ),
-        });
+        ));
         return Ok(ToolOutcome::Ready(ToolResult::error(
             &call.id,
             "action cancelled before execution",
@@ -873,7 +900,17 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
     // §19.3: a child policy is structural on both router entry points.
     if let Some(policy) = ctx.policy {
         if !policy.allows(&call.name) {
-            return Ok(ToolOutcome::Ready(ToolResult::error(
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                call.name.clone(),
+                RiskLevel::Medium,
+                DecisionPhase::Rejected,
+                build_tier1_explanation(
+                    "subagent_policy_disabled",
+                    vec![DecisionPhase::PolicyEvaluated, DecisionPhase::Rejected],
+                ),
+            ));
+            return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                 &call.id,
                 disabled_by_policy(&call.name, policy),
             )));
@@ -884,7 +921,20 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
     // all — allowlisted commands and pre-approvals included. Reads, web and
     // todo tools are not side-effecting and still run.
     if plan::is_planning(&ctx.plan) && plan::is_side_effecting_tool(&call.name) {
-        return Err(plan::plan_mode_rejection(&call.name));
+        ctx.push_trace(ToolDecisionTrace::simple(
+            call.id.clone(),
+            call.name.clone(),
+            RiskLevel::Medium,
+            DecisionPhase::Rejected,
+            build_tier1_explanation(
+                "plan_mode_readonly",
+                vec![DecisionPhase::PolicyEvaluated, DecisionPhase::Rejected],
+            ),
+        ));
+        return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
+            &call.id,
+            plan::plan_mode_rejection(&call.name),
+        )));
     }
     let args = parse_arguments(&call.name, &call.arguments)?;
 
@@ -911,12 +961,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 RiskLevel::Low,
                 &path,
             ) {
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "read_file".to_owned(),
-                    risk: RiskLevel::Low,
-                    phase: DecisionPhase::Rejected,
-                    explanation: build_tier1_explanation(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "read_file",
+                    RiskLevel::Low,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
                         reason_code.clone(),
                         vec![
                             DecisionPhase::Snapshotted,
@@ -925,8 +975,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::Rejected,
                         ],
                     ),
-                });
-                return Ok(ToolOutcome::Ready(ToolResult::error(
+                ));
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     format!("rejected by policy ({reason_code})"),
                 )));
@@ -969,6 +1019,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 evidence_refs: Vec::new(),
                 risk: RiskLevel::Low,
                 latency_ms: 0,
+                usage: None,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
             };
@@ -1001,6 +1052,9 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 risk: RiskLevel::Low,
                 phase: final_phase,
                 explanation: outcome.explanation,
+                candidate_probabilities: outcome.candidate_probabilities,
+                evidence_items: orch_request.untrusted_evidence,
+                validation_errors: outcome.validation_errors,
             });
             Ok(ToolOutcome::Ready(result))
         }
@@ -1019,12 +1073,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 RiskLevel::Low,
                 &path,
             ) {
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "list_dir".to_owned(),
-                    risk: RiskLevel::Low,
-                    phase: DecisionPhase::Rejected,
-                    explanation: build_tier1_explanation(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "list_dir",
+                    RiskLevel::Low,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
                         reason_code.clone(),
                         vec![
                             DecisionPhase::Snapshotted,
@@ -1032,23 +1086,23 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::Rejected,
                         ],
                     ),
-                });
-                return Ok(ToolOutcome::Ready(ToolResult::error(
+                ));
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     format!("rejected by policy ({reason_code})"),
                 )));
             }
             let result = fs::list_dir(&ctx.root, &call.id, &path);
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "list_dir".to_owned(),
-                risk: RiskLevel::Low,
-                phase: if result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "list_dir",
+                RiskLevel::Low,
+                if result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     "low_risk_read_auto",
                     vec![
                         DecisionPhase::Snapshotted,
@@ -1059,7 +1113,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         DecisionPhase::Verified,
                     ],
                 ),
-            });
+            ));
             Ok(ToolOutcome::Ready(result))
         }
         "fuzzy_find" => {
@@ -1077,22 +1131,36 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 RiskLevel::Low,
                 &query,
             ) {
-                return Ok(ToolOutcome::Ready(ToolResult::error(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "fuzzy_find",
+                    RiskLevel::Low,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
+                        reason_code.clone(),
+                        vec![
+                            DecisionPhase::Snapshotted,
+                            DecisionPhase::PolicyEvaluated,
+                            DecisionPhase::Rejected,
+                        ],
+                    ),
+                ));
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     format!("rejected by policy ({reason_code})"),
                 )));
             }
             let result = fs::fuzzy_find(&ctx.root, &call.id, &query);
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "fuzzy_find".to_owned(),
-                risk: RiskLevel::Low,
-                phase: if result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "fuzzy_find",
+                RiskLevel::Low,
+                if result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     "low_risk_read_auto",
                     vec![
                         DecisionPhase::Snapshotted,
@@ -1101,7 +1169,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         DecisionPhase::Verified,
                     ],
                 ),
-            });
+            ));
             Ok(ToolOutcome::Ready(result))
         }
         "search_files" => {
@@ -1119,22 +1187,36 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 RiskLevel::Low,
                 &query,
             ) {
-                return Ok(ToolOutcome::Ready(ToolResult::error(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "search_files",
+                    RiskLevel::Low,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
+                        reason_code.clone(),
+                        vec![
+                            DecisionPhase::Snapshotted,
+                            DecisionPhase::PolicyEvaluated,
+                            DecisionPhase::Rejected,
+                        ],
+                    ),
+                ));
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     format!("rejected by policy ({reason_code})"),
                 )));
             }
             let result = fs::search_files(&ctx.root, &call.id, &query);
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "search_files".to_owned(),
-                risk: RiskLevel::Low,
-                phase: if result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "search_files",
+                RiskLevel::Low,
+                if result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     "low_risk_read_auto",
                     vec![
                         DecisionPhase::Snapshotted,
@@ -1143,7 +1225,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         DecisionPhase::Verified,
                     ],
                 ),
-            });
+            ));
             Ok(ToolOutcome::Ready(result))
         }
 
@@ -1164,16 +1246,16 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         .get(&rel)
                         .is_some_and(|doc| doc.dirty)
                     {
-                        ctx.push_trace(ToolDecisionTrace {
-                            call_id: call.id.clone(),
-                            action_id: "write_file".to_owned(),
-                            risk: RiskLevel::Medium,
-                            phase: DecisionPhase::Stale,
-                            explanation: build_tier1_explanation(
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            "write_file",
+                            RiskLevel::Medium,
+                            DecisionPhase::Stale,
+                            build_tier1_explanation(
                                 "open_buffer_dirty",
                                 vec![DecisionPhase::Snapshotted, DecisionPhase::Stale],
                             ),
-                        });
+                        ));
                         return Ok(ToolOutcome::Ready(ToolResult::error(
                             &call.id,
                             format!(
@@ -1188,12 +1270,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         RiskLevel::Medium,
                         &rel,
                     ) {
-                        ctx.push_trace(ToolDecisionTrace {
-                            call_id: call.id.clone(),
-                            action_id: "write_file".to_owned(),
-                            risk: RiskLevel::Medium,
-                            phase: DecisionPhase::Rejected,
-                            explanation: build_tier1_explanation(
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            "write_file",
+                            RiskLevel::Medium,
+                            DecisionPhase::Rejected,
+                            build_tier1_explanation(
                                 reason_code.clone(),
                                 vec![
                                     DecisionPhase::Snapshotted,
@@ -1201,8 +1283,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                     DecisionPhase::Rejected,
                                 ],
                             ),
-                        });
-                        return Ok(ToolOutcome::Ready(ToolResult::error(
+                        ));
+                        return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                             &call.id,
                             format!("rejected by policy ({reason_code})"),
                         )));
@@ -1219,13 +1301,13 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::ApprovalPending,
                         ],
                     );
-                    ctx.push_trace(ToolDecisionTrace {
-                        call_id: call.id.clone(),
-                        action_id: "write_file".to_owned(),
-                        risk: RiskLevel::Medium,
-                        phase: DecisionPhase::ApprovalPending,
-                        explanation: explanation.clone(),
-                    });
+                    ctx.push_trace(ToolDecisionTrace::simple(
+                        call.id.clone(),
+                        "write_file",
+                        RiskLevel::Medium,
+                        DecisionPhase::ApprovalPending,
+                        explanation.clone(),
+                    ));
                     ctx.pending_executions
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1247,7 +1329,15 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         diff,
                     }))
                 }
-                Err(message) => Ok(ToolOutcome::Ready(ToolResult::error(&call.id, message))),
+                Err(message) => {
+                    let blocked = fs::is_policy_path_rejection(&message);
+                    let result = if blocked {
+                        ToolResult::policy_blocked(&call.id, message)
+                    } else {
+                        ToolResult::error(&call.id, message)
+                    };
+                    Ok(ToolOutcome::Ready(result))
+                }
             }
         }
         "edit_file" => {
@@ -1268,16 +1358,16 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         .get(&rel)
                         .is_some_and(|doc| doc.dirty)
                     {
-                        ctx.push_trace(ToolDecisionTrace {
-                            call_id: call.id.clone(),
-                            action_id: "edit_file".to_owned(),
-                            risk: RiskLevel::Medium,
-                            phase: DecisionPhase::Stale,
-                            explanation: build_tier1_explanation(
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            "edit_file",
+                            RiskLevel::Medium,
+                            DecisionPhase::Stale,
+                            build_tier1_explanation(
                                 "open_buffer_dirty",
                                 vec![DecisionPhase::Snapshotted, DecisionPhase::Stale],
                             ),
-                        });
+                        ));
                         return Ok(ToolOutcome::Ready(ToolResult::error(
                             &call.id,
                             format!(
@@ -1292,12 +1382,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         RiskLevel::Medium,
                         &rel,
                     ) {
-                        ctx.push_trace(ToolDecisionTrace {
-                            call_id: call.id.clone(),
-                            action_id: "edit_file".to_owned(),
-                            risk: RiskLevel::Medium,
-                            phase: DecisionPhase::Rejected,
-                            explanation: build_tier1_explanation(
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            "edit_file",
+                            RiskLevel::Medium,
+                            DecisionPhase::Rejected,
+                            build_tier1_explanation(
                                 reason_code.clone(),
                                 vec![
                                     DecisionPhase::Snapshotted,
@@ -1305,8 +1395,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                     DecisionPhase::Rejected,
                                 ],
                             ),
-                        });
-                        return Ok(ToolOutcome::Ready(ToolResult::error(
+                        ));
+                        return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                             &call.id,
                             format!("rejected by policy ({reason_code})"),
                         )));
@@ -1323,13 +1413,13 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::ApprovalPending,
                         ],
                     );
-                    ctx.push_trace(ToolDecisionTrace {
-                        call_id: call.id.clone(),
-                        action_id: "edit_file".to_owned(),
-                        risk: RiskLevel::Medium,
-                        phase: DecisionPhase::ApprovalPending,
-                        explanation: explanation.clone(),
-                    });
+                    ctx.push_trace(ToolDecisionTrace::simple(
+                        call.id.clone(),
+                        "edit_file",
+                        RiskLevel::Medium,
+                        DecisionPhase::ApprovalPending,
+                        explanation.clone(),
+                    ));
                     ctx.pending_executions
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1351,7 +1441,15 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         diff,
                     }))
                 }
-                Err(message) => Ok(ToolOutcome::Ready(ToolResult::error(&call.id, message))),
+                Err(message) => {
+                    let blocked = fs::is_policy_path_rejection(&message);
+                    let result = if blocked {
+                        ToolResult::policy_blocked(&call.id, message)
+                    } else {
+                        ToolResult::error(&call.id, message)
+                    };
+                    Ok(ToolOutcome::Ready(result))
+                }
             }
         }
         "delete_file" => {
@@ -1377,16 +1475,16 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                 .get(&rel)
                                 .is_some_and(|doc| doc.dirty)
                             {
-                                ctx.push_trace(ToolDecisionTrace {
-                                    call_id: call.id.clone(),
-                                    action_id: "delete_file".to_owned(),
-                                    risk: RiskLevel::High,
-                                    phase: DecisionPhase::Stale,
-                                    explanation: build_tier1_explanation(
+                                ctx.push_trace(ToolDecisionTrace::simple(
+                                    call.id.clone(),
+                                    "delete_file",
+                                    RiskLevel::High,
+                                    DecisionPhase::Stale,
+                                    build_tier1_explanation(
                                         "open_buffer_dirty",
                                         vec![DecisionPhase::Snapshotted, DecisionPhase::Stale],
                                     ),
-                                });
+                                ));
                                 return Ok(ToolOutcome::Ready(ToolResult::error(
                                     &call.id,
                                     format!(
@@ -1401,12 +1499,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                 RiskLevel::High,
                                 &rel,
                             ) {
-                                ctx.push_trace(ToolDecisionTrace {
-                                    call_id: call.id.clone(),
-                                    action_id: "delete_file".to_owned(),
-                                    risk: RiskLevel::High,
-                                    phase: DecisionPhase::Rejected,
-                                    explanation: build_tier1_explanation(
+                                ctx.push_trace(ToolDecisionTrace::simple(
+                                    call.id.clone(),
+                                    "delete_file",
+                                    RiskLevel::High,
+                                    DecisionPhase::Rejected,
+                                    build_tier1_explanation(
                                         reason_code.clone(),
                                         vec![
                                             DecisionPhase::Snapshotted,
@@ -1414,8 +1512,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                             DecisionPhase::Rejected,
                                         ],
                                     ),
-                                });
-                                return Ok(ToolOutcome::Ready(ToolResult::error(
+                                ));
+                                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                                     &call.id,
                                     format!("rejected by policy ({reason_code})"),
                                 )));
@@ -1431,13 +1529,13 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                     DecisionPhase::ApprovalPending,
                                 ],
                             );
-                            ctx.push_trace(ToolDecisionTrace {
-                                call_id: call.id.clone(),
-                                action_id: "delete_file".to_owned(),
-                                risk: RiskLevel::High,
-                                phase: DecisionPhase::ApprovalPending,
-                                explanation: explanation.clone(),
-                            });
+                            ctx.push_trace(ToolDecisionTrace::simple(
+                                call.id.clone(),
+                                "delete_file",
+                                RiskLevel::High,
+                                DecisionPhase::ApprovalPending,
+                                explanation.clone(),
+                            ));
                             ctx.pending_executions
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
@@ -1464,7 +1562,15 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         ))),
                     }
                 }
-                Err(message) => Ok(ToolOutcome::Ready(ToolResult::error(&call.id, message))),
+                Err(message) => {
+                    let blocked = fs::is_policy_path_rejection(&message);
+                    let result = if blocked {
+                        ToolResult::policy_blocked(&call.id, message)
+                    } else {
+                        ToolResult::error(&call.id, message)
+                    };
+                    Ok(ToolOutcome::Ready(result))
+                }
             }
         }
 
@@ -1487,12 +1593,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                     RiskLevel::Low,
                     &command,
                 ) {
-                    ctx.push_trace(ToolDecisionTrace {
-                        call_id: call.id.clone(),
-                        action_id: "bash_allowlisted".to_owned(),
-                        risk: RiskLevel::Low,
-                        phase: DecisionPhase::Rejected,
-                        explanation: build_tier1_explanation(
+                    ctx.push_trace(ToolDecisionTrace::simple(
+                        call.id.clone(),
+                        "bash_allowlisted",
+                        RiskLevel::Low,
+                        DecisionPhase::Rejected,
+                        build_tier1_explanation(
                             reason_code.clone(),
                             vec![
                                 DecisionPhase::Snapshotted,
@@ -1500,24 +1606,24 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                 DecisionPhase::Rejected,
                             ],
                         ),
-                    });
-                    return Ok(ToolOutcome::Ready(ToolResult::error(
+                    ));
+                    return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                         &call.id,
                         format!("rejected by policy ({reason_code})"),
                     )));
                 }
                 let res =
                     bash::run_bash(ctx, &call.id, &command, timeout_secs, cwd.as_deref()).await;
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "bash_allowlisted".to_owned(),
-                    risk: RiskLevel::Low,
-                    phase: if res.ok {
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "bash_allowlisted",
+                    RiskLevel::Low,
+                    if res.ok {
                         DecisionPhase::Verified
                     } else {
                         DecisionPhase::Failed
                     },
-                    explanation: build_tier1_explanation(
+                    build_tier1_explanation(
                         "allowlisted_command_auto",
                         vec![
                             DecisionPhase::Snapshotted,
@@ -1527,16 +1633,16 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::Verified,
                         ],
                     ),
-                });
+                ));
                 Ok(ToolOutcome::Ready(res))
             } else if !ctx.workspace_reader.workspace_trusted() || !ctx.settings.workspace_trusted
             {
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "bash_gated".to_owned(),
-                    risk: RiskLevel::High,
-                    phase: DecisionPhase::Rejected,
-                    explanation: build_tier1_explanation(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "bash_gated",
+                    RiskLevel::High,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
                         "workspace_untrusted",
                         vec![
                             DecisionPhase::Snapshotted,
@@ -1544,8 +1650,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                             DecisionPhase::Rejected,
                         ],
                     ),
-                });
-                Ok(ToolOutcome::Ready(ToolResult::error(
+                ));
+                Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     "workspace is untrusted; trust this workspace before running risky commands",
                 )))
@@ -1557,12 +1663,12 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                     RiskLevel::High,
                     &command,
                 ) {
-                    ctx.push_trace(ToolDecisionTrace {
-                        call_id: call.id.clone(),
-                        action_id: "bash_gated".to_owned(),
-                        risk: RiskLevel::High,
-                        phase: DecisionPhase::Rejected,
-                        explanation: build_tier1_explanation(
+                    ctx.push_trace(ToolDecisionTrace::simple(
+                        call.id.clone(),
+                        "bash_gated",
+                        RiskLevel::High,
+                        DecisionPhase::Rejected,
+                        build_tier1_explanation(
                             reason_code.clone(),
                             vec![
                                 DecisionPhase::Snapshotted,
@@ -1570,8 +1676,8 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                 DecisionPhase::Rejected,
                             ],
                         ),
-                    });
-                    return Ok(ToolOutcome::Ready(ToolResult::error(
+                    ));
+                    return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                         &call.id,
                         format!("rejected by policy ({reason_code})"),
                     )));
@@ -1586,13 +1692,13 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         DecisionPhase::ApprovalPending,
                     ],
                 );
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "bash_gated".to_owned(),
-                    risk: RiskLevel::High,
-                    phase: DecisionPhase::ApprovalPending,
-                    explanation: explanation.clone(),
-                });
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "bash_gated",
+                    RiskLevel::High,
+                    DecisionPhase::ApprovalPending,
+                    explanation.clone(),
+                ));
                 ctx.pending_executions
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1649,7 +1755,21 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 RiskLevel::High,
                 &plan.name,
             ) {
-                return Ok(ToolOutcome::Ready(ToolResult::error(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "run_workflow",
+                    RiskLevel::High,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
+                        reason_code.clone(),
+                        vec![
+                            DecisionPhase::Snapshotted,
+                            DecisionPhase::PolicyEvaluated,
+                            DecisionPhase::Rejected,
+                        ],
+                    ),
+                ));
+                return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
                     &call.id,
                     format!("rejected by policy ({reason_code})"),
                 )));
@@ -1662,13 +1782,13 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                     DecisionPhase::ApprovalPending,
                 ],
             );
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "run_workflow".to_owned(),
-                risk: RiskLevel::High,
-                phase: DecisionPhase::ApprovalPending,
-                explanation: explanation.clone(),
-            });
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "run_workflow",
+                RiskLevel::High,
+                DecisionPhase::ApprovalPending,
+                explanation.clone(),
+            ));
             ctx.pending_executions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1914,16 +2034,16 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
 /// built for them).
 pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
     if ctx.cancel_token.is_cancelled() {
-        ctx.push_trace(ToolDecisionTrace {
-            call_id: call.id.clone(),
-            action_id: call.name.clone(),
-            risk: RiskLevel::High,
-            phase: DecisionPhase::Cancelled,
-            explanation: build_tier1_explanation(
+        ctx.push_trace(ToolDecisionTrace::simple(
+            call.id.clone(),
+            call.name.clone(),
+            RiskLevel::High,
+            DecisionPhase::Cancelled,
+            build_tier1_explanation(
                 "cancelled_before_execution",
                 vec![DecisionPhase::Cancelled],
             ),
-        });
+        ));
         return ToolResult::error(
             &call.id,
             "action cancelled: workspace trust revoked or turn stopped",
@@ -1932,14 +2052,14 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
     // §19.3: a child policy is structural on both router entry points.
     if let Some(policy) = ctx.policy {
         if !policy.allows(&call.name) {
-            return ToolResult::error(&call.id, disabled_by_policy(&call.name, policy));
+            return ToolResult::policy_blocked(&call.id, disabled_by_policy(&call.name, policy));
         }
     }
     // Phase 9b: a stale or pre-plan approval cannot bypass plan mode. The
     // gate runs before argument parsing for the same structural reason as
     // `route`.
     if plan::is_planning(&ctx.plan) && plan::is_side_effecting_tool(&call.name) {
-        return ToolResult::error(&call.id, plan::plan_mode_rejection(&call.name));
+        return ToolResult::policy_blocked(&call.id, plan::plan_mode_rejection(&call.name));
     }
     let pending = ctx
         .pending_executions
@@ -1955,28 +2075,32 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             &target_refs,
             require_clean,
         ) {
-            let phase = match drift {
-                skarn_decision::DriftReason::TrustDrifted { .. } => DecisionPhase::Rejected,
-                _ => DecisionPhase::Stale,
+            let is_trust_drift = matches!(drift, skarn_decision::DriftReason::TrustDrifted { .. });
+            let phase = if is_trust_drift {
+                DecisionPhase::Rejected
+            } else {
+                DecisionPhase::Stale
             };
             let mut path = state.explanation.fsm_path.clone();
             path.push(DecisionPhase::SnapshotRechecked);
             path.push(phase);
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: state.action_id.clone(),
-                risk: state.risk,
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                state.action_id.clone(),
+                state.risk,
                 phase,
-                explanation: RoutingExplanation {
+                RoutingExplanation {
                     reason_code: format!("snapshot_drifted: {drift}"),
                     fsm_path: path,
                     ..state.explanation.clone()
                 },
-            });
-            return ToolResult::error(
-                &call.id,
-                format!("snapshot drifted before execution: {drift}"),
-            );
+            ));
+            let msg = format!("snapshot drifted before execution: {drift}");
+            return if is_trust_drift {
+                ToolResult::policy_blocked(&call.id, msg)
+            } else {
+                ToolResult::error(&call.id, msg)
+            };
         }
     }
     let args = match parse_arguments(&call.name, &call.arguments) {
@@ -2005,16 +2129,16 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             if let Some(change) = cas.file_change {
                 record_turn_change(&ctx.turn_changes, change);
             }
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "write_file".to_owned(),
-                risk: RiskLevel::Medium,
-                phase: if cas.tool_result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "write_file",
+                RiskLevel::Medium,
+                if cas.tool_result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     if cas.tool_result.ok {
                         "verified_execution"
                     } else {
@@ -2030,7 +2154,7 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                         },
                     ],
                 ),
-            });
+            ));
             cas.tool_result
         }
         "edit_file" => {
@@ -2063,16 +2187,16 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             if let Some(change) = cas.file_change {
                 record_turn_change(&ctx.turn_changes, change);
             }
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "edit_file".to_owned(),
-                risk: RiskLevel::Medium,
-                phase: if cas.tool_result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "edit_file",
+                RiskLevel::Medium,
+                if cas.tool_result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     if cas.tool_result.ok {
                         "verified_execution"
                     } else {
@@ -2088,7 +2212,7 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                         },
                     ],
                 ),
-            });
+            ));
             cas.tool_result
         }
         "delete_file" => {
@@ -2105,16 +2229,16 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             if let Some(change) = cas.file_change {
                 record_turn_change(&ctx.turn_changes, change);
             }
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "delete_file".to_owned(),
-                risk: RiskLevel::High,
-                phase: if cas.tool_result.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "delete_file",
+                RiskLevel::High,
+                if cas.tool_result.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     if cas.tool_result.ok {
                         "verified_execution"
                     } else {
@@ -2130,7 +2254,7 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                         },
                     ],
                 ),
-            });
+            ));
             cas.tool_result
         }
         "bash" => {
@@ -2141,17 +2265,17 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             if (!ctx.workspace_reader.workspace_trusted() || !ctx.settings.workspace_trusted)
                 && !bash::is_allowlisted(&command, &ctx.settings.auto_approve_commands)
             {
-                ctx.push_trace(ToolDecisionTrace {
-                    call_id: call.id.clone(),
-                    action_id: "bash_gated".to_owned(),
-                    risk: RiskLevel::High,
-                    phase: DecisionPhase::Rejected,
-                    explanation: build_tier1_explanation(
+                ctx.push_trace(ToolDecisionTrace::simple(
+                    call.id.clone(),
+                    "bash_gated",
+                    RiskLevel::High,
+                    DecisionPhase::Rejected,
+                    build_tier1_explanation(
                         "workspace_untrusted",
                         vec![DecisionPhase::SnapshotRechecked, DecisionPhase::Rejected],
                     ),
-                });
-                return ToolResult::error(
+                ));
+                return ToolResult::policy_blocked(
                     &call.id,
                     "workspace is untrusted; trust this workspace before running risky commands",
                 );
@@ -2159,16 +2283,16 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             let timeout_secs = opt_u64(&args, &call.name, "timeout_secs").ok().flatten();
             let cwd = opt_str(&args, &call.name, "cwd").ok().flatten();
             let res = bash::run_bash(ctx, &call.id, &command, timeout_secs, cwd.as_deref()).await;
-            ctx.push_trace(ToolDecisionTrace {
-                call_id: call.id.clone(),
-                action_id: "bash_gated".to_owned(),
-                risk: RiskLevel::High,
-                phase: if res.ok {
+            ctx.push_trace(ToolDecisionTrace::simple(
+                call.id.clone(),
+                "bash_gated",
+                RiskLevel::High,
+                if res.ok {
                     DecisionPhase::Verified
                 } else {
                     DecisionPhase::Failed
                 },
-                explanation: build_tier1_explanation(
+                build_tier1_explanation(
                     if res.ok {
                         "verified_execution"
                     } else {
@@ -2184,7 +2308,7 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
                         },
                     ],
                 ),
-            });
+            ));
             res
         }
         // §18.1: re-validate the card payload and acknowledge confirmation.
@@ -2227,10 +2351,9 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
 /// script commands against the model-supplied grant; the engine rechecks it.
 /// The message echoes the supplied command count and cap, not execution evidence.
 pub fn workflow_confirmed_result(id: impl Into<String>, plan: &WorkflowPlan) -> ToolResult {
-    ToolResult {
-        id: id.into(),
-        ok: true,
-        content: format!(
+    ToolResult::success(
+        id,
+        format!(
             "run_workflow `{}`: {WORKFLOW_CONFIRMED} - confirmation acknowledged \
              ({} command(s), cap ${:.2}). This acknowledgment does not report workflow \
              startup or completion; the IDE handles execution separately. Do not call \
@@ -2239,7 +2362,7 @@ pub fn workflow_confirmed_result(id: impl Into<String>, plan: &WorkflowPlan) -> 
             plan.commands.len(),
             plan.max_cost_usd
         ),
-    }
+    )
 }
 
 /// A denied card's tool result (§17.4: "a denied tool returns a
@@ -3722,5 +3845,77 @@ mod tests {
         );
         let back: ApprovalCard = serde_json::from_value(json).unwrap();
         assert_eq!(back, card);
+    }
+
+    #[tokio::test]
+    async fn policy_rejection_sets_policy_blocked_flag() {
+        let root = temp_root("policy-blocked");
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+
+        let mut read_only_ctx = ToolContext::new(&root, AgentToolSettings::default());
+        read_only_ctx.permission_mode = skarn_decision::PermissionMode::ReadOnly;
+        match execute_tool(
+            &read_only_ctx,
+            call("write_file", r#"{"path":"note.txt","content":"updated\n"}"#),
+        )
+        .await
+        {
+            ToolOutcome::Ready(result) => {
+                assert!(!result.ok);
+                assert!(result.policy_blocked, "read-only write must set policy_blocked");
+            }
+            other => panic!("expected policy-blocked Ready, got {other:?}"),
+        }
+
+        let untrusted_ctx = ToolContext::new(
+            &root,
+            AgentToolSettings {
+                workspace_trusted: false,
+                ..AgentToolSettings::default()
+            },
+        );
+        match execute_tool(&untrusted_ctx, call("bash", r#"{"command":"echo hi"}"#)).await {
+            ToolOutcome::Ready(result) => {
+                assert!(!result.ok);
+                assert!(
+                    result.policy_blocked,
+                    "untrusted workspace bash must set policy_blocked"
+                );
+            }
+            other => panic!("expected policy-blocked Ready, got {other:?}"),
+        }
+
+        let trusted_ctx = ToolContext::new(
+            &root,
+            AgentToolSettings {
+                workspace_trusted: true,
+                ..AgentToolSettings::default()
+            },
+        );
+        match execute_tool(&trusted_ctx, call("read_file", r#"{"path":"../escape.txt"}"#)).await {
+            ToolOutcome::Ready(result) => {
+                assert!(!result.ok);
+                assert!(
+                    result.policy_blocked,
+                    "path traversal read must set policy_blocked"
+                );
+            }
+            other => panic!("expected policy-blocked Ready, got {other:?}"),
+        }
+        match execute_tool(
+            &trusted_ctx,
+            call("write_file", r#"{"path":"../escape.txt","content":"bad"}"#),
+        )
+        .await
+        {
+            ToolOutcome::Ready(result) => {
+                assert!(!result.ok);
+                assert!(
+                    result.policy_blocked,
+                    "path traversal write must set policy_blocked"
+                );
+            }
+            other => panic!("expected policy-blocked Ready, got {other:?}"),
+        }
     }
 }

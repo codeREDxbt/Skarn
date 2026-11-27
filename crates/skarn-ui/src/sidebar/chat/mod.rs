@@ -5579,6 +5579,7 @@ mod tests {
             id: call.id.clone(),
             ok,
             content: content.to_owned(),
+            policy_blocked: false,
         }
     }
 

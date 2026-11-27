@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -10,14 +10,16 @@ use crate::providers::{DecisionCancelToken, DecisionProvider};
 use crate::scrub_secrets;
 use crate::snapshot::{DriftReason, SnapshotRechecker, WorkspaceStateReader};
 use crate::types::{
-    ActionClass, DecisionPhase, DecisionRequest, DecisionResult, DecisionType, ExecutionTier,
-    ProviderError, ProviderLocality, RiskLevel, RoutingExplanation, ValidationError,
+    ActionClass, CandidateProbability, DecisionPhase, DecisionProviderPreference, DecisionRequest,
+    DecisionResult, DecisionType, ExecutionTier, ProviderError, ProviderLocality, ProviderUsage,
+    RiskLevel, RoutingExplanation, ValidationError,
 };
 use crate::validator::{validate_decision_result, ActionRegistry, ValidatedAction, ValidatedDecision};
 
 pub const MAX_DECISION_HOPS: u8 = 2;
 pub const TIER1_DEADLINE_MS: u64 = 250;
 pub const TIER2_MAX_DEADLINE_MS: u64 = 1500;
+pub const TIER2_CLOUD_MAX_DEADLINE_MS: u64 = 5000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApprovalResponse {
@@ -40,6 +42,7 @@ pub struct DecisionOutcome {
     pub explanation: RoutingExplanation,
     pub validated_decision: Option<ValidatedDecision>,
     pub validation_errors: Vec<ValidationError>,
+    pub candidate_probabilities: Vec<CandidateProbability>,
     pub drift_reason: Option<DriftReason>,
     pub execution_output: Option<String>,
     pub executed: bool,
@@ -49,6 +52,7 @@ pub struct DecisionOrchestrator {
     registry: ActionRegistry,
     calibration: CalibrationTable,
     providers: Vec<Arc<dyn DecisionProvider>>,
+    provider_order: Vec<String>,
 }
 
 impl DecisionOrchestrator {
@@ -57,6 +61,7 @@ impl DecisionOrchestrator {
             registry: ActionRegistry::default(),
             calibration,
             providers,
+            provider_order: Vec::new(),
         }
     }
 
@@ -65,8 +70,40 @@ impl DecisionOrchestrator {
         self
     }
 
+    pub fn with_provider_order(mut self, provider_order: Vec<String>) -> Self {
+        self.provider_order = provider_order;
+        self
+    }
+
+    pub fn with_preferences(mut self, prefs: &DecisionProviderPreference) -> Self {
+        self.provider_order = prefs.effective_order().to_vec();
+        self
+    }
+
     pub fn registry(&self) -> &ActionRegistry {
         &self.registry
+    }
+
+    fn ordered_providers(&self) -> Vec<Arc<dyn DecisionProvider>> {
+        if self.provider_order.is_empty() {
+            return self.providers.clone();
+        }
+        let mut out = Vec::with_capacity(self.providers.len());
+        let mut used = vec![false; self.providers.len()];
+        for wanted in &self.provider_order {
+            for (idx, provider) in self.providers.iter().enumerate() {
+                if !used[idx] && provider.id().eq_ignore_ascii_case(wanted) {
+                    used[idx] = true;
+                    out.push(Arc::clone(provider));
+                }
+            }
+        }
+        for (idx, provider) in self.providers.iter().enumerate() {
+            if !used[idx] {
+                out.push(Arc::clone(provider));
+            }
+        }
+        out
     }
 
     /// Evaluate a `DecisionRequest` through the explicit Decision Lifecycle FSM:
@@ -128,20 +165,25 @@ impl DecisionOrchestrator {
         executor: Option<&dyn ActionExecutor>,
         cancel: &DecisionCancelToken,
     ) -> DecisionOutcome {
+        let started = Instant::now();
         let trace_id = format!("trace-{}", Uuid::new_v4());
         let mut fsm = DecisionFsm::new();
         let mut hop_count: u8;
         let mut privacy_blocked_cloud = false;
         let mut candidate_tiers = Vec::new();
+        let mut candidate_providers = Vec::new();
         let mut selected_tier = ExecutionTier::Tier2DecisionModel;
         let mut provider_id: Option<String> = None;
         let mut model_id: Option<String> = None;
         let mut calibrated_threshold: Option<f64> = None;
         let mut raw_confidence: Option<f64> = None;
+        let mut usage: Option<ProviderUsage> = None;
+        let mut candidate_probabilities: Vec<CandidateProbability> = Vec::new();
 
         let build_outcome = |phase: DecisionPhase,
                              selected_tier: ExecutionTier,
                              candidate_tiers: Vec<ExecutionTier>,
+                             candidate_providers: Vec<String>,
                              provider_id: Option<String>,
                              model_id: Option<String>,
                              hop_count: u8,
@@ -149,6 +191,8 @@ impl DecisionOrchestrator {
                              reason_code: String,
                              calibrated_threshold: Option<f64>,
                              raw_confidence: Option<f64>,
+                             usage: Option<ProviderUsage>,
+                             candidate_probabilities: Vec<CandidateProbability>,
                              fsm: &DecisionFsm,
                              validated_decision: Option<ValidatedDecision>,
                              validation_errors: Vec<ValidationError>,
@@ -165,6 +209,10 @@ impl DecisionOrchestrator {
                     trace_id: scrub_secrets(&trace_id),
                     selected_tier,
                     candidate_tiers,
+                    candidate_providers: candidate_providers
+                        .into_iter()
+                        .map(|s| scrub_secrets(&s))
+                        .collect(),
                     provider_id: provider_id.map(|s| scrub_secrets(&s)),
                     model_id: model_id.map(|s| scrub_secrets(&s)),
                     hop_count: hop_count.min(MAX_DECISION_HOPS),
@@ -173,9 +221,12 @@ impl DecisionOrchestrator {
                     calibrated_threshold,
                     raw_confidence,
                     fsm_path: fsm.history().to_vec(),
+                    usage,
+                    latency_ms: started.elapsed().as_millis() as u64,
                 },
                 validated_decision,
                 validation_errors: scrubbed_errors,
+                candidate_probabilities,
                 drift_reason,
                 execution_output: execution_output.map(|s| scrub_secrets(&s)),
                 executed,
@@ -188,6 +239,7 @@ impl DecisionOrchestrator {
                 DecisionPhase::Cancelled,
                 ExecutionTier::Tier1Deterministic,
                 candidate_tiers,
+                candidate_providers,
                 None,
                 None,
                 0,
@@ -195,6 +247,8 @@ impl DecisionOrchestrator {
                 "cancelled_before_routing".to_owned(),
                 None,
                 None,
+                None,
+                Vec::new(),
                 &fsm,
                 None,
                 Vec::new(),
@@ -215,7 +269,7 @@ impl DecisionOrchestrator {
                     .iter()
                     .all(|a| matches!(a.action_class, ActionClass::ReadInspect | ActionClass::CommandAllowlisted));
 
-        let (result_for_validation, used_tier2_provider) = if is_tier1 {
+        let (validated, used_tier2_provider, verdict) = if is_tier1 {
             candidate_tiers.push(ExecutionTier::Tier1Deterministic);
             selected_tier = ExecutionTier::Tier1Deterministic;
             hop_count = 0;
@@ -224,23 +278,66 @@ impl DecisionOrchestrator {
                 Some(p) => p,
                 None => build_tier1_deterministic_result(request),
             };
+            candidate_probabilities = sorted_probabilities(&synthetic.probabilities);
+            usage = synthetic.usage;
             let _ = fsm.transition(DecisionPhase::SchemaValidated);
-            (synthetic, None)
+            let validated = match validate_decision_result(request, &synthetic, &self.registry) {
+                Ok(v) => v,
+                Err(errs) => {
+                    let _ = fsm.transition(DecisionPhase::Rejected);
+                    return build_outcome(
+                        DecisionPhase::Rejected,
+                        selected_tier,
+                        candidate_tiers,
+                        candidate_providers,
+                        provider_id,
+                        model_id,
+                        hop_count,
+                        privacy_blocked_cloud,
+                        "schema_or_capability_validation_failed".to_owned(),
+                        None,
+                        raw_confidence,
+                        usage,
+                        candidate_probabilities,
+                        &fsm,
+                        None,
+                        errs,
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            };
+            let _ = fsm.transition(DecisionPhase::PolicyEvaluated);
+            let (action_class, effective_risk, target, _, _) =
+                extract_policy_target(request, &validated, &self.registry);
+            let verdict = evaluate_policy(
+                request.trusted_frame.permission_mode,
+                &request.snapshot,
+                action_class,
+                effective_risk,
+                &target,
+                None,
+                None,
+                &self.calibration,
+                policy_store,
+            );
+            (validated, None, verdict)
         } else {
             candidate_tiers.push(ExecutionTier::Tier2DecisionModel);
             candidate_tiers.push(ExecutionTier::Tier3GeneralLlm);
 
-            let mut eligible: Option<Arc<dyn DecisionProvider>> = None;
-            for p in &self.providers {
+            let mut eligible_providers: Vec<Arc<dyn DecisionProvider>> = Vec::new();
+            for p in self.ordered_providers() {
+                candidate_providers.push(p.id().to_owned());
                 if request.snapshot.local_only && p.locality() == ProviderLocality::Cloud {
                     privacy_blocked_cloud = true;
                     continue;
                 }
-                eligible = Some(Arc::clone(p));
-                break;
+                eligible_providers.push(p);
             }
 
-            let Some(provider) = eligible else {
+            if eligible_providers.is_empty() {
                 selected_tier = ExecutionTier::Tier3GeneralLlm;
                 hop_count = 1;
                 let reason = if privacy_blocked_cloud {
@@ -253,6 +350,7 @@ impl DecisionOrchestrator {
                     DecisionPhase::Escalated,
                     selected_tier,
                     candidate_tiers,
+                    candidate_providers,
                     None,
                     None,
                     hop_count,
@@ -260,6 +358,187 @@ impl DecisionOrchestrator {
                     reason,
                     None,
                     None,
+                    None,
+                    Vec::new(),
+                    &fsm,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                );
+            }
+
+            hop_count = 0;
+            let _ = fsm.transition(DecisionPhase::Inferred);
+
+            let max_attempts = eligible_providers.len().min(usize::from(MAX_DECISION_HOPS));
+            let mut settled: Option<(ValidatedDecision, String, PolicyVerdict)> = None;
+
+            for (idx, provider) in eligible_providers.iter().take(max_attempts).enumerate() {
+                hop_count = (idx as u8) + 1;
+                provider_id = Some(provider.id().to_owned());
+                model_id = None;
+                raw_confidence = None;
+                usage = None;
+                candidate_probabilities.clear();
+
+                let max_deadline_ms = if provider.locality() == ProviderLocality::Cloud {
+                    TIER2_CLOUD_MAX_DEADLINE_MS
+                } else {
+                    TIER2_MAX_DEADLINE_MS
+                };
+                let deadline = Duration::from_millis(request.deadline_ms.clamp(1, max_deadline_ms));
+                let infer_res = tokio::select! {
+                    _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+                    res = tokio::time::timeout(deadline, provider.decide(request, cancel)) => match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err(ProviderError::Timeout { elapsed_ms: deadline.as_millis() as u64 }),
+                    }
+                };
+
+                let res = match infer_res {
+                    Ok(res) => res,
+                    Err(ProviderError::Cancelled) => {
+                        let _ = fsm.transition(DecisionPhase::Cancelled);
+                        return build_outcome(
+                            DecisionPhase::Cancelled,
+                            ExecutionTier::Tier2DecisionModel,
+                            candidate_tiers,
+                            candidate_providers,
+                            provider_id,
+                            model_id,
+                            hop_count,
+                            privacy_blocked_cloud,
+                            "cancelled_during_inference".to_owned(),
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                            &fsm,
+                            None,
+                            Vec::new(),
+                            None,
+                            None,
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        let can_hop = idx + 1 < max_attempts;
+                        if can_hop {
+                            continue;
+                        }
+                        selected_tier = ExecutionTier::Tier3GeneralLlm;
+                        hop_count = MAX_DECISION_HOPS;
+                        let _ = fsm.transition(DecisionPhase::Escalated);
+                        return build_outcome(
+                            DecisionPhase::Escalated,
+                            selected_tier,
+                            candidate_tiers,
+                            candidate_providers,
+                            provider_id,
+                            model_id,
+                            hop_count,
+                            privacy_blocked_cloud,
+                            format!("tier2_escalated: {err}"),
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                            &fsm,
+                            None,
+                            Vec::new(),
+                            None,
+                            None,
+                            false,
+                        );
+                    }
+                };
+
+                model_id = Some(res.model.clone());
+                raw_confidence = Some(res.raw_confidence);
+                usage = res.usage;
+                candidate_probabilities = sorted_probabilities(&res.probabilities);
+
+                let validated = match validate_decision_result(request, &res, &self.registry) {
+                    Ok(v) => v,
+                    Err(errs) => {
+                        let _ = fsm.transition(DecisionPhase::SchemaValidated);
+                        let _ = fsm.transition(DecisionPhase::Rejected);
+                        return build_outcome(
+                            DecisionPhase::Rejected,
+                            selected_tier,
+                            candidate_tiers,
+                            candidate_providers,
+                            provider_id,
+                            model_id,
+                            hop_count,
+                            privacy_blocked_cloud,
+                            "schema_or_capability_validation_failed".to_owned(),
+                            None,
+                            raw_confidence,
+                            usage,
+                            candidate_probabilities,
+                            &fsm,
+                            None,
+                            errs,
+                            None,
+                            None,
+                            false,
+                        );
+                    }
+                };
+
+                let (action_class, effective_risk, target, _, _) =
+                    extract_policy_target(request, &validated, &self.registry);
+                let verdict = evaluate_policy(
+                    request.trusted_frame.permission_mode,
+                    &request.snapshot,
+                    action_class,
+                    effective_risk,
+                    &target,
+                    Some(provider.id()),
+                    raw_confidence,
+                    &self.calibration,
+                    policy_store,
+                );
+
+                if let PolicyVerdict::Escalate {
+                    calibrated_threshold: thresh,
+                    ..
+                } = &verdict
+                {
+                    let can_hop = idx + 1 < max_attempts;
+                    if can_hop {
+                        calibrated_threshold = *thresh;
+                        continue;
+                    }
+                }
+
+                let _ = fsm.transition(DecisionPhase::SchemaValidated);
+                let _ = fsm.transition(DecisionPhase::PolicyEvaluated);
+                settled = Some((validated, provider.id().to_owned(), verdict));
+                break;
+            }
+
+            let Some((validated, used_id, verdict)) = settled else {
+                selected_tier = ExecutionTier::Tier3GeneralLlm;
+                hop_count = MAX_DECISION_HOPS;
+                let _ = fsm.transition(DecisionPhase::Escalated);
+                return build_outcome(
+                    DecisionPhase::Escalated,
+                    selected_tier,
+                    candidate_tiers,
+                    candidate_providers,
+                    provider_id,
+                    model_id,
+                    hop_count,
+                    privacy_blocked_cloud,
+                    "tier2_exhausted_hops".to_owned(),
+                    calibrated_threshold,
+                    raw_confidence,
+                    usage,
+                    candidate_probabilities,
                     &fsm,
                     None,
                     Vec::new(),
@@ -268,162 +547,13 @@ impl DecisionOrchestrator {
                     false,
                 );
             };
-
-            provider_id = Some(provider.id().to_owned());
-            hop_count = 1;
-            let _ = fsm.transition(DecisionPhase::Inferred);
-
-            let deadline = Duration::from_millis(request.deadline_ms.clamp(1, TIER2_MAX_DEADLINE_MS));
-            let infer_res = tokio::select! {
-                _ = cancel.cancelled() => Err(ProviderError::Cancelled),
-                res = tokio::time::timeout(deadline, provider.decide(request, cancel)) => match res {
-                    Ok(inner) => inner,
-                    Err(_) => Err(ProviderError::Timeout { elapsed_ms: deadline.as_millis() as u64 }),
-                }
-            };
-
-            match infer_res {
-                Ok(res) => {
-                    model_id = Some(res.model.clone());
-                    raw_confidence = Some(res.raw_confidence);
-                    let _ = fsm.transition(DecisionPhase::SchemaValidated);
-                    (res, Some(provider.id().to_owned()))
-                }
-                Err(ProviderError::Cancelled) => {
-                    let _ = fsm.transition(DecisionPhase::Cancelled);
-                    return build_outcome(
-                        DecisionPhase::Cancelled,
-                        ExecutionTier::Tier2DecisionModel,
-                        candidate_tiers,
-                        provider_id,
-                        model_id,
-                        hop_count,
-                        privacy_blocked_cloud,
-                        "cancelled_during_inference".to_owned(),
-                        None,
-                        None,
-                        &fsm,
-                        None,
-                        Vec::new(),
-                        None,
-                        None,
-                        false,
-                    );
-                }
-                Err(err) => {
-                    selected_tier = ExecutionTier::Tier3GeneralLlm;
-                    hop_count = MAX_DECISION_HOPS;
-                    let _ = fsm.transition(DecisionPhase::Escalated);
-                    return build_outcome(
-                        DecisionPhase::Escalated,
-                        selected_tier,
-                        candidate_tiers,
-                        provider_id,
-                        model_id,
-                        hop_count,
-                        privacy_blocked_cloud,
-                        format!("tier2_escalated: {err}"),
-                        None,
-                        None,
-                        &fsm,
-                        None,
-                        Vec::new(),
-                        None,
-                        None,
-                        false,
-                    );
-                }
-            }
+            (validated, Some(used_id), verdict)
         };
 
-        // Schema, Registry, Capability, and Path Validation
-        let validated = match validate_decision_result(request, &result_for_validation, &self.registry) {
-            Ok(v) => v,
-            Err(errs) => {
-                let _ = fsm.transition(DecisionPhase::Rejected);
-                return build_outcome(
-                    DecisionPhase::Rejected,
-                    selected_tier,
-                    candidate_tiers,
-                    provider_id,
-                    model_id,
-                    hop_count,
-                    privacy_blocked_cloud,
-                    "schema_or_capability_validation_failed".to_owned(),
-                    None,
-                    raw_confidence,
-                    &fsm,
-                    None,
-                    errs,
-                    None,
-                    None,
-                    false,
-                );
-            }
-        };
+        let (_, _, _, is_mutating, target_paths) =
+            extract_policy_target(request, &validated, &self.registry);
 
-        let _ = fsm.transition(DecisionPhase::PolicyEvaluated);
-
-        // Policy evaluation
-        let (action_class, effective_risk, target, is_mutating, target_paths) = match &validated {
-            ValidatedDecision::Action(act) => {
-                let track_snapshot_file = matches!(
-                    act.action_id.as_str(),
-                    "read_file" | "write_file" | "edit_file" | "delete_file"
-                );
-                let paths = if track_snapshot_file {
-                    act.target_rel_path
-                        .as_ref()
-                        .map(|p| vec![p.as_str()])
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                (
-                    act.action_class,
-                    act.effective_risk,
-                    act.target_rel_path.clone().unwrap_or_else(|| act.action_id.clone()),
-                    act.is_mutating,
-                    paths,
-                )
-            }
-            ValidatedDecision::Choice {
-                option_id,
-                action_id,
-                effective_risk,
-            } => {
-                let class = action_id
-                    .as_deref()
-                    .and_then(|id| self.registry.get(id))
-                    .map(|s| s.action_class)
-                    .unwrap_or(ActionClass::ReadInspect);
-                (class, *effective_risk, option_id.clone(), false, Vec::new())
-            }
-            ValidatedDecision::Binary { effective_risk, .. }
-            | ValidatedDecision::Score { effective_risk, .. } => (
-                ActionClass::ReadInspect,
-                *effective_risk,
-                request.task_type.clone(),
-                false,
-                Vec::new(),
-            ),
-        };
-
-        let verdict = evaluate_policy(
-            request.trusted_frame.permission_mode,
-            &request.snapshot,
-            action_class,
-            effective_risk,
-            &target,
-            used_tier2_provider.as_deref(),
-            if used_tier2_provider.is_some() {
-                raw_confidence
-            } else {
-                None
-            },
-            &self.calibration,
-            policy_store,
-        );
+        let _ = used_tier2_provider;
 
         match verdict {
             PolicyVerdict::Reject { reason_code } => {
@@ -432,6 +562,7 @@ impl DecisionOrchestrator {
                     DecisionPhase::Rejected,
                     selected_tier,
                     candidate_tiers,
+                    candidate_providers,
                     provider_id,
                     model_id,
                     hop_count,
@@ -439,6 +570,8 @@ impl DecisionOrchestrator {
                     reason_code,
                     calibrated_threshold,
                     raw_confidence,
+                    usage,
+                    candidate_probabilities,
                     &fsm,
                     Some(validated),
                     Vec::new(),
@@ -459,6 +592,7 @@ impl DecisionOrchestrator {
                     DecisionPhase::Escalated,
                     selected_tier,
                     candidate_tiers,
+                    candidate_providers,
                     provider_id,
                     model_id,
                     hop_count,
@@ -466,6 +600,8 @@ impl DecisionOrchestrator {
                     reason_code,
                     calibrated_threshold,
                     raw_confidence,
+                    usage,
+                    candidate_probabilities,
                     &fsm,
                     Some(validated),
                     Vec::new(),
@@ -482,6 +618,7 @@ impl DecisionOrchestrator {
                         DecisionPhase::Cancelled,
                         selected_tier,
                         candidate_tiers,
+                        candidate_providers,
                         provider_id,
                         model_id,
                         hop_count,
@@ -489,6 +626,8 @@ impl DecisionOrchestrator {
                         "cancelled_while_awaiting_approval".to_owned(),
                         calibrated_threshold,
                         raw_confidence,
+                        usage,
+                        candidate_probabilities,
                         &fsm,
                         Some(validated),
                         Vec::new(),
@@ -503,6 +642,7 @@ impl DecisionOrchestrator {
                             DecisionPhase::ApprovalPending,
                             selected_tier,
                             candidate_tiers,
+                            candidate_providers,
                             provider_id,
                             model_id,
                             hop_count,
@@ -510,6 +650,8 @@ impl DecisionOrchestrator {
                             reason_code,
                             calibrated_threshold,
                             raw_confidence,
+                            usage,
+                            candidate_probabilities,
                             &fsm,
                             Some(validated),
                             Vec::new(),
@@ -524,6 +666,7 @@ impl DecisionOrchestrator {
                             DecisionPhase::Rejected,
                             selected_tier,
                             candidate_tiers,
+                            candidate_providers,
                             provider_id,
                             model_id,
                             hop_count,
@@ -531,6 +674,8 @@ impl DecisionOrchestrator {
                             "user_denied_approval".to_owned(),
                             calibrated_threshold,
                             raw_confidence,
+                            usage,
+                            candidate_probabilities,
                             &fsm,
                             Some(validated),
                             Vec::new(),
@@ -560,6 +705,7 @@ impl DecisionOrchestrator {
                 DecisionPhase::Cancelled,
                 selected_tier,
                 candidate_tiers,
+                candidate_providers,
                 provider_id,
                 model_id,
                 hop_count,
@@ -567,6 +713,8 @@ impl DecisionOrchestrator {
                 "cancelled_before_snapshot_recheck".to_owned(),
                 calibrated_threshold,
                 raw_confidence,
+                usage,
+                candidate_probabilities,
                 &fsm,
                 Some(validated),
                 Vec::new(),
@@ -576,14 +724,19 @@ impl DecisionOrchestrator {
             );
         }
 
-        if let Err(drift) =
-            SnapshotRechecker::recheck(&request.snapshot, state_reader, &target_paths, is_mutating)
-        {
+        let target_path_refs: Vec<&str> = target_paths.iter().map(String::as_str).collect();
+        if let Err(drift) = SnapshotRechecker::recheck(
+            &request.snapshot,
+            state_reader,
+            &target_path_refs,
+            is_mutating,
+        ) {
             let _ = fsm.transition(DecisionPhase::Stale);
             return build_outcome(
                 DecisionPhase::Stale,
                 selected_tier,
                 candidate_tiers,
+                candidate_providers,
                 provider_id,
                 model_id,
                 hop_count,
@@ -591,6 +744,8 @@ impl DecisionOrchestrator {
                 "snapshot_drifted_mid_flight".to_owned(),
                 calibrated_threshold,
                 raw_confidence,
+                usage,
+                candidate_probabilities,
                 &fsm,
                 Some(validated),
                 Vec::new(),
@@ -610,6 +765,7 @@ impl DecisionOrchestrator {
                         DecisionPhase::Verified,
                         selected_tier,
                         candidate_tiers,
+                        candidate_providers,
                         provider_id,
                         model_id,
                         hop_count,
@@ -617,6 +773,8 @@ impl DecisionOrchestrator {
                         "verified_execution".to_owned(),
                         calibrated_threshold,
                         raw_confidence,
+                        usage,
+                        candidate_probabilities,
                         &fsm,
                         Some(validated),
                         Vec::new(),
@@ -631,6 +789,7 @@ impl DecisionOrchestrator {
                         DecisionPhase::Failed,
                         selected_tier,
                         candidate_tiers,
+                        candidate_providers,
                         provider_id,
                         model_id,
                         hop_count,
@@ -638,6 +797,8 @@ impl DecisionOrchestrator {
                         format!("execution_failed: {err}"),
                         calibrated_threshold,
                         raw_confidence,
+                        usage,
+                        candidate_probabilities,
                         &fsm,
                         Some(validated),
                         Vec::new(),
@@ -653,6 +814,7 @@ impl DecisionOrchestrator {
                 DecisionPhase::Verified,
                 selected_tier,
                 candidate_tiers,
+                candidate_providers,
                 provider_id,
                 model_id,
                 hop_count,
@@ -660,6 +822,8 @@ impl DecisionOrchestrator {
                 "verified_decision".to_owned(),
                 calibrated_threshold,
                 raw_confidence,
+                usage,
+                candidate_probabilities,
                 &fsm,
                 Some(validated),
                 Vec::new(),
@@ -668,6 +832,76 @@ impl DecisionOrchestrator {
                 true,
             )
         }
+    }
+}
+
+fn sorted_probabilities(map: &BTreeMap<String, f64>) -> Vec<CandidateProbability> {
+    let mut out: Vec<CandidateProbability> = map
+        .iter()
+        .filter(|(_, p)| p.is_finite())
+        .map(|(k, p)| CandidateProbability {
+            label: k.clone(),
+            probability: *p,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.probability
+            .partial_cmp(&a.probability)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out
+}
+
+fn extract_policy_target(
+    request: &DecisionRequest,
+    validated: &ValidatedDecision,
+    registry: &ActionRegistry,
+) -> (ActionClass, RiskLevel, String, bool, Vec<String>) {
+    match validated {
+        ValidatedDecision::Action(act) => {
+            let track_snapshot_file = matches!(
+                act.action_id.as_str(),
+                "read_file" | "write_file" | "edit_file" | "delete_file"
+            );
+            let paths = if track_snapshot_file {
+                act.target_rel_path
+                    .as_ref()
+                    .map(|p| vec![p.clone()])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (
+                act.action_class,
+                act.effective_risk,
+                act.target_rel_path
+                    .clone()
+                    .unwrap_or_else(|| act.action_id.clone()),
+                act.is_mutating,
+                paths,
+            )
+        }
+        ValidatedDecision::Choice {
+            option_id,
+            action_id,
+            effective_risk,
+        } => {
+            let class = action_id
+                .as_deref()
+                .and_then(|id| registry.get(id))
+                .map(|s| s.action_class)
+                .unwrap_or(ActionClass::ReadInspect);
+            (class, *effective_risk, option_id.clone(), false, Vec::new())
+        }
+        ValidatedDecision::Binary { effective_risk, .. }
+        | ValidatedDecision::Score { effective_risk, .. } => (
+            ActionClass::ReadInspect,
+            *effective_risk,
+            request.task_type.clone(),
+            false,
+            Vec::new(),
+        ),
     }
 }
 
@@ -694,6 +928,7 @@ fn build_tier1_deterministic_result(request: &DecisionRequest) -> DecisionResult
             latency_ms: 1,
             reasoning_summary: None,
             validation_errors: Vec::new(),
+            usage: None,
         };
     }
 
@@ -709,5 +944,6 @@ fn build_tier1_deterministic_result(request: &DecisionRequest) -> DecisionResult
         latency_ms: 1,
         reasoning_summary: None,
         validation_errors: Vec::new(),
+        usage: None,
     }
 }

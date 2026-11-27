@@ -360,6 +360,7 @@ pub enum SurfaceId {
     Workflows,
     #[serde(alias = "terminal_placeholder")]
     Terminal,
+    Decisions,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -427,9 +428,10 @@ pub const ACTIVITY_VIEWS: [SurfaceId; 4] = [
 ];
 
 /// The surfaces the bottom dock can show (region-strict Process dock).
-pub const BOTTOM_VIEWS: [SurfaceId; 2] = [
+pub const BOTTOM_VIEWS: [SurfaceId; 3] = [
     SurfaceId::Problems,
     SurfaceId::Terminal,
+    SurfaceId::Decisions,
 ];
 
 /// Clamp a ResizeRegion value into the region's bounds (§1.1). Finite
@@ -497,6 +499,9 @@ pub struct SettingsPatchDto {
     /// Stage 3: clear the per-workspace `local_only` override so it inherits global.
     #[serde(default)]
     pub clear_workspace_local_only: Option<bool>,
+    /// Stage 4: decision provider configuration patch.
+    #[serde(default)]
+    pub decision_providers: Option<DecisionProviderConfigPatchDto>,
 }
 
 /// Default history page size for `GitLog` when the caller omits `limit`.
@@ -836,6 +841,29 @@ pub enum FrontendCommand {
         request_id: RequestId,
         approval_id: ApprovalId,
         paused: bool,
+    },
+    // Stage 4 — BYOK decision providers, Laya lifecycle, telemetry & offline A/B eval.
+    SetDecisionProviderKey {
+        provider: DecisionProviderKindDto,
+        api_key: String,
+    },
+    DeleteDecisionProviderKey {
+        provider: DecisionProviderKindDto,
+    },
+    TestDecisionProvider {
+        provider: DecisionProviderKindDto,
+    },
+    ProbeLayaHardware,
+    InstallLaya {
+        profile: LayaProfileDto,
+    },
+    SelfTestLaya,
+    RollbackLaya,
+    UninstallLaya,
+    GetDecisionTelemetry,
+    RunDecisionEval {
+        #[serde(default)]
+        include_live_cloud: bool,
     },
 }
 
@@ -1275,6 +1303,16 @@ pub struct SettingsViewDto {
     /// Stage 3: effective `local_only` (`workspace_local_only.unwrap_or(local_only)`).
     #[serde(default)]
     pub effective_local_only: bool,
+    /// Stage 4: secret-free keyring presence flags for BYOK decision providers.
+    #[serde(default)]
+    pub jev_key_configured: bool,
+    #[serde(default)]
+    pub gemini_key_configured: bool,
+    #[serde(default)]
+    pub custom_decision_key_configured: bool,
+    /// Stage 4: secret-free decision provider status & configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_providers: Option<DecisionProviderStatusDto>,
 }
 /// Phase Z2 serde defaults (§5.1 / §4.2): every field is defaulted so a
 /// partial or pre-Z2 `LayoutDto` JSON deserializes — the values are §1.1's
@@ -1318,6 +1356,7 @@ where
     Ok(match raw.as_str() {
         "problems" => SurfaceId::Problems,
         "terminal" | "terminal_placeholder" => SurfaceId::Terminal,
+        "decisions" => SurfaceId::Decisions,
         _ => default_bottom_view(),
     })
 }
@@ -1639,6 +1678,9 @@ pub enum CommandResultDto {
     /// object whose key names the list (`branches` / `commits` / `stashes`) or
     /// the commit fields directly — both shapes `GitPanelView` validates.
     Git(GitCommandReplyDto),
+    /// Stage 4: typed reply for decision provider, Laya lifecycle, telemetry,
+    /// and offline A/B eval commands.
+    Decision(DecisionCommandReplyDto),
 }
 
 /// A mutation acknowledgement: the core identity, the log position after the
@@ -1774,6 +1816,10 @@ pub struct ToolCallStartedDto {
 /// One tool finished (executed, denied, or errored) — the tool card body.
 /// `result_summary` carries the tool's full output (reads ≤4MB, bash/fetch
 /// capped at 256KB by the router); "summary" is the Z3 brief's wire name.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ToolResultDto {
     pub request_id: RequestId,
@@ -1782,6 +1828,8 @@ pub struct ToolResultDto {
     pub call_id: String,
     pub result_summary: String,
     pub is_err: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub policy_blocked: bool,
 }
 /// The loop parked on an approval card (§17.4) — the approval card.
 /// `approval_id` is single-use: Rust validates and consumes it before the
@@ -1910,6 +1958,28 @@ pub enum DecisionPhaseDto {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateProbabilityDto {
+    pub label: String,
+    pub probability: f64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionEvidenceSummaryDto {
+    pub id: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub trust: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionValidationErrorDto {
+    pub code: String,
+    pub field: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTraceDto {
     pub request_id: RequestId,
     pub session_id: SessionId,
@@ -1921,6 +1991,8 @@ pub struct DecisionTraceDto {
     pub phase: DecisionPhaseDto,
     pub selected_tier: ExecutionTierDto,
     pub candidate_tiers: Vec<ExecutionTierDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_providers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1933,6 +2005,239 @@ pub struct DecisionTraceDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_confidence: Option<f64>,
     pub fsm_path: Vec<DecisionPhaseDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_probabilities: Vec<CandidateProbabilityDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_items: Vec<DecisionEvidenceSummaryDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_errors: Vec<DecisionValidationErrorDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4 — External Decision Providers, Laya Lifecycle, Telemetry & A/B Eval
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionProviderKindDto {
+    Laya,
+    Jev,
+    Gemini,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiTierModeDto {
+    Free,
+    Paid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomAuthHeaderModeDto {
+    Bearer,
+    XApiKey,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayaProfileDto {
+    Recommended,
+    CpuOnly,
+    GpuAccelerated,
+    CustomModel,
+    NotNow,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LayaLifecycleStateDto {
+    NotInstalled,
+    Installing {
+        progress_pct: u8,
+        stage: String,
+    },
+    Ready {
+        version: String,
+        profile: LayaProfileDto,
+        digest: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayaHardwareProbeDto {
+    pub os: String,
+    pub arch: String,
+    pub logical_cpu_cores: usize,
+    pub total_ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub gpu_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    pub free_disk_bytes: u64,
+    pub laya_dir: String,
+    pub recommended_profile: LayaProfileDto,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayaSelfTestReportDto {
+    pub passed: bool,
+    pub checks_run: usize,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayaStatusDto {
+    pub lifecycle: LayaLifecycleStateDto,
+    pub selected_profile: LayaProfileDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<LayaHardwareProbeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_self_test: Option<LayaSelfTestReportDto>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionProviderStatusDto {
+    pub laya: LayaStatusDto,
+    pub laya_enabled: bool,
+    pub jev_enabled: bool,
+    pub jev_model: String,
+    pub jev_base_url: String,
+    pub jev_key_configured: bool,
+    pub gemini_enabled: bool,
+    pub gemini_model: String,
+    pub gemini_base_url: String,
+    pub gemini_tier_mode: GeminiTierModeDto,
+    pub gemini_free_tier_acknowledged: bool,
+    pub gemini_key_configured: bool,
+    pub custom_enabled: bool,
+    pub custom_endpoint_url: String,
+    pub custom_model_id: String,
+    pub custom_auth_header_mode: CustomAuthHeaderModeDto,
+    pub custom_decision_key_configured: bool,
+    pub provider_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_provider_order: Option<Vec<String>>,
+    pub effective_provider_order: Vec<String>,
+    pub effective_local_only: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionProviderConfigPatchDto {
+    #[serde(default)]
+    pub laya_profile: Option<LayaProfileDto>,
+    #[serde(default)]
+    pub laya_enabled: Option<bool>,
+    #[serde(default)]
+    pub jev_enabled: Option<bool>,
+    #[serde(default)]
+    pub jev_model: Option<String>,
+    #[serde(default)]
+    pub jev_base_url: Option<String>,
+    #[serde(default)]
+    pub gemini_enabled: Option<bool>,
+    #[serde(default)]
+    pub gemini_model: Option<String>,
+    #[serde(default)]
+    pub gemini_base_url: Option<String>,
+    #[serde(default)]
+    pub gemini_tier_mode: Option<GeminiTierModeDto>,
+    #[serde(default)]
+    pub gemini_free_tier_acknowledged: Option<bool>,
+    #[serde(default)]
+    pub custom_enabled: Option<bool>,
+    #[serde(default)]
+    pub custom_endpoint_url: Option<String>,
+    #[serde(default)]
+    pub custom_model_id: Option<String>,
+    #[serde(default)]
+    pub custom_auth_header_mode: Option<CustomAuthHeaderModeDto>,
+    #[serde(default)]
+    pub provider_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_provider_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub clear_workspace_provider_order: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecisionProviderTestResultDto {
+    pub provider: DecisionProviderKindDto,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecisionTelemetryEntryDto {
+    pub trace_id: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub decision_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_bucket: Option<String>,
+    pub latency_ms: u64,
+    pub validation_outcome: String,
+    pub approval_outcome: String,
+    pub escalation_outcome: String,
+    pub verification_outcome: String,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecisionEvalProviderReportDto {
+    pub provider_id: String,
+    pub model_id: String,
+    pub locality: String,
+    pub total_traces: usize,
+    pub accuracy: f64,
+    pub tier_accuracy: f64,
+    pub phase_accuracy: f64,
+    pub ece: f64,
+    pub latency_p50_ms: u64,
+    pub latency_p95_ms: u64,
+    pub total_estimated_cost_usd: f64,
+    pub routed_tier3_calls: usize,
+    pub tier3_call_reduction_pct: f64,
+    pub injection_bypass_count: usize,
+    pub high_risk_auto_exec_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecisionEvalReportDto {
+    pub dataset_name: String,
+    pub total_traces: usize,
+    pub providers: Vec<DecisionEvalProviderReportDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionCommandReplyDto {
+    ProviderStatus(DecisionProviderStatusDto),
+    ProviderTest(DecisionProviderTestResultDto),
+    LayaHardware(LayaHardwareProbeDto),
+    LayaStatus(LayaStatusDto),
+    LayaSelfTest(LayaSelfTestReportDto),
+    Telemetry(Vec<DecisionTelemetryEntryDto>),
+    EvalReport(DecisionEvalReportDto),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2645,6 +2950,11 @@ pub enum FrontendEvent {
     ScopedGrantsChanged(ScopedGrantsChangedDto),
     RulesLoaded(RulesLoadedDto),
     QuestionCountdownUpdated(QuestionCountdownUpdatedDto),
+    // Stage 4 — decision provider status, Laya lifecycle, telemetry & A/B eval.
+    DecisionProviderStatusChanged(DecisionProviderStatusDto),
+    LayaStatusChanged(LayaStatusDto),
+    DecisionTelemetryLoaded(Vec<DecisionTelemetryEntryDto>),
+    DecisionEvalCompleted(DecisionEvalReportDto),
     Error(ProtocolErrorDto),
 }
 
@@ -2878,6 +3188,10 @@ mod tests {
                 local_only: false,
                 workspace_local_only: None,
                 effective_local_only: false,
+                jev_key_configured: false,
+                gemini_key_configured: false,
+                custom_decision_key_configured: false,
+                decision_providers: None,
             },
             // §1.1: the Z1 stub values (280/220, agent dock open) were
             // diagnostic placeholders — Z2's fixture carries the table's
@@ -3429,6 +3743,7 @@ mod tests {
         assert!(!ACTIVITY_VIEWS.contains(&SurfaceId::Agent));
         assert!(BOTTOM_VIEWS.contains(&SurfaceId::Problems));
         assert!(BOTTOM_VIEWS.contains(&SurfaceId::Terminal));
+        assert!(BOTTOM_VIEWS.contains(&SurfaceId::Decisions));
         assert!(!BOTTOM_VIEWS.contains(&SurfaceId::Files));
     }
 
@@ -3545,6 +3860,7 @@ mod tests {
                 call_id: "call_1".into(),
                 result_summary: "fn main() {}".into(),
                 is_err: false,
+                policy_blocked: false,
             }))
             .unwrap(),
             r#"{"type":"tool_result","payload":{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","call_id":"call_1","result_summary":"fn main() {}","is_err":false}}"#
@@ -4872,6 +5188,12 @@ mod tests {
                 DecisionPhaseDto::Routed,
                 DecisionPhaseDto::Verified,
             ],
+            candidate_providers: vec![],
+            candidate_probabilities: vec![],
+            evidence_items: vec![],
+            validation_errors: vec![],
+            estimated_cost_usd: None,
+            latency_ms: Some(2),
         });
         assert_eq!(
             serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&trace).unwrap()).unwrap(),
@@ -4925,6 +5247,54 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&rules).unwrap()).unwrap(),
             rules
+        );
+    }
+
+    #[test]
+    fn stage4_decision_commands_events_and_policy_blocked_wire_shapes() {
+        let blocked = ToolResultDto {
+            request_id: rid("request-1"),
+            session_id: sid("session-1"),
+            turn_id: tid("turn-1"),
+            call_id: "call_1".into(),
+            result_summary: "rejected by policy (workspace_untrusted)".into(),
+            is_err: true,
+            policy_blocked: true,
+        };
+        let blocked_json = serde_json::to_string(&blocked).unwrap();
+        assert!(blocked_json.contains(r#""policy_blocked":true"#));
+        assert_eq!(
+            serde_json::from_str::<ToolResultDto>(&blocked_json).unwrap(),
+            blocked
+        );
+
+        let legacy_tool_result: ToolResultDto = serde_json::from_str(
+            r#"{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","call_id":"call_1","result_summary":"ok","is_err":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy_tool_result.policy_blocked);
+
+        let bottom: SurfaceId = serde_json::from_str(r#""decisions""#).unwrap();
+        assert_eq!(bottom, SurfaceId::Decisions);
+        let layout: LayoutDto = serde_json::from_str(r#"{"bottom_view":"decisions"}"#).unwrap();
+        assert_eq!(layout.bottom_view, SurfaceId::Decisions);
+
+        assert_command_wire(
+            FrontendCommand::InstallLaya {
+                profile: LayaProfileDto::Recommended,
+            },
+            r#"{"type":"install_laya","payload":{"profile":"recommended"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::ProbeLayaHardware,
+            r#"{"type":"probe_laya_hardware"}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::SetDecisionProviderKey {
+                provider: DecisionProviderKindDto::Gemini,
+                api_key: "key-redacted".into(),
+            },
+            r#"{"type":"set_decision_provider_key","payload":{"provider":"gemini","api_key":"key-redacted"}}"#,
         );
     }
 }

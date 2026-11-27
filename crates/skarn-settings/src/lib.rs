@@ -31,8 +31,10 @@ pub use keybind::{keybind_matches, Keybind};
 pub use settings::{
     env_var_with_legacy_fallback, env_var_with_legacy_source, is_known_provider,
     legacy_settings_dir_if_active, load_from_with_legacy_fallback, migrate_legacy_settings_dir,
-    write_atomic, AgentSettings, EditorSettings, KeybindsSettings, LayoutSettings, LspSettings,
-    Settings, SkarnSettings, UiSettings, CONFIG_DIR, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
+    write_atomic, AgentSettings, CustomAuthHeaderMode, DecisionProviderSettings, EditorSettings,
+    GeminiTierMode, KeybindsSettings, LayoutSettings, LspSettings, Settings, SkarnSettings,
+    UiSettings, CONFIG_DIR, DEFAULT_GEMINI_DECISIONS_BASE_URL, DEFAULT_GEMINI_DECISIONS_MODEL,
+    DEFAULT_JEV_BASE_URL, DEFAULT_JEV_MODEL, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
     EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, KNOWN_PROVIDER_IDS, LEGACY_CONFIG_DIR,
     LEGACY_SETTINGS_DIR_ENV, MIGRATION_MARKER_FILE, SCHEMA_VERSION, SETTINGS_DIR_ENV,
     SETTINGS_FILE_NAME,

@@ -181,6 +181,51 @@ impl ValidationError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateProbability {
+    pub label: String,
+    pub probability: f64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DecisionProviderPreference {
+    pub provider_order: Vec<String>,
+    #[serde(default)]
+    pub workspace_override: Option<Vec<String>>,
+}
+
+impl Default for DecisionProviderPreference {
+    fn default() -> Self {
+        Self {
+            provider_order: vec![
+                "laya".to_owned(),
+                "jev".to_owned(),
+                "gemini".to_owned(),
+                "custom".to_owned(),
+            ],
+            workspace_override: None,
+        }
+    }
+}
+
+impl DecisionProviderPreference {
+    pub fn effective_order(&self) -> &[String] {
+        self.workspace_override
+            .as_deref()
+            .unwrap_or(&self.provider_order)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionResult {
     pub provider: String,
@@ -194,6 +239,8 @@ pub struct DecisionResult {
     pub latency_ms: u64,
     pub reasoning_summary: Option<String>,
     pub validation_errors: Vec<ValidationError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProviderUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,6 +296,8 @@ pub struct RoutingExplanation {
     pub trace_id: String,
     pub selected_tier: ExecutionTier,
     pub candidate_tiers: Vec<ExecutionTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_providers: Vec<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub hop_count: u8,
@@ -257,6 +306,10 @@ pub struct RoutingExplanation {
     pub calibrated_threshold: Option<f64>,
     pub raw_confidence: Option<f64>,
     pub fsm_path: Vec<DecisionPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProviderUsage>,
+    #[serde(default)]
+    pub latency_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

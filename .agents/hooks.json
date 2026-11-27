@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"E:/Projects/Selora IDE/.agents/hooks/pre-tool-guard.mjs\"",
+            "command": "node \""E:\Projects\Skarn\.agents\hooks\pre-tool-guard.mjs\",
             "timeout": 15
           }
         ]
@@ -22,7 +22,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"E:/Projects/Selora IDE/.agents/hooks/post-tool-audit.mjs\"",
+            "command": "node \""E:\Projects\Skarn\.agents\hooks\pre-tool-guard.mjs\"",
             "timeout": 20
           }
         ]
@@ -34,7 +34,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node \"E:/Projects/Selora IDE/.agents/hooks/stop-verification-gate.mjs\"",
+        "command": "node \""E:\Projects\Skarn\.agents\hooks\pre-tool-guard.mjs\"",
         "timeout": 120
       }
     ]

@@ -52,25 +52,27 @@ use skarn_ai::{
 };
 use skarn_core::SkarnError;
 use skarn_decision::{
-    ActionClass, CheckpointError, DecisionCancelToken, DecisionPhase, ExecutionTier, GrantDecision,
-    PermissionMode, RiskLevel, RuleScope, RulesBoundaryPolicy, RulesLoader, ScopedGrantEntry,
-    ScopedPolicyStore, TurnCheckpointManifest, TurnCheckpointStore, WorkspaceStateReader,
+    ActionClass, CheckpointError, DecisionCancelToken, DecisionOrchestrator, DecisionPhase,
+    DecisionProvider, DecisionProviderPreference, DecisionTelemetryRecord, DecisionTelemetrySink,
+    DevMockLayaRuntimeAdapter, ExecutionTier, GrantDecision, LayaInstallProfile, PermissionMode,
+    RiskLevel, RuleScope, RulesBoundaryPolicy, RulesLoader, ScopedGrantEntry, ScopedPolicyStore,
+    TurnCheckpointManifest, TurnCheckpointStore, WorkspaceStateReader,
 };
 use skarn_protocol::{
     validate_and_consume_approval, ActionClassDto, AgentCompactionFailedDto, AgentModeDto,
     AgentParkSummaryDto, AgentPhase, AgentSessionSummaryDto, AgentStateDto, AgentTurnDoneDto,
-    ApprovalDto, ApprovalId, ApprovalNeededDto, AttachmentKindDto, ChatCompletedDto, ChatDeltaDto,
-    ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus, DecisionDto, DecisionPhaseDto,
-    DecisionPromptDto, DecisionTraceDto, ExecutionTierDto, FrontendEvent, GrantDecisionDto,
-    MessageDto, MessageId, MessageRole, ModelDto, ModelsDto, PlanApprovalDto, PlanPhaseDto,
-    PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto, QuestionPromptOptionDto,
-    QuestionTimeoutDto, RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto, RulesLoadedDto,
-    ScopedGrantDto,
-    ScopedGrantsChangedDto, SessionDto, SessionId, SkarnStatusDto, SubagentActivityDto,
-    SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
-    SubagentRunState, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
-    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, TurnCheckpointFileDto,
-    TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    ApprovalDto, ApprovalId, ApprovalNeededDto, AttachmentKindDto, CandidateProbabilityDto,
+    ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
+    DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
+    DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
+    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageRole, ModelDto, ModelsDto,
+    PlanApprovalDto, PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
+    QuestionPromptOptionDto, QuestionTimeoutDto, RequestId, RiskLevelDto, RuleScopeDto,
+    RuleSourceDto, RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto, SessionDto, SessionId,
+    SkarnStatusDto, SubagentActivityDto, SubagentArtifactDto, SubagentCancelledDto,
+    SubagentCompletedDto, SubagentPolicyDto, SubagentRunState, ToastDto, ToastSeverity, TodoDto,
+    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
+    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -234,6 +236,149 @@ impl ApiKeySource {
             Self::Keyring => false,
             #[cfg(test)]
             Self::Fixed(_) | Self::Mutable(_) => true,
+        }
+    }
+}
+
+/// Strict OS-keyring storage for Stage 4 BYOK decision provider keys.
+/// Zero plaintext settings fallback; test states use an isolated in-memory map
+/// so unit tests never touch the OS Credential Manager.
+#[derive(Clone)]
+pub(crate) enum DecisionKeyStore {
+    Keyring,
+    #[cfg(test)]
+    InMemory(Arc<Mutex<BTreeMap<DecisionProviderKindDto, String>>>),
+}
+
+impl DecisionKeyStore {
+    fn from_api_source(source: &ApiKeySource) -> Self {
+        if source.is_test_override() {
+            #[cfg(test)]
+            {
+                return Self::InMemory(Arc::new(Mutex::new(BTreeMap::new())));
+            }
+        }
+        Self::Keyring
+    }
+
+    pub(crate) fn get(&self, kind: DecisionProviderKindDto) -> Result<Option<String>, ProtocolErrorDto> {
+        if kind == DecisionProviderKindDto::Laya {
+            return Ok(None);
+        }
+        match self {
+            Self::Keyring => {
+                let res = match kind {
+                    DecisionProviderKindDto::Jev => skarn_settings::keyring::jev_key_get(),
+                    DecisionProviderKindDto::Gemini => {
+                        skarn_settings::keyring::gemini_decisions_key_get()
+                    }
+                    DecisionProviderKindDto::Custom => {
+                        skarn_settings::keyring::custom_decision_key_get()
+                    }
+                    DecisionProviderKindDto::Laya => Ok(None),
+                };
+                match res {
+                    Ok(Some(v)) if !v.trim().is_empty() => Ok(Some(v.trim().to_owned())),
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(ProtocolErrorDto {
+                        code: "keyring_unavailable".into(),
+                        message: format!("Could not read decision provider key from keyring: {err}"),
+                        retryable: true,
+                    }),
+                }
+            }
+            #[cfg(test)]
+            Self::InMemory(map) => Ok(map
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&kind)
+                .cloned()),
+        }
+    }
+
+    pub(crate) fn has_key(&self, kind: DecisionProviderKindDto) -> bool {
+        matches!(self.get(kind), Ok(Some(_)))
+    }
+
+    pub(crate) fn set(
+        &self,
+        kind: DecisionProviderKindDto,
+        value: &str,
+    ) -> Result<(), ProtocolErrorDto> {
+        if kind == DecisionProviderKindDto::Laya {
+            return Err(ProtocolErrorDto {
+                code: "invalid_decision_provider".into(),
+                message: "Laya is a local runtime and does not use an API key.".into(),
+                retryable: false,
+            });
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolErrorDto {
+                code: "invalid_api_key".into(),
+                message: "Decision provider API key cannot be empty.".into(),
+                retryable: false,
+            });
+        }
+        match self {
+            Self::Keyring => {
+                let res = match kind {
+                    DecisionProviderKindDto::Jev => skarn_settings::keyring::jev_key_set(trimmed),
+                    DecisionProviderKindDto::Gemini => {
+                        skarn_settings::keyring::gemini_decisions_key_set(trimmed)
+                    }
+                    DecisionProviderKindDto::Custom => {
+                        skarn_settings::keyring::custom_decision_key_set(trimmed)
+                    }
+                    DecisionProviderKindDto::Laya => unreachable!(),
+                };
+                res.map_err(|err| ProtocolErrorDto {
+                    code: "keyring_write_failed".into(),
+                    message: format!("Could not store decision provider key in keyring: {err}"),
+                    retryable: true,
+                })
+            }
+            #[cfg(test)]
+            Self::InMemory(map) => {
+                map.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(kind, trimmed.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn delete(&self, kind: DecisionProviderKindDto) -> Result<(), ProtocolErrorDto> {
+        if kind == DecisionProviderKindDto::Laya {
+            return Err(ProtocolErrorDto {
+                code: "invalid_decision_provider".into(),
+                message: "Laya is a local runtime and does not use an API key.".into(),
+                retryable: false,
+            });
+        }
+        match self {
+            Self::Keyring => {
+                let res = match kind {
+                    DecisionProviderKindDto::Jev => skarn_settings::keyring::jev_key_delete(),
+                    DecisionProviderKindDto::Gemini => {
+                        skarn_settings::keyring::gemini_decisions_key_delete()
+                    }
+                    DecisionProviderKindDto::Custom => {
+                        skarn_settings::keyring::custom_decision_key_delete()
+                    }
+                    DecisionProviderKindDto::Laya => unreachable!(),
+                };
+                res.map_err(|err| ProtocolErrorDto {
+                    code: "keyring_delete_failed".into(),
+                    message: format!("Could not delete decision provider key from keyring: {err}"),
+                    retryable: true,
+                })
+            }
+            #[cfg(test)]
+            Self::InMemory(map) => {
+                map.lock().unwrap_or_else(|p| p.into_inner()).remove(&kind);
+                Ok(())
+            }
         }
     }
 }
@@ -530,11 +675,23 @@ pub(crate) struct SessionEngine {
     active_cancel_tokens: Mutex<BTreeMap<RequestId, DecisionCancelToken>>,
     question_timeouts: Mutex<BTreeMap<ApprovalId, QuestionTimeoutDto>>,
     rules_state: Mutex<(Vec<RuleSourceDto>, String, Option<String>)>,
+    decision_settings: Mutex<skarn_settings::DecisionProviderSettings>,
+    workspace_provider_order: Mutex<Option<Vec<String>>>,
+    decision_keys: DecisionKeyStore,
+    telemetry_sink: Mutex<Arc<DecisionTelemetrySink>>,
 }
 
 impl SessionEngine {
     pub(crate) fn new(config: EngineConfig) -> Self {
         let initial_key = config.key_source.get().ok().flatten();
+        let decision_keys = DecisionKeyStore::from_api_source(&config.key_source);
+        let initial_telemetry = if config.key_source.is_test_override() {
+            Arc::new(DecisionTelemetrySink::new_in_memory(256))
+        } else if let Some(path) = skarn_decision::telemetry::default_telemetry_jsonl_path() {
+            Arc::new(DecisionTelemetrySink::with_jsonl_path(512, path))
+        } else {
+            Arc::new(DecisionTelemetrySink::new_in_memory(512))
+        };
         // Never fabricate models or report Connected before real discovery.
         let initial_connection = ConnectionStatus::Disconnected;
         let initial_models = Vec::new();
@@ -592,6 +749,10 @@ impl SessionEngine {
             active_cancel_tokens: Mutex::new(BTreeMap::new()),
             question_timeouts: Mutex::new(BTreeMap::new()),
             rules_state: Mutex::new((Vec::new(), String::new(), None)),
+            decision_settings: Mutex::new(skarn_settings::DecisionProviderSettings::default()),
+            workspace_provider_order: Mutex::new(None),
+            decision_keys,
+            telemetry_sink: Mutex::new(initial_telemetry),
             subagents: runtime,
             subagent_events: Mutex::new(Some(rx)),
             subagent_cards: Mutex::new(BTreeMap::new()),
@@ -642,12 +803,283 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Arc::new(TurnCheckpointStore::new(app_data_dir.join("checkpoints")));
+        let telemetry_path = app_data_dir.join("telemetry").join("decisions.jsonl");
+        let sink = if self.config.key_source.is_test_override() {
+            Arc::new(DecisionTelemetrySink::with_jsonl_path(256, telemetry_path))
+        } else if let Some(default_path) = skarn_decision::telemetry::default_telemetry_jsonl_path() {
+            Arc::new(DecisionTelemetrySink::with_jsonl_path(512, default_path))
+        } else {
+            Arc::new(DecisionTelemetrySink::with_jsonl_path(512, telemetry_path))
+        };
+        *self
+            .telemetry_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
     }
 
     pub(crate) fn live_trust(&self) -> Arc<LiveTrustState> {
         Arc::clone(&self.trust)
     }
 
+    pub(crate) fn decision_keys(&self) -> &DecisionKeyStore {
+        &self.decision_keys
+    }
+
+    pub(crate) fn set_decision_settings(
+        &self,
+        settings: skarn_settings::DecisionProviderSettings,
+    ) {
+        *self
+            .decision_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+    }
+
+    pub(crate) fn decision_settings(&self) -> skarn_settings::DecisionProviderSettings {
+        self.decision_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_workspace_provider_order(&self, order: Option<Vec<String>>) {
+        *self
+            .workspace_provider_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = order;
+    }
+
+    pub(crate) fn workspace_provider_order(&self) -> Option<Vec<String>> {
+        self.workspace_provider_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn telemetry_snapshot(&self) -> Vec<DecisionTelemetryRecord> {
+        let sink = self
+            .telemetry_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        sink.snapshot()
+    }
+
+    pub(crate) fn record_decision_telemetry(&self, trace: &skarn_ai::ToolDecisionTrace) {
+        let sink = self
+            .telemetry_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let validation_outcome = if trace.validation_errors.is_empty() {
+            "passed".to_owned()
+        } else {
+            "rejected".to_owned()
+        };
+        let approval_outcome = match trace.phase {
+            DecisionPhase::ApprovalPending => "pending",
+            DecisionPhase::Executed | DecisionPhase::Verified => "approved_or_auto",
+            DecisionPhase::Rejected => "rejected",
+            DecisionPhase::Cancelled => "cancelled",
+            DecisionPhase::Stale => "stale",
+            DecisionPhase::Failed => "failed",
+            _ => "none",
+        };
+        let escalation_outcome = if trace.explanation.hop_count > 1 {
+            format!("hop_{}", trace.explanation.hop_count)
+        } else if trace.explanation.privacy_blocked_cloud {
+            "local_only_blocked".to_owned()
+        } else {
+            "direct".to_owned()
+        };
+        let verification_outcome = match trace.phase {
+            DecisionPhase::Verified => "verified",
+            DecisionPhase::Failed => "failed",
+            DecisionPhase::Stale => "stale",
+            DecisionPhase::Cancelled => "cancelled",
+            DecisionPhase::Rejected => "rejected",
+            _ => "pending",
+        };
+        let record = DecisionTelemetryRecord {
+            trace_id: skarn_decision::scrub_secrets(&trace.explanation.trace_id),
+            timestamp_ms: skarn_ai::now_millis(),
+            provider_id: trace
+                .explanation
+                .provider_id
+                .as_deref()
+                .map(skarn_decision::scrub_secrets),
+            model_id: trace
+                .explanation
+                .model_id
+                .as_deref()
+                .map(skarn_decision::scrub_secrets),
+            decision_type: skarn_decision::DecisionType::Action,
+            confidence_bucket: trace
+                .explanation
+                .raw_confidence
+                .and_then(skarn_decision::ConfidenceBucket::from_confidence),
+            latency_ms: trace.explanation.latency_ms,
+            validation_outcome,
+            approval_outcome: approval_outcome.to_owned(),
+            escalation_outcome,
+            verification_outcome: verification_outcome.to_owned(),
+            estimated_cost_usd: trace
+                .explanation
+                .usage
+                .map(|u| u.estimated_cost_usd)
+                .unwrap_or(0.0),
+        };
+        sink.record(record);
+    }
+
+    pub(crate) fn build_decision_provider_for_test(
+        &self,
+        kind: DecisionProviderKindDto,
+    ) -> Result<Arc<dyn DecisionProvider>, ProtocolErrorDto> {
+        let ds = self.decision_settings();
+        match kind {
+            DecisionProviderKindDto::Laya => Ok(Arc::new(DevMockLayaRuntimeAdapter::new(
+                ds.laya_profile,
+            ))),
+            DecisionProviderKindDto::Jev => {
+                let key = self
+                    .decision_keys
+                    .get(DecisionProviderKindDto::Jev)?
+                    .ok_or_else(|| ProtocolErrorDto {
+                        code: "missing_decision_provider_key".into(),
+                        message: "Jev API key is not configured in the OS keyring.".into(),
+                        retryable: false,
+                    })?;
+                self.register_subagent_redaction_key(&key);
+                if let Err(err) = skarn_ai::validate_decision_endpoint_url(&ds.jev_base_url) {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_decision_provider_config".into(),
+                        message: err.to_string(),
+                        retryable: false,
+                    });
+                }
+                Ok(Arc::new(skarn_ai::JevDecisionProvider::new(
+                    skarn_ai::JevConfig {
+                        base_url: ds.jev_base_url,
+                        model: ds.jev_model,
+                        api_key: key,
+                    },
+                )))
+            }
+            DecisionProviderKindDto::Gemini => {
+                let key = self
+                    .decision_keys
+                    .get(DecisionProviderKindDto::Gemini)?
+                    .ok_or_else(|| ProtocolErrorDto {
+                        code: "missing_decision_provider_key".into(),
+                        message: "Gemini Decisions API key is not configured in the OS keyring."
+                            .into(),
+                        retryable: false,
+                    })?;
+                self.register_subagent_redaction_key(&key);
+                if let Err(err) = skarn_ai::validate_decision_endpoint_url(&ds.gemini_base_url) {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_decision_provider_config".into(),
+                        message: err.to_string(),
+                        retryable: false,
+                    });
+                }
+                let tier_mode = match ds.gemini_tier_mode {
+                    skarn_settings::GeminiTierMode::Free => skarn_ai::GeminiTierMode::Free,
+                    skarn_settings::GeminiTierMode::Paid => skarn_ai::GeminiTierMode::Paid,
+                };
+                Ok(Arc::new(skarn_ai::GeminiDecisionsProvider::new(
+                    skarn_ai::GeminiDecisionsConfig {
+                        base_url: ds.gemini_base_url,
+                        model: ds.gemini_model,
+                        api_key: key,
+                        tier_mode,
+                        free_tier_acknowledged: ds.gemini_free_tier_acknowledged,
+                    },
+                )))
+            }
+            DecisionProviderKindDto::Custom => {
+                let key = self
+                    .decision_keys
+                    .get(DecisionProviderKindDto::Custom)?
+                    .ok_or_else(|| ProtocolErrorDto {
+                        code: "missing_decision_provider_key".into(),
+                        message: "Custom decision provider API key is not configured in the OS keyring."
+                            .into(),
+                        retryable: false,
+                    })?;
+                self.register_subagent_redaction_key(&key);
+                if let Err(err) =
+                    skarn_ai::validate_decision_endpoint_url(&ds.custom_endpoint_url)
+                {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_decision_provider_config".into(),
+                        message: err.to_string(),
+                        retryable: false,
+                    });
+                }
+                let auth_header_mode = match ds.custom_auth_header_mode {
+                    skarn_settings::CustomAuthHeaderMode::Bearer => {
+                        skarn_ai::CustomAuthHeaderMode::Bearer
+                    }
+                    skarn_settings::CustomAuthHeaderMode::XApiKey => {
+                        skarn_ai::CustomAuthHeaderMode::XApiKey
+                    }
+                };
+                Ok(Arc::new(skarn_ai::CustomDecisionProvider::new(
+                    skarn_ai::CustomDecisionConfig {
+                        endpoint_url: ds.custom_endpoint_url,
+                        model_id: ds.custom_model_id,
+                        auth_header_mode,
+                        api_key: key,
+                    },
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn build_decision_orchestrator(&self) -> Arc<DecisionOrchestrator> {
+        let ds = self.decision_settings();
+        let ws_order = self.workspace_provider_order();
+        let local_only = self.trust.effective_local_only();
+        let mut providers: Vec<Arc<dyn DecisionProvider>> = Vec::new();
+        if ds.laya_enabled && ds.laya_profile != LayaInstallProfile::NotNow {
+            providers.push(Arc::new(DevMockLayaRuntimeAdapter::new(ds.laya_profile)));
+        }
+        if !local_only {
+            if ds.jev_enabled {
+                if let Ok(p) = self.build_decision_provider_for_test(DecisionProviderKindDto::Jev) {
+                    providers.push(p);
+                }
+            }
+            if ds.gemini_enabled {
+                if let Ok(p) =
+                    self.build_decision_provider_for_test(DecisionProviderKindDto::Gemini)
+                {
+                    providers.push(p);
+                }
+            }
+            if ds.custom_enabled {
+                if let Ok(p) =
+                    self.build_decision_provider_for_test(DecisionProviderKindDto::Custom)
+                {
+                    providers.push(p);
+                }
+            }
+        }
+        Arc::new(
+            DecisionOrchestrator::new(
+                skarn_decision::CalibrationTable::default(),
+                providers,
+            )
+            .with_preferences(&DecisionProviderPreference {
+                provider_order: ds.provider_order,
+                workspace_override: ws_order,
+            }),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_app_data_dir(&self, dir: PathBuf) {
         *self
             .app_data_dir
@@ -658,6 +1090,14 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Arc::new(TurnCheckpointStore::new(dir.join("checkpoints")));
+        let sink = Arc::new(DecisionTelemetrySink::with_jsonl_path(
+            256,
+            dir.join("telemetry").join("decisions.jsonl"),
+        ));
+        *self
+            .telemetry_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
     }
 
     pub(crate) fn refresh_workspace_buffers(&self) {
@@ -2607,11 +3047,13 @@ impl SessionEngine {
             ..tool_settings.clone()
         };
         self.register_subagent_redaction_key(&api_key);
+        let orchestrator = self.build_decision_orchestrator();
         let backend: Arc<dyn skarn_ai::SubagentBackend> = Arc::new(DesktopSubagentBackend {
             root: root.clone(),
             settings: child_settings,
             base_url: self.base_url(),
             api_key: api_key.clone(),
+            orchestrator: Arc::clone(&orchestrator),
         });
         let checkpoint_store = self
             .checkpoint_store
@@ -2626,6 +3068,7 @@ impl SessionEngine {
                 .with_subagent_backend(backend, model.clone(), caps.clone())
                 .with_permission_mode(perm_mode)
                 .with_workspace_reader(self.workspace_reader_for(&root))
+                .with_orchestrator(orchestrator)
                 .with_scoped_policy(Arc::clone(&self.scoped_policy))
                 .with_checkpoint_store(
                     checkpoint_store,
@@ -3540,7 +3983,7 @@ impl SessionEngine {
         Ok(key)
     }
 
-    fn register_subagent_redaction_key(&self, key: &str) {
+    pub(crate) fn register_subagent_redaction_key(&self, key: &str) {
         if key.is_empty() {
             return;
         }
@@ -4115,6 +4558,7 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                         call_id: redact_with_keys(&result.id, &keys),
                         result_summary: redact_with_keys(&result.content, &keys),
                         is_err: !result.ok,
+                        policy_blocked: result.policy_blocked,
                     }),
                     Some(request_id.clone()),
                     session_id.clone(),
@@ -4225,6 +4669,7 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 );
             }
             skarn_ai::AgentEvent::DecisionTrace(trace) => {
+                engine.record_decision_telemetry(&trace);
                 log.record_session(
                     &app,
                     FrontendEvent::DecisionTrace(decision_trace_dto(
@@ -4862,6 +5307,7 @@ struct DesktopSubagentBackend {
     settings: skarn_ai::AgentToolSettings,
     base_url: String,
     api_key: String,
+    orchestrator: Arc<DecisionOrchestrator>,
 }
 
 impl skarn_ai::SubagentBackend for DesktopSubagentBackend {
@@ -4872,8 +5318,9 @@ impl skarn_ai::SubagentBackend for DesktopSubagentBackend {
     }
 
     fn tools(&self, policy: skarn_ai::SubagentPolicy) -> Result<Box<dyn ToolRunner>, String> {
-        let context =
-            ToolContext::new(self.root.clone(), self.settings.clone()).with_policy(policy);
+        let context = ToolContext::new(self.root.clone(), self.settings.clone())
+            .with_policy(policy)
+            .with_orchestrator(Arc::clone(&self.orchestrator));
         Ok(Box::new(RouterToolRunner::new(context)))
     }
 }
@@ -6076,6 +6523,11 @@ fn decision_trace_dto(
             .copied()
             .map(execution_tier_dto)
             .collect(),
+        candidate_providers: expl
+            .candidate_providers
+            .iter()
+            .map(|p| redact_with_keys(p, keys))
+            .collect(),
         provider_id: expl
             .provider_id
             .as_deref()
@@ -6095,6 +6547,36 @@ fn decision_trace_dto(
             .copied()
             .map(decision_phase_dto)
             .collect(),
+        candidate_probabilities: trace
+            .candidate_probabilities
+            .iter()
+            .map(|cp| CandidateProbabilityDto {
+                label: redact_with_keys(&cp.label, keys),
+                probability: cp.probability,
+            })
+            .collect(),
+        evidence_items: trace
+            .evidence_items
+            .iter()
+            .map(|ev| DecisionEvidenceSummaryDto {
+                id: redact_with_keys(&ev.id, keys),
+                source_kind: format!("{:?}", ev.source_kind),
+                source_ref: redact_with_keys(&ev.source_ref, keys),
+                trust: format!("{:?}", ev.trust),
+                summary: redact_with_keys(&ev.summary, keys),
+            })
+            .collect(),
+        validation_errors: trace
+            .validation_errors
+            .iter()
+            .map(|ve| DecisionValidationErrorDto {
+                code: redact_with_keys(&ve.code, keys),
+                field: redact_with_keys(&ve.field, keys),
+                message: redact_with_keys(&ve.message, keys),
+            })
+            .collect(),
+        estimated_cost_usd: expl.usage.map(|u| u.estimated_cost_usd),
+        latency_ms: Some(expl.latency_ms),
     }
 }
 

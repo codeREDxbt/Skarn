@@ -165,6 +165,136 @@ pub struct Settings {
     /// transparent — the JSON is identical).
     #[serde(default)]
     pub agent: Box<AgentSettings>,
+
+    /// Stage 4: Decision provider configuration (Laya, TypeSafe Jev, Google
+    /// Gemini Decisions API, Custom structured-decision endpoint, and global
+    /// routing order). API keys live exclusively in the OS Credential Manager.
+    #[serde(default)]
+    pub decision_providers: DecisionProviderSettings,
+}
+
+pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
+pub const DEFAULT_JEV_BASE_URL: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DEFAULT_GEMINI_DECISIONS_MODEL: &str = "gemini-decision-1";
+pub const DEFAULT_GEMINI_DECISIONS_BASE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/decisions";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiTierMode {
+    Free,
+    Paid,
+}
+
+impl Default for GeminiTierMode {
+    fn default() -> Self {
+        Self::Free
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomAuthHeaderMode {
+    Bearer,
+    XApiKey,
+}
+
+impl Default for CustomAuthHeaderMode {
+    fn default() -> Self {
+        Self::Bearer
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_jev_model() -> String {
+    DEFAULT_JEV_MODEL.to_owned()
+}
+
+fn default_jev_base_url() -> String {
+    DEFAULT_JEV_BASE_URL.to_owned()
+}
+
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_DECISIONS_MODEL.to_owned()
+}
+
+fn default_gemini_base_url() -> String {
+    DEFAULT_GEMINI_DECISIONS_BASE_URL.to_owned()
+}
+
+fn default_decision_provider_order() -> Vec<String> {
+    vec![
+        "laya".to_owned(),
+        "jev".to_owned(),
+        "gemini".to_owned(),
+        "custom".to_owned(),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionProviderSettings {
+    #[serde(default)]
+    pub laya_profile: skarn_decision::LayaInstallProfile,
+    #[serde(default)]
+    pub laya_active_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub laya_enabled: bool,
+
+    #[serde(default)]
+    pub jev_enabled: bool,
+    #[serde(default = "default_jev_model")]
+    pub jev_model: String,
+    #[serde(default = "default_jev_base_url")]
+    pub jev_base_url: String,
+
+    #[serde(default)]
+    pub gemini_enabled: bool,
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
+    #[serde(default = "default_gemini_base_url")]
+    pub gemini_base_url: String,
+    #[serde(default)]
+    pub gemini_tier_mode: GeminiTierMode,
+    #[serde(default)]
+    pub gemini_free_tier_acknowledged: bool,
+
+    #[serde(default)]
+    pub custom_enabled: bool,
+    #[serde(default)]
+    pub custom_endpoint_url: String,
+    #[serde(default)]
+    pub custom_model_id: String,
+    #[serde(default)]
+    pub custom_auth_header_mode: CustomAuthHeaderMode,
+
+    #[serde(default = "default_decision_provider_order")]
+    pub provider_order: Vec<String>,
+}
+
+impl Default for DecisionProviderSettings {
+    fn default() -> Self {
+        Self {
+            laya_profile: skarn_decision::LayaInstallProfile::default(),
+            laya_active_version: None,
+            laya_enabled: true,
+            jev_enabled: false,
+            jev_model: default_jev_model(),
+            jev_base_url: default_jev_base_url(),
+            gemini_enabled: false,
+            gemini_model: default_gemini_model(),
+            gemini_base_url: default_gemini_base_url(),
+            gemini_tier_mode: GeminiTierMode::Free,
+            gemini_free_tier_acknowledged: false,
+            custom_enabled: false,
+            custom_endpoint_url: String::new(),
+            custom_model_id: String::new(),
+            custom_auth_header_mode: CustomAuthHeaderMode::Bearer,
+            provider_order: default_decision_provider_order(),
+        }
+    }
 }
 
 /// `editor.*` (ARCHITECTURE.md §8.1).
@@ -541,6 +671,7 @@ impl Default for Settings {
             keybinds: KeybindsSettings::default(),
             layout: LayoutSettings::default(),
             agent: Box::new(AgentSettings::default()),
+            decision_providers: DecisionProviderSettings::default(),
         }
     }
 }

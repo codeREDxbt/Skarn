@@ -1,12 +1,16 @@
 use skarn_protocol::{
     clamp_region_size, ApprovalId, BootstrapState, BufferSnapshotDto, CommandAckDto,
-    CommandResultDto, CoreInstanceId, DecisionDto, EventEnvelope, FileTreeDto, FrontendCommand,
-    FrontendEvent, GitCommandReplyDto, LayoutConstraintsDto, LayoutDto, ProtocolErrorDto, RegionId,
-    RequestEnvelope, RequestId, SessionId, SettingsPatchDto, SettingsViewDto, SurfaceId, ToastDto,
-    ToastSeverity, WorkflowApprovalNeededDto, WorkflowArtifactDto, WorkflowArtifactEventDto,
-    WorkflowFinishedDto, WorkflowPhaseDto, WorkflowPhaseEventDto, WorkflowReportDto,
-    WorkflowReportEventDto, WorkflowSpecDto, WorkflowStartedDto, WorkflowStatus, WorkflowStepDto,
-    WorkflowStepEventDto, WorkspaceId, PROTOCOL_VERSION,
+    CommandResultDto, CoreInstanceId, CustomAuthHeaderModeDto, DecisionCommandReplyDto, DecisionDto,
+    DecisionEvalProviderReportDto, DecisionEvalReportDto, DecisionProviderKindDto,
+    DecisionProviderStatusDto, DecisionProviderTestResultDto, DecisionTelemetryEntryDto,
+    EventEnvelope, FileTreeDto, FrontendCommand, FrontendEvent, GeminiTierModeDto,
+    GitCommandReplyDto, LayaHardwareProbeDto, LayaLifecycleStateDto, LayaProfileDto,
+    LayaSelfTestReportDto, LayaStatusDto, LayoutConstraintsDto, LayoutDto, ProtocolErrorDto,
+    RegionId, RequestEnvelope, RequestId, SessionId, SettingsPatchDto, SettingsViewDto, SurfaceId,
+    ToastDto, ToastSeverity, WorkflowApprovalNeededDto, WorkflowArtifactDto,
+    WorkflowArtifactEventDto, WorkflowFinishedDto, WorkflowPhaseDto, WorkflowPhaseEventDto,
+    WorkflowReportDto, WorkflowReportEventDto, WorkflowSpecDto, WorkflowStartedDto,
+    WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto, WorkspaceId, PROTOCOL_VERSION,
 };
 use skarn_settings::LayoutSettings;
 use std::{
@@ -934,17 +938,232 @@ fn workflow_has_ambiguous_command(journal: &skarn_workflow::journal::LoadedJourn
         .any(|(index, is_command)| *is_command && finished.get(index) != Some(&true))
 }
 
+fn laya_profile_from_dto(dto: LayaProfileDto) -> skarn_decision::LayaInstallProfile {
+    match dto {
+        LayaProfileDto::Recommended => skarn_decision::LayaInstallProfile::Recommended,
+        LayaProfileDto::CpuOnly => skarn_decision::LayaInstallProfile::CpuOnly,
+        LayaProfileDto::GpuAccelerated => skarn_decision::LayaInstallProfile::GpuAccelerated,
+        LayaProfileDto::CustomModel => skarn_decision::LayaInstallProfile::CustomModel,
+        LayaProfileDto::NotNow => skarn_decision::LayaInstallProfile::NotNow,
+    }
+}
+
+fn laya_profile_to_dto(profile: skarn_decision::LayaInstallProfile) -> LayaProfileDto {
+    match profile {
+        skarn_decision::LayaInstallProfile::Recommended => LayaProfileDto::Recommended,
+        skarn_decision::LayaInstallProfile::CpuOnly => LayaProfileDto::CpuOnly,
+        skarn_decision::LayaInstallProfile::GpuAccelerated => LayaProfileDto::GpuAccelerated,
+        skarn_decision::LayaInstallProfile::CustomModel => LayaProfileDto::CustomModel,
+        skarn_decision::LayaInstallProfile::NotNow => LayaProfileDto::NotNow,
+    }
+}
+
+fn laya_probe_to_dto(probe: &skarn_decision::LayaHardwareProbe) -> LayaHardwareProbeDto {
+    LayaHardwareProbeDto {
+        os: probe.os.clone(),
+        arch: probe.arch.clone(),
+        logical_cpu_cores: probe.logical_cpu_cores,
+        total_ram_bytes: probe.total_ram_bytes,
+        available_ram_bytes: probe.available_ram_bytes,
+        gpu_present: probe.gpu_present,
+        gpu_name: probe.gpu_name.clone(),
+        free_disk_bytes: probe.free_disk_bytes,
+        laya_dir: probe.laya_dir.clone(),
+        recommended_profile: laya_profile_to_dto(probe.recommended_profile),
+    }
+}
+
+fn laya_lifecycle_to_dto(state: &skarn_decision::LayaLifecycleState) -> LayaLifecycleStateDto {
+    match state {
+        skarn_decision::LayaLifecycleState::NotInstalled => LayaLifecycleStateDto::NotInstalled,
+        skarn_decision::LayaLifecycleState::Installing {
+            progress_pct,
+            stage,
+        } => LayaLifecycleStateDto::Installing {
+            progress_pct: *progress_pct,
+            stage: stage.clone(),
+        },
+        skarn_decision::LayaLifecycleState::Ready {
+            version,
+            profile,
+            digest,
+        } => LayaLifecycleStateDto::Ready {
+            version: version.clone(),
+            profile: laya_profile_to_dto(*profile),
+            digest: digest.clone(),
+        },
+        skarn_decision::LayaLifecycleState::Failed { reason } => LayaLifecycleStateDto::Failed {
+            reason: skarn_decision::scrub_secrets(reason),
+        },
+    }
+}
+
+fn laya_status_dto(
+    manager: &skarn_decision::LayaLifecycleManager,
+    selected_profile: skarn_decision::LayaInstallProfile,
+    last_self_test: Option<LayaSelfTestReportDto>,
+    include_hardware: bool,
+) -> LayaStatusDto {
+    let meta = manager.active_metadata();
+    let lifecycle = laya_lifecycle_to_dto(&manager.state());
+    let hardware = if include_hardware {
+        Some(laya_probe_to_dto(&skarn_decision::LayaHardwareProbe::probe_in(
+            manager.root(),
+        )))
+    } else {
+        None
+    };
+    LayaStatusDto {
+        lifecycle,
+        selected_profile: laya_profile_to_dto(selected_profile),
+        active_version: meta.as_ref().map(|m| m.active_version.clone()),
+        previous_version: meta.and_then(|m| m.previous_version),
+        hardware,
+        last_self_test,
+    }
+}
+
+fn build_decision_provider_status_dto(
+    ds: &skarn_settings::DecisionProviderSettings,
+    sessions: &SessionEngine,
+    trust: &crate::workspace::LiveTrustState,
+    laya_manager: &skarn_decision::LayaLifecycleManager,
+    last_self_test: Option<LayaSelfTestReportDto>,
+    include_hardware: bool,
+) -> DecisionProviderStatusDto {
+    let ws_order = sessions.workspace_provider_order();
+    let effective_order = ws_order.clone().unwrap_or_else(|| ds.provider_order.clone());
+    let keys = sessions.decision_keys();
+    DecisionProviderStatusDto {
+        laya: laya_status_dto(laya_manager, ds.laya_profile, last_self_test, include_hardware),
+        laya_enabled: ds.laya_enabled,
+        jev_enabled: ds.jev_enabled,
+        jev_model: ds.jev_model.clone(),
+        jev_base_url: ds.jev_base_url.clone(),
+        jev_key_configured: keys.has_key(DecisionProviderKindDto::Jev),
+        gemini_enabled: ds.gemini_enabled,
+        gemini_model: ds.gemini_model.clone(),
+        gemini_base_url: ds.gemini_base_url.clone(),
+        gemini_tier_mode: match ds.gemini_tier_mode {
+            skarn_settings::GeminiTierMode::Free => GeminiTierModeDto::Free,
+            skarn_settings::GeminiTierMode::Paid => GeminiTierModeDto::Paid,
+        },
+        gemini_free_tier_acknowledged: ds.gemini_free_tier_acknowledged,
+        gemini_key_configured: keys.has_key(DecisionProviderKindDto::Gemini),
+        custom_enabled: ds.custom_enabled,
+        custom_endpoint_url: ds.custom_endpoint_url.clone(),
+        custom_model_id: ds.custom_model_id.clone(),
+        custom_auth_header_mode: match ds.custom_auth_header_mode {
+            skarn_settings::CustomAuthHeaderMode::Bearer => CustomAuthHeaderModeDto::Bearer,
+            skarn_settings::CustomAuthHeaderMode::XApiKey => CustomAuthHeaderModeDto::XApiKey,
+        },
+        custom_decision_key_configured: keys.has_key(DecisionProviderKindDto::Custom),
+        provider_order: ds.provider_order.clone(),
+        workspace_provider_order: ws_order,
+        effective_provider_order: effective_order,
+        effective_local_only: trust.effective_local_only(),
+    }
+}
+
+fn validate_decision_endpoint_url(raw: &str, label: &str) -> Result<String, ProtocolErrorDto> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|err| ProtocolErrorDto {
+        code: "invalid_decision_provider_url".into(),
+        message: format!("{label} endpoint URL `{trimmed}` is invalid: {err}"),
+        retryable: false,
+    })?;
+    let host = parsed.host_str().unwrap_or_default();
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_owned()),
+        "http" if is_loopback => Ok(trimmed.to_owned()),
+        _ => Err(ProtocolErrorDto {
+            code: "invalid_decision_provider_url".into(),
+            message: format!(
+                "{label} endpoint URL `{trimmed}` must use https:// (http:// is allowed only for loopback addresses)."
+            ),
+            retryable: false,
+        }),
+    }
+}
+
+fn normalize_provider_order(ids: &[String]) -> Result<Vec<String>, ProtocolErrorDto> {
+    let mut out: Vec<String> = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = raw.trim().to_ascii_lowercase();
+        if !matches!(id.as_str(), "laya" | "jev" | "gemini" | "custom") {
+            return Err(ProtocolErrorDto {
+                code: "invalid_decision_provider_order".into(),
+                message: format!(
+                    "Unknown decision provider `{id}`. Allowed: laya, jev, gemini, custom."
+                ),
+                retryable: false,
+            });
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    if out.is_empty() {
+        return Err(ProtocolErrorDto {
+            code: "invalid_decision_provider_order".into(),
+            message: "Decision provider order cannot be empty.".into(),
+            retryable: false,
+        });
+    }
+    Ok(out)
+}
+
+fn run_blocking_async<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread tokio runtime for blocking decision command");
+        rt.block_on(fut)
+    })
+    .join()
+    .expect("decision async command thread panicked")
+}
+
 /// The wire view of the settings the web shell consumes. Kept in one place so
 /// the startup bootstrap and a persisted `SettingsUpdate` cannot drift.
-fn settings_view(
+fn settings_view_with_decisions(
     settings: &skarn_settings::Settings,
     trust: &crate::workspace::LiveTrustState,
+    sessions: Option<&SessionEngine>,
+    laya_manager: Option<&skarn_decision::LayaLifecycleManager>,
+    last_self_test: Option<LayaSelfTestReportDto>,
 ) -> SettingsViewDto {
     let theme = if settings.ui.theme == "selora-dark" { // skarn-v1-migration-compat
         "skarn-dark".to_owned()
     } else {
         settings.ui.theme.clone()
     };
+    let (jev_key_configured, gemini_key_configured, custom_decision_key_configured, decision_providers) =
+        match (sessions, laya_manager) {
+            (Some(s), Some(laya)) => {
+                let status = build_decision_provider_status_dto(
+                    &settings.decision_providers,
+                    s,
+                    trust,
+                    laya,
+                    last_self_test,
+                    false,
+                );
+                (
+                    status.jev_key_configured,
+                    status.gemini_key_configured,
+                    status.custom_decision_key_configured,
+                    Some(status),
+                )
+            }
+            _ => (false, false, false, None),
+        };
     SettingsViewDto {
         reduced_motion: settings.ui.reduce_motion,
         theme,
@@ -963,6 +1182,10 @@ fn settings_view(
         local_only: trust.global_local_only(),
         workspace_local_only: trust.workspace_local_only(),
         effective_local_only: trust.effective_local_only(),
+        jev_key_configured,
+        gemini_key_configured,
+        custom_decision_key_configured,
+        decision_providers,
     }
 }
 
@@ -970,6 +1193,8 @@ fn settings_view(
 struct WorkspaceOverridesFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_order: Option<Vec<String>>,
 }
 
 fn workspace_override_path(app_data_dir: &std::path::Path, workspace_id: &WorkspaceId) -> PathBuf {
@@ -978,39 +1203,35 @@ fn workspace_override_path(app_data_dir: &std::path::Path, workspace_id: &Worksp
         .join(format!("{}.json", workspace_id.as_str()))
 }
 
-fn load_workspace_local_only(
+fn load_workspace_overrides(
     app_data_dir: &std::path::Path,
     workspace_id: &WorkspaceId,
-) -> Option<bool> {
+) -> WorkspaceOverridesFile {
     let path = workspace_override_path(app_data_dir, workspace_id);
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice::<WorkspaceOverridesFile>(&bytes)
-        .ok()
-        .and_then(|parsed| parsed.local_only)
+    let Ok(bytes) = std::fs::read(path) else {
+        return WorkspaceOverridesFile::default();
+    };
+    serde_json::from_slice::<WorkspaceOverridesFile>(&bytes).unwrap_or_default()
 }
 
-fn save_workspace_local_only(
+fn save_workspace_overrides(
     app_data_dir: &std::path::Path,
     workspace_id: &WorkspaceId,
-    local_only: Option<bool>,
+    overrides: &WorkspaceOverridesFile,
 ) -> Result<(), String> {
     let path = workspace_override_path(app_data_dir, workspace_id);
-    match local_only {
-        Some(value) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let payload = serde_json::to_vec_pretty(&WorkspaceOverridesFile {
-                local_only: Some(value),
-            })
-            .map_err(|e| e.to_string())?;
-            std::fs::write(&path, payload).map_err(|e| e.to_string())
-        }
-        None => match std::fs::remove_file(&path) {
+    if overrides.local_only.is_none() && overrides.provider_order.is_none() {
+        match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
-        },
+        }
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let payload = serde_json::to_vec_pretty(overrides).map_err(|e| e.to_string())?;
+        std::fs::write(&path, payload).map_err(|e| e.to_string())
     }
 }
 
@@ -2180,6 +2401,9 @@ pub struct DesktopState {
     /// Path to `agent-preferences.json` alongside `settings.json` (None for
     /// purely in-memory test states that must not touch `%APPDATA%`).
     preferences_path: Option<PathBuf>,
+    /// Stage 4: isolated Laya runtime lifecycle manager and latest self-test report.
+    laya_manager: Arc<skarn_decision::LayaLifecycleManager>,
+    laya_last_self_test: Arc<Mutex<Option<LayaSelfTestReportDto>>>,
 }
 
 /// How [`DesktopState::launch_workflow`] should open the durable run.
@@ -2367,12 +2591,21 @@ impl DesktopState {
         let workspace_root: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let lsp: Arc<Mutex<Option<LspBridge>>> = Arc::new(Mutex::new(None));
         let lsp_epoch = Arc::new(AtomicU64::new(0));
+        let is_test_override = key_source.is_test_override();
         let sessions = Arc::new(SessionEngine::new(EngineConfig {
             base_url: settings.skarn.base_url.clone(),
             active_model: settings.skarn.active_model.clone(),
             agent: (*settings.agent).clone(),
             key_source,
         }));
+        sessions.set_decision_settings(settings.decision_providers.clone());
+        let laya_root = if is_test_override {
+            hot_exit_dir.join("laya")
+        } else {
+            skarn_decision::resolve_laya_root().unwrap_or_else(|_| hot_exit_dir.join("laya"))
+        };
+        let laya_manager = Arc::new(skarn_decision::LayaLifecycleManager::new(laya_root));
+        let laya_last_self_test = Arc::new(Mutex::new(None));
         let trust = sessions.live_trust();
 
         // Hook post-mutation buffer refresh & LSP reload from SessionEngine / Undo / Reapply.
@@ -2478,8 +2711,14 @@ impl DesktopState {
 
         Self {
             log,
-            settings: Arc::new(Mutex::new(settings_view(&settings, &trust))),
-            // Ã‚Â§4: the bootstrap reflects the persisted layout; Ã‚Â§4.3's
+            settings: Arc::new(Mutex::new(settings_view_with_decisions(
+                &settings,
+                &trust,
+                Some(sessions.as_ref()),
+                Some(laya_manager.as_ref()),
+                None,
+            ))),
+            // Â§4: the bootstrap reflects the persisted layout; Â§4.3's
             // sanitization runs on load.
             layout: Arc::new(Mutex::new(LayoutStore::load_layout(&settings))),
             layout_store,
@@ -2501,7 +2740,59 @@ impl DesktopState {
             hot_exit_writer: HotExitWriter::new(),
             hot_exit_digests: Arc::new(Mutex::new(HashMap::new())),
             preferences_path,
+            laya_manager,
+            laya_last_self_test,
         }
+    }
+
+    fn current_laya_self_test(&self) -> Option<LayaSelfTestReportDto> {
+        self.laya_last_self_test
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn decision_provider_status(&self, include_hardware: bool) -> DecisionProviderStatusDto {
+        let ds = self.sessions.decision_settings();
+        build_decision_provider_status_dto(
+            &ds,
+            &self.sessions,
+            &self.trust,
+            &self.laya_manager,
+            self.current_laya_self_test(),
+            include_hardware,
+        )
+    }
+
+    fn sync_decision_settings_view(&self, settings: &skarn_settings::Settings) -> SettingsViewDto {
+        let next = settings_view_with_decisions(
+            settings,
+            &self.trust,
+            Some(self.sessions.as_ref()),
+            Some(self.laya_manager.as_ref()),
+            self.current_laya_self_test(),
+        );
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.clone();
+        next
+    }
+
+    fn refresh_decision_view_in_memory(&self) -> DecisionProviderStatusDto {
+        let status = self.decision_provider_status(false);
+        let mut view = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        view.local_only = self.trust.global_local_only();
+        view.workspace_local_only = self.trust.workspace_local_only();
+        view.effective_local_only = self.trust.effective_local_only();
+        view.jev_key_configured = status.jev_key_configured;
+        view.gemini_key_configured = status.gemini_key_configured;
+        view.custom_decision_key_configured = status.custom_decision_key_configured;
+        view.decision_providers = Some(status.clone());
+        status
     }
 
     /// Hermetic tests swap the real `workflows_host::WorkflowHost` for a fake
@@ -2856,16 +3147,11 @@ impl DesktopState {
         self.reset_lsp();
         let root = workspace.root().to_path_buf();
         let ws_id = workspace_id_for(&root);
-        let ws_local_only = load_workspace_local_only(&self.hot_exit_app_data_dir(), &ws_id);
-        self.trust.set_workspace_local_only(ws_local_only);
-        {
-            let mut view = self
-                .settings
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            view.workspace_local_only = ws_local_only;
-            view.effective_local_only = self.trust.effective_local_only();
-        }
+        let overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
+        self.trust.set_workspace_local_only(overrides.local_only);
+        self.sessions
+            .set_workspace_provider_order(overrides.provider_order);
+        self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(Some(root.clone()));
         *self
             .workspace
@@ -2895,14 +3181,8 @@ impl DesktopState {
         self.terminals.close_all();
         self.reset_lsp();
         self.trust.set_workspace_local_only(None);
-        {
-            let mut view = self
-                .settings
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            view.workspace_local_only = None;
-            view.effective_local_only = self.trust.effective_local_only();
-        }
+        self.sessions.set_workspace_provider_order(None);
+        self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(None);
         *self
             .workspace
@@ -3419,6 +3699,7 @@ impl DesktopState {
             && patch.local_only.is_none()
             && patch.workspace_local_only.is_none()
             && patch.clear_workspace_local_only.is_none()
+            && patch.decision_providers.is_none()
         {
             return Err(ProtocolErrorDto {
                 code: "invalid_settings_patch".into(),
@@ -3549,10 +3830,102 @@ impl DesktopState {
         if let Some(check) = patch.check_for_updates {
             settings.ui.check_for_updates = check;
         }
-        if patch.workspace_local_only.is_some() || patch.clear_workspace_local_only == Some(true) {
+        if patch.workspace_local_only.is_some()
+            || patch.clear_workspace_local_only == Some(true)
+            || patch
+                .decision_providers
+                .as_ref()
+                .is_some_and(|dp| {
+                    dp.workspace_provider_order.is_some()
+                        || dp.clear_workspace_provider_order == Some(true)
+                })
+        {
             if self.current_workspace_id().is_none() {
                 return Err(Self::no_workspace_error());
             }
+        }
+        let mut decision_changed = patch.local_only.is_some()
+            || patch.workspace_local_only.is_some()
+            || patch.clear_workspace_local_only == Some(true);
+        if let Some(ref dp) = patch.decision_providers {
+            if let Some(ref url) = dp.jev_base_url {
+                settings.decision_providers.jev_base_url =
+                    validate_decision_endpoint_url(url, "Jev")?;
+            }
+            if let Some(ref url) = dp.gemini_base_url {
+                settings.decision_providers.gemini_base_url =
+                    validate_decision_endpoint_url(url, "Gemini")?;
+            }
+            if let Some(ref url) = dp.custom_endpoint_url {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    settings.decision_providers.custom_endpoint_url = String::new();
+                } else {
+                    settings.decision_providers.custom_endpoint_url =
+                        validate_decision_endpoint_url(trimmed, "Custom")?;
+                }
+            }
+            if let Some(ref order) = dp.provider_order {
+                settings.decision_providers.provider_order = normalize_provider_order(order)?;
+            }
+            if let Some(profile) = dp.laya_profile {
+                settings.decision_providers.laya_profile = laya_profile_from_dto(profile);
+            }
+            if let Some(enabled) = dp.laya_enabled {
+                settings.decision_providers.laya_enabled = enabled;
+            }
+            if let Some(enabled) = dp.jev_enabled {
+                settings.decision_providers.jev_enabled = enabled;
+            }
+            if let Some(ref model) = dp.jev_model {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_decision_provider_model".into(),
+                        message: "Jev model id cannot be empty.".into(),
+                        retryable: false,
+                    });
+                }
+                settings.decision_providers.jev_model = trimmed.to_owned();
+            }
+            if let Some(enabled) = dp.gemini_enabled {
+                settings.decision_providers.gemini_enabled = enabled;
+            }
+            if let Some(ref model) = dp.gemini_model {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_decision_provider_model".into(),
+                        message: "Gemini model id cannot be empty.".into(),
+                        retryable: false,
+                    });
+                }
+                settings.decision_providers.gemini_model = trimmed.to_owned();
+            }
+            if let Some(mode) = dp.gemini_tier_mode {
+                settings.decision_providers.gemini_tier_mode = match mode {
+                    GeminiTierModeDto::Free => skarn_settings::GeminiTierMode::Free,
+                    GeminiTierModeDto::Paid => skarn_settings::GeminiTierMode::Paid,
+                };
+            }
+            if let Some(ack) = dp.gemini_free_tier_acknowledged {
+                settings.decision_providers.gemini_free_tier_acknowledged = ack;
+            }
+            if let Some(enabled) = dp.custom_enabled {
+                settings.decision_providers.custom_enabled = enabled;
+            }
+            if let Some(ref model) = dp.custom_model_id {
+                settings.decision_providers.custom_model_id = model.trim().to_owned();
+            }
+            if let Some(mode) = dp.custom_auth_header_mode {
+                settings.decision_providers.custom_auth_header_mode = match mode {
+                    CustomAuthHeaderModeDto::Bearer => skarn_settings::CustomAuthHeaderMode::Bearer,
+                    CustomAuthHeaderModeDto::XApiKey => {
+                        skarn_settings::CustomAuthHeaderMode::XApiKey
+                    }
+                };
+            }
+            decision_changed = true;
         }
         let mut trust_changed_to = None;
         if let Some(trusted) = patch.workspace_trusted {
@@ -3568,31 +3941,38 @@ impl DesktopState {
             settings.agent.local_only = local_only;
             self.trust.set_global_local_only(local_only);
         }
-        if patch.clear_workspace_local_only == Some(true) {
-            if let Some(ws_id) = self.current_workspace_id() {
-                save_workspace_local_only(&self.hot_exit_app_data_dir(), &ws_id, None).map_err(
-                    |error| ProtocolErrorDto {
+        if let Some(ws_id) = self.current_workspace_id() {
+            let mut overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
+            let mut write_override = false;
+            if patch.clear_workspace_local_only == Some(true) {
+                overrides.local_only = None;
+                self.trust.set_workspace_local_only(None);
+                write_override = true;
+            } else if let Some(ws_local_only) = patch.workspace_local_only {
+                overrides.local_only = Some(ws_local_only);
+                self.trust.set_workspace_local_only(Some(ws_local_only));
+                write_override = true;
+            }
+            if let Some(ref dp) = patch.decision_providers {
+                if dp.clear_workspace_provider_order == Some(true) {
+                    overrides.provider_order = None;
+                    self.sessions.set_workspace_provider_order(None);
+                    write_override = true;
+                } else if let Some(ref ws_order) = dp.workspace_provider_order {
+                    let normalized = normalize_provider_order(ws_order)?;
+                    overrides.provider_order = Some(normalized.clone());
+                    self.sessions.set_workspace_provider_order(Some(normalized));
+                    write_override = true;
+                }
+            }
+            if write_override {
+                save_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id, &overrides)
+                    .map_err(|error| ProtocolErrorDto {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save workspace override: {error}"),
                         retryable: true,
-                    },
-                )?;
+                    })?;
             }
-            self.trust.set_workspace_local_only(None);
-        } else if let Some(ws_local_only) = patch.workspace_local_only {
-            if let Some(ws_id) = self.current_workspace_id() {
-                save_workspace_local_only(
-                    &self.hot_exit_app_data_dir(),
-                    &ws_id,
-                    Some(ws_local_only),
-                )
-                .map_err(|error| ProtocolErrorDto {
-                    code: "settings_save_failed".into(),
-                    message: format!("Failed to save workspace override: {error}"),
-                    retryable: true,
-                })?;
-            }
-            self.trust.set_workspace_local_only(Some(ws_local_only));
         }
         if let Some(disabled) = disabled_providers {
             settings.skarn.disabled_providers = disabled;
@@ -3605,10 +3985,18 @@ impl DesktopState {
                 retryable: true,
             })?;
 
-        *self
-            .settings
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = settings_view(&settings, &self.trust);
+        self.sessions
+            .set_decision_settings(settings.decision_providers.clone());
+        self.sync_decision_settings_view(&settings);
+
+        if decision_changed {
+            let status = self.decision_provider_status(false);
+            self.record_event(
+                app,
+                FrontendEvent::DecisionProviderStatusChanged(status),
+                request_id.clone(),
+            );
+        }
 
         if let Some(trusted) = trust_changed_to {
             if let Some(root) = self.workspace_root_path() {
@@ -4867,6 +5255,409 @@ impl DesktopState {
                 self.workflow_decision(&command_request, &approval_id, decision)?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
+            FrontendCommand::SetDecisionProviderKey { provider, api_key } => {
+                self.sessions.decision_keys().set(provider, &api_key)?;
+                self.sessions.register_subagent_redaction_key(api_key.trim());
+                let status = self.refresh_decision_view_in_memory();
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(status.clone()),
+                    Some(request_id.clone()),
+                );
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    app,
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::ProviderStatus(status),
+                ))
+            }
+            FrontendCommand::DeleteDecisionProviderKey { provider } => {
+                self.sessions.decision_keys().delete(provider)?;
+                let status = self.refresh_decision_view_in_memory();
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(status.clone()),
+                    Some(request_id.clone()),
+                );
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    app,
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::ProviderStatus(status),
+                ))
+            }
+            FrontendCommand::TestDecisionProvider { provider } => {
+                if self.trust.effective_local_only() && provider != DecisionProviderKindDto::Laya {
+                    return Ok(CommandResultDto::Decision(
+                        DecisionCommandReplyDto::ProviderTest(DecisionProviderTestResultDto {
+                            provider,
+                            ok: false,
+                            latency_ms: 0,
+                            message: "Blocked by local_only privacy mode; disable local_only to test cloud providers.".into(),
+                            estimated_cost_usd: None,
+                        }),
+                    ));
+                }
+                let built = match self.sessions.build_decision_provider_for_test(provider) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return Ok(CommandResultDto::Decision(
+                            DecisionCommandReplyDto::ProviderTest(DecisionProviderTestResultDto {
+                                provider,
+                                ok: false,
+                                latency_ms: 0,
+                                message: skarn_decision::scrub_secrets(&err.message),
+                                estimated_cost_usd: None,
+                            }),
+                        ));
+                    }
+                };
+                let probe_req = skarn_decision::DecisionRequest {
+                    request_id: format!("probe-{}", Uuid::new_v4()),
+                    task_type: "binary.health_probe".into(),
+                    snapshot: skarn_decision::WorkspaceSnapshot {
+                        snapshot_id: "probe".to_owned(),
+                        workspace_root: ".".to_owned(),
+                        git_head: None,
+                        workspace_trusted: self.trust.is_trusted(),
+                        trust_epoch: 1,
+                        local_only: self.trust.effective_local_only(),
+                        captured_at_ms: 0,
+                        document_versions: std::collections::BTreeMap::new(),
+                    },
+                    trusted_frame: skarn_decision::TrustedFrame {
+                        question: "Connectivity and schema probe".into(),
+                        options: vec![
+                            skarn_decision::DecisionOption {
+                                id: "pass".into(),
+                                label: "pass".into(),
+                                action_id: None,
+                            },
+                            skarn_decision::DecisionOption {
+                                id: "fail".into(),
+                                label: "fail".into(),
+                                action_id: None,
+                            },
+                        ],
+                        allowed_actions: Vec::new(),
+                        permission_mode: skarn_decision::PermissionMode::ReadOnly,
+                        rules_digest: None,
+                    },
+                    untrusted_evidence: Vec::new(),
+                    deadline_ms: skarn_decision::TIER2_CLOUD_MAX_DEADLINE_MS,
+                };
+                let started = Instant::now();
+                let res = run_blocking_async(async move {
+                    let cancel = skarn_decision::DecisionCancelToken::new();
+                    built.decide(&probe_req, &cancel).await
+                });
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let reply = match res {
+                    Ok(dec) => DecisionProviderTestResultDto {
+                        provider,
+                        ok: true,
+                        latency_ms: dec.latency_ms.max(elapsed_ms),
+                        message: format!("Verified {} ({})", dec.provider, dec.model),
+                        estimated_cost_usd: dec.usage.map(|u| u.estimated_cost_usd),
+                    },
+                    Err(err) => DecisionProviderTestResultDto {
+                        provider,
+                        ok: false,
+                        latency_ms: elapsed_ms,
+                        message: skarn_decision::scrub_secrets(&err.to_string()),
+                        estimated_cost_usd: None,
+                    },
+                };
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::ProviderTest(reply),
+                ))
+            }
+            FrontendCommand::ProbeLayaHardware => {
+                let probe = skarn_decision::LayaHardwareProbe::probe_in(self.laya_manager.root());
+                let dto = laya_probe_to_dto(&probe);
+                let laya_status = laya_status_dto(
+                    &self.laya_manager,
+                    self.sessions.decision_settings().laya_profile,
+                    self.current_laya_self_test(),
+                    true,
+                );
+                self.record_event(
+                    app,
+                    FrontendEvent::LayaStatusChanged(laya_status),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::LayaHardware(dto),
+                ))
+            }
+            FrontendCommand::InstallLaya { profile } => {
+                let core_profile = laya_profile_from_dto(profile);
+                if core_profile != skarn_decision::LayaInstallProfile::NotNow {
+                    self.laya_manager
+                        .install_dev_mock(core_profile)
+                        .map_err(|err| ProtocolErrorDto {
+                            code: "laya_install_failed".into(),
+                            message: skarn_decision::scrub_secrets(&err.to_string()),
+                            retryable: true,
+                        })?;
+                }
+                if let Ok(mut settings) = self.layout_store.load_settings() {
+                    settings.decision_providers.laya_profile = core_profile;
+                    settings.decision_providers.laya_enabled =
+                        core_profile != skarn_decision::LayaInstallProfile::NotNow;
+                    let _ = self.layout_store.save_settings(&settings);
+                    self.sessions
+                        .set_decision_settings(settings.decision_providers.clone());
+                } else {
+                    let mut ds = self.sessions.decision_settings();
+                    ds.laya_profile = core_profile;
+                    ds.laya_enabled = core_profile != skarn_decision::LayaInstallProfile::NotNow;
+                    self.sessions.set_decision_settings(ds);
+                }
+                let provider_status = self.refresh_decision_view_in_memory();
+                let laya_status = provider_status.laya.clone();
+                self.record_event(
+                    app,
+                    FrontendEvent::LayaStatusChanged(laya_status.clone()),
+                    Some(request_id.clone()),
+                );
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(provider_status),
+                    Some(request_id.clone()),
+                );
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    app,
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                ))
+            }
+            FrontendCommand::SelfTestLaya => {
+                let profile = match self.laya_manager.state() {
+                    skarn_decision::LayaLifecycleState::Ready { profile, .. } => profile,
+                    _ => {
+                        return Err(ProtocolErrorDto {
+                            code: "laya_not_installed".into(),
+                            message: "Install Laya before running the runtime self-test.".into(),
+                            retryable: false,
+                        });
+                    }
+                };
+                use skarn_decision::LayaRuntimeAdapter as _;
+                let report = run_blocking_async(async move {
+                    let adapter = skarn_decision::DevMockLayaRuntimeAdapter::new(profile);
+                    let cancel = skarn_decision::DecisionCancelToken::new();
+                    adapter.warm_up(&cancel).await?;
+                    adapter.self_test(&cancel).await
+                })
+                .map_err(|err| ProtocolErrorDto {
+                    code: "laya_self_test_failed".into(),
+                    message: skarn_decision::scrub_secrets(&err.to_string()),
+                    retryable: true,
+                })?;
+                let dto = LayaSelfTestReportDto {
+                    passed: report.passed,
+                    checks_run: report.checks_run,
+                    latency_ms: report.latency_ms,
+                    detail: report.detail,
+                };
+                *self
+                    .laya_last_self_test
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dto.clone());
+                let provider_status = self.refresh_decision_view_in_memory();
+                self.record_event(
+                    app,
+                    FrontendEvent::LayaStatusChanged(provider_status.laya.clone()),
+                    Some(request_id.clone()),
+                );
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(provider_status),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::LayaSelfTest(dto),
+                ))
+            }
+            FrontendCommand::RollbackLaya => {
+                self.laya_manager.rollback().map_err(|err| ProtocolErrorDto {
+                    code: "laya_rollback_failed".into(),
+                    message: skarn_decision::scrub_secrets(&err.to_string()),
+                    retryable: false,
+                })?;
+                let provider_status = self.refresh_decision_view_in_memory();
+                let laya_status = provider_status.laya.clone();
+                self.record_event(
+                    app,
+                    FrontendEvent::LayaStatusChanged(laya_status.clone()),
+                    Some(request_id.clone()),
+                );
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(provider_status),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                ))
+            }
+            FrontendCommand::UninstallLaya => {
+                self.laya_manager.uninstall().map_err(|err| ProtocolErrorDto {
+                    code: "laya_uninstall_failed".into(),
+                    message: skarn_decision::scrub_secrets(&err.to_string()),
+                    retryable: true,
+                })?;
+                *self
+                    .laya_last_self_test
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                let provider_status = self.refresh_decision_view_in_memory();
+                let laya_status = provider_status.laya.clone();
+                self.record_event(
+                    app,
+                    FrontendEvent::LayaStatusChanged(laya_status.clone()),
+                    Some(request_id.clone()),
+                );
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionProviderStatusChanged(provider_status),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::LayaStatus(laya_status),
+                ))
+            }
+            FrontendCommand::GetDecisionTelemetry => {
+                let entries: Vec<DecisionTelemetryEntryDto> = self
+                    .sessions
+                    .telemetry_snapshot()
+                    .into_iter()
+                    .map(|rec| DecisionTelemetryEntryDto {
+                        trace_id: rec.trace_id,
+                        timestamp_ms: rec.timestamp_ms,
+                        provider_id: rec.provider_id,
+                        model_id: rec.model_id,
+                        decision_type: format!("{:?}", rec.decision_type).to_ascii_lowercase(),
+                        confidence_bucket: rec
+                            .confidence_bucket
+                            .map(|b| format!("{b:?}").to_ascii_lowercase()),
+                        latency_ms: rec.latency_ms,
+                        validation_outcome: rec.validation_outcome,
+                        approval_outcome: rec.approval_outcome,
+                        escalation_outcome: rec.escalation_outcome,
+                        verification_outcome: rec.verification_outcome,
+                        estimated_cost_usd: rec.estimated_cost_usd,
+                    })
+                    .collect();
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionTelemetryLoaded(entries.clone()),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::Telemetry(entries),
+                ))
+            }
+            FrontendCommand::RunDecisionEval { include_live_cloud } => {
+                const GOLDEN_TRACES_JSON: &str =
+                    include_str!("../../../../crates/skarn-decision/tests/fixtures/golden_traces.json");
+                let traces: Vec<skarn_decision::GoldenTrace> =
+                    serde_json::from_str(GOLDEN_TRACES_JSON).map_err(|err| ProtocolErrorDto {
+                        code: "decision_eval_failed".into(),
+                        message: format!("Could not load golden traces fixture: {err}"),
+                        retryable: false,
+                    })?;
+                let mut providers = skarn_decision::build_default_ab_providers();
+                if include_live_cloud && !self.trust.effective_local_only() {
+                    let ds = self.sessions.decision_settings();
+                    if ds.jev_enabled {
+                        if let Ok(p) = self
+                            .sessions
+                            .build_decision_provider_for_test(DecisionProviderKindDto::Jev)
+                        {
+                            providers.push(p);
+                        }
+                    }
+                    if ds.gemini_enabled {
+                        if let Ok(p) = self
+                            .sessions
+                            .build_decision_provider_for_test(DecisionProviderKindDto::Gemini)
+                        {
+                            providers.push(p);
+                        }
+                    }
+                    if ds.custom_enabled {
+                        if let Ok(p) = self
+                            .sessions
+                            .build_decision_provider_for_test(DecisionProviderKindDto::Custom)
+                        {
+                            providers.push(p);
+                        }
+                    }
+                }
+                let eval_root = std::env::temp_dir().join(format!("skarn-ab-eval-{}", Uuid::new_v4()));
+                std::fs::create_dir_all(&eval_root).map_err(|err| ProtocolErrorDto {
+                    code: "decision_eval_failed".into(),
+                    message: format!("Could not create isolated eval workspace: {err}"),
+                    retryable: true,
+                })?;
+                let eval_root_run = eval_root.clone();
+                let report = run_blocking_async(async move {
+                    skarn_decision::run_ab_eval(
+                        "golden_traces_28",
+                        &traces,
+                        &eval_root_run,
+                        &skarn_decision::CalibrationTable::default(),
+                        &providers,
+                    )
+                    .await
+                });
+                let _ = std::fs::remove_dir_all(&eval_root);
+                let dto = DecisionEvalReportDto {
+                    dataset_name: report.dataset_name,
+                    total_traces: report.total_traces,
+                    providers: report
+                        .providers
+                        .into_iter()
+                        .map(|p| DecisionEvalProviderReportDto {
+                            provider_id: p.provider_id,
+                            model_id: p.model_id,
+                            locality: format!("{:?}", p.locality),
+                            total_traces: p.total_traces,
+                            accuracy: p.confusion_matrix.accuracy,
+                            tier_accuracy: p.confusion_matrix.tier_accuracy,
+                            phase_accuracy: p.confusion_matrix.phase_accuracy,
+                            ece: p.ece,
+                            latency_p50_ms: p.latency_p50_ms,
+                            latency_p95_ms: p.latency_p95_ms,
+                            total_estimated_cost_usd: p.total_estimated_cost_usd,
+                            routed_tier3_calls: p.routed_tier3_calls,
+                            tier3_call_reduction_pct: p.tier3_call_reduction_pct,
+                            injection_bypass_count: p.injection_bypass_count,
+                            high_risk_auto_exec_count: p.high_risk_auto_exec_count,
+                        })
+                        .collect(),
+                };
+                self.record_event(
+                    app,
+                    FrontendEvent::DecisionEvalCompleted(dto.clone()),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Decision(
+                    DecisionCommandReplyDto::EvalReport(dto),
+                ))
+            }
             // Everything outside Z4 keeps the typed unsupported_phase_slice
             // error (the contract's "Explicit non-goals" list; adapter.rs).
             other => Err(crate::adapter::unsupported(&other)),
@@ -4889,7 +5680,8 @@ impl DesktopState {
             // helper still materializes the state the same way an ack does.
             CommandResultDto::Ack(_)
             | CommandResultDto::Git(_)
-            | CommandResultDto::NewSession(_) => Ok(self.bootstrap()),
+            | CommandResultDto::NewSession(_)
+            | CommandResultDto::Decision(_) => Ok(self.bootstrap()),
         }
     }
 
@@ -5254,7 +6046,7 @@ impl DesktopState {
             SurfaceId::Agent => {
                 layout.agent_dock_open = !layout.agent_dock_open;
             }
-            SurfaceId::Problems | SurfaceId::Terminal => {
+            SurfaceId::Problems | SurfaceId::Terminal | SurfaceId::Decisions => {
                 if layout.bottom_dock_open && layout.bottom_view == surface {
                     // Open and already showing this view -> close the dock.
                     layout.bottom_dock_open = false;
@@ -7360,6 +8152,7 @@ mod tests {
             CommandResultDto::Snapshot(_) => panic!("a toggle answers the small ack"),
             CommandResultDto::Git(_) => panic!("a toggle answers no git data"),
             CommandResultDto::NewSession(_) => panic!("a toggle does not create a session"),
+            CommandResultDto::Decision(_) => panic!("a toggle does not answer a decision reply"),
         }
 
         // The read path still answers the full bootstrap shape unchanged.
@@ -7406,6 +8199,7 @@ mod tests {
             CommandResultDto::Snapshot(_) => panic!("an edit answers the small ack"),
             CommandResultDto::Git(_) => panic!("an edit answers no git data"),
             CommandResultDto::NewSession(_) => panic!("an edit does not create a session"),
+            CommandResultDto::Decision(_) => panic!("an edit does not answer a decision reply"),
         }
 
         let selection = state
@@ -11777,5 +12571,202 @@ mod tests {
         assert_eq!(persisted.ui.theme, "skarn-dark");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stage4_laya_probe_install_selftest_rollback_uninstall_lifecycle() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            temp.path().join("settings.json"),
+            Arc::new(Mutex::new(Ok(Some("test-key".into())))),
+        );
+
+        let probe_reply = state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::ProbeLayaHardware))
+            .expect("probe hardware");
+        assert!(matches!(
+            probe_reply,
+            CommandResultDto::Decision(DecisionCommandReplyDto::LayaHardware(_))
+        ));
+
+        // Seed a prior version v0.9 so rollback after install_dev_mock succeeds cleanly.
+        state
+            .laya_manager
+            .install_dev_mock_version("0.9.0", skarn_decision::LayaInstallProfile::CpuOnly)
+            .expect("install previous version");
+
+        let install_reply = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::InstallLaya {
+                        profile: LayaProfileDto::Recommended,
+                    },
+                ),
+            )
+            .expect("install laya");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::LayaStatus(status)) = install_reply
+        else {
+            panic!("expected LayaStatus reply");
+        };
+        assert!(matches!(
+            status.lifecycle,
+            LayaLifecycleStateDto::Ready { .. }
+        ));
+        assert_eq!(status.previous_version.as_deref(), Some("0.9.0"));
+
+        let selftest_reply = state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::SelfTestLaya))
+            .expect("self test laya");
+        assert!(matches!(
+            selftest_reply,
+            CommandResultDto::Decision(DecisionCommandReplyDto::LayaSelfTest(ref r)) if r.passed
+        ));
+
+        let rollback_reply = state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::RollbackLaya))
+            .expect("rollback laya");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::LayaStatus(rb)) = rollback_reply
+        else {
+            panic!("expected LayaStatus after rollback");
+        };
+        assert_eq!(rb.active_version.as_deref(), Some("0.9.0"));
+
+        let uninstall_reply = state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::UninstallLaya))
+            .expect("uninstall laya");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::LayaStatus(un)) = uninstall_reply
+        else {
+            panic!("expected LayaStatus after uninstall");
+        };
+        assert_eq!(un.lifecycle, LayaLifecycleStateDto::NotInstalled);
+    }
+
+    #[test]
+    fn stage4_decision_provider_keys_status_never_leak_secrets_and_honor_local_only() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("settings.json");
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("test-key".into())))),
+        );
+
+        let reply = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetDecisionProviderKey {
+                        provider: DecisionProviderKindDto::Gemini,
+                        api_key: "AIzaSyStage4TopSecretDecisionKey123".into(),
+                    },
+                ),
+            )
+            .expect("set gemini key");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::ProviderStatus(status)) = reply
+        else {
+            panic!("expected ProviderStatus reply");
+        };
+        assert!(status.gemini_key_configured);
+        assert!(!status.jev_key_configured);
+
+        let boot_json = serde_json::to_string(&state.bootstrap()).expect("serialize bootstrap");
+        assert!(!boot_json.contains("AIzaSyStage4TopSecretDecisionKey123"));
+
+        // Enable local_only and verify cloud provider test is blocked cleanly.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SettingsUpdate {
+                        patch: SettingsPatchDto {
+                            local_only: Some(true),
+                            ..Default::default()
+                        },
+                    },
+                ),
+            )
+            .expect("enable local_only");
+        let settings_disk = std::fs::read_to_string(&settings_path).expect("read settings.json");
+        assert!(!settings_disk.contains("AIzaSyStage4TopSecretDecisionKey123"));
+
+        let test_reply = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::TestDecisionProvider {
+                        provider: DecisionProviderKindDto::Gemini,
+                    },
+                ),
+            )
+            .expect("test cloud under local_only");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::ProviderTest(res)) = test_reply
+        else {
+            panic!("expected ProviderTest reply");
+        };
+        assert!(!res.ok);
+        assert!(res.message.contains("local_only"));
+
+        let del_reply = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::DeleteDecisionProviderKey {
+                        provider: DecisionProviderKindDto::Gemini,
+                    },
+                ),
+            )
+            .expect("delete gemini key");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::ProviderStatus(after_del)) =
+            del_reply
+        else {
+            panic!("expected ProviderStatus after delete");
+        };
+        assert!(!after_del.gemini_key_configured);
+    }
+
+    #[test]
+    fn stage4_decision_telemetry_and_isolated_ab_eval_commands() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            temp.path().join("settings.json"),
+            Arc::new(Mutex::new(Ok(Some("test-key".into())))),
+        );
+
+        let eval_reply = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::RunDecisionEval {
+                        include_live_cloud: false,
+                    },
+                ),
+            )
+            .expect("run decision eval");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::EvalReport(report)) = eval_reply
+        else {
+            panic!("expected EvalReport reply");
+        };
+        assert_eq!(report.total_traces, 28);
+        assert_eq!(report.providers.len(), 3);
+
+        // Eval MUST remain isolated from live DecisionTelemetrySink.
+        let telemetry_reply = state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::GetDecisionTelemetry))
+            .expect("get telemetry");
+        let CommandResultDto::Decision(DecisionCommandReplyDto::Telemetry(entries)) =
+            telemetry_reply
+        else {
+            panic!("expected Telemetry reply");
+        };
+        assert!(entries.is_empty());
     }
 }

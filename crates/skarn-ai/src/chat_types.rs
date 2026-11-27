@@ -224,6 +224,10 @@ pub struct ToolResult {
     /// The tool's output content (already truncated to the §17.2 caps by
     /// the router).
     pub content: String,
+    /// `true` when rejected by policy, workspace trust, or path containment
+    /// (rather than an execution/exit failure).
+    #[serde(default)]
+    pub policy_blocked: bool,
 }
 
 impl ToolResult {
@@ -233,6 +237,7 @@ impl ToolResult {
             id: id.into(),
             ok: true,
             content: content.into(),
+            policy_blocked: false,
         }
     }
 
@@ -242,6 +247,17 @@ impl ToolResult {
             id: id.into(),
             ok: false,
             content: content.into(),
+            policy_blocked: false,
+        }
+    }
+
+    /// A result rejected by policy, workspace trust, or path containment.
+    pub fn policy_blocked(id: impl Into<ToolCallId>, content: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ok: false,
+            content: content.into(),
+            policy_blocked: true,
         }
     }
 }

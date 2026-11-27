@@ -2088,6 +2088,7 @@ mod tests {
             id: id.to_owned(),
             ok,
             content: content.to_owned(),
+            policy_blocked: false,
         }
     }
 

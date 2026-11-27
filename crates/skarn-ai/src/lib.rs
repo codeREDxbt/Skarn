@@ -17,6 +17,7 @@
 mod agent;
 mod chat_types;
 mod client;
+pub mod decision_providers;
 mod sse;
 mod types;
 pub mod updates;
@@ -59,3 +60,10 @@ pub use types::{
     SkarnStatus, ToolCapability,
 };
 pub use updates::{check_latest_release, ReleaseInfo};
+pub use decision_providers::{
+    validate_decision_endpoint_url, CustomAuthHeaderMode, CustomDecisionConfig,
+    CustomDecisionProvider, GeminiDecisionsConfig, GeminiDecisionsProvider, GeminiTierMode,
+    JevConfig, JevDecisionProvider, ReqwestLayaDownloader, DEFAULT_GEMINI_DECISIONS_ENDPOINT,
+    DEFAULT_GEMINI_DECISIONS_MODEL, DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL,
+    GEMINI_DECISIONS_PAID_INPUT_USD_PER_M,
+};

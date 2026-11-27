@@ -824,6 +824,7 @@ fn ok_result(content: String) -> ToolResult {
         id: String::new(),
         ok: true,
         content,
+        policy_blocked: false,
     }
 }
 

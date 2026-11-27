@@ -285,7 +285,13 @@ pub(crate) async fn run_bash(
         Some(dir) => match resolve_rooted(&ctx.root, dir) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => return ToolResult::error(id, format!("cwd `{dir}` is not a directory")),
-            Err(e) => return ToolResult::error(id, e),
+            Err(e) => {
+                return if super::fs::is_policy_path_rejection(&e) {
+                    ToolResult::policy_blocked(id, e)
+                } else {
+                    ToolResult::error(id, e)
+                };
+            }
         },
         None => ctx.root.clone(),
     };
@@ -385,6 +391,7 @@ pub(crate) async fn run_bash(
                 id: id.to_owned(),
                 ok: true,
                 content,
+                policy_blocked: false,
             }
         }
     }

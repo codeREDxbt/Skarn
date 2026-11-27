@@ -3311,6 +3311,7 @@ mod tests {
                 id: "call_1".into(),
                 ok: true,
                 content: "edited".into(),
+                policy_blocked: false,
             },
         ));
         assert_eq!(
@@ -3489,6 +3490,7 @@ mod tests {
                         id: "call_1".into(),
                         ok: true,
                         content: "edited".into(),
+                        policy_blocked: false,
                     }),
                     decided: None,
                     expanded: false,
@@ -3870,6 +3872,7 @@ mod tests {
                     id: "call_late".into(),
                     ok: true,
                     content: "late".into(),
+                    policy_blocked: false,
                 },
             ))
             .expect("send");

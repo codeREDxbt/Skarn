@@ -38,6 +38,11 @@ pub const ENTRY: &str = "api-key";
 /// The entry holding the Brave Search API key (Phase R5: the agent
 /// section's field stores it here — never in settings.json).
 pub const BRAVE_ENTRY: &str = "brave-key";
+/// Stage 4: OS Credential Manager entries for BYOK decision providers.
+/// Strictly keyring-backed: zero plaintext fallback files and zero settings.json persistence.
+pub const JEV_ENTRY: &str = "jev-api-key";
+pub const GEMINI_DECISIONS_ENTRY: &str = "gemini-decisions-api-key";
+pub const CUSTOM_DECISION_ENTRY: &str = "custom-decision-api-key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CredentialError {
@@ -388,6 +393,92 @@ pub fn api_key_delete() -> Result<(), SkarnError> {
     delete_key(ENTRY)
 }
 
+// ---------------------------------------------------------------------------
+// Stage 4: Strictly keyring-only decision provider keys (zero plaintext fallback).
+// ---------------------------------------------------------------------------
+
+pub(crate) fn get_keyring_only_in(
+    store: &dyn CredentialStore,
+    service: &str,
+    user: &str,
+) -> Result<Option<String>, SkarnError> {
+    match store.get_password(service, user) {
+        Ok(key) if !key.trim().is_empty() => Ok(Some(key.trim().to_owned())),
+        Ok(_) | Err(CredentialError::NoEntry) => Ok(None),
+        Err(CredentialError::Other(err)) => {
+            Err(SkarnError::Config(format!("keyring read failed: {err}")))
+        }
+    }
+}
+
+pub(crate) fn set_keyring_only_in(
+    store: &dyn CredentialStore,
+    service: &str,
+    user: &str,
+    key: &str,
+) -> Result<(), SkarnError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(SkarnError::Config("API key cannot be empty".into()));
+    }
+    store.set_password(service, user, trimmed).map_err(|err| {
+        let msg = match err {
+            CredentialError::NoEntry => "no entry after write".to_owned(),
+            CredentialError::Other(m) => m,
+        };
+        SkarnError::Config(format!("keyring write failed: {msg}"))
+    })
+}
+
+pub(crate) fn delete_keyring_only_in(
+    store: &dyn CredentialStore,
+    service: &str,
+    user: &str,
+) -> Result<(), SkarnError> {
+    match store.delete_credential(service, user) {
+        Ok(()) | Err(CredentialError::NoEntry) => Ok(()),
+        Err(CredentialError::Other(err)) => {
+            Err(SkarnError::Config(format!("keyring delete failed: {err}")))
+        }
+    }
+}
+
+pub fn jev_key_get() -> Result<Option<String>, SkarnError> {
+    get_keyring_only_in(&OsCredentialStore, SERVICE, JEV_ENTRY)
+}
+
+pub fn jev_key_set(key: &str) -> Result<(), SkarnError> {
+    set_keyring_only_in(&OsCredentialStore, SERVICE, JEV_ENTRY, key)
+}
+
+pub fn jev_key_delete() -> Result<(), SkarnError> {
+    delete_keyring_only_in(&OsCredentialStore, SERVICE, JEV_ENTRY)
+}
+
+pub fn gemini_decisions_key_get() -> Result<Option<String>, SkarnError> {
+    get_keyring_only_in(&OsCredentialStore, SERVICE, GEMINI_DECISIONS_ENTRY)
+}
+
+pub fn gemini_decisions_key_set(key: &str) -> Result<(), SkarnError> {
+    set_keyring_only_in(&OsCredentialStore, SERVICE, GEMINI_DECISIONS_ENTRY, key)
+}
+
+pub fn gemini_decisions_key_delete() -> Result<(), SkarnError> {
+    delete_keyring_only_in(&OsCredentialStore, SERVICE, GEMINI_DECISIONS_ENTRY)
+}
+
+pub fn custom_decision_key_get() -> Result<Option<String>, SkarnError> {
+    get_keyring_only_in(&OsCredentialStore, SERVICE, CUSTOM_DECISION_ENTRY)
+}
+
+pub fn custom_decision_key_set(key: &str) -> Result<(), SkarnError> {
+    set_keyring_only_in(&OsCredentialStore, SERVICE, CUSTOM_DECISION_ENTRY, key)
+}
+
+pub fn custom_decision_key_delete() -> Result<(), SkarnError> {
+    delete_keyring_only_in(&OsCredentialStore, SERVICE, CUSTOM_DECISION_ENTRY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,5 +807,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn decision_provider_keys_are_strictly_keyring_only_with_zero_disk_fallback() {
+        let dir = fallback_dir("decision-keys-no-fallback");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for entry in [JEV_ENTRY, GEMINI_DECISIONS_ENTRY, CUSTOM_DECISION_ENTRY] {
+            assert!(
+                fallback_path_in(&dir, entry).is_none(),
+                "{entry} must never have a plaintext disk fallback path"
+            );
+        }
+
+        let store = MockCredentialStore::default();
+        set_keyring_only_in(&store, SERVICE, JEV_ENTRY, "  jev-secret-123  ").expect("set jev");
+        assert_eq!(
+            get_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("get jev"),
+            Some("jev-secret-123".to_owned())
+        );
+        delete_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("del jev");
+        assert_eq!(get_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("get"), None);
+
+        *store.set_error.lock().unwrap() = Some("credential manager locked".to_owned());
+        let err = set_keyring_only_in(&store, SERVICE, GEMINI_DECISIONS_ENTRY, "AIzaTestKey123456")
+            .expect_err("locked keyring must fail explicitly without disk fallback");
+        assert!(matches!(err, SkarnError::Config(ref m) if m.contains("credential manager locked")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

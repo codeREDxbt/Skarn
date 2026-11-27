@@ -6,12 +6,15 @@
 //! race-free cancellation, and offline shadow-mode replay harness.
 
 pub mod checkpoint;
+pub mod eval;
 pub mod fsm;
+pub mod laya;
 pub mod orchestrator;
 pub mod policy;
 pub mod providers;
 pub mod shadow;
 pub mod snapshot;
+pub mod telemetry;
 pub mod types;
 pub mod validator;
 
@@ -20,10 +23,19 @@ pub use checkpoint::{
     TurnCheckpointStore, TurnFileChange, MAX_CHECKPOINT_BYTES_TOTAL,
     MAX_CHECKPOINT_TURNS_PER_WORKSPACE,
 };
+pub use eval::{
+    build_default_ab_providers, run_ab_eval, AbEvalReport, FixtureEvalProvider, ProviderEvalReport,
+};
 pub use fsm::{DecisionFsm, FsmTransitionError};
+pub use laya::{
+    resolve_laya_root, verify_laya_artifact, DevMockLayaRuntimeAdapter, LayaActiveMetadata,
+    LayaDownloader, LayaError, LayaHardwareProbe, LayaHealthStatus, LayaInstallProfile,
+    LayaLifecycleManager, LayaLifecycleState, LayaReleaseArtifact, LayaRuntimeAdapter,
+    LayaSelfTestReport,
+};
 pub use orchestrator::{
     ActionExecutor, ApprovalResponse, DecisionOrchestrator, DecisionOutcome,
-    MAX_DECISION_HOPS, TIER1_DEADLINE_MS, TIER2_MAX_DEADLINE_MS,
+    MAX_DECISION_HOPS, TIER1_DEADLINE_MS, TIER2_CLOUD_MAX_DEADLINE_MS, TIER2_MAX_DEADLINE_MS,
 };
 pub use policy::{
     evaluate_policy, CalibrationEntry, CalibrationTable, GrantDecision, PolicyError,
@@ -42,12 +54,15 @@ pub use snapshot::{
     sha256_bytes, sha256_file, BufferSnapshotState, DriftReason, FilesystemWorkspaceReader,
     SnapshotCapturer, SnapshotRechecker, WorkspaceStateReader,
 };
+pub use telemetry::{
+    ConfidenceBucket, DecisionTelemetryRecord, DecisionTelemetrySink, MAX_TELEMETRY_FILE_BYTES,
+};
 pub use types::{
-    ActionClass, ActionDescriptor, DecisionOption, DecisionPhase, DecisionRequest,
-    DecisionRequestId, DecisionResult, DecisionType, DocumentVersionRecord, EvidenceItem,
-    EvidenceSourceKind, EvidenceTrust, ExecutionTier, PermissionMode, ProviderError,
-    ProviderLocality, RiskLevel, RoutingExplanation, RuleScope, RuleSource, SnapshotId,
-    TrustedFrame, ValidationError, WorkspaceSnapshot,
+    ActionClass, ActionDescriptor, CandidateProbability, DecisionOption, DecisionPhase,
+    DecisionProviderPreference, DecisionRequest, DecisionRequestId, DecisionResult, DecisionType,
+    DocumentVersionRecord, EvidenceItem, EvidenceSourceKind, EvidenceTrust, ExecutionTier,
+    PermissionMode, ProviderError, ProviderLocality, ProviderUsage, RiskLevel, RoutingExplanation,
+    RuleScope, RuleSource, SnapshotId, TrustedFrame, ValidationError, WorkspaceSnapshot,
 };
 pub use validator::{
     canonical_root, de_verbatim, is_secret_path, is_within, rel_display, resolve_rooted,
@@ -77,7 +92,7 @@ pub fn scrub_secrets_with_keys(input: &str, registered_keys: &[&str]) -> String 
     }
 
     working = redact_prefix_tokens(&working, "sk-", 4, is_token_char);
-    working = redact_prefix_tokens(&working, "AIza", 10, is_token_char);
+    working = redact_prefix_tokens(&working, "AIza", 8, is_token_char);
     working = redact_prefix_tokens(&working, "ghp_", 10, is_alnum_or_underscore);
     working = redact_prefix_tokens(&working, "github_pat_", 10, is_alnum_or_underscore);
     working = redact_prefix_tokens(&working, "xoxb-", 6, is_token_char);
@@ -88,6 +103,7 @@ pub fn scrub_secrets_with_keys(input: &str, registered_keys: &[&str]) -> String 
     working = redact_case_insensitive_scheme(&working, "basic ");
     working = redact_header_or_kv(&working, "authorization");
     working = redact_header_or_kv(&working, "x-api-key");
+    working = redact_header_or_kv(&working, "x-goog-api-key");
     working = redact_header_or_kv(&working, "api_key");
     working = redact_header_or_kv(&working, "apikey");
 

@@ -404,6 +404,9 @@ struct RawDecisionResultGuard {
     #[serde(default)]
     #[allow(dead_code)]
     validation_errors: serde_json::Value,
+    #[serde(default)]
+    #[allow(dead_code)]
+    usage: serde_json::Value,
 }
 
 /// Strictly parse raw JSON from a decision provider, rejecting malformed JSON,

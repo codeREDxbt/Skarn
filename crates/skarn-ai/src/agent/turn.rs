@@ -1427,6 +1427,7 @@ where
                                                 candidate_tiers: vec![
                                                     skarn_decision::ExecutionTier::Tier1Deterministic,
                                                 ],
+                                                candidate_providers: vec!["tier1-deterministic".to_owned()],
                                                 provider_id: Some("tier1-deterministic".to_owned()),
                                                 model_id: Some("deterministic-ide".to_owned()),
                                                 hop_count: 0,
@@ -1439,10 +1440,15 @@ where
                                                     skarn_decision::DecisionPhase::ApprovalPending,
                                                     skarn_decision::DecisionPhase::Rejected,
                                                 ],
+                                                usage: None,
+                                                latency_ms: 0,
                                             },
+                                            candidate_probabilities: Vec::new(),
+                                            evidence_items: Vec::new(),
+                                            validation_errors: Vec::new(),
                                         }),
                                     );
-                                    let rejected = ToolResult::error(
+                                    let rejected = ToolResult::policy_blocked(
                                         &call.id,
                                         "workspace trust revoked mid-turn; parked action aborted",
                                     );
@@ -1772,11 +1778,7 @@ mod tests {
     }
 
     fn ready_result(id: &str, content: &str) -> MockTool {
-        MockTool::Ready(ToolResult {
-            id: id.into(),
-            ok: true,
-            content: content.into(),
-        })
+        MockTool::Ready(ToolResult::success(id, content))
     }
 
     fn diff_card(path: &str) -> ApprovalCard {
@@ -2185,6 +2187,7 @@ mod tests {
                         id: "call_write".into(),
                         ok: true,
                         content: "written".into(),
+                        policy_blocked: false,
                     },
                 },
             ),
@@ -2560,6 +2563,7 @@ mod tests {
                     id: "call_bash".into(),
                     ok: true,
                     content: "done".into(),
+                    policy_blocked: false,
                 },
             },
         )]);
@@ -2626,6 +2630,7 @@ mod tests {
                     id: "call_write".into(),
                     ok: true,
                     content: "written".into(),
+                    policy_blocked: false,
                 },
             },
         )]);
@@ -2691,6 +2696,7 @@ mod tests {
                     id: "call_w".to_owned(),
                     ok: true,
                     content: "written".into(),
+                    policy_blocked: false,
                 },
             },
         )]);
@@ -2744,6 +2750,7 @@ mod tests {
                     id: "call_bash".to_owned(),
                     ok: true,
                     content: "ran".into(),
+                    policy_blocked: false,
                 },
             },
         )]);
@@ -2792,6 +2799,7 @@ mod tests {
                         id: id.to_owned(),
                         ok: true,
                         content: "written".into(),
+                        policy_blocked: false,
                     },
                 },
             )
@@ -3121,6 +3129,7 @@ mod tests {
                         id: "call_write".into(),
                         ok: true,
                         content: "written".into(),
+                        policy_blocked: false,
                     },
                 },
             ),
@@ -3132,6 +3141,7 @@ mod tests {
                         id: "call_plan".into(),
                         ok: true,
                         content: "approved".into(),
+                        policy_blocked: false,
                     },
                 },
             ),
@@ -3202,6 +3212,7 @@ mod tests {
                     id: "call_plan".into(),
                     ok: true,
                     content: "approved".into(),
+                    policy_blocked: false,
                 },
             },
         )]);

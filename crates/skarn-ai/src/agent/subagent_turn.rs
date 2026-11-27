@@ -634,6 +634,7 @@ mod tests {
                     id: call.id,
                     ok: false,
                     content: "unused".into(),
+                    policy_blocked: false,
                 })
             })
         }
@@ -644,6 +645,7 @@ mod tests {
                     id: call.id,
                     ok: false,
                     content: "unused".into(),
+                    policy_blocked: false,
                 }
             })
         }
@@ -872,6 +874,7 @@ mod tests {
                 id: "call-1".into(),
                 ok: false,
                 content: "denied".into(),
+                policy_blocked: false,
             }),
             AgentEvent::State(AgentTurnState::RunningTool("read_file".into())),
             AgentEvent::State(AgentTurnState::Done),

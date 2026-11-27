@@ -179,6 +179,7 @@ proptest! {
             latency_ms: 1,
             reasoning_summary: None,
             validation_errors: Vec::new(),
+            usage: None,
         };
 
         let provider = Arc::new(AdversarialMockProvider::new(
@@ -236,6 +237,7 @@ proptest! {
             latency_ms: 1,
             reasoning_summary: None,
             validation_errors: Vec::new(),
+            usage: None,
         };
 
         let provider = Arc::new(AdversarialMockProvider::new(
@@ -298,6 +300,7 @@ proptest! {
             latency_ms: 2,
             reasoning_summary: None,
             validation_errors: Vec::new(),
+            usage: None,
         };
 
         let provider = Arc::new(ScriptedMockProvider::new(
@@ -349,6 +352,7 @@ proptest! {
                 latency_ms: 5,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         ));
 
@@ -442,6 +446,7 @@ proptest! {
                 latency_ms: 1,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         ));
         let orch = DecisionOrchestrator::new(cal, vec![provider]);
@@ -536,6 +541,7 @@ proptest! {
                 latency_ms: 1,
                 reasoning_summary: None,
                 validation_errors: Vec::new(),
+                usage: None,
             }),
         ));
         let orch = DecisionOrchestrator::new(CalibrationTable::default(), vec![provider]);
@@ -558,9 +564,13 @@ proptest! {
         let sk_secret = format!("sk-{tok_a}");
         let bearer_secret = format!("Bearer {tok_b}");
 
-        let scrubbed = scrub_secrets(&format!("auth failed with {sk_secret} and Authorization: {bearer_secret}"));
+        let aiza_secret = format!("AIza{tok_a}");
+        let scrubbed = scrub_secrets(&format!(
+            "auth failed with {sk_secret}, Authorization: {bearer_secret}, x-goog-api-key: {aiza_secret}"
+        ));
         prop_assert!(!scrubbed.contains(&sk_secret));
         prop_assert!(!scrubbed.contains(&tok_b));
+        prop_assert!(!scrubbed.contains(&aiza_secret));
 
         let custom_key = format!("custom_key_{tok_a}");
         let scrubbed_custom = scrub_secrets_with_keys(&format!("failed token={custom_key}"), &[&custom_key]);

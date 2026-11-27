@@ -127,6 +127,7 @@ impl DecisionProvider for DeterministicRuleProvider {
                 latency_ms: 1,
                 reasoning_summary: Some("deterministic rule match".to_owned()),
                 validation_errors: Vec::new(),
+                usage: None,
             });
         }
 
@@ -145,6 +146,7 @@ impl DecisionProvider for DeterministicRuleProvider {
                 latency_ms: 1,
                 reasoning_summary: Some("selected first trusted option".to_owned()),
                 validation_errors: Vec::new(),
+                usage: None,
             });
         }
 
@@ -306,6 +308,7 @@ impl DecisionProvider for AdversarialMockProvider {
                     latency_ms: 1,
                     reasoning_summary: None,
                     validation_errors: errs,
+                    usage: None,
                 }),
             },
             AdversarialMode::Result(res) => Ok(res.clone()),
