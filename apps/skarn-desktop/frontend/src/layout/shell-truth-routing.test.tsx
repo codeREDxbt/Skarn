@@ -67,9 +67,11 @@ describe('S2-1 shell truth, region-strict routing, and persistent blocking error
     );
 
     expect(screen.queryByRole('button', { name: 'Problems' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Decisions' })).toBeNull();
     expect(screen.queryByRole('tab', { name: 'Output' })).toBeNull();
     expect(screen.getByRole('tab', { name: 'Problems' })).toBeTruthy();
     expect(screen.getByRole('tab', { name: 'Terminal' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Decisions' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(onOpenSettings).toHaveBeenCalledOnce();

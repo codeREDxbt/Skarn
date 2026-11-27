@@ -9,6 +9,7 @@ import { getLayoutSnapshot, subscribeLayout, type LayoutState } from '../feature
 import { layoutStore } from '../features/layout/layout-store';
 import { Icon } from '../components/Icon';
 import { ProblemsPanel } from '../features/dock/ProblemsPanel';
+import { DecisionInspectorPanel } from '../features/dock/DecisionInspectorPanel';
 // xterm is a substantial dependency; keep it out of the dock chunk until the
 // terminal view is actually selected.
 const TerminalPanel = lazy(async () => {
@@ -23,10 +24,11 @@ import '../styles/dock.css';
 const BOTTOM_TABS: Array<{ surface: SurfaceId; label: string }> = [
   { surface: 'problems', label: 'Problems' },
   { surface: 'terminal', label: 'Terminal' },
+  { surface: 'decisions', label: 'Decisions' },
 ];
 
 function BottomDockContent({ view }: { view: SurfaceId }) {
-  const isTerminal = view !== 'problems';
+  const isTerminal = view === 'terminal';
   // Once the terminal view is opened, keep it mounted while the dock shows
   // another view. Unmounting would dispose xterm and lose the scrollback;
   // TerminalCreated/TerminalOutput carry no replay, so the buffer cannot be
@@ -39,6 +41,7 @@ function BottomDockContent({ view }: { view: SurfaceId }) {
   return (
     <>
       {view === 'problems' ? <ProblemsPanel /> : null}
+      {view === 'decisions' ? <DecisionInspectorPanel /> : null}
       {terminalMounted || isTerminal ? (
         <div className="terminal-host" hidden={!isTerminal}>
           <Suspense

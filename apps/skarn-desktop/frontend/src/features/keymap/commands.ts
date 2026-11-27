@@ -27,6 +27,7 @@ export type CommandId =
   | 'selora.showProblems'
   | 'selora.showSettings'
   | 'selora.showTerminal'
+  | 'selora.showDecisions'
   | 'selora.openCommandPalette'
   | 'selora.showKeyboardShortcuts'
   | 'selora.about'
@@ -78,7 +79,7 @@ export type CommandSpec = {
 
 /** Every SurfaceId must appear in at least one command (ARCHITECTURE §10). */
 export const SURFACE_IDS: SurfaceId[] = [
-  'files', 'search', 'git', 'workflows', 'problems', 'terminal', 'agent',
+  'files', 'search', 'git', 'workflows', 'problems', 'terminal', 'decisions', 'agent',
 ];
 
 const DEFAULT_COMMAND_PALETTE = 'Ctrl+Shift+P';
@@ -113,6 +114,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'selora.showProblems', title: 'Show Problems', action: { kind: 'toggle-surface', surface: 'problems' }, fixedBinding: 'Ctrl+Shift+M', rebindable: null },
   { id: 'selora.showSettings', title: 'Show Settings', action: { kind: 'open-settings' }, fixedBinding: 'Ctrl+Comma', rebindable: null },
   { id: 'selora.showTerminal', title: 'Show Terminal', action: { kind: 'toggle-surface', surface: 'terminal' }, fixedBinding: null, rebindable: null },
+  { id: 'selora.showDecisions', title: 'Show Decisions', action: { kind: 'toggle-surface', surface: 'decisions' }, fixedBinding: null, rebindable: null },
   { id: 'selora.openCommandPalette', title: 'Open Command Palette', action: { kind: 'open-palette' }, fixedBinding: null, rebindable: 'command_palette' },
   { id: 'selora.showKeyboardShortcuts', title: 'Keyboard Shortcuts', action: { kind: 'open-cheatsheet' }, fixedBinding: 'Ctrl+/', rebindable: null },
   { id: 'selora.about', title: 'About Skarn', action: { kind: 'about' }, fixedBinding: null, rebindable: null },
@@ -189,6 +191,7 @@ const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
   'selora.showProblems': 'Agent Tools',
   'selora.showSettings': 'View & Layout',
   'selora.showTerminal': 'View & Layout',
+  'selora.showDecisions': 'Agent Tools',
   'selora.openCommandPalette': 'View & Layout',
   'selora.showKeyboardShortcuts': 'Help',
   'selora.about': 'Help',

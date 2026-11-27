@@ -412,14 +412,24 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
             </span>
           )}
 
-          {/* Exit code reported by the backend, when it sent one */}
-          {tool.exitCode !== undefined && (
+          {/* Policy-blocked badge replaces exit code when rejected by Skarn policy */}
+          {tool.policyBlocked ? (
             <span
-              className={`tool-exit-badge ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
-              title="Exit code"
+              className="tool-blocked-badge"
+              title="Blocked by Skarn policy"
+              data-testid="tool-blocked-badge"
             >
-              exit {tool.exitCode}
+              Blocked
             </span>
+          ) : (
+            tool.exitCode !== undefined && (
+              <span
+                className={`tool-exit-badge ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
+                title="Exit code"
+              >
+                exit {tool.exitCode}
+              </span>
+            )
           )}
 
           {/* Status Indicator */}

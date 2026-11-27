@@ -182,4 +182,53 @@ describe('ToolCard scoped grants, risk ceiling & DecisionTraceDrawer', () => {
     expect(drawerText).not.toContain('sk-live1234567890secret');
     expect(drawerText).toContain('[REDACTED]');
   });
+
+  it('renders Blocked badge instead of exit 1 when policy_blocked is true', () => {
+    agentStore.reset();
+    agentStore.hydrate(
+      makeBootstrap({
+        workspace: { id: 'ws-1', core_instance_id: 'core-0001', root: 'C:/repo', display_name: 'repo' },
+        models: [{ id: 'm1', display_name: 'Model 1', available: true, tool_capability: 'supported' }],
+        active_model_id: 'm1',
+        chat: {
+          sessions: [{ session_id: SESSION_ID, title: 'Policy Block', active: true, message_ids: [] }],
+          messages: [{ message_id: 'm-user', session_id: SESSION_ID, role: 'user', text: 'Run' }],
+          active_session_id: SESSION_ID,
+          active_request_id: 'req-pb',
+          active_turn_id: 'turn-pb',
+          pending_approval: null,
+        },
+      }),
+    );
+
+    act(() => {
+      agentStore.handleToolCallStarted({
+        request_id: 'req-pb',
+        session_id: SESSION_ID,
+        turn_id: 'turn-pb',
+        call_id: 'call-pb-1',
+        tool_name: 'bash',
+        args_json: '{"command":"curl http://example.com"}',
+      });
+      agentStore.handleToolResult({
+        request_id: 'req-pb',
+        session_id: SESSION_ID,
+        turn_id: 'turn-pb',
+        call_id: 'call-pb-1',
+        result_summary: 'Blocked by local_only policy',
+        is_err: true,
+        policy_blocked: true,
+      });
+    });
+
+    const lastMsg = agentStore.getSnapshot().messages[agentStore.getSnapshot().messages.length - 1]!;
+    const blockedTool = lastMsg.toolCalls![0] as WorkflowToolCall;
+    expect(blockedTool.policyBlocked).toBe(true);
+    expect(blockedTool.exitCode).toBeUndefined();
+
+    const view = render(<ToolCard tool={blockedTool} />);
+    expect(screen.getByTestId('tool-blocked-badge').textContent).toBe('Blocked');
+    expect(screen.queryByText(/exit 1/i)).toBeNull();
+    view.unmount();
+  });
 });

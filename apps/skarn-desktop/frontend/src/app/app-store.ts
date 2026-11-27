@@ -33,6 +33,7 @@ import {
 } from '../features/workflows/workflows-bridge';
 import { applyAppearance, watchSystemTheme } from '../features/theme/theme';
 import { terminalStore } from '../features/dock/terminal-store';
+import { decisionStore } from '../features/decisions/decision-store';
 import { getFrontendSurface, isNativeFrontend } from './surface';
 
 export type AppPhase = 'connecting' | 'ready' | 'error';
@@ -243,6 +244,7 @@ export async function refreshBootstrap(): Promise<BootstrapState | null> {
     layoutStore.hydrate(bootstrap);
     agentStore.hydrate(bootstrap);
     workflowsStore.hydratePersisted(bootstrap.workflows ?? []);
+    decisionStore.hydrate(bootstrap);
     notify();
     return bootstrap;
   } catch (err) {
@@ -300,6 +302,7 @@ async function runBootstrapFlow(options: { preserveReadyUi?: boolean } = {}): Pr
     state = { ...state, phase: 'ready', bootstrap, error: null };
     applyBootstrapAppearance(bootstrap);
     layoutStore.hydrate(bootstrap);
+    decisionStore.hydrate(bootstrap);
     // Publish bootstrap before rebuilding large agent projections. Native
     // WebView must paint its workspace before session history hydration runs.
     notify();
@@ -455,6 +458,7 @@ function reduceEvent(event: EventEnvelope): void {
       applyBootstrapAppearance(payload.payload);
       layoutStore.hydrate(payload.payload);
       agentStore.hydrate(payload.payload);
+      decisionStore.hydrate(payload.payload);
       if (previousWorkspaceId !== nextWorkspaceId) terminalStore.reset();
       notify();
       return;
@@ -727,6 +731,55 @@ case 'plan_state_changed':
     case 'question_countdown_updated':
       agentStore.handleQuestionCountdownUpdated(payload.payload);
       return;
+    case 'decision_provider_status_changed': {
+      const status = payload.payload;
+      decisionStore.applyProviderStatus(status);
+      if (state.bootstrap) {
+        state = {
+          ...state,
+          bootstrap: {
+            ...state.bootstrap,
+            settings: {
+              ...state.bootstrap.settings,
+              jev_key_configured: status.jev_key_configured,
+              gemini_key_configured: status.gemini_key_configured,
+              custom_decision_key_configured: status.custom_decision_key_configured,
+              effective_local_only: status.effective_local_only,
+              decision_providers: status,
+            },
+          },
+        };
+        notify();
+      }
+      return;
+    }
+    case 'laya_status_changed': {
+      const laya = payload.payload;
+      decisionStore.applyLayaStatus(laya);
+      if (state.bootstrap?.settings.decision_providers) {
+        state = {
+          ...state,
+          bootstrap: {
+            ...state.bootstrap,
+            settings: {
+              ...state.bootstrap.settings,
+              decision_providers: {
+                ...state.bootstrap.settings.decision_providers,
+                laya,
+              },
+            },
+          },
+        };
+        notify();
+      }
+      return;
+    }
+    case 'decision_telemetry_loaded':
+      decisionStore.applyTelemetry(payload.payload);
+      return;
+    case 'decision_eval_completed':
+      decisionStore.applyEvalReport(payload.payload);
+      return;
     default: {
       // Phase 8 workflow progress: one pure mapper decides which protocol
       // events the Workflows panel consumes. Everything else stays explicitly
@@ -783,6 +836,7 @@ function discardHeldState(): void {
   agentStore.reset();
   workflowsStore.reset();
   terminalStore.reset();
+  decisionStore.reset();
   state = emptyState();
   notify();
 }

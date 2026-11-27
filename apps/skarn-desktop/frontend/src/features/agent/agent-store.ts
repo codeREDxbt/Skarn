@@ -159,6 +159,8 @@ export type AgentState = {
   sessionTraces: DecisionTraceDto[];
   /** Stage 3: per-session trace history. */
   tracesBySession: Record<string, DecisionTraceDto[]>;
+  /** Stage 4: all decision traces across sessions for BottomDock Inspector. */
+  allDecisionTraces: DecisionTraceDto[];
   /** Stage 3: explicit checkpoint conflict state when manual edits prevent atomic Undo/Reapply. */
   checkpointConflict: {
     sessionId: string;
@@ -455,6 +457,7 @@ let state: AgentState = {
   decisionTracesByCallId: {},
   sessionTraces: [],
   tracesBySession: {},
+  allDecisionTraces: [],
   checkpointConflict: null,
   checkpointBusyTurnId: null,
 };
@@ -1506,7 +1509,13 @@ export const agentStore = {
               const result = event.payload;
               message.turnId = message.turnId ?? result.turn_id;
               message.toolCalls = message.toolCalls?.map((call) => call.id === result.call_id
-                ? { ...call, status: result.is_err ? 'error' : 'completed', resultSummary: result.result_summary } : call);
+                ? {
+                    ...call,
+                    status: result.is_err ? 'error' : 'completed',
+                    resultSummary: result.result_summary,
+                    ...(result.policy_blocked ? { policyBlocked: true, exitCode: undefined } : {}),
+                  }
+                : call);
               break;
             }
             case 'chat_completed':
@@ -2117,6 +2126,7 @@ export const agentStore = {
       decisionTracesByCallId: {},
       sessionTraces: [],
       tracesBySession: {},
+      allDecisionTraces: [],
       checkpointConflict: null,
       checkpointBusyTurnId: null,
     };
@@ -2532,7 +2542,9 @@ export const agentStore = {
                 ...call,
                 status: (payload.is_err ? 'error' : 'completed') as AgentToolCall['status'],
                 resultSummary: payload.result_summary,
-                exitCode: payload.is_err ? 1 : 0,
+                ...(payload.policy_blocked
+                  ? { policyBlocked: true, exitCode: undefined }
+                  : { exitCode: payload.is_err ? 1 : 0 }),
                 durationMs: Date.now() - call.startedAt,
               };
             }),
@@ -3230,7 +3242,13 @@ export const agentStore = {
     return callId;
   },
 
-  updateToolResult(callId: string, resultSummary: string, isErr = false, exitCode?: number) {
+  updateToolResult(
+    callId: string,
+    resultSummary: string,
+    isErr = false,
+    exitCode?: number,
+    policyBlocked = false,
+  ) {
     const lastMsgIndex = state.messages.length - 1;
     if (lastMsgIndex < 0) return;
     const lastMsg = state.messages[lastMsgIndex];
@@ -3242,7 +3260,9 @@ export const agentStore = {
           ...c,
           status: (isErr ? 'error' : 'completed') as AgentToolCall['status'],
           resultSummary,
-          exitCode: exitCode ?? (isErr ? 1 : 0),
+          ...(policyBlocked
+            ? { policyBlocked: true, exitCode: undefined }
+            : { exitCode: exitCode ?? (isErr ? 1 : 0) }),
           durationMs: Date.now() - c.startedAt,
         };
       }
@@ -3575,7 +3595,13 @@ export const agentStore = {
 
   handleToolResult(payload: ToolResultPayload) {
     if (!isActiveEvent(payload)) return;
-    this.updateToolResult(payload.call_id, payload.result_summary, payload.is_err);
+    this.updateToolResult(
+      payload.call_id,
+      payload.result_summary,
+      payload.is_err,
+      undefined,
+      Boolean(payload.policy_blocked),
+    );
   },
 
   handleApprovalNeeded(payload: ApprovalNeededPayload, backgroundChildEvent = false) {
@@ -3971,6 +3997,14 @@ export const agentStore = {
       ...state.tracesBySession,
       [payload.session_id]: nextList,
     };
+    const existingAll = state.allDecisionTraces;
+    const allDecisionTraces = existingAll.some(
+      (entry) => entry.trace_id === payload.trace_id && entry.call_id === payload.call_id,
+    )
+      ? existingAll.map((entry) =>
+          entry.trace_id === payload.trace_id && entry.call_id === payload.call_id ? payload : entry,
+        )
+      : [...existingAll, payload];
 
     const attachTrace = (messages: ChatMessage[]): ChatMessage[] =>
       messages.map((message) => {
@@ -3991,6 +4025,7 @@ export const agentStore = {
       ...state,
       decisionTracesByCallId,
       tracesBySession,
+      allDecisionTraces,
       sessionTraces: payload.session_id === state.activeSessionId ? nextList : state.sessionTraces,
       messages: payload.session_id === state.activeSessionId ? attachTrace(state.messages) : state.messages,
       ...(targetTranscript

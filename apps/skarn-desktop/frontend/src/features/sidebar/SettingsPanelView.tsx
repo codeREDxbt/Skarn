@@ -29,6 +29,7 @@ import {
   providerIdForModel,
   withProviderEnabled,
 } from '../auth/provider-visibility';
+import { DecisionProvidersSection } from './DecisionProvidersSection';
 
 export interface SettingsPanelViewProps {
   bootstrap: BootstrapState;
@@ -486,6 +487,15 @@ const restartServer = (language: string): void => {
               </div>
             )}
           </div>
+
+          {/* Stage 4: Tier 2 Decision Providers (Laya, TypeSafe Jev, Google Gemini, Custom) */}
+          <DecisionProvidersSection
+            bootstrap={bootstrap}
+            context={context}
+            effectiveLocalOnly={effectiveLocalOnly}
+            saving={saving}
+            onPatchDecisionProviders={(patch) => persist({ decision_providers: patch })}
+          />
 
           {/* Stage 3: Scoped Grants with one-click revocation */}
           <div className="settings-card" data-testid="scoped-grants-card">

@@ -90,6 +90,8 @@ export type AgentToolCall = {
   resultSummary?: string;
   diff?: DiffStat;
   exitCode?: number;
+  /** Stage 4: true when the tool call was rejected by Skarn policy rather than a process exit failure. */
+  policyBlocked?: boolean;
   durationMs?: number;
   startedAt: number;
   /** Phase 9a: a parked question or plan review carried on the approval card. */

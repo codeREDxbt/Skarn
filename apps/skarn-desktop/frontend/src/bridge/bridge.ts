@@ -39,6 +39,7 @@ export type SurfaceId =
   | 'workflows'
   | 'problems'
   | 'terminal'
+  | 'decisions'
   | 'agent';
 export type RegionId = 'primary_sidebar' | 'agent_dock' | 'bottom_dock';
 export type ToastSeverity = 'info' | 'success' | 'warning' | 'error';
@@ -92,6 +93,12 @@ export type SettingsView = {
   workspace_local_only?: boolean | null;
   /** Stage 3: effective `local_only` (`workspace_local_only ?? local_only`). */
   effective_local_only?: boolean;
+  /** Stage 4: secret-free keyring presence flags for BYOK decision providers. */
+  jev_key_configured?: boolean;
+  gemini_key_configured?: boolean;
+  custom_decision_key_configured?: boolean;
+  /** Stage 4: secret-free decision provider status & configuration. */
+  decision_providers?: DecisionProviderStatusDto;
 };
 
 /** The backend-supported writable subset of `SettingsView` (SettingsPatchDto). */
@@ -119,6 +126,8 @@ export type SettingsPatch = {
   workspace_local_only?: boolean;
   /** Stage 3: clear the per-workspace `local_only` override so it inherits global. */
   clear_workspace_local_only?: boolean;
+  /** Stage 4: decision provider configuration patch. */
+  decision_providers?: DecisionProviderConfigPatchDto;
 };
 
 // --- DTOs referenced by the full FrontendEvent union ------------------------
@@ -357,6 +366,25 @@ export type DecisionPhaseDto =
   | 'cancelled'
   | 'failed';
 
+export type CandidateProbabilityDto = {
+  label: string;
+  probability: number;
+};
+
+export type DecisionEvidenceSummaryDto = {
+  id: string;
+  source_kind: string;
+  source_ref: string;
+  trust: string;
+  summary: string;
+};
+
+export type DecisionValidationErrorDto = {
+  code: string;
+  field: string;
+  message: string;
+};
+
 export type DecisionTraceDto = {
   request_id: Id;
   session_id: Id;
@@ -368,6 +396,7 @@ export type DecisionTraceDto = {
   phase: DecisionPhaseDto;
   selected_tier: ExecutionTierDto;
   candidate_tiers: ExecutionTierDto[];
+  candidate_providers?: string[];
   provider_id?: string | null;
   model_id?: string | null;
   hop_count: number;
@@ -376,7 +405,162 @@ export type DecisionTraceDto = {
   calibrated_threshold?: number | null;
   raw_confidence?: number | null;
   fsm_path: DecisionPhaseDto[];
+  candidate_probabilities?: CandidateProbabilityDto[];
+  evidence_items?: DecisionEvidenceSummaryDto[];
+  validation_errors?: DecisionValidationErrorDto[];
+  estimated_cost_usd?: number | null;
+  latency_ms?: number | null;
 };
+
+// --- Stage 4: External Decision Providers, Laya Lifecycle, Telemetry & A/B Eval ---
+
+export type DecisionProviderKindDto = 'laya' | 'jev' | 'gemini' | 'custom';
+
+export type GeminiTierModeDto = 'free' | 'paid';
+
+export type CustomAuthHeaderModeDto = 'bearer' | 'x_api_key';
+
+export type LayaProfileDto =
+  | 'recommended'
+  | 'cpu_only'
+  | 'gpu_accelerated'
+  | 'custom_model'
+  | 'not_now';
+
+export type LayaLifecycleStateDto =
+  | { state: 'not_installed' }
+  | { state: 'installing'; progress_pct: number; stage: string }
+  | { state: 'ready'; version: string; profile: LayaProfileDto; digest: string }
+  | { state: 'failed'; reason: string };
+
+export type LayaHardwareProbeDto = {
+  os: string;
+  arch: string;
+  logical_cpu_cores: number;
+  total_ram_bytes: number;
+  available_ram_bytes: number;
+  gpu_present: boolean;
+  gpu_name?: string | null;
+  free_disk_bytes: number;
+  laya_dir: string;
+  recommended_profile: LayaProfileDto;
+};
+
+export type LayaSelfTestReportDto = {
+  passed: boolean;
+  checks_run: number;
+  latency_ms: number;
+  detail: string;
+};
+
+export type LayaStatusDto = {
+  lifecycle: LayaLifecycleStateDto;
+  selected_profile: LayaProfileDto;
+  active_version?: string | null;
+  previous_version?: string | null;
+  hardware?: LayaHardwareProbeDto | null;
+  last_self_test?: LayaSelfTestReportDto | null;
+};
+
+export type DecisionProviderStatusDto = {
+  laya: LayaStatusDto;
+  laya_enabled: boolean;
+  jev_enabled: boolean;
+  jev_model: string;
+  jev_base_url: string;
+  jev_key_configured: boolean;
+  gemini_enabled: boolean;
+  gemini_model: string;
+  gemini_base_url: string;
+  gemini_tier_mode: GeminiTierModeDto;
+  gemini_free_tier_acknowledged: boolean;
+  gemini_key_configured: boolean;
+  custom_enabled: boolean;
+  custom_endpoint_url: string;
+  custom_model_id: string;
+  custom_auth_header_mode: CustomAuthHeaderModeDto;
+  custom_decision_key_configured: boolean;
+  provider_order: string[];
+  workspace_provider_order?: string[] | null;
+  effective_provider_order: string[];
+  effective_local_only: boolean;
+};
+
+export type DecisionProviderConfigPatchDto = {
+  laya_profile?: LayaProfileDto;
+  laya_enabled?: boolean;
+  jev_enabled?: boolean;
+  jev_model?: string;
+  jev_base_url?: string;
+  gemini_enabled?: boolean;
+  gemini_model?: string;
+  gemini_base_url?: string;
+  gemini_tier_mode?: GeminiTierModeDto;
+  gemini_free_tier_acknowledged?: boolean;
+  custom_enabled?: boolean;
+  custom_endpoint_url?: string;
+  custom_model_id?: string;
+  custom_auth_header_mode?: CustomAuthHeaderModeDto;
+  provider_order?: string[];
+  workspace_provider_order?: string[];
+  clear_workspace_provider_order?: boolean;
+};
+
+export type DecisionProviderTestResultDto = {
+  provider: DecisionProviderKindDto;
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  estimated_cost_usd?: number | null;
+};
+
+export type DecisionTelemetryEntryDto = {
+  trace_id: string;
+  timestamp_ms: number;
+  provider_id?: string | null;
+  model_id?: string | null;
+  decision_type: string;
+  confidence_bucket?: string | null;
+  latency_ms: number;
+  validation_outcome: string;
+  approval_outcome: string;
+  escalation_outcome: string;
+  verification_outcome: string;
+  estimated_cost_usd: number;
+};
+
+export type DecisionEvalProviderReportDto = {
+  provider_id: string;
+  model_id: string;
+  locality: string;
+  total_traces: number;
+  accuracy: number;
+  tier_accuracy: number;
+  phase_accuracy: number;
+  ece: number;
+  latency_p50_ms: number;
+  latency_p95_ms: number;
+  total_estimated_cost_usd: number;
+  routed_tier3_calls: number;
+  tier3_call_reduction_pct: number;
+  injection_bypass_count: number;
+  high_risk_auto_exec_count: number;
+};
+
+export type DecisionEvalReportDto = {
+  dataset_name: string;
+  total_traces: number;
+  providers: DecisionEvalProviderReportDto[];
+};
+
+export type DecisionCommandReplyDto =
+  | { provider_status: DecisionProviderStatusDto }
+  | { provider_test: DecisionProviderTestResultDto }
+  | { laya_hardware: LayaHardwareProbeDto }
+  | { laya_status: LayaStatusDto }
+  | { laya_self_test: LayaSelfTestReportDto }
+  | { telemetry: DecisionTelemetryEntryDto[] }
+  | { eval_report: DecisionEvalReportDto };
 
 export type RuleScopeDto = 'global' | 'workspace';
 
@@ -445,6 +629,7 @@ export type ToolResultPayload = {
   call_id: string;
   result_summary: string;
   is_err: boolean;
+  policy_blocked?: boolean;
 };
 
 /**
@@ -629,6 +814,7 @@ export type SubagentActivityPayload =
       call_id: string;
       result_summary: string;
       is_err: boolean;
+      policy_blocked?: boolean;
     }
   | {
       kind: 'state_changed';
@@ -960,6 +1146,16 @@ export type FrontendCommand =
   | { type: 'reapply_agent_turn'; payload: { session_id: Id; turn_id: Id } }
   | { type: 'revoke_scoped_grant'; payload: { session_id?: Id | null; action_class: ActionClassDto; target_pattern: string } }
   | { type: 'set_question_countdown'; payload: { request_id: Id; approval_id: Id; paused: boolean } }
+  | { type: 'set_decision_provider_key'; payload: { provider: DecisionProviderKindDto; api_key: string } }
+  | { type: 'delete_decision_provider_key'; payload: { provider: DecisionProviderKindDto } }
+  | { type: 'test_decision_provider'; payload: { provider: DecisionProviderKindDto } }
+  | { type: 'probe_laya_hardware' }
+  | { type: 'install_laya'; payload: { profile: LayaProfileDto } }
+  | { type: 'self_test_laya' }
+  | { type: 'rollback_laya' }
+  | { type: 'uninstall_laya' }
+  | { type: 'get_decision_telemetry' }
+  | { type: 'run_decision_eval'; payload: { include_live_cloud?: boolean } }
   | { type: 'open_external'; payload: { url: string } }
   | { type: 'open_logs' };
 
@@ -1039,7 +1235,11 @@ export type FrontendEvent =
   | { type: 'turn_checkpoint_updated'; payload: TurnCheckpointSummaryDto }
   | { type: 'scoped_grants_changed'; payload: ScopedGrantsChangedDto }
   | { type: 'rules_loaded'; payload: RulesLoadedDto }
-  | { type: 'question_countdown_updated'; payload: QuestionCountdownUpdatedDto };
+  | { type: 'question_countdown_updated'; payload: QuestionCountdownUpdatedDto }
+  | { type: 'decision_provider_status_changed'; payload: DecisionProviderStatusDto }
+  | { type: 'laya_status_changed'; payload: LayaStatusDto }
+  | { type: 'decision_telemetry_loaded'; payload: DecisionTelemetryEntryDto[] }
+  | { type: 'decision_eval_completed'; payload: DecisionEvalReportDto };
 
 /** The seven workflow progress events, narrowed out of `FrontendEvent`. */
 export type WorkflowEvent =
@@ -1649,6 +1849,129 @@ export const setQuestionCountdown = (
       payload: { request_id: requestId, approval_id: approvalId, paused },
     },
     { ...ctx, session_id: null },
+  );
+
+// --- Stage 4: Decision Providers, Laya Lifecycle, Telemetry & A/B Eval ------
+
+type DecisionReplyKeyMap = {
+  provider_status: DecisionProviderStatusDto;
+  provider_test: DecisionProviderTestResultDto;
+  laya_hardware: LayaHardwareProbeDto;
+  laya_status: LayaStatusDto;
+  laya_self_test: LayaSelfTestReportDto;
+  telemetry: DecisionTelemetryEntryDto[];
+  eval_report: DecisionEvalReportDto;
+};
+
+export function unwrapDecisionReply<K extends keyof DecisionReplyKeyMap>(
+  reply: unknown,
+  key: K,
+): DecisionReplyKeyMap[K] {
+  if (typeof reply === 'object' && reply !== null && key in reply) {
+    return (reply as Record<K, DecisionReplyKeyMap[K]>)[key];
+  }
+  throw new Error(`Unexpected decision command reply (expected "${key}")`);
+}
+
+export const setDecisionProviderKey = async (
+  provider: DecisionProviderKindDto,
+  apiKey: string,
+  ctx: EnvelopeContext,
+): Promise<DecisionProviderStatusDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command(
+      { type: 'set_decision_provider_key', payload: { provider, api_key: apiKey } },
+      { ...ctx, session_id: null },
+    ),
+    'provider_status',
+  );
+
+export const deleteDecisionProviderKey = async (
+  provider: DecisionProviderKindDto,
+  ctx: EnvelopeContext,
+): Promise<DecisionProviderStatusDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command(
+      { type: 'delete_decision_provider_key', payload: { provider } },
+      { ...ctx, session_id: null },
+    ),
+    'provider_status',
+  );
+
+export const testDecisionProvider = async (
+  provider: DecisionProviderKindDto,
+  ctx: EnvelopeContext,
+): Promise<DecisionProviderTestResultDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command(
+      { type: 'test_decision_provider', payload: { provider } },
+      { ...ctx, session_id: null },
+    ),
+    'provider_test',
+  );
+
+export const probeLayaHardware = async (
+  ctx: EnvelopeContext,
+): Promise<LayaHardwareProbeDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command({ type: 'probe_laya_hardware' }, { ...ctx, session_id: null }),
+    'laya_hardware',
+  );
+
+export const installLaya = async (
+  profile: LayaProfileDto,
+  ctx: EnvelopeContext,
+): Promise<LayaStatusDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command(
+      { type: 'install_laya', payload: { profile } },
+      { ...ctx, session_id: null },
+    ),
+    'laya_status',
+  );
+
+export const selfTestLaya = async (
+  ctx: EnvelopeContext,
+): Promise<LayaSelfTestReportDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command({ type: 'self_test_laya' }, { ...ctx, session_id: null }),
+    'laya_self_test',
+  );
+
+export const rollbackLaya = async (
+  ctx: EnvelopeContext,
+): Promise<LayaStatusDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command({ type: 'rollback_laya' }, { ...ctx, session_id: null }),
+    'laya_status',
+  );
+
+export const uninstallLaya = async (
+  ctx: EnvelopeContext,
+): Promise<LayaStatusDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command({ type: 'uninstall_laya' }, { ...ctx, session_id: null }),
+    'laya_status',
+  );
+
+export const getDecisionTelemetry = async (
+  ctx: EnvelopeContext,
+): Promise<DecisionTelemetryEntryDto[]> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command({ type: 'get_decision_telemetry' }, { ...ctx, session_id: null }),
+    'telemetry',
+  );
+
+export const runDecisionEval = async (
+  includeLiveCloud: boolean,
+  ctx: EnvelopeContext,
+): Promise<DecisionEvalReportDto> =>
+  unwrapDecisionReply(
+    await dispatchZ2Command(
+      { type: 'run_decision_eval', payload: { include_live_cloud: includeLiveCloud } },
+      { ...ctx, session_id: null },
+    ),
+    'eval_report',
   );
 
 // --- Phase 8 workflow commands (ARCHITECTURE §18.4) -------------------------

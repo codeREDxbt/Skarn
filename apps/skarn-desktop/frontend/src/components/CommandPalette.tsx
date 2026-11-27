@@ -33,6 +33,7 @@ const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
   'selora.showProblems': { id: 'agent', label: 'Agent Tools' },
   'selora.showSettings': { id: 'view', label: 'View & Layout' },
   'selora.showTerminal': { id: 'view', label: 'View & Layout' },
+  'selora.showDecisions': { id: 'agent', label: 'Agent Tools' },
   'selora.saveLayout': { id: 'view', label: 'View & Layout' },
 };
 
@@ -46,6 +47,7 @@ const COMMAND_ICONS: Record<string, IconName> = {
   'selora.showProblems': 'error',
   'selora.showSettings': 'settings',
   'selora.showTerminal': 'command',
+  'selora.showDecisions': 'lock',
   'selora.saveLayout': 'check',
 };
 

@@ -10,7 +10,8 @@ const harness = vi.hoisted(() => ({
   revokeScopedGrant: vi.fn(),
 }));
 
-vi.mock('../../bridge/bridge', () => ({
+vi.mock('../../bridge/bridge', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../bridge/bridge')>()),
   updateSettings: harness.updateSettings,
   restartLsp: harness.restartLsp,
   revokeScopedGrant: harness.revokeScopedGrant,

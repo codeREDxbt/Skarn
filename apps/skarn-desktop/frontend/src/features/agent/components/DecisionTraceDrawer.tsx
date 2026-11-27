@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, ShieldCheck } from '../../../components/icons';
 import type { DecisionPhaseDto, DecisionTraceDto, ExecutionTierDto } from '../../../bridge/bridge';
+import { scrubDecisionText } from '../../decisions/decision-store';
 
 export type DecisionEvidenceTrust = 'verified_fact' | 'untrusted_workspace' | 'inferred';
 
@@ -17,10 +18,7 @@ export type DecisionTraceDrawerProps = {
 };
 
 function scrubSecretText(raw: string): string {
-  return raw
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
-    .replace(/\bAuthorization\s*:\s*\S+/gi, 'Authorization: [REDACTED]');
+  return scrubDecisionText(raw);
 }
 
 function tierLabel(tier: ExecutionTierDto): string {

@@ -2469,3 +2469,59 @@ button.git-section-header {
   min-width: 0;
   flex: 1;
 }
+
+/* Stage 4: Decision Providers inside SettingsDialog */
+.settings-decision-providers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.settings-decision-key-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.settings-decision-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.settings-decision-actions .settings-primary-btn {
+  margin-top: 0;
+  padding: 4px 10px;
+  font-size: var(--type-xs);
+}
+
+.settings-decision-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--hairline-faint);
+  border-radius: var(--radius-1);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  color: var(--fg-muted);
+}
+
+.settings-decision-disclosure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: 6px 8px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-1);
+}
+
+.settings-status-pill.is-error {
+  background: var(--tint-err);
+  color: var(--err);
+  border: 1px solid var(--err);
+}
