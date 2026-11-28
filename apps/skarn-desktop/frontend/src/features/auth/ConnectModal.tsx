@@ -613,182 +613,186 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
             onSubmit={handleConnect}
             className="connect-modal-form"
           >
-            {/* Provider Preset Selector with Modern Cards */}
-            <div className="connect-field">
-              <span id="provider-preset-label" className="connect-label">
-                Select Model Provider
-              </span>
-              <div
-                className="connect-preset-grid"
-                role="group"
-                aria-labelledby="provider-preset-label"
-              >
-                {selectablePresets.map((preset) => {
-                  const isSelected = selectedPreset === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`connect-preset-card ${isSelected ? 'is-selected' : ''}`}
-                      onClick={() => handlePresetChange(preset.id)}
-                      aria-pressed={isSelected}
-                      aria-label={`${preset.name} (${preset.tag})`}
-                      aria-describedby={`provider-preset-desc-${preset.id}`}
-                    >
-                      <div className="connect-preset-top">
-                        <div className="connect-preset-icon-wrapper" aria-hidden="true">
-                          {renderProviderIcon(preset.iconType)}
+            <div className="connect-workspace-split">
+              {/* Provider Preset Selector with Modern Cards */}
+              <div className="connect-field">
+                <span id="provider-preset-label" className="connect-label">
+                  Select Model Provider
+                </span>
+                <div
+                  className="connect-preset-grid"
+                  role="group"
+                  aria-labelledby="provider-preset-label"
+                >
+                  {selectablePresets.map((preset) => {
+                    const isSelected = selectedPreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`connect-preset-card ${isSelected ? 'is-selected' : ''}`}
+                        onClick={() => handlePresetChange(preset.id)}
+                        aria-pressed={isSelected}
+                        aria-label={`${preset.name} (${preset.tag})`}
+                        aria-describedby={`provider-preset-desc-${preset.id}`}
+                      >
+                        <div className="connect-preset-top">
+                          <div className="connect-preset-icon-wrapper" aria-hidden="true">
+                            {renderProviderIcon(preset.iconType)}
+                          </div>
+                          <span className={`connect-preset-badge tag-${preset.tag.toLowerCase()}`}>
+                            {preset.tag}
+                          </span>
                         </div>
-                        <span className={`connect-preset-badge tag-${preset.tag.toLowerCase()}`}>
-                          {preset.tag}
-                        </span>
-                      </div>
-                      <div className="connect-preset-name">
-                        <span>{preset.name}</span>
-                        {isSelected && (
-                          <Check size={14} className="connect-preset-check" aria-hidden="true" />
-                        )}
-                      </div>
-                      <div id={`provider-preset-desc-${preset.id}`} className="connect-preset-desc">
-                        {preset.description}
-                      </div>
-                    </button>
-                  );
-                })}
+                        <div className="connect-preset-name">
+                          <span>{preset.name}</span>
+                          {isSelected && (
+                            <Check size={14} className="connect-preset-check" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div id={`provider-preset-desc-${preset.id}`} className="connect-preset-desc">
+                          {preset.description}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                {hiddenProviderCount > 0 ? (
+                  <p className="connect-label" role="note">
+                    {hiddenProviderCount} provider{hiddenProviderCount === 1 ? '' : 's'} hidden by
+                    Settings &gt; Providers. Re-enable it under Assistant providers.
+                  </p>
+                ) : null}
               </div>
-              {hiddenProviderCount > 0 ? (
-                <p className="connect-label" role="note">
-                  {hiddenProviderCount} provider{hiddenProviderCount === 1 ? '' : 's'} hidden by
-                  Settings &gt; Providers. Re-enable it under Assistant providers.
-                </p>
-              ) : null}
-            </div>
 
-            {/* Provider Base URL */}
-            <div className="connect-field">
-              <div className="connect-field-header">
-                <label className="connect-label" htmlFor="gateway-url">
-                  Provider Base URL
-                </label>
-                {docsUrl && (
-                  <a
-                    href={docsUrl}
-                    rel="noreferrer"
-                    className="connect-docs-link"
-                    aria-label={`${currentPreset?.name ?? 'Provider'} documentation (opens in a new tab)`}
-                    aria-disabled={docsAllowed ? undefined : true}
-                    tabIndex={docsAllowed ? undefined : -1}
-                    title={
-                      docsAllowed
-                        ? undefined
-                        : `Documentation unavailable: ${docsLinkHost ?? 'invalid URL'} is not on the native opener allowlist.`
-                    }
-                    style={docsAllowed ? undefined : { opacity: 0.5, cursor: 'not-allowed' }}
-                    onClick={handleDocsClick}
+              <div className="connect-credentials-pane">
+                {/* Provider Base URL */}
+                <div className="connect-field">
+                  <div className="connect-field-header">
+                    <label className="connect-label" htmlFor="gateway-url">
+                      Provider Base URL
+                    </label>
+                    {docsUrl && (
+                      <a
+                        href={docsUrl}
+                        rel="noreferrer"
+                        className="connect-docs-link"
+                        aria-label={`${currentPreset?.name ?? 'Provider'} documentation (opens in a new tab)`}
+                        aria-disabled={docsAllowed ? undefined : true}
+                        tabIndex={docsAllowed ? undefined : -1}
+                        title={
+                          docsAllowed
+                            ? undefined
+                            : `Documentation unavailable: ${docsLinkHost ?? 'invalid URL'} is not on the native opener allowlist.`
+                        }
+                        style={docsAllowed ? undefined : { opacity: 0.5, cursor: 'not-allowed' }}
+                        onClick={handleDocsClick}
+                      >
+                        Documentation <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="connect-input-wrapper">
+                    <Server size={14} className="connect-input-icon" aria-hidden="true" />
+                    <input
+                      id="gateway-url"
+                      type="text"
+                      className="connect-input"
+                      placeholder="https://api.openai.com/v1"
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+
+                {/* API Key Input with Format Validation Badge */}
+                <div className="connect-field">
+                  <div className="connect-field-header">
+                    <div className="connect-label-group">
+                      <label className="connect-label" htmlFor="api-key-input">
+                        API Key
+                      </label>
+                      {/* Validation Badge */}
+                      <span
+                        id="api-key-validation"
+                        className={`connect-format-badge badge-${keyValidation.status}`}
+                        role="status"
+                        aria-live="polite"
+                        aria-atomic="true"
+                      >
+                        {keyValidation.status === 'valid' && <Check size={10} aria-hidden="true" />}
+                        {keyValidation.status === 'warning' && (
+                          <AlertCircle size={10} aria-hidden="true" />
+                        )}
+                        <span>{keyValidation.badge}</span>
+                      </span>
+                    </div>
+                    <span id="api-key-privacy-hint" className="connect-field-hint">
+                      Never logged or committed
+                    </span>
+                  </div>
+                  <div
+                    className={`connect-input-wrapper${
+                      keyValidation.status === 'warning' ? ' is-invalid' : ''
+                    }`}
                   >
-                    Documentation <ExternalLink size={11} aria-hidden="true" />
-                  </a>
+                    <Key size={14} className="connect-input-icon" aria-hidden="true" />
+                    <input
+                      id="api-key-input"
+                      type={showKey ? 'text' : 'password'}
+                      className="connect-input"
+                      aria-describedby="api-key-validation api-key-privacy-hint"
+                      aria-invalid={keyValidation.status === 'warning' ? true : undefined}
+                      placeholder={
+                        keyStatus?.key_hint
+                          ? `Stored: ${keyStatus.key_hint} (Enter new key to replace)`
+                          : currentPreset?.placeholder ?? 'Select a provider above or enter an API key…'
+                      }
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      autoComplete="off"
+                      spellCheck="false"
+                    />
+                    <button
+                      type="button"
+                      className="connect-toggle-eye"
+                      onClick={() => setShowKey(!showKey)}
+                      aria-label={showKey ? 'Hide key' : 'Show key'}
+                      aria-pressed={showKey}
+                    >
+                      {showKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Alert Messages */}
+                {!error && !successMsg && (keyStatus?.source === 'keyring_error' || Boolean(keyStatus?.last_error?.trim())) && (
+                  <div className="connect-alert is-error" role="alert">
+                    <AlertCircle size={15} className="connect-alert-icon" aria-hidden="true" />
+                    <span className="connect-alert-text">
+                      {keyStatus?.source === 'keyring_error'
+                        ? 'Saved key could not be read from Windows Credential Manager — please re-enter your API key.'
+                        : keyStatus?.last_error}
+                    </span>
+                  </div>
+                )}
+
+                {error && (
+                  <div className="connect-alert is-error" role="alert">
+                    <AlertCircle size={15} className="connect-alert-icon" aria-hidden="true" />
+                    <span className="connect-alert-text">{error}</span>
+                  </div>
+                )}
+
+                {successMsg && (
+                  <div className="connect-alert is-success" role="status">
+                    <ShieldCheck size={15} className="connect-alert-icon" aria-hidden="true" />
+                    <span className="connect-alert-text">{successMsg}</span>
+                  </div>
                 )}
               </div>
-              <div className="connect-input-wrapper">
-                <Server size={14} className="connect-input-icon" aria-hidden="true" />
-                <input
-                  id="gateway-url"
-                  type="text"
-                  className="connect-input"
-                  placeholder="https://api.openai.com/v1"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  required
-                />
-              </div>
             </div>
-
-            {/* API Key Input with Format Validation Badge */}
-            <div className="connect-field">
-              <div className="connect-field-header">
-                <div className="connect-label-group">
-                  <label className="connect-label" htmlFor="api-key-input">
-                    API Key
-                  </label>
-                  {/* Validation Badge */}
-                  <span
-                    id="api-key-validation"
-                    className={`connect-format-badge badge-${keyValidation.status}`}
-                    role="status"
-                    aria-live="polite"
-                    aria-atomic="true"
-                  >
-                    {keyValidation.status === 'valid' && <Check size={10} aria-hidden="true" />}
-                    {keyValidation.status === 'warning' && (
-                      <AlertCircle size={10} aria-hidden="true" />
-                    )}
-                    <span>{keyValidation.badge}</span>
-                  </span>
-                </div>
-                <span id="api-key-privacy-hint" className="connect-field-hint">
-                  Never logged or committed
-                </span>
-              </div>
-              <div
-                className={`connect-input-wrapper${
-                  keyValidation.status === 'warning' ? ' is-invalid' : ''
-                }`}
-              >
-                <Key size={14} className="connect-input-icon" aria-hidden="true" />
-                <input
-                  id="api-key-input"
-                  type={showKey ? 'text' : 'password'}
-                  className="connect-input"
-                  aria-describedby="api-key-validation api-key-privacy-hint"
-                  aria-invalid={keyValidation.status === 'warning' ? true : undefined}
-                  placeholder={
-                    keyStatus?.key_hint
-                      ? `Stored: ${keyStatus.key_hint} (Enter new key to replace)`
-                      : currentPreset?.placeholder ?? 'Select a provider above or enter an API key…'
-                  }
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  autoComplete="off"
-                  spellCheck="false"
-                />
-                <button
-                  type="button"
-                  className="connect-toggle-eye"
-                  onClick={() => setShowKey(!showKey)}
-                  aria-label={showKey ? 'Hide key' : 'Show key'}
-                  aria-pressed={showKey}
-                >
-                  {showKey ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-                </button>
-              </div>
-            </div>
-
-            {/* Alert Messages */}
-            {!error && !successMsg && (keyStatus?.source === 'keyring_error' || Boolean(keyStatus?.last_error?.trim())) && (
-              <div className="connect-alert is-error" role="alert">
-                <AlertCircle size={15} className="connect-alert-icon" aria-hidden="true" />
-                <span className="connect-alert-text">
-                  {keyStatus?.source === 'keyring_error'
-                    ? 'Saved key could not be read from Windows Credential Manager — please re-enter your API key.'
-                    : keyStatus?.last_error}
-                </span>
-              </div>
-            )}
-
-            {error && (
-              <div className="connect-alert is-error" role="alert">
-                <AlertCircle size={15} className="connect-alert-icon" aria-hidden="true" />
-                <span className="connect-alert-text">{error}</span>
-              </div>
-            )}
-
-            {successMsg && (
-              <div className="connect-alert is-success" role="status">
-                <ShieldCheck size={15} className="connect-alert-icon" aria-hidden="true" />
-                <span className="connect-alert-text">{successMsg}</span>
-              </div>
-            )}
 
             {/* Action Footer */}
             <div className="connect-modal-footer">

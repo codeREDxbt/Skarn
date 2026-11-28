@@ -26,9 +26,10 @@
   width: min(calc(var(--space-6) * 30), 92vw);
   max-height: 88vh;
   overflow: hidden;
-  background: var(--surface-raised);
-  border: 1px solid var(--hairline-active);
+  background: var(--surface-floating);
+  border: var(--border-hairline);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-floating);
   outline: none;
   perspective: 1200px;
   transform-style: preserve-3d;
@@ -421,43 +422,52 @@
 .onboarding-button,
 .about-button {
   padding: var(--space-2) var(--space-4);
-  border: var(--border-hairline);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
   font-size: var(--type-sm);
   line-height: var(--type-sm-lh);
   color: var(--fg-default);
-  background: transparent;
+  background: var(--ink-mid);
+  box-shadow: var(--elev-key);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .onboarding-button-primary,
 .about-button-primary {
   background: var(--surface-3);
-  border-color: var(--hairline-active);
+  border-color: var(--grid-intersect);
+  color: var(--fg-bright);
 }
 
 .onboarding-button-primary:hover:not(:disabled),
 .about-button-primary:hover:not(:disabled) {
   background: var(--surface-active);
+  box-shadow: var(--elev-key-hover);
 }
 
 .onboarding-button-quiet:hover:not(:disabled),
 .about-button:hover:not(:disabled) {
-  background: var(--surface-hover);
+  background: var(--surface-3);
+  box-shadow: var(--elev-key-hover);
 }
 
 .onboarding-button:active:not(:disabled),
 .about-button:active:not(:disabled) {
   background: var(--surface-active);
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .onboarding-button:disabled,
 .about-button:disabled {
   color: var(--fg-disabled);
   background: transparent;
-  border-color: var(--ink-hi);
+  border-color: var(--grid-minor);
+  box-shadow: none;
   cursor: default;
 }
 
@@ -483,9 +493,10 @@
   min-height: calc(var(--space-6) * 9);
   padding: var(--space-5);
   text-align: center;
-  background: var(--surface-raised);
-  border: 1px solid var(--hairline-active);
+  background: var(--surface-floating);
+  border: var(--border-hairline);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-floating);
   perspective: 1000px;
   transform-style: preserve-3d;
   transform: rotateX(var(--tilt-y, 0deg)) rotateY(var(--tilt-x, 0deg));
@@ -589,10 +600,11 @@
   width: min(calc(var(--space-6) * 11), 92vw);
   padding: var(--space-5);
   text-align: center;
-  background: var(--surface-raised);
-  border: 1px solid var(--hairline-active);
+  background: var(--surface-floating);
+  border: var(--border-hairline);
   border-radius: var(--radius-2);
-  animation: onboarding-rise var(--dur-base) var(--ease-precise);
+  box-shadow: var(--elev-floating);
+  animation: onboarding-rise var(--dur-panel) var(--ease-out);
 }
 
 .update-eyebrow {

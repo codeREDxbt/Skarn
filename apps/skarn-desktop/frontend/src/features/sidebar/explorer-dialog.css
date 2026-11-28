@@ -10,9 +10,10 @@
 .explorer-dialog {
   width: min(440px, calc(100vw - 32px));
   padding: var(--space-5);
-  border: 1px solid var(--hairline-active);
+  border: var(--border-hairline);
   border-radius: var(--radius-2);
-  background: var(--surface-3);
+  background: var(--surface-floating);
+  box-shadow: var(--elev-floating);
   color: var(--fg-default);
 }
 
@@ -35,18 +36,19 @@
   width: 100%;
   box-sizing: border-box;
   padding: var(--space-2) var(--space-3);
-  background: var(--ink-canvas);
-  border: 1px solid var(--hairline-active);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
+  box-shadow: var(--elev-well);
   border-radius: var(--radius-1);
   font-family: var(--font-sans);
   font-size: var(--type-md);
   color: var(--fg-default);
   outline: none;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .explorer-dialog input:focus-visible {
-  border-color: var(--fg-default);
+  border-color: var(--focus-color);
 }
 
 .explorer-dialog-actions {
@@ -62,9 +64,17 @@
   font-size: var(--type-sm);
   font-weight: var(--weight-medium);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  box-shadow: var(--elev-key);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.explorer-dialog button:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .explorer-dialog button:focus-visible {
@@ -74,7 +84,8 @@
 
 .explorer-dialog button:disabled {
   color: var(--fg-disabled);
-  border-color: var(--ink-hi);
+  border-color: var(--grid-minor);
+  box-shadow: none;
   cursor: default;
 }
 

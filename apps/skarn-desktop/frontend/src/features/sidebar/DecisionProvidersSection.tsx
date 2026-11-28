@@ -301,9 +301,9 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
         </p>
       ) : null}
 
-      {/* 1. Laya (Local Default) Card */}
-      <div className="settings-card" data-testid="decision-provider-laya-card">
-        <div className="settings-card-header">
+      {/* 1. Laya (Local Default) Hardware Plate */}
+      <div className="settings-card settings-decision-plate" data-testid="decision-provider-laya-card">
+        <div className="settings-card-header settings-decision-plate-header">
           <span className="settings-card-title">Laya (Local Default)</span>
           <span
             className={`settings-status-pill ${lifecycleClass}`}
@@ -366,101 +366,103 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           </select>
         </div>
 
-        <div className="settings-decision-actions">
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy}
-            onClick={() =>
-              void runAction('probe-laya', async () => {
-                const probe = await probeLayaHardware(context);
-                decisionStore.applyHardwareProbe(probe);
-              })
-            }
-          >
-            Probe Hardware
-          </button>
-          <button
-            type="button"
-            className="settings-primary-btn"
-            disabled={isBusy}
-            onClick={() =>
-              void runAction('install-laya', async () => {
-                const laya = await installLaya(layaProfile, context);
-                decisionStore.applyLayaStatus(laya);
-              })
-            }
-          >
-            Install / Update
-          </button>
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || lifecycle.state !== 'ready'}
-            onClick={() =>
-              void runAction('selftest-laya', async () => {
-                const report = await selfTestLaya(context);
-                decisionStore.applySelfTestReport(report);
-              })
-            }
-          >
-            Self-Test
-          </button>
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || !status.laya.previous_version}
-            onClick={() =>
-              void runAction('rollback-laya', async () => {
-                const laya = await rollbackLaya(context);
-                decisionStore.applyLayaStatus(laya);
-              })
-            }
-          >
-            Rollback
-          </button>
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || lifecycle.state === 'not_installed'}
-            onClick={() =>
-              void runAction('uninstall-laya', async () => {
-                const laya = await uninstallLaya(context);
-                decisionStore.applyLayaStatus(laya);
-              })
-            }
-          >
-            Uninstall
-          </button>
-        </div>
-
-        {hardware ? (
-          <div className="settings-decision-meta" data-testid="laya-hardware-summary">
-            <span>
-              Host: {hardware.os}/{hardware.arch} · {hardware.logical_cpu_cores} cores
-            </span>
-            <span>
-              RAM: {formatBytes(hardware.available_ram_bytes)} free /{' '}
-              {formatBytes(hardware.total_ram_bytes)} total
-            </span>
-            <span>
-              GPU: {hardware.gpu_present ? hardware.gpu_name ?? 'Accelerator detected' : 'None'} · Free disk: {formatBytes(hardware.free_disk_bytes)}
-            </span>
-            <span>Recommended: {hardware.recommended_profile}</span>
+        <div className="settings-decision-plate-footer">
+          <div className="settings-decision-actions">
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy}
+              onClick={() =>
+                void runAction('probe-laya', async () => {
+                  const probe = await probeLayaHardware(context);
+                  decisionStore.applyHardwareProbe(probe);
+                })
+              }
+            >
+              Probe Hardware
+            </button>
+            <button
+              type="button"
+              className="settings-primary-btn"
+              disabled={isBusy}
+              onClick={() =>
+                void runAction('install-laya', async () => {
+                  const laya = await installLaya(layaProfile, context);
+                  decisionStore.applyLayaStatus(laya);
+                })
+              }
+            >
+              Install / Update
+            </button>
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || lifecycle.state !== 'ready'}
+              onClick={() =>
+                void runAction('selftest-laya', async () => {
+                  const report = await selfTestLaya(context);
+                  decisionStore.applySelfTestReport(report);
+                })
+              }
+            >
+              Self-Test
+            </button>
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || !status.laya.previous_version}
+              onClick={() =>
+                void runAction('rollback-laya', async () => {
+                  const laya = await rollbackLaya(context);
+                  decisionStore.applyLayaStatus(laya);
+                })
+              }
+            >
+              Rollback
+            </button>
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || lifecycle.state === 'not_installed'}
+              onClick={() =>
+                void runAction('uninstall-laya', async () => {
+                  const laya = await uninstallLaya(context);
+                  decisionStore.applyLayaStatus(laya);
+                })
+              }
+            >
+              Uninstall
+            </button>
           </div>
-        ) : null}
 
-        {lastSelfTest ? (
-          <p className="settings-card-hint" data-testid="laya-selftest-summary" role="status">
-            Self-Test: {lastSelfTest.passed ? 'Passed' : 'Failed'} ({lastSelfTest.checks_run}{' '}
-            checks, {lastSelfTest.latency_ms}ms) — {scrubDecisionText(lastSelfTest.detail)}
-          </p>
-        ) : null}
+          {hardware ? (
+            <div className="settings-decision-meta" data-testid="laya-hardware-summary">
+              <span>
+                Host: {hardware.os}/{hardware.arch} · {hardware.logical_cpu_cores} cores
+              </span>
+              <span>
+                RAM: {formatBytes(hardware.available_ram_bytes)} free /{' '}
+                {formatBytes(hardware.total_ram_bytes)} total
+              </span>
+              <span>
+                GPU: {hardware.gpu_present ? hardware.gpu_name ?? 'Accelerator detected' : 'None'} · Free disk: {formatBytes(hardware.free_disk_bytes)}
+              </span>
+              <span>Recommended: {hardware.recommended_profile}</span>
+            </div>
+          ) : null}
+
+          {lastSelfTest ? (
+            <p className="settings-card-hint tabular-nums" data-testid="laya-selftest-summary" role="status">
+              Self-Test: {lastSelfTest.passed ? 'Passed' : 'Failed'} ({lastSelfTest.checks_run}{' '}
+              checks, {lastSelfTest.latency_ms}ms) — {scrubDecisionText(lastSelfTest.detail)}
+            </p>
+          ) : null}
+        </div>
       </div>
 
-      {/* 2. TypeSafe Jev (BYOK) Card */}
-      <div className="settings-card" data-testid="decision-provider-jev-card">
-        <div className="settings-card-header">
+      {/* 2. TypeSafe Jev (BYOK) Hardware Plate */}
+      <div className="settings-card settings-decision-plate" data-testid="decision-provider-jev-card">
+        <div className="settings-card-header settings-decision-plate-header">
           <span className="settings-card-title">TypeSafe Jev (BYOK)</span>
           <span
             className={`settings-status-pill ${
@@ -567,48 +569,50 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           />
         </div>
 
-        <div className="settings-decision-actions">
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || localOnlyLocked}
-            onClick={() => void handleTestProvider('jev')}
-          >
-            Test Jev Connection
-          </button>
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy}
-            onClick={() =>
-              void runAction('load-telemetry', async () => {
-                const entries = await getDecisionTelemetry(context);
-                decisionStore.applyTelemetry(entries);
-              })
-            }
-          >
-            Refresh Usage
-          </button>
-        </div>
+        <div className="settings-decision-plate-footer">
+          <div className="settings-decision-actions">
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || localOnlyLocked}
+              onClick={() => void handleTestProvider('jev')}
+            >
+              Test Jev Connection
+            </button>
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy}
+              onClick={() =>
+                void runAction('load-telemetry', async () => {
+                  const entries = await getDecisionTelemetry(context);
+                  decisionStore.applyTelemetry(entries);
+                })
+              }
+            >
+              Refresh Usage
+            </button>
+          </div>
 
-        {decisionSnap.testResults.jev ? (
-          <p className="settings-card-hint" data-testid="jev-test-result" role="status">
-            {decisionSnap.testResults.jev.ok ? 'Connected' : 'Failed'} (
-            {decisionSnap.testResults.jev.latency_ms}ms):{' '}
-            {scrubDecisionText(decisionSnap.testResults.jev.message)}
+          {decisionSnap.testResults.jev ? (
+            <p className="settings-card-hint tabular-nums" data-testid="jev-test-result" role="status">
+              {decisionSnap.testResults.jev.ok ? 'Connected' : 'Failed'} (
+              {decisionSnap.testResults.jev.latency_ms}ms):{' '}
+              {scrubDecisionText(decisionSnap.testResults.jev.message)}
+            </p>
+          ) : null}
+
+          <p className="settings-card-hint tabular-nums">
+            Telemetry usage: {jevTelemetry.count} traced call(s)
+            {jevTelemetry.avgLatency !== null ? ` · avg ${jevTelemetry.avgLatency}ms` : ''}
+            {` · est. $${jevTelemetry.totalCost.toFixed(5)}`}
           </p>
-        ) : null}
-
-        <p className="settings-card-hint">
-          Telemetry usage: {jevTelemetry.count} traced call(s)
-          {jevTelemetry.avgLatency !== null ? ` · avg ${jevTelemetry.avgLatency}ms` : ''}
-          {` · est. $${jevTelemetry.totalCost.toFixed(5)}`}
-        </p>
+        </div>
       </div>
 
-      {/* 3. Google Gemini Decisions API (BYOK) Card */}
-      <div className="settings-card" data-testid="decision-provider-gemini-card">
-        <div className="settings-card-header">
+      {/* 3. Google Gemini Decisions API (BYOK) Hardware Plate */}
+      <div className="settings-card settings-decision-plate" data-testid="decision-provider-gemini-card">
+        <div className="settings-card-header settings-decision-plate-header">
           <span className="settings-card-title">Google Gemini Decisions API (BYOK)</span>
           <span
             className={`settings-status-pill ${
@@ -780,33 +784,35 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           </div>
         )}
 
-        <div className="settings-decision-actions">
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || localOnlyLocked || geminiFreeBlocked}
-            onClick={() => void handleTestProvider('gemini')}
-          >
-            Test Gemini Connection
-          </button>
-        </div>
+        <div className="settings-decision-plate-footer">
+          <div className="settings-decision-actions">
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || localOnlyLocked || geminiFreeBlocked}
+              onClick={() => void handleTestProvider('gemini')}
+            >
+              Test Gemini Connection
+            </button>
+          </div>
 
-        {decisionSnap.testResults.gemini ? (
-          <p className="settings-card-hint" data-testid="gemini-test-result" role="status">
-            {decisionSnap.testResults.gemini.ok ? 'Connected' : 'Failed'} (
-            {decisionSnap.testResults.gemini.latency_ms}ms
-            {decisionSnap.testResults.gemini.estimated_cost_usd !== undefined &&
-            decisionSnap.testResults.gemini.estimated_cost_usd !== null
-              ? ` · est. $${decisionSnap.testResults.gemini.estimated_cost_usd.toFixed(6)}`
-              : ''}
-            ): {scrubDecisionText(decisionSnap.testResults.gemini.message)}
-          </p>
-        ) : null}
+          {decisionSnap.testResults.gemini ? (
+            <p className="settings-card-hint tabular-nums" data-testid="gemini-test-result" role="status">
+              {decisionSnap.testResults.gemini.ok ? 'Connected' : 'Failed'} (
+              {decisionSnap.testResults.gemini.latency_ms}ms
+              {decisionSnap.testResults.gemini.estimated_cost_usd !== undefined &&
+              decisionSnap.testResults.gemini.estimated_cost_usd !== null
+                ? ` · est. $${decisionSnap.testResults.gemini.estimated_cost_usd.toFixed(6)}`
+                : ''}
+              ): {scrubDecisionText(decisionSnap.testResults.gemini.message)}
+            </p>
+          ) : null}
+        </div>
       </div>
 
-      {/* 4. Custom Decision Provider Card */}
-      <div className="settings-card" data-testid="decision-provider-custom-card">
-        <div className="settings-card-header">
+      {/* 4. Custom Decision Provider Hardware Plate */}
+      <div className="settings-card settings-decision-plate" data-testid="decision-provider-custom-card">
+        <div className="settings-card-header settings-decision-plate-header">
           <span className="settings-card-title">Custom Decision Provider</span>
           <span
             className={`settings-status-pill ${
@@ -948,24 +954,26 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           </div>
         </div>
 
-        <div className="settings-decision-actions">
-          <button
-            type="button"
-            className="settings-secondary-btn"
-            disabled={isBusy || localOnlyLocked}
-            onClick={() => void handleTestProvider('custom')}
-          >
-            Test Custom Connection
-          </button>
-        </div>
+        <div className="settings-decision-plate-footer">
+          <div className="settings-decision-actions">
+            <button
+              type="button"
+              className="settings-secondary-btn"
+              disabled={isBusy || localOnlyLocked}
+              onClick={() => void handleTestProvider('custom')}
+            >
+              Test Custom Connection
+            </button>
+          </div>
 
-        {decisionSnap.testResults.custom ? (
-          <p className="settings-card-hint" data-testid="custom-test-result" role="status">
-            {decisionSnap.testResults.custom.ok ? 'Connected' : 'Failed'} (
-            {decisionSnap.testResults.custom.latency_ms}ms):{' '}
-            {scrubDecisionText(decisionSnap.testResults.custom.message)}
-          </p>
-        ) : null}
+          {decisionSnap.testResults.custom ? (
+            <p className="settings-card-hint tabular-nums" data-testid="custom-test-result" role="status">
+              {decisionSnap.testResults.custom.ok ? 'Connected' : 'Failed'} (
+              {decisionSnap.testResults.custom.latency_ms}ms):{' '}
+              {scrubDecisionText(decisionSnap.testResults.custom.message)}
+            </p>
+          ) : null}
+        </div>
       </div>
 
       {/* 5. Routing Order (Global & Per-Workspace) */}

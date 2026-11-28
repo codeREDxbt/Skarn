@@ -22,9 +22,27 @@
   width: min(calc(var(--space-6) * 22), 92vw);
   max-height: min(calc(var(--space-6) * 19), 84vh);
   overflow: hidden;
-  background: var(--ink-mid);
+  background: var(--surface-floating);
   border: var(--border-hairline);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-floating);
+  animation: panel-reveal var(--dur-panel) var(--ease-out);
+}
+
+/* Workstation Settings modal overrides (920x680 two-column workstation layout) */
+.cheatsheet.settings-dialog {
+  width: min(920px, 94vw);
+  height: min(680px, 88vh);
+  max-height: min(680px, 88vh);
+}
+
+.cheatsheet.settings-dialog .cheatsheet-body {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 /* --- Header --------------------------------------------------------------- */
@@ -34,7 +52,8 @@
   justify-content: space-between;
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5) var(--space-3);
-  border-bottom: var(--border-hairline);
+  background: var(--ink-low);
+  border-bottom: 1px solid var(--grid-major);
 }
 
 .cheatsheet-heading {
@@ -76,9 +95,15 @@
 }
 
 .cheatsheet-close:hover {
-  color: var(--fg-default);
-  background: var(--ink-faint);
-  border-color: var(--ink-hi);
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--grid-major);
+  box-shadow: var(--elev-key);
+}
+
+.cheatsheet-close:active {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 /* --- Search --------------------------------------------------------------- */
@@ -88,8 +113,8 @@
   gap: var(--space-2);
   padding: var(--space-3) var(--space-5);
   color: var(--fg-muted);
-  background: var(--ink-low);
-  border-bottom: var(--border-hairline);
+  background: var(--ink-well);
+  border-bottom: 1px solid var(--grid-minor);
 }
 
 .cheatsheet-search {
@@ -188,10 +213,11 @@
   font-family: var(--font-mono);
   font-size: var(--type-xs);
   line-height: var(--type-xs-lh);
-  color: var(--fg-default);
-  background: var(--ink-low);
-  border: var(--border-hairline);
+  color: var(--fg-bright);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
 }
 
 .cheatsheet-unbound {

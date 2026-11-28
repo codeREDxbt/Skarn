@@ -252,6 +252,7 @@
 
 .wf-run-cost {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--type-xs);
   line-height: var(--type-xs-lh);
   color: var(--fg-faint);
@@ -320,6 +321,7 @@
 
 .wf-meter-value {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--fg-default);
 }
 
@@ -497,14 +499,15 @@
   flex: 1;
   padding: var(--space-1) var(--space-2);
   background: var(--ink-low);
-  border: 1px solid var(--ink-hi);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  box-shadow: var(--elev-card);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
 }
 
 .wf-graph-node[aria-current="step"] .wf-graph-card {
-  border-color: var(--hairline-active);
+  border-color: var(--focus-color);
   background: var(--ink-mid);
 }
 
@@ -835,9 +838,10 @@
   flex-direction: column;
   gap: var(--space-1);
   padding: var(--space-2);
-  border: 1px solid var(--ink-hi);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
   background: var(--ink-low);
+  box-shadow: var(--elev-card);
 }
 
 .wf-artifact-head {
@@ -898,9 +902,10 @@
   max-height: 240px;
   overflow-y: auto;
   padding: var(--space-2);
-  background: var(--ink-faint);
-  border: 1px solid var(--ink-hi);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   font-family: var(--font-mono);
   font-size: var(--type-xs);
   line-height: var(--type-xs-lh);

@@ -631,8 +631,8 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                   <span>{effectiveRisk} risk: persistent session/project allow disabled</span>
                 </div>
               )}
-              <div className="approval-actions approval-actions-scoped">
-                <div className="approval-actions-deny-group">
+              <div className="tool-approval-deck">
+                <div className="approval-actions approval-actions-primary">
                   <button
                     type="button"
                     className="btn-deny"
@@ -651,39 +651,58 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                   </button>
                   <button
                     type="button"
-                    className="btn-deny btn-deny-scoped"
+                    className="btn-approve"
                     disabled={tool.decisionSubmitting}
                     onClick={() =>
                       void agentStore.handleScopedApprovalDecision(
                         tool.approvalId!,
-                        'deny_session',
+                        'allow_once',
                         targetInfo?.path,
                       )
                     }
-                    title="Always deny matching target for this session"
+                    title="Allow this action once (Enter)"
                   >
-                    <span>Always deny (session)</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-deny btn-deny-scoped"
-                    disabled={tool.decisionSubmitting}
-                    onClick={() =>
-                      void agentStore.handleScopedApprovalDecision(
-                        tool.approvalId!,
-                        'deny_project',
-                        targetInfo?.path,
-                      )
-                    }
-                    title="Always deny matching target for this project"
-                  >
-                    <span>Always deny (project)</span>
+                    <Check size={12} className="btn-icon" />
+                    <span>Allow once</span>
                   </button>
                 </div>
 
-                <div className="approval-actions-allow-group">
+                <div className="approval-actions approval-actions-scoped">
+                  <div className="approval-actions-deny-group">
+                    <button
+                      type="button"
+                      className="btn-deny btn-deny-scoped"
+                      disabled={tool.decisionSubmitting}
+                      onClick={() =>
+                        void agentStore.handleScopedApprovalDecision(
+                          tool.approvalId!,
+                          'deny_session',
+                          targetInfo?.path,
+                        )
+                      }
+                      title="Always deny matching target for this session"
+                    >
+                      <span>Always deny (session)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-deny btn-deny-scoped"
+                      disabled={tool.decisionSubmitting}
+                      onClick={() =>
+                        void agentStore.handleScopedApprovalDecision(
+                          tool.approvalId!,
+                          'deny_project',
+                          targetInfo?.path,
+                        )
+                      }
+                      title="Always deny matching target for this project"
+                    >
+                      <span>Always deny (project)</span>
+                    </button>
+                  </div>
+
                   {persistentAllowAllowed && (
-                    <>
+                    <div className="approval-actions-allow-group">
                       <button
                         type="button"
                         className="btn-approve-all"
@@ -714,24 +733,8 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                       >
                         <span>Always allow (project)</span>
                       </button>
-                    </>
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="btn-approve"
-                    disabled={tool.decisionSubmitting}
-                    onClick={() =>
-                      void agentStore.handleScopedApprovalDecision(
-                        tool.approvalId!,
-                        'allow_once',
-                        targetInfo?.path,
-                      )
-                    }
-                    title="Allow this action once (Enter)"
-                  >
-                    <Check size={12} className="btn-icon" />
-                    <span>Allow once</span>
-                  </button>
                 </div>
               </div>
             </div>

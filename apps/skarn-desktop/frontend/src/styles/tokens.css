@@ -1,15 +1,17 @@
 /* ==========================================================================
-   Skarn — Design Tokens (Single-Owner Source of Truth)
+   Skarn — Design Tokens (Single-Owner Source of Truth, Craft Constitution v2)
    --------------------------------------------------------------------------
-   Enforces the Skarn Craft Constitution:
-   - Flat monochrome surfaces separated by 1px hairlines + elevation steps;
-     no gradients on chrome, no dropped shadows or frosted overlays;
+   Enforces the Precision Hardware Machined Instrument aesthetic:
+   - 5-step Dark surface ladder (--ink-well -> --ink-canvas -> --ink-low ->
+     --ink-mid -> --surface-3 -> --surface-floating);
+   - Architectural 1px gridlines (--grid-major, --grid-minor, --grid-intersect);
+   - Closed tactile elevation & directional top-bevel physics (--bevel-*, --elev-*);
    - Saturated color only via --ok / --warn / --err / --info where status or
      diagnostics carry meaning;
    - Sharp radius identity: 0 / 2px / 4px / pill (max 4 tokens);
-   - Motion discipline: 4 easing roles (zero ease-in), all non-splash
-     durations <= 300ms, keyboard-initiated transitions = 0ms, and
-     two-path reduced-motion support.
+   - Motion discipline: zero ease-in, keyboard-initiated transitions = 0ms,
+     tactile press = 80ms, hover = 120ms, panel disclosure = 200ms (<= 300ms),
+     and two-path reduced-motion support.
 
    This file declares custom properties ONLY. Element defaults live in
    base.css.
@@ -17,83 +19,95 @@
 
 :root {
   --font-scale: 1;
-  /* --- 1. Color tokens -------------------------------------------------- */
+  /* --- 1. Color tokens (Skarn Dark — Machined Obsidian Slate) ----------- */
 
-  /* 1.1 The ink ramp */
-  --ink-canvas: #000000; /* window background, editor canvas */
-  --ink-faint: #0a0a0a; /* subtle surface lift, hovered rows */
-  --ink-low: #141414; /* panel surfaces, sidebar, status bar */
-  --ink-mid: #1f1f1f; /* modal, dropdown, command palette */
-  --ink-hi: #2a2a2a; /* borders, dividers, focused surfaces */
-  --ink-rule: #3a3a3a; /* stronger rule, ghost text, disabled text */
+  /* 1.1 The 5-step physical ink & surface ladder */
+  --ink-well: #090a0d; /* Step 0: recessed wells, inputs, composer trough, terminal floor */
+  --ink-canvas: #0e1015; /* Step 1: active editor plane, seamless active tab cap */
+  --ink-faint: #11141b; /* subtle surface lift, hovered list rows */
+  --ink-low: #14171e; /* Step 2: machined chassis (TitleBar, ActivityBar, Sidebars, Docks, StatusBar) */
+  --ink-mid: #1b1f28; /* Step 3: raised cards (ToolCard, WorkflowCard, Settings cards, Composer deck) */
+
+  /* Architectural gridline seams */
+  --grid-major: #2a3140; /* primary pane seams */
+  --grid-minor: #1f2430; /* internal card/table hairlines */
+  --grid-intersect: #3b4457; /* T-junction & resize grip ticks */
+  --ink-hi: var(--grid-major); /* structural border alias */
+  --ink-rule: var(--grid-minor); /* internal hairline alias */
 
   /* 1.2 Foreground */
-  --fg-default: #e5e5e5; /* body text, code */
-  --fg-muted: #8a8a8a; /* secondary text, labels */
-  --fg-faint: #5a5a5a; /* tertiary text, line numbers, ghost text */
-  --fg-disabled: #3a3a3a; /* disabled controls, placeholders */
-  --fg-bright: #ffffff; /* chrome highlight text */
+  --fg-default: #dce1ea; /* body text, code */
+  --fg-muted: #9ea7b8; /* secondary text, labels */
+  --fg-faint: #8892a4; /* tertiary text, line numbers, timestamps */
+  --fg-disabled: #647084; /* disabled controls, locked grants, placeholders */
+  --fg-bright: #f2f4f8; /* primary headers & high-contrast inverted keycaps */
 
-  /* 1.3 Functional green — status/liveness/OK only */
-  --ok: #22c55e;
+  /* 1.3 Focus & Functional semantics — actionable truth only */
+  --focus-color: #7aa2f7; /* crisp keyboard focus indicator */
+  --ok: #34d399; /* live, trusted, verified, local-only lock */
+  --warn: #fbbf24; /* dirty, pending approval, caution, free-tier notice */
+  --err: #f87171; /* error, high/critical risk, policy blocked */
+  --info: #60a5fa; /* indexing, auto-edit, informational telemetry */
 
-  /* 1.4 Status colors — small badges/dots/diagnostics only */
-  --warn: #d4a017; /* warnings, dirty, attention */
-  --err: #dc2626; /* errors, diagnostics, invalid */
-  --info: #6b7280; /* informational, indexing, queued */
+  /* 1.4 Syntax palette */
+  --syn-default: #dce1ea;
+  --syn-keyword: #c0caf5;
+  --syn-fn: #f2f4f8;
+  --syn-type: #a9b1d6;
+  --syn-string: #9ece6a;
+  --syn-number: #ff9e64;
+  --syn-comment: #8892a4; /* italics per §2.5; >= 4.5:1 on --ink-low/--ink-canvas */
+  --syn-punct: #9ea7b8;
+  --syn-var: #dce1ea;
+  --syn-attr: #b4bece;
 
-  /* 1.5 Syntax palette, mono-tinted */
-  --syn-default: #e5e5e5;
-  --syn-keyword: #cfcfcf;
-  --syn-fn: #ffffff;
-  --syn-type: #b8b8b8;
-  --syn-string: #9a9a9a;
-  --syn-number: #d0d0d0;
-  --syn-comment: #5a5a5a; /* italics per §2.5 */
-  --syn-punct: #8a8a8a;
-  --syn-var: #e5e5e5;
-  --syn-attr: #a8a8a8;
+  /* 1.5 Diagnostic squiggles */
+  --diag-err: #f87171;
+  --diag-warn: #fbbf24;
+  --diag-info: #60a5fa;
 
-  /* 1.6 Diagnostic squiggles */
-  --diag-err: #dc2626;
-  --diag-warn: #d4a017;
-  --diag-info: #6b7280;
-
-  /* 1.7 Overlay scrim — the one sanctioned backdrop dim */
+  /* 1.6 Overlay scrim — the one sanctioned backdrop dim */
   --scrim: rgb(0 0 0 / 0.6);
 
-  /* 1.8 Skarn Monochrome Surface & Elevation System */
-  --surface-canvas: #050506;
-  --surface-sunken: #08080a;
-  --surface-1: #0d0d10;
-  --surface-2: #121216;
-  --surface-3: #18181d;
-  --surface-raised: #1e1e24;
-  --surface-hover: #222229;
-  --surface-active: #272730;
+  /* 1.7 Stepped Surface & Elevation Aliases */
+  --surface-canvas: var(--ink-canvas);
+  --surface-sunken: var(--ink-well);
+  --surface-1: var(--ink-low);
+  --surface-2: var(--ink-mid);
+  --surface-3: #222733; /* Step 4: resting tactile keycaps, chips, segmented thumbs */
+  --surface-floating: #1d222c; /* Step 5: floating modals, CommandPalette, trace popovers */
+  --surface-raised: var(--surface-3);
+  --surface-hover: #262c3a;
+  --surface-active: #2c3344;
 
-  /* Neutral monochrome chrome tone ramp */
-  --mono-100: #f5f5f7;
-  --mono-200: #e5e5e8;
-  --mono-300: #d4d4d8;
-  --mono-400: #b8b8c0;
-  --mono-500: #9e9ea8;
-  --mono-600: #82828e;
-  --mono-700: #666672;
+  /* Neutral monochrome tone ramp */
+  --mono-100: #f2f4f8;
+  --mono-200: #dce1ea;
+  --mono-300: #c3cbd8;
+  --mono-400: #9ea7b8;
+  --mono-500: #8892a4;
+  --mono-600: #727c8f;
+  --mono-700: #5d6678;
 
   /* Hairline borders */
-  --hairline-subtle: rgba(255, 255, 255, 0.05);
-  --hairline-faint: rgba(255, 255, 255, 0.08);
-  --hairline-active: rgba(255, 255, 255, 0.16);
+  --hairline-subtle: rgba(235, 240, 250, 0.06);
+  --hairline-faint: rgba(235, 240, 250, 0.09);
+  --hairline-active: rgba(235, 240, 250, 0.18);
 
-  /* Flat semantic surface tints (status chips, selection highlights; zero glow/blur) */
-  --tint-accent: rgba(255, 255, 255, 0.07);
-  --tint-accent-strong: rgba(255, 255, 255, 0.14);
-  --tint-ok: rgba(34, 197, 94, 0.12);
-  --tint-ok-strong: rgba(34, 197, 94, 0.22);
-  --tint-warn: rgba(212, 160, 23, 0.14);
-  --tint-err: rgba(220, 38, 38, 0.14);
-  --tint-info: rgba(107, 114, 128, 0.14);
+  /* Flat semantic surface tints (zero glow/blur) */
+  --tint-accent: rgba(122, 162, 247, 0.14);
+  --tint-accent-strong: rgba(122, 162, 247, 0.24);
+  --tint-ok: rgba(52, 211, 153, 0.12);
+  --tint-ok-strong: rgba(52, 211, 153, 0.22);
+  --tint-warn: rgba(251, 191, 36, 0.14);
+  --tint-err: rgba(248, 113, 113, 0.14);
+  --tint-info: rgba(96, 165, 250, 0.14);
+
+  /* Compatibility aliases */
+  --accent: var(--focus-color);
+  --fg-normal: var(--fg-default);
+  --fg-secondary: var(--fg-muted);
+  --selection-bg: var(--surface-active);
 
   /* --- 2. Typography ---------------------------------------------------- */
 
@@ -102,17 +116,17 @@
 
   /* 2.2 Type scale — size / line-height pairs */
   --type-xs: calc(11px * var(--font-scale));
-  --type-xs-lh: calc(16px * var(--font-scale)); /* status bar, micro-labels, tooltips */
+  --type-xs-lh: calc(16px * var(--font-scale));
   --type-sm: calc(12px * var(--font-scale));
-  --type-sm-lh: calc(18px * var(--font-scale)); /* file tree rows, secondary UI */
+  --type-sm-lh: calc(18px * var(--font-scale));
   --type-md: calc(13px * var(--font-scale));
-  --type-md-lh: calc(20px * var(--font-scale)); /* default body, editor text, menus */
+  --type-md-lh: calc(20px * var(--font-scale));
   --type-lg: calc(15px * var(--font-scale));
-  --type-lg-lh: calc(24px * var(--font-scale)); /* headings, modal titles, panel titles */
+  --type-lg-lh: calc(24px * var(--font-scale));
   --type-xl: calc(18px * var(--font-scale));
-  --type-xl-lh: calc(26px * var(--font-scale)); /* app title in the title bar, splash */
+  --type-xl-lh: calc(26px * var(--font-scale));
   --type-xxl: calc(24px * var(--font-scale));
-  --type-xxl-lh: calc(32px * var(--font-scale)); /* first-run / agent welcome heading */
+  --type-xxl-lh: calc(32px * var(--font-scale));
 
   /* 2.3 Weights — 400 / 500 / 600 only */
   --weight-regular: 400;
@@ -139,35 +153,50 @@
   --radius-2: 4px; /* modals, command palette, dropdowns, cards */
   --radius-pill: 999px; /* status dots, badges */
 
-  /* --- 5. Borders — 1px hairlines, zero shadows ------------------------- */
+  /* --- 5. Borders — 1px hairlines --------------------------------------- */
   --hairline: 1px;
-  --border-hairline: 1px solid var(--ink-hi);
-  --border-focus: 1px solid var(--fg-default);
+  --border-hairline: 1px solid var(--grid-major);
+  --border-focus: 1px solid var(--focus-color);
   --border-error: 1px solid var(--err);
 
-  /* --- 7. Motion — 4 easing roles (zero ease-in), <= 300ms non-splash --- */
+  /* --- 6. Closed Elevation & Tactile Bevel Physics (WebView2 60fps Safe) - */
+  --bevel-top: inset 0 1px 0 rgba(235, 240, 250, 0.08);
+  --bevel-inset: inset 0 1px 2px rgba(0, 0, 0, 0.62), inset 0 -1px 0 rgba(235, 240, 250, 0.05);
+  --elev-well: var(--bevel-inset);
+  --elev-key: var(--bevel-top), 0 1px 2px rgba(0, 0, 0, 0.52), 0 2px 4px -1px rgba(0, 0, 0, 0.34);
+  --elev-key-hover: inset 0 1px 0 rgba(235, 240, 250, 0.13), 0 2px 3px rgba(0, 0, 0, 0.56), 0 3px 6px -1px rgba(0, 0, 0, 0.38);
+  --elev-key-active: inset 0 2px 3px rgba(0, 0, 0, 0.68), inset 0 -1px 0 rgba(235, 240, 250, 0.04);
+  --elev-card: var(--bevel-top), 0 1px 3px rgba(0, 0, 0, 0.44);
+  --elev-floating: inset 0 1px 0 rgba(235, 240, 250, 0.09), 0 12px 24px -6px rgba(0, 0, 0, 0.64), 0 4px 8px -2px rgba(0, 0, 0, 0.42);
+
+  /* --- 7. Motion — zero ease-in, <= 300ms non-splash -------------------- */
   --ease-precise: cubic-bezier(0.23, 1, 0.32, 1); /* enter/exit: modals, drawers, menus */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1); /* tactile press & disclosure easing */
   --ease-move: cubic-bezier(0.77, 0, 0.175, 1); /* moving on screen: slide/collapse */
   --ease-calm: ease; /* hover/color micro-feedback */
   --ease-linear: linear; /* constant progress / spinner */
 
-  --dur-instant: 80ms; /* hover state, button press feedback */
+  --dur-press: 80ms; /* raised button depression */
+  --dur-hover: 120ms; /* hover background / border feedback */
+  --dur-panel: 200ms; /* modal, drawer, disclosure motion */
+  --dur-instant: 80ms; /* legacy alias for tactile feedback */
   --dur-quick: 150ms; /* tooltip appear, micro-transitions */
-  --dur-base: 240ms; /* modal open, dropdown, drawer */
+  --dur-base: 200ms; /* modal open, dropdown, drawer */
   --dur-max: 300ms; /* non-splash ceiling */
   --dur-splash: 1800ms; /* splash / first-run welcome only */
 
   --motion-loops: 1;
 
-  /* --- Web chrome metrics ----------------------------------------------- */
-  --chrome-titlebar-h: 32px;
+  /* --- 8. Web chrome metrics (4px grid) --------------------------------- */
+  --chrome-titlebar-h: 36px;
   --chrome-statusbar-h: 24px;
   --chrome-activitybar-w: 48px;
-  --chrome-activity-pill: 28px;
+  --chrome-activity-pill: 36px;
   --chrome-edge-mark-w: 2px;
-  --chrome-panel-header-h: 24px;
-  --chrome-tabbar-h: 32px;
-  --chrome-agent-header-h: 40px;
+  --chrome-panel-header-h: 36px;
+  --chrome-tabbar-h: 36px;
+  --chrome-breadcrumbs-h: 28px;
+  --chrome-agent-header-h: 36px;
 }
 
 :root[data-font-scale="large"] {
@@ -180,14 +209,20 @@
 
 /* --------------------------------------------------------------------------
    Reduced-motion override strategy (two paths: OS + in-app setting):
-   Both paths flip --motion-loops to 0; base.css stops loops and transitions.
+   Both paths flip --motion-loops to 0 and zero interactive durations.
    -------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --dur-press: 0ms;
+    --dur-hover: 0ms;
+    --dur-panel: 0ms;
     --motion-loops: 0;
   }
 }
 
 :root[data-reduced-motion="true"] {
+  --dur-press: 0ms;
+  --dur-hover: 0ms;
+  --dur-panel: 0ms;
   --motion-loops: 0;
 }

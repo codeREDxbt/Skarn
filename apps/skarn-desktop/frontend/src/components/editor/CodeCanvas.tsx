@@ -73,7 +73,7 @@ export function CodeCanvas({
               {/* Gutter: Line Number + Diff Marker + Fold Toggle */}
               <div className="code-gutter">
                 <span className={`diff-marker diff-${line.diff ?? 'none'}`} aria-hidden="true" />
-                <span className="line-number">{line.lineNum}</span>
+                <span className="line-number tabular-nums">{line.lineNum}</span>
                 <span className="fold-slot">
                   {line.foldable ? (
                     <button

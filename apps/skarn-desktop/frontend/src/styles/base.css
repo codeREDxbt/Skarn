@@ -135,6 +135,11 @@ samp {
   font-family: var(--font-mono);
 }
 
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
 ::selection {
   background: var(--selection-bg); /* one ink-step lift, theme-aware */
   color: var(--fg-default);
@@ -163,7 +168,7 @@ dialog::backdrop {
    replacement — PHASE_Z2_DESIGN.md §7.
    ------------------------------------------------------------------------ */
 :focus-visible {
-  outline: calc(var(--hairline) * 2) solid var(--fg-default);
+  outline: calc(var(--hairline) * 2) solid var(--focus-color);
   outline-offset: calc(var(--hairline) * 2);
 }
 :focus:not(:focus-visible) {
@@ -191,21 +196,21 @@ dialog::backdrop {
    ------------------------------------------------------------------------ */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--hairline-active) transparent;
+  scrollbar-color: var(--grid-major) transparent;
 }
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track,
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--hairline-active);
+  background: var(--grid-major);
   border: 0;
   border-radius: var(--radius-pill);
-  transition: background-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-calm);
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--fg-faint);
@@ -243,6 +248,10 @@ dialog::backdrop {
   .cheatsheet {
     animation: none !important;
   }
+  button:active,
+  [role="button"]:active {
+    transform: none !important;
+  }
 }
 
 :root[data-reduced-motion="true"] *,
@@ -256,4 +265,9 @@ dialog::backdrop {
 :root[data-reduced-motion="true"] .cheatsheet-backdrop,
 :root[data-reduced-motion="true"] .cheatsheet {
   animation: none !important;
+}
+
+:root[data-reduced-motion="true"] button:active,
+:root[data-reduced-motion="true"] [role="button"]:active {
+  transform: none !important;
 }

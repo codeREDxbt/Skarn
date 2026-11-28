@@ -114,27 +114,27 @@
 /* --- 2. Animation Utility Classes ----------------------------------------- */
 
 .animate-accordion-down {
-  animation: accordion-down var(--dur-base, 240ms) var(--ease-precise);
+  animation: accordion-down var(--dur-panel, 200ms) var(--ease-out);
 }
 
 .animate-accordion-up {
-  animation: accordion-up var(--dur-quick, 150ms) var(--ease-precise);
+  animation: accordion-up var(--dur-quick, 150ms) var(--ease-out);
 }
 
 .animate-fade-slide-up {
-  animation: fade-slide-up var(--dur-base, 240ms) var(--ease-precise) forwards;
+  animation: fade-slide-up var(--dur-panel, 200ms) var(--ease-out) forwards;
 }
 
 .animate-fade-slide-down {
-  animation: fade-slide-down var(--dur-base, 240ms) var(--ease-precise) forwards;
+  animation: fade-slide-down var(--dur-panel, 200ms) var(--ease-out) forwards;
 }
 
 .animate-fade-slide-left {
-  animation: fade-slide-left var(--dur-base, 240ms) var(--ease-precise) forwards;
+  animation: fade-slide-left var(--dur-panel, 200ms) var(--ease-out) forwards;
 }
 
 .animate-fade-slide-right {
-  animation: fade-slide-right var(--dur-base, 240ms) var(--ease-precise) forwards;
+  animation: fade-slide-right var(--dur-panel, 200ms) var(--ease-out) forwards;
 }
 
 .animate-spin-smooth {

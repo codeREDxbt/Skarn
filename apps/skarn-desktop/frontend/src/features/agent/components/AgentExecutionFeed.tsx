@@ -562,7 +562,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
               <div className="queue-header-left">
                 <span className="queue-pulse-dot" />
                 <span className="queue-title">Prompt Queue</span>
-                <span className="queue-count-badge">{activeQueue.length}</span>
+                <span className="queue-count-badge tabular-nums">{activeQueue.length}</span>
               </div>
               <div className="queue-header-actions">
                 <button
@@ -578,7 +578,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
             <div className="prompt-queue-items-list">
               {activeQueue.map((item, index) => (
                 <div key={item.id} className="prompt-queue-item-row">
-                  <span className="queue-order-badge">#{index + 1}</span>
+                  <span className="queue-order-badge tabular-nums">#{index + 1}</span>
                   <span className="queue-item-text" title={item.text}>
                     {item.text}
                   </span>
@@ -651,7 +651,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
 
         {/* 6. Turn Summary Footer (when done and tools ran) */}
         {!inFlight && metrics.activeToolsCount > 0 && (
-          <div className="turn-summary-footer">
+          <div className="turn-summary-footer tabular-nums">
             <span>
               {metrics.activeToolsCount} tools · {metrics.approvedCount} approved ·{' '}
               {metrics.deniedCount} denied · {(metrics.totalTokens / 1000).toFixed(1)}k tokens · $

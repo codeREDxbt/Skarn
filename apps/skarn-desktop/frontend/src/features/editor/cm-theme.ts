@@ -47,11 +47,12 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         backgroundColor: token('--ink-canvas'),
         color: token('--fg-faint'),
         border: 'none',
-        borderRight: `1px solid ${token('--ink-hi')}`,
+        borderRight: `1px solid ${token('--grid-major')}`,
       },
       '.cm-lineNumbers .cm-gutterElement': {
         padding: '0 12px 0 8px',
         minWidth: '42px',
+        fontVariantNumeric: 'tabular-nums',
       },
       '.cm-activeLine': {
         backgroundColor: token('--hairline-faint'),
@@ -77,11 +78,11 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
       '.cm-panels': {
         backgroundColor: token('--ink-low'),
         color: token('--fg-default'),
-        borderTop: `1px solid ${token('--ink-hi')}`,
+        borderTop: `1px solid ${token('--grid-major')}`,
       },
       '.cm-panels.cm-panels-top': {
         borderTop: 'none',
-        borderBottom: `1px solid ${token('--ink-hi')}`,
+        borderBottom: `1px solid ${token('--grid-major')}`,
       },
       '.cm-panel.cm-search': {
         fontFamily: 'var(--font-sans)',
@@ -94,8 +95,8 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         color: token('--fg-default'),
       },
       '.cm-textfield': {
-        backgroundColor: token('--ink-mid'),
-        border: `1px solid ${token('--ink-hi')}`,
+        backgroundColor: token('--ink-well'),
+        border: `1px solid ${token('--grid-minor')}`,
         borderRadius: 'var(--radius-1)',
         color: token('--fg-default'),
         padding: '3px 6px',
@@ -103,25 +104,25 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
       '.cm-button': {
         backgroundColor: token('--ink-mid'),
         backgroundImage: 'none',
-        border: `1px solid ${token('--ink-hi')}`,
+        border: `1px solid ${token('--grid-major')}`,
         borderRadius: 'var(--radius-1)',
         color: token('--fg-default'),
         padding: '3px 8px',
       },
       '.cm-button:hover': {
-        backgroundColor: token('--ink-hi'),
+        backgroundColor: token('--surface-3'),
       },
       '.cm-searchMatch': {
         backgroundColor: token('--tint-accent'),
-        outline: `1px solid ${token('--ink-rule')}`,
+        outline: `1px solid ${token('--grid-minor')}`,
       },
       '.cm-searchMatch.cm-searchMatch-selected': {
         backgroundColor: token('--hairline-active'),
         outline: `1px solid ${token('--fg-faint')}`,
       },
       '.cm-tooltip': {
-        backgroundColor: token('--ink-mid'),
-        border: `1px solid ${token('--ink-hi')}`,
+        backgroundColor: token('--surface-floating'),
+        border: `1px solid ${token('--grid-major')}`,
         borderRadius: 'var(--radius-2)',
         color: token('--fg-default'),
       },
@@ -129,17 +130,17 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         fontFamily: 'var(--font-mono)',
       },
       '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-        backgroundColor: token('--ink-hi'),
-        color: token('--fg-default'),
+        backgroundColor: token('--surface-3'),
+        color: token('--fg-bright'),
       },
       '.cm-foldPlaceholder': {
         backgroundColor: token('--ink-mid'),
-        border: `1px solid ${token('--ink-hi')}`,
+        border: `1px solid ${token('--grid-major')}`,
         color: token('--fg-muted'),
       },
       '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': {
         backgroundColor: token('--hairline-active'),
-        outline: `1px solid ${token('--ink-rule')}`,
+        outline: `1px solid ${token('--grid-minor')}`,
       },
       '.cm-nonmatchingBracket': {
         color: token('--err'),
@@ -149,6 +150,7 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
       },
       '.cm-gutterElement': {
         fontFamily: 'var(--font-mono)',
+        fontVariantNumeric: 'tabular-nums',
       },
       '.cm-scroller::-webkit-scrollbar': {
         width: '10px',
@@ -158,11 +160,11 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         background: token('--ink-faint'),
       },
       '.cm-scroller::-webkit-scrollbar-thumb': {
-        background: token('--ink-hi'),
+        background: token('--grid-major'),
         border: `2px solid ${token('--ink-canvas')}`,
       },
     },
-    { dark: theme === 'dark' },
+    { dark: theme !== 'light' },
   );
 
   const highlightStyle = HighlightStyle.define([

@@ -273,18 +273,45 @@ const restartServer = (language: string): void => {
         </button>
       </nav>
 
-      {settingsError ? (
-        <p className="settings-card-hint" role="alert">
-          Settings update failed: {settingsError}
-        </p>
-      ) : null}
-      {fieldError ? (
-        <p className="settings-card-hint" role="alert">
-          {fieldError}
-        </p>
-      ) : null}
+      <div className="settings-inspector-scroll">
+        <div
+          className="settings-trust-strip"
+          role="region"
+          aria-label="Workstation security summary"
+        >
+          <div className="settings-trust-metric">
+            <span className="settings-trust-label">Execution Trust</span>
+            <span className="settings-trust-val">
+              {settings.workspace_trusted ? 'Trusted workspace' : 'Restricted sandbox'}
+            </span>
+          </div>
+          <div className="settings-trust-metric">
+            <span className="settings-trust-label">Data Boundary</span>
+            <span className="settings-trust-val">
+              {effectiveLocalOnly ? 'On-device only' : 'Cloud endpoints'}
+            </span>
+          </div>
+          <div className="settings-trust-metric">
+            <span className="settings-trust-label">Active Providers</span>
+            <span className="settings-trust-val tabular-nums">
+              {PROVIDER_PRESETS.filter((p) => !isProviderDisabled(disabledProviders, p.id)).length}
+              /{PROVIDER_PRESETS.length}
+            </span>
+          </div>
+        </div>
 
-      {/* Tab 1: Providers */}
+        {settingsError ? (
+          <p className="settings-card-hint" role="alert">
+            Settings update failed: {settingsError}
+          </p>
+        ) : null}
+        {fieldError ? (
+          <p className="settings-card-hint" role="alert">
+            {fieldError}
+          </p>
+        ) : null}
+
+        {/* Tab 1: Providers */}
       {activeTab === 'providers' && (
         <div className="settings-section-content">
           {/* Status & Provider Card */}
@@ -852,6 +879,7 @@ const restartServer = (language: string): void => {
           </div>
         </dl>
       )}
+      </div>
 
       <div className="settings-footer-info">
         <p className="settings-later">

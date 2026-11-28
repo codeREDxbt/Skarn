@@ -245,5 +245,5 @@
   }
 }
 .agent-composer.is-drag-over {
-  outline: 1px solid var(--c-34d399);
+  outline: 1px solid var(--ok);
 }

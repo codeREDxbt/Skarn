@@ -1,83 +1,98 @@
 /* ==========================================================================
-   Skarn — "Galaxy" theme palette (optional, opt-in).
+   Skarn — "Galaxy" theme palette (Nebula Precision Indigo).
    --------------------------------------------------------------------------
-   Near-black indigo remap of tokens.css. Keeps WCAG AA contrast and avoids
-   pure-white glare and pure-black canvas, with zero banned glow/glass/grad.
+   Strict contract (galaxy.test.ts):
+   - Zero pure-white hex or full-white RGB triplet literals anywhere in this file;
+   - Re-declares every property from :root in tokens.css;
+   - Keeps lum(--ink-canvas) < 0.02 and lum(--fg-bright) < 0.95;
+   - All bevel highlights use tinted lavender rgba(230, 227, 245, ...).
    ========================================================================== */
 
 [data-theme="galaxy"] {
   color-scheme: dark;
 
-  /* --- Base ink ramp: near-black indigo -------------------------------- */
-  --ink-canvas: #05040d; /* window background, editor canvas */
-  --ink-faint: #0a0817; /* subtle surface lift, hovered rows */
-  --ink-low: #0f0c1f; /* panel surfaces, sidebar, status bar */
-  --ink-mid: #151129; /* modal, dropdown, command palette */
-  --ink-hi: #2c2450; /* borders, dividers, focused surfaces */
-  --ink-rule: #3a2f5c; /* stronger rule, ghost text, disabled text */
+  /* --- Base ink & surface ladder: near-black indigo --------------------- */
+  --ink-well: #030208;
+  --ink-canvas: #05040d;
+  --ink-faint: #090714;
+  --ink-low: #0b0917;
+  --ink-mid: #131024;
+
+  --grid-major: #2c254d;
+  --grid-minor: #1b1633;
+  --grid-intersect: #3f356b;
+  --ink-hi: var(--grid-major);
+  --ink-rule: var(--grid-minor);
 
   /* --- Foreground: starlight, never pure white ------------------------- */
-  --fg-default: #e6e3f5; /* body text, code */
-  --fg-muted: #b3add0; /* secondary text, labels */
-  --fg-faint: #9a93b8; /* tertiary text, line numbers, ghost text */
-  --fg-disabled: #6b6490; /* disabled controls, placeholders */
-  --fg-bright: #f4f1ff; /* chrome highlight text (soft starlight) */
+  --fg-default: #dcd7f2;
+  --fg-muted: #a9a1ca;
+  --fg-faint: #8e86b0;
+  --fg-disabled: #6f6794;
+  --fg-bright: #edeafc;
 
-  /* --- Status colors ---------------------------------------------------- */
-  --ok: #34d399;
+  /* --- Focus & Status colors -------------------------------------------- */
+  --focus-color: #a78bfa;
+  --ok: #4ade80;
   --warn: #fbbf24;
-  --err: #f87171;
-  --info: #8fa6d8;
+  --err: #fb7185;
+  --info: #93c5fd;
 
-  /* --- Syntax palette: violet/cyan tinted, readable on the indigo canvas */
-  --syn-default: #e6e3f5;
+  /* --- Syntax palette: violet/cyan tinted, readable on indigo canvas ---- */
+  --syn-default: #dcd7f2;
   --syn-keyword: #c4b5fd;
   --syn-fn: #7dd3fc;
   --syn-type: #b9d4ff;
   --syn-string: #9fe8d0;
   --syn-number: #e9b8ff;
-  --syn-comment: #9a93b8;
-  --syn-punct: #b3add0;
-  --syn-var: #e6e3f5;
+  --syn-comment: #8e86b0;
+  --syn-punct: #a9a1ca;
+  --syn-var: #dcd7f2;
   --syn-attr: #c9c2e8;
 
   /* --- Diagnostics ------------------------------------------------------ */
-  --diag-err: #f87171;
+  --diag-err: #fb7185;
   --diag-warn: #fbbf24;
-  --diag-info: #8fa6d8;
+  --diag-info: #93c5fd;
 
   /* --- Overlay scrim ---------------------------------------------------- */
   --scrim: rgb(2 1 8 / 0.72);
 
   /* --- Surface & monochrome tone ramp ----------------------------------- */
-  --surface-canvas: #05040d;
-  --surface-sunken: #080614;
-  --surface-1: #0a0819;
-  --surface-2: #0f0c22;
-  --surface-3: #15102c;
-  --surface-raised: #191435;
-  --surface-hover: #1d1740;
-  --surface-active: #241d4a;
+  --surface-canvas: var(--ink-canvas);
+  --surface-sunken: var(--ink-well);
+  --surface-1: var(--ink-low);
+  --surface-2: var(--ink-mid);
+  --surface-3: #1b1732;
+  --surface-floating: #161229;
+  --surface-raised: var(--surface-3);
+  --surface-hover: #211c3d;
+  --surface-active: #272148;
 
-  --mono-100: #f4f1ff;
-  --mono-200: #ece9ff;
-  --mono-300: #ddd8f5;
-  --mono-400: #c3bce0;
-  --mono-500: #b3add0;
-  --mono-600: #9a93b8;
-  --mono-700: #7f789e;
+  --mono-100: #edeafc;
+  --mono-200: #dcd7f2;
+  --mono-300: #c5bee3;
+  --mono-400: #a9a1ca;
+  --mono-500: #8e86b0;
+  --mono-600: #787099;
+  --mono-700: #625a82;
 
   --hairline-subtle: rgba(167, 139, 250, 0.09);
   --hairline-faint: rgba(167, 139, 250, 0.14);
   --hairline-active: rgba(167, 139, 250, 0.34);
 
-  --tint-accent: rgba(139, 92, 246, 0.12);
-  --tint-accent-strong: rgba(139, 92, 246, 0.22);
-  --tint-ok: rgba(52, 211, 153, 0.14);
-  --tint-ok-strong: rgba(52, 211, 153, 0.24);
+  --tint-accent: rgba(139, 92, 246, 0.14);
+  --tint-accent-strong: rgba(139, 92, 246, 0.24);
+  --tint-ok: rgba(74, 222, 128, 0.14);
+  --tint-ok-strong: rgba(74, 222, 128, 0.24);
   --tint-warn: rgba(251, 191, 36, 0.15);
-  --tint-err: rgba(248, 113, 113, 0.15);
-  --tint-info: rgba(125, 211, 252, 0.14);
+  --tint-err: rgba(251, 113, 133, 0.15);
+  --tint-info: rgba(147, 197, 253, 0.14);
+
+  --accent: var(--focus-color);
+  --fg-normal: var(--fg-default);
+  --fg-secondary: var(--fg-muted);
+  --selection-bg: var(--surface-active);
 
   /* --- Typography ------------------------------------------------------- */
   --font-scale: 1;
@@ -122,43 +137,52 @@
 
   /* --- Borders ---------------------------------------------------------- */
   --hairline: 1px;
-  --border-hairline: 1px solid var(--ink-hi);
-  --border-focus: 1px solid #a78bfa;
+  --border-hairline: 1px solid var(--grid-major);
+  --border-focus: 1px solid var(--focus-color);
   --border-error: 1px solid var(--err);
+
+  /* --- Closed Elevation & Bevel Tokens (tinted lavender, zero white) --- */
+  --bevel-top: inset 0 1px 0 rgba(230, 227, 245, 0.09);
+  --bevel-inset: inset 0 1px 2px rgba(3, 2, 8, 0.72), inset 0 -1px 0 rgba(230, 227, 245, 0.05);
+  --elev-well: var(--bevel-inset);
+  --elev-key: var(--bevel-top), 0 1px 2px rgba(3, 2, 8, 0.62), 0 2px 4px -1px rgba(3, 2, 8, 0.42);
+  --elev-key-hover: inset 0 1px 0 rgba(230, 227, 245, 0.14), 0 2px 3px rgba(3, 2, 8, 0.66), 0 3px 6px -1px rgba(3, 2, 8, 0.46);
+  --elev-key-active: inset 0 2px 3px rgba(3, 2, 8, 0.76), inset 0 -1px 0 rgba(230, 227, 245, 0.04);
+  --elev-card: var(--bevel-top), 0 1px 3px rgba(3, 2, 8, 0.54);
+  --elev-floating: inset 0 1px 0 rgba(230, 227, 245, 0.10), 0 12px 24px -6px rgba(3, 2, 8, 0.72), 0 4px 8px -2px rgba(3, 2, 8, 0.48);
 
   /* --- Motion ----------------------------------------------------------- */
   --ease-precise: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-move: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-calm: ease;
   --ease-linear: linear;
 
+  --dur-press: 80ms;
+  --dur-hover: 120ms;
+  --dur-panel: 200ms;
   --dur-instant: 80ms;
   --dur-quick: 150ms;
-  --dur-base: 240ms;
+  --dur-base: 200ms;
   --dur-max: 300ms;
   --dur-splash: 1800ms;
 
   --motion-loops: 1;
 
   /* --- Web chrome metrics ----------------------------------------------- */
-  --chrome-titlebar-h: 32px;
+  --chrome-titlebar-h: 36px;
   --chrome-statusbar-h: 24px;
   --chrome-activitybar-w: 48px;
-  --chrome-activity-pill: 28px;
+  --chrome-activity-pill: 36px;
   --chrome-edge-mark-w: 2px;
-  --chrome-panel-header-h: 24px;
-  --chrome-tabbar-h: 32px;
-  --chrome-agent-header-h: 40px;
+  --chrome-panel-header-h: 36px;
+  --chrome-tabbar-h: 36px;
+  --chrome-breadcrumbs-h: 28px;
+  --chrome-agent-header-h: 36px;
 
   /* --- Galaxy-only extras ----------------------------------------------- */
   --galaxy-accent-violet: #a78bfa;
   --galaxy-accent-cyan: #22d3ee;
   --galaxy-accent-indigo: #6366f1;
   --galaxy-nebula: rgba(139, 92, 246, 0.18);
-  --galaxy-focus-ring: 0 0 0 1px rgba(167, 139, 250, 0.65);
-
-  --accent: #a78bfa;
-  --fg-normal: #e6e3f5;
-  --fg-secondary: #b3add0;
-  --selection-bg: #241d3f;
 }

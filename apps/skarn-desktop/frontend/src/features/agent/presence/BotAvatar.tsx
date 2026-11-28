@@ -65,7 +65,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
         <defs>
           <radialGradient id={`${gradId}-core`} cx="0.38" cy="0.32" r="0.9">
             <stop offset="0%" stopColor="var(--fg-bright)" />
-            <stop offset="70%" stopColor="var(--c-f5f6f8)" />
+            <stop offset="70%" stopColor="var(--fg-default)" />
             <stop offset="100%" stopColor="var(--mono-400)" />
           </radialGradient>
           <linearGradient id={`${gradId}-ring`} x1="0" y1="0" x2="1" y2="1">
@@ -78,8 +78,8 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
         {isOrbitalPlanet ? (
           // --- Official Skarn Living Logo-Mark / Orbital Planet Companion ---
           <g className="skarn-planet-mark">
-            {/* Soft monochrome atmospheric halo */}
-            <circle cx="12" cy="12" r="10" fill="var(--c-rgba-205-214-228-0p12)" className="skarn-orb-halo" />
+            {/* Crisp outer orbital reference ring */}
+            <circle cx="12" cy="12" r="10" fill="none" stroke="var(--grid-minor)" strokeWidth="1" className="skarn-orb-halo" />
 
             {/* Tilted orbital ring (-18deg like logo-mark.svg) */}
             <ellipse
@@ -113,8 +113,8 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
             {/* Blinking eyes / expressions */}
             {status !== 'sleeping' ? (
               <g className="skarn-eyes">
-                <circle cx="10.2" cy="12.2" r="0.9" fill="var(--c-0b0b0f)" className="bot-avatar-eye" />
-                <circle cx="13.8" cy="12.2" r="0.9" fill="var(--c-0b0b0f)" className="bot-avatar-eye" />
+                <circle cx="10.2" cy="12.2" r="0.9" fill="var(--ink-canvas)" className="bot-avatar-eye" />
+                <circle cx="13.8" cy="12.2" r="0.9" fill="var(--ink-canvas)" className="bot-avatar-eye" />
               </g>
             ) : (
               <line
@@ -123,7 +123,7 @@ export const BotAvatar: React.FC<BotAvatarProps> = ({
                 x2="15"
                 y2="12.5"
                 className="bot-avatar-sleep-line"
-                stroke="var(--c-0b0b0f)"
+                stroke="var(--ink-canvas)"
                 strokeWidth="1.2"
                 strokeLinecap="round"
               />

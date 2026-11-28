@@ -26,7 +26,6 @@ export const ThinkingOrb: React.FC<ThinkingOrbProps> = ({
   const coreRadius = isHero ? 14 : 4.5;
   const orbitRadius = isHero ? 24 : 7.5;
   const center = size / 2;
-  const filterId = `orb-glow-${size}`;
   const coreGradId = `orb-core-grad-${size}`;
   const ringGradId = `orb-ring-grad-${size}`;
   const pulseGradId = `orb-pulse-grad-${size}`;
@@ -46,10 +45,10 @@ export const ThinkingOrb: React.FC<ThinkingOrbProps> = ({
         shapeRendering="geometricPrecision"
       >
         <defs>
-          {/* High-DPI Celestial Core Gradient */}
+          {/* High-DPI Precision Core Gradient */}
           <radialGradient id={coreGradId} cx="0.38" cy="0.32" r="0.9">
             <stop offset="0%" stopColor="var(--fg-bright)" />
-            <stop offset="65%" stopColor="var(--c-f5f6f8)" />
+            <stop offset="65%" stopColor="var(--fg-default)" />
             <stop offset="100%" stopColor="var(--mono-400)" />
           </radialGradient>
 
@@ -65,20 +64,16 @@ export const ThinkingOrb: React.FC<ThinkingOrbProps> = ({
             <stop offset="70%" stopColor="var(--mono-400)" stopOpacity="0.4" />
             <stop offset="100%" stopColor="var(--mono-700)" stopOpacity="0" />
           </radialGradient>
-
-          {/* Soft high-DPI glow filter */}
-          <filter id={filterId} x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation={isHero ? "1.5" : "0.75"} result="glow" />
-            <feComposite in="SourceGraphic" in2="glow" operator="over" />
-          </filter>
         </defs>
 
-        {/* 1. Moonlight atmospheric halo */}
+        {/* 1. Precision concentric radar ring */}
         <circle
           cx={center}
           cy={center}
           r={orbitRadius + (isHero ? 7 : 2.5)}
-          fill="var(--c-rgba-205-214-228-0p08)"
+          fill="none"
+          stroke="var(--grid-minor)"
+          strokeWidth={1}
           className="skarn-orb-halo"
         />
 
@@ -114,14 +109,13 @@ export const ThinkingOrb: React.FC<ThinkingOrbProps> = ({
           />
         )}
 
-        {/* 4. Core celestial sphere */}
+        {/* 4. Core geometric sphere */}
         <circle
           cx={center}
           cy={center}
           r={coreRadius}
           fill={`url(#${coreGradId})`}
           className="orb-core"
-          filter={`url(#${filterId})`}
         />
 
         {/* 5. Specular glint (hero mode) */}

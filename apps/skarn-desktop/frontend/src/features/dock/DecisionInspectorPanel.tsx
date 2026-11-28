@@ -312,7 +312,7 @@ export function DecisionInspectorPanel() {
                     </div>
                     <div className="decision-detail-row">
                       <span className="decision-detail-label">Hop Count</span>
-                      <span className="decision-detail-value">{selectedTrace.hop_count}</span>
+                      <span className="decision-detail-value tabular-nums">{selectedTrace.hop_count}</span>
                     </div>
                     <div className="decision-detail-row">
                       <span className="decision-detail-label">Reason Code</span>
@@ -336,7 +336,7 @@ export function DecisionInspectorPanel() {
                     </div>
                     <div className="decision-detail-row">
                       <span className="decision-detail-label">Latency / Est. Cost</span>
-                      <span className="decision-detail-value">
+                      <span className="decision-detail-value tabular-nums">
                         {selectedTrace.latency_ms !== undefined && selectedTrace.latency_ms !== null
                           ? `${selectedTrace.latency_ms}ms`
                           : '—'}

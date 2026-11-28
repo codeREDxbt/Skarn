@@ -339,39 +339,39 @@
 }
 
 .rust-badge {
-  background: var(--c-rgba-234-88-12-0p18);
-  color: var(--c-fb923c);
-  border: 1px solid var(--c-rgba-234-88-12-0p3);
+  background: var(--tint-warn);
+  color: var(--warn);
+  border: 1px solid var(--grid-minor);
 }
 
 .react-badge {
-  background: var(--c-rgba-6-182-212-0p15);
-  color: var(--c-38bdf8);
-  border: 1px solid var(--c-rgba-6-182-212-0p3);
+  background: var(--tint-info);
+  color: var(--info);
+  border: 1px solid var(--grid-minor);
 }
 
 .ts-badge {
-  background: var(--c-rgba-59-130-246-0p18);
-  color: var(--c-60a5fa);
-  border: 1px solid var(--c-rgba-59-130-246-0p3);
+  background: var(--tint-accent);
+  color: var(--focus-color);
+  border: 1px solid var(--grid-minor);
 }
 
 .css-badge {
-  background: var(--c-rgba-14-165-233-0p15);
-  color: var(--c-38bdf8);
-  border: 1px solid var(--c-rgba-14-165-233-0p3);
+  background: var(--tint-info);
+  color: var(--info);
+  border: 1px solid var(--grid-minor);
 }
 
 .json-badge {
-  background: var(--c-rgba-245-158-11-0p18);
-  color: var(--c-fcd34d);
-  border: 1px solid var(--c-rgba-245-158-11-0p3);
+  background: var(--tint-warn);
+  color: var(--warn);
+  border: 1px solid var(--grid-minor);
 }
 
 .md-badge {
-  background: var(--c-rgba-148-163-184-0p15);
-  color: var(--c-cbd5e1);
-  border: 1px solid var(--c-rgba-148-163-184-0p3);
+  background: var(--ink-mid);
+  color: var(--fg-muted);
+  border: 1px solid var(--grid-minor);
 }
 
 .default-file-icon {
@@ -560,16 +560,17 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  background: var(--surface-canvas);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   padding: 2px 6px;
   gap: 4px;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .search-input-field-wrapper:focus-within {
-  border-color: var(--fg-default);
+  border-color: var(--focus-color);
 }
 
 .search-field-prefix-icon {
@@ -924,9 +925,10 @@
 
 .git-commit-textarea {
   width: 100%;
-  background: var(--surface-canvas);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-well);
   padding: 8px;
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 11.5px;
@@ -934,11 +936,11 @@
   resize: vertical;
   min-height: 54px;
   outline: none;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .git-commit-textarea:focus {
-  border-color: var(--fg-default);
+  border-color: var(--focus-color);
 }
 
 .git-commit-action-row {
@@ -949,6 +951,7 @@
 
 .git-char-count {
   font-size: 10px;
+  font-variant-numeric: tabular-nums;
   color: var(--fg-faint);
 }
 
@@ -960,16 +963,25 @@
   background: var(--ok);
   border: 1px solid var(--ok);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--surface-canvas);
+  color: var(--ink-canvas);
   cursor: pointer;
-  transition: opacity var(--dur-instant) var(--ease-calm),
-    background-color var(--dur-instant) var(--ease-calm);
+  transition: opacity var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .git-commit-btn:hover:not(:disabled) {
-  opacity: 0.9;
+  opacity: 0.92;
+  box-shadow: var(--elev-key-hover);
+}
+
+.git-commit-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .git-commit-btn:focus-visible {
@@ -981,6 +993,7 @@
   background: transparent;
   border: var(--border-hairline);
   color: var(--fg-disabled);
+  box-shadow: none;
   cursor: default;
 }
 
@@ -1126,6 +1139,7 @@
   align-items: center;
   gap: 3px;
   font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   font-weight: 600;
 }
@@ -1277,24 +1291,52 @@
   flex-shrink: 0;
 }
 
-/* --- 5. Settings Panel (SettingsPanelView) -------------------------------- */
+/* --- 5. Settings Panel (Workstation 2-Column Layout & Tactile Plates) ---- */
 
 .sidebar-settings-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-height: 0;
   font-family: var(--font-sans, system-ui, sans-serif);
+}
+
+/* Workstation modal 2-column grid (200px nav rail + 1fr inspector canvas) */
+.cheatsheet.settings-dialog .sidebar-settings-panel {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "nav canvas"
+    "nav footer";
+  height: 100%;
+  min-height: 0;
 }
 
 .settings-nav-tabs {
   display: flex;
   align-items: center;
   gap: 3px;
-  background: var(--surface-1);
+  background: var(--ink-low);
   padding: 3px;
-  border: 1px solid var(--hairline-faint);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
   margin-bottom: 12px;
+}
+
+.cheatsheet.settings-dialog .settings-nav-tabs {
+  grid-area: nav;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  margin-bottom: 0;
+  border: none;
+  border-right: 1px solid var(--grid-major);
+  border-radius: 0;
+  background: var(--ink-low);
+  overflow-y: auto;
 }
 
 .settings-tab-btn {
@@ -1312,6 +1354,19 @@
   color: var(--fg-muted);
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.cheatsheet.settings-dialog .settings-tab-btn {
+  flex: 0 0 auto;
+  justify-content: flex-start;
+  gap: var(--space-2);
+  padding: 7px 10px;
+  font-size: var(--type-sm);
 }
 
 .settings-tab-btn:hover {
@@ -1321,6 +1376,8 @@
 
 .settings-tab-btn:active {
   background: var(--surface-active);
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .settings-tab-btn:focus-visible {
@@ -1329,39 +1386,107 @@
 }
 
 .settings-tab-btn.is-active {
-  background: var(--surface-3);
+  background: var(--ink-mid);
   color: var(--fg-bright);
   font-weight: 600;
-  border-color: var(--hairline-active);
+  border-color: var(--grid-major);
+  box-shadow: var(--elev-key);
 }
 
 .settings-tab-btn.is-active svg {
-  color: var(--mono-300);
+  color: var(--focus-color);
+}
+
+.settings-inspector-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.cheatsheet.settings-dialog .settings-inspector-scroll {
+  grid-area: canvas;
+  padding: var(--space-4) var(--space-5);
+  background: var(--ink-canvas);
+}
+
+@media (max-width: 680px) {
+  .cheatsheet.settings-dialog .sidebar-settings-panel {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "nav"
+      "canvas"
+      "footer";
+  }
+  .cheatsheet.settings-dialog .settings-nav-tabs {
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--grid-major);
+  }
 }
 
 .settings-section-content {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  flex: 1;
-  overflow-y: auto;
-  animation: fade-slide-up var(--dur-quick) var(--ease-precise);
+  animation: fade-slide-up var(--dur-quick) var(--ease-out);
+}
+
+/* Top Trust & Policy Readout Strip inside Workstation Inspector */
+.settings-trust-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--ink-low);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-2);
+}
+
+.settings-trust-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-trust-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-wide);
+  color: var(--fg-faint);
+}
+
+.settings-trust-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--type-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--fg-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* AI Gateway Card & Settings Cards */
 .settings-card {
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .settings-card:hover {
-  border-color: var(--hairline-active);
+  border-color: var(--grid-major);
 }
 
 .settings-card.ai-gateway-card {
@@ -1430,20 +1555,25 @@
   font-weight: 600;
   border-radius: var(--radius-1);
   background: var(--ok);
-  color: var(--surface-canvas);
+  color: var(--ink-canvas);
   border: 1px solid var(--ok);
+  box-shadow: var(--elev-key);
   cursor: pointer;
   text-align: center;
-  transition: opacity var(--dur-instant) var(--ease-calm),
-    background-color var(--dur-instant) var(--ease-calm);
+  transition: opacity var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .settings-primary-btn:hover:not(:disabled) {
-  opacity: 0.9;
+  opacity: 0.92;
+  box-shadow: var(--elev-key-hover);
 }
 
 .settings-primary-btn:active:not(:disabled) {
-  opacity: 0.82;
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .settings-primary-btn:focus-visible {
@@ -1453,8 +1583,9 @@
 
 .settings-primary-btn:disabled {
   background: transparent;
-  border-color: var(--hairline-faint);
+  border-color: var(--grid-minor);
   color: var(--fg-disabled);
+  box-shadow: none;
   cursor: default;
 }
 
@@ -1474,15 +1605,15 @@
   gap: 8px;
   padding: 6px 8px;
   border-radius: var(--radius-2);
-  background: var(--surface-sunken);
-  border: 1px solid var(--hairline-faint);
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  background: var(--ink-low);
+  border: 1px solid var(--grid-minor);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
 }
 
 .settings-provider-item:hover {
-  background: var(--surface-hover);
-  border-color: var(--hairline-subtle);
+  background: var(--surface-3);
+  border-color: var(--grid-major);
 }
 
 .settings-provider-info {
@@ -1505,9 +1636,10 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-faint);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
   padding: 10px 12px;
 }
 
@@ -1526,49 +1658,54 @@
 }
 
 .settings-select {
-  background: var(--surface-canvas);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   padding: 4px 8px;
   font-size: 11px;
   color: var(--fg-default);
   outline: none;
   cursor: pointer;
-  max-width: 140px;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  max-width: 160px;
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .settings-select:focus-visible,
 .settings-number-input:focus-visible,
 .settings-text-input:focus-visible {
-  border-color: var(--mono-400);
+  border-color: var(--focus-color);
   outline: var(--border-focus);
   outline-offset: 1px;
 }
 
 .settings-number-input {
-  width: 64px;
-  background: var(--surface-canvas);
-  border: 1px solid var(--hairline-subtle);
+  width: 68px;
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--fg-default);
   outline: none;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .settings-text-input {
-  width: 136px;
-  background: var(--surface-canvas);
-  border: 1px solid var(--hairline-subtle);
+  width: 148px;
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   padding: 4px 8px;
   font-family: var(--font-mono, monospace);
   font-size: 11px;
   color: var(--fg-default);
   outline: none;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .settings-range-input {
@@ -1752,7 +1889,15 @@
 .settings-footer-info {
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid var(--hairline-faint);
+  border-top: 1px solid var(--grid-minor);
+}
+
+.cheatsheet.settings-dialog .settings-footer-info {
+  grid-area: footer;
+  margin-top: 0;
+  padding: var(--space-2) var(--space-5);
+  background: var(--ink-low);
+  border-top: 1px solid var(--grid-major);
 }
 
 .settings-later {
@@ -2419,17 +2564,27 @@ button.git-section-header {
   font-size: 11px;
   font-weight: var(--weight-medium);
   border-radius: var(--radius-1);
-  background: var(--surface-2);
+  background: var(--ink-mid);
   color: var(--fg-default);
-  border: 1px solid var(--hairline-faint);
+  border: 1px solid var(--grid-major);
+  box-shadow: var(--elev-key);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .settings-secondary-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-  border-color: var(--hairline-active);
+  background: var(--surface-3);
+  border-color: var(--grid-intersect);
+  color: var(--fg-bright);
+  box-shadow: var(--elev-key-hover);
+}
+
+.settings-secondary-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
 }
 
 .settings-secondary-btn:focus-visible {
@@ -2439,6 +2594,7 @@ button.git-section-header {
 
 .settings-secondary-btn:disabled {
   color: var(--fg-disabled);
+  box-shadow: none;
   cursor: default;
 }
 
@@ -2458,8 +2614,8 @@ button.git-section-header {
   gap: 8px;
   padding: 6px 8px;
   border-radius: var(--radius-1);
-  background: var(--surface-sunken);
-  border: 1px solid var(--hairline-faint);
+  background: var(--ink-low);
+  border: 1px solid var(--grid-minor);
 }
 
 .settings-grant-info {
@@ -2470,11 +2626,39 @@ button.git-section-header {
   flex: 1;
 }
 
-/* Stage 4: Decision Providers inside SettingsDialog */
+/* Stage 4: Decision Providers 3-band hardware plates inside SettingsDialog */
 .settings-decision-providers {
   display: flex;
   flex-direction: column;
+  gap: var(--space-3);
+}
+
+.settings-decision-plate {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
+}
+
+.settings-decision-plate-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--grid-minor);
+}
+
+.settings-decision-plate-footer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--grid-minor);
 }
 
 .settings-decision-key-row {
@@ -2502,10 +2686,12 @@ button.git-section-header {
   flex-direction: column;
   gap: 2px;
   padding: 6px 8px;
-  background: var(--surface-sunken);
-  border: 1px solid var(--hairline-faint);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
+  box-shadow: var(--elev-well);
   border-radius: var(--radius-1);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--type-xs);
   color: var(--fg-muted);
 }

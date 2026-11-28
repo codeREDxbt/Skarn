@@ -14,40 +14,40 @@
   --agents-surface-popover: var(--ink-mid);
   --agents-code-bg: var(--surface-sunken);
 
-  /* --- 2. Flat Hairlines --- */
-  --agents-border-subtle: var(--hairline-faint);
-  --agents-border-card: var(--hairline-faint);
-  --agents-border-hover: var(--hairline-active);
-  --agents-border-active: var(--hairline-active);
+  /* --- 2. Flat Grid Hairlines --- */
+  --agents-border-subtle: var(--grid-minor);
+  --agents-border-card: var(--grid-major);
+  --agents-border-hover: var(--grid-intersect);
+  --agents-border-active: var(--focus-color);
 
   /* --- 3. Semantic Accents (Git, Status, Execution) --- */
   --agents-staged-fg: var(--ok);
   --agents-staged-bg: var(--tint-ok);
-  --agents-staged-border: rgba(34, 197, 94, 0.25);
+  --agents-staged-border: var(--ok);
   --agents-diff-add-bg: var(--tint-ok);
-  --agents-diff-add-text: #4ade80;
+  --agents-diff-add-text: var(--ok);
 
   --agents-modified-fg: var(--warn);
   --agents-modified-bg: var(--tint-warn);
-  --agents-modified-border: rgba(212, 160, 23, 0.25);
+  --agents-modified-border: var(--warn);
   --agents-diff-mod-bg: var(--tint-warn);
 
   --agents-deleted-fg: var(--err);
   --agents-deleted-bg: var(--tint-err);
-  --agents-deleted-border: rgba(220, 38, 38, 0.25);
+  --agents-deleted-border: var(--err);
   --agents-diff-del-bg: var(--tint-err);
-  --agents-diff-del-text: #f87171;
+  --agents-diff-del-text: var(--err);
 
-  --agents-conflict-fg: #f97316;
-  --agents-conflict-bg: rgba(249, 115, 22, 0.14);
-  --agents-conflict-border: rgba(249, 115, 22, 0.3);
+  --agents-conflict-fg: var(--warn);
+  --agents-conflict-bg: var(--tint-warn);
+  --agents-conflict-border: var(--warn);
 
-  --agents-running-fg: #38bdf8;
-  --agents-running-bg: rgba(56, 189, 248, 0.14);
+  --agents-running-fg: var(--info);
+  --agents-running-bg: var(--tint-info);
 
-  --agents-approval-fg: #fbbf24;
+  --agents-approval-fg: var(--warn);
   --agents-approval-bg: var(--tint-warn);
-  --agents-approval-border: rgba(251, 191, 36, 0.3);
+  --agents-approval-border: var(--warn);
 
   position: relative;
   display: flex;

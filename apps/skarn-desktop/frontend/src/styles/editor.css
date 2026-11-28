@@ -28,13 +28,13 @@
 /* --- 2. Tab Bar Chrome -------------------------------------------------- */
 
 .editor-tabbar {
-  height: 36px;
+  height: var(--chrome-tabbar-h);
   background: var(--ink-low);
-  border-bottom: 1px solid var(--ink-hi);
+  border-bottom: 1px solid var(--grid-major);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 4px;
+  padding: 0 var(--space-1) 0 0;
   user-select: none;
   flex-shrink: 0;
 }
@@ -57,7 +57,7 @@
   align-items: center;
   min-width: 120px;
   max-width: 220px;
-  border-right: 1px solid var(--ink-hi);
+  border-right: 1px solid var(--grid-minor);
   background: var(--ink-low);
 }
 
@@ -67,6 +67,9 @@
 
 .editor-tab-shell.is-active {
   background: var(--ink-canvas);
+  border-right-color: var(--grid-major);
+  margin-bottom: calc(var(--hairline) * -1);
+  z-index: 1;
 }
 
 .editor-tab {
@@ -85,6 +88,8 @@
   white-space: nowrap;
   min-width: 0;
   max-width: none;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .editor-tab:hover {
@@ -98,14 +103,14 @@
   font-weight: var(--weight-medium);
 }
 
-/* Tab active bottom hairline indicator */
+/* Seamless tab cap top keyline indicator */
 .tab-active-glow {
   position: absolute;
-  bottom: calc(var(--hairline) * -1);
+  top: 0;
   left: 0;
   right: 0;
-  height: calc(var(--hairline) * 2);
-  background: var(--fg-bright);
+  height: 2px;
+  background: var(--focus-color);
   pointer-events: none;
 }
 
@@ -356,8 +361,8 @@
 }
 
 .breadcrumb-dropdown-item.is-selected {
-  color: var(--fg-default);
-  background: var(--c-rgba-255-255-255-0p05);
+  color: var(--fg-bright);
+  background: var(--surface-active);
 }
 
 /* --- 4. Editor Workspace Body (Canvas + Minimap) ------------------------ */
@@ -400,11 +405,11 @@
 }
 
 .code-line-row:hover {
-  background: var(--c-rgba-255-255-255-0p02);
+  background: var(--hairline-subtle);
 }
 
 .code-line-row.is-active-line {
-  background: var(--c-rgba-255-255-255-0p04);
+  background: var(--ink-faint);
 }
 
 /* Gutter */
@@ -429,7 +434,7 @@
   background: var(--ok);
 }
 .diff-marker.diff-modified {
-  background: var(--c-3b82f6);
+  background: var(--info);
 }
 .diff-marker.diff-deleted {
   background: var(--err);
@@ -448,6 +453,7 @@
   font-size: var(--type-xs);
   color: var(--fg-faint);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 .code-line-row.is-active-line .line-number {
   color: var(--fg-default);
@@ -623,11 +629,11 @@
   border-radius: var(--radius-1);
 }
 .diagnostic-badge-warning {
-  background: var(--c-rgba-212-160-23-0p15);
+  background: var(--tint-warn);
   color: var(--warn);
 }
 .diagnostic-badge-error {
-  background: var(--c-rgba-220-38-38-0p15);
+  background: var(--tint-err);
   color: var(--err);
 }
 
@@ -662,7 +668,7 @@
   transition: background 120ms ease;
 }
 .diagnostic-quick-fix-btn:hover {
-  background: var(--c-rgba-34-197-94-0p12);
+  background: var(--tint-ok);
 }
 
 /* --- 8. Minimap --------------------------------------------------------- */
@@ -671,7 +677,7 @@
   width: 78px;
   flex-shrink: 0;
   background: var(--ink-canvas);
-  border-left: 1px solid var(--c-rgba-255-255-255-0p04);
+  border-left: 1px solid var(--grid-minor);
   position: relative;
   user-select: none;
   cursor: pointer;
@@ -754,20 +760,20 @@
 
 .minimap-hover-preview {
   z-index: 1;
-  background: var(--c-rgba-255-255-255-0p06);
-  border-top: 1px solid var(--c-rgba-255-255-255-0p12);
-  border-bottom: 1px solid var(--c-rgba-255-255-255-0p08);
+  background: var(--hairline-subtle);
+  border-top: 1px solid var(--grid-minor);
+  border-bottom: 1px solid var(--grid-minor);
 }
 
 .minimap-viewport-slider {
   z-index: 2;
-  background: var(--c-rgba-255-255-255-0p04);
-  border: 1px solid var(--c-rgba-255-255-255-0p12);
+  background: var(--hairline-subtle);
+  border: 1px solid var(--grid-minor);
   border-left: 2px solid var(--fg-default);
-  transition: top 80ms ease-out;
+  transition: top var(--dur-press) var(--ease-out);
 }
 .editor-minimap:hover .minimap-viewport-slider {
-  background: var(--c-rgba-255-255-255-0p07);
+  background: var(--hairline-faint);
 }
 .editor-minimap.is-dragging .minimap-viewport-slider {
   transition: none;

@@ -17,6 +17,7 @@ import { join } from 'node:path';
 const CWD = (globalThis as unknown as { process: { cwd(): string } }).process.cwd();
 const TOKENS_CSS = readFileSync(join(CWD, 'src/styles/tokens.css'), 'utf8');
 const GALAXY_CSS = readFileSync(join(CWD, 'src/styles/theme-galaxy.css'), 'utf8');
+const PALETTE_CSS = readFileSync(join(CWD, 'src/styles/palette.css'), 'utf8');
 
 interface Declaration {
   name: string;
@@ -174,12 +175,32 @@ describe('galaxy contrast', () => {
     expect(ratio, `${foreground} on ${background}`).toBeGreaterThanOrEqual(minimum);
   });
 
-  it('keeps focus rings and panel borders visible', () => {
+  it('keeps focus rings, gridlines, and tactile elevation tokens consistent', () => {
     expect(contrast(galaxyColor('--border-focus'), galaxyColor('--ink-canvas'))).toBeGreaterThanOrEqual(3);
     expect(contrast(galaxyColor('--border-focus'), galaxyColor('--ink-low'))).toBeGreaterThanOrEqual(3);
     expect(contrast(galaxyColor('--border-focus'), galaxyColor('--ink-mid'))).toBeGreaterThanOrEqual(3);
+    expect(contrast(galaxyColor('--grid-major'), galaxyColor('--ink-low'))).toBeGreaterThanOrEqual(1.3);
     expect(contrast(galaxyColor('--ink-hi'), galaxyColor('--ink-low'))).toBeGreaterThanOrEqual(1.3);
     expect(galaxyColor('--border-error')).not.toEqual(galaxyColor('--ink-low'));
+
+    for (const token of [
+      '--ink-well',
+      '--grid-major',
+      '--grid-minor',
+      '--grid-intersect',
+      '--surface-floating',
+      '--focus-color',
+      '--bevel-top',
+      '--bevel-inset',
+      '--elev-well',
+      '--elev-key',
+      '--elev-key-hover',
+      '--elev-key-active',
+      '--elev-card',
+      '--elev-floating',
+    ]) {
+      expect(GALAXY_VALUES.get(token), `galaxy missing ${token}`).toBeTruthy();
+    }
   });
 
   it('avoids pure-white glare and a pure-black canvas', () => {
@@ -200,5 +221,73 @@ describe('galaxy identity', () => {
     expect(isGalaxyTheme('light')).toBe(false);
     expect(isGalaxyTheme('galaxy-dark')).toBe(false);
     expect(isGalaxyTheme('')).toBe(false);
+  });
+});
+
+describe('daylight palette parity & contrast', () => {
+  const LIGHT_BLOCK = declarationsIn(PALETTE_CSS, ':root[data-theme="light"] {');
+  const LIGHT_VALUES = new Map(LIGHT_BLOCK.map(({ name, value }) => [name, value]));
+
+  function lightColor(name: string): Rgb {
+    const raw = LIGHT_VALUES.get(name);
+    if (!raw) throw new Error(`daylight does not declare ${name}`);
+    const resolved = raw.replace(/var\((--[a-z0-9-]+)\)/gi, (_match, reference: string) => {
+      const target = LIGHT_VALUES.get(reference);
+      if (!target) throw new Error(`daylight ${name} references undeclared ${reference}`);
+      return target;
+    });
+    return parseColor(resolved);
+  }
+
+  it('re-declares surface, gridline, foreground, status, and closed elevation tokens', () => {
+    for (const token of [
+      '--ink-well',
+      '--ink-canvas',
+      '--ink-low',
+      '--ink-mid',
+      '--surface-3',
+      '--surface-floating',
+      '--grid-major',
+      '--grid-minor',
+      '--grid-intersect',
+      '--focus-color',
+      '--bevel-top',
+      '--bevel-inset',
+      '--elev-well',
+      '--elev-key',
+      '--elev-key-hover',
+      '--elev-key-active',
+      '--elev-card',
+      '--elev-floating',
+    ]) {
+      expect(LIGHT_VALUES.get(token), `daylight missing ${token}`).toBeTruthy();
+    }
+  });
+
+  const lightPairs: ReadonlyArray<readonly [string, string, number]> = [
+    ['--fg-default', '--ink-canvas', 4.5],
+    ['--fg-default', '--ink-low', 4.5],
+    ['--fg-default', '--ink-mid', 4.5],
+    ['--fg-default', '--surface-3', 4.5],
+    ['--fg-bright', '--ink-mid', 4.5],
+    ['--fg-muted', '--ink-low', 4.5],
+    ['--fg-muted', '--ink-mid', 4.5],
+    ['--fg-faint', '--ink-canvas', 4.5],
+    ['--fg-faint', '--ink-low', 4.5],
+    ['--ok', '--ink-low', 4.5],
+    ['--warn', '--ink-low', 4.5],
+    ['--err', '--ink-low', 4.5],
+    ['--info', '--ink-low', 4.5],
+  ];
+
+  it.each(lightPairs)('keeps %s readable on %s (>= %s:1) in Daylight', (fg, bg, min) => {
+    expect(contrast(lightColor(fg), lightColor(bg)), `${fg} on ${bg}`).toBeGreaterThanOrEqual(min);
+  });
+
+  it('keeps Daylight focus rings and grid seams visible', () => {
+    expect(contrast(lightColor('--focus-color'), lightColor('--ink-canvas'))).toBeGreaterThanOrEqual(3);
+    expect(contrast(lightColor('--focus-color'), lightColor('--ink-low'))).toBeGreaterThanOrEqual(3);
+    expect(contrast(lightColor('--focus-color'), lightColor('--ink-mid'))).toBeGreaterThanOrEqual(3);
+    expect(contrast(lightColor('--grid-major'), lightColor('--ink-low'))).toBeGreaterThanOrEqual(1.3);
   });
 });

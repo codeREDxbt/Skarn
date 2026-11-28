@@ -1,26 +1,41 @@
-# Skarn Craft & Shell Reference
+# Skarn Craft & Tactile Workstation Reference (v2)
+
+## Visual Language: Precision Hardware Machined Instrument
+- **5-Step Surface Ladder (Dark / Galaxy / Daylight):**
+  - Step 0: `--ink-well` (recessed wells, inputs, composer trough, terminal floor)
+  - Step 1: `--ink-canvas` (editor reading plane, active seamless tab cap)
+  - Step 2: `--ink-low` (anodized chassis: TitleBar, ActivityBar, PrimarySidebar, BottomDock, AgentDock, StatusBar)
+  - Step 3: `--ink-mid` (raised cards: ToolCard, Settings cards, Composer outer deck)
+  - Step 4: `--surface-3` (tactile keycaps, chips, segmented thumbs)
+  - Step 5: `--surface-floating` (CommandPalette, SettingsDialog, ConnectModal, trace popovers)
+- **Architectural Gridlines:** `--grid-major` (`--ink-hi` alias), `--grid-minor` (`--ink-rule` alias), `--grid-intersect`. Assign single-sided seams per owning shell cell to avoid `2px` doubling at 125%/150% Windows DPI.
 
 ## Status Bar Policy: Live or Absent
 - Every displayed item must react to real state changes.
-- Delete: fake Git sync spinner (`setTimeout(1200)`), hardcoded `Ln 1, Col 1` (unless bound to live cursor), hardcoded `UTF-8`, hardcoded `'TypeScript'` fallback, `core <hash>`, lowercase `selora connected`.
+- Zero fake spinners, hardcoded cursor coordinates, hardcoded encoding/language fallbacks, or decorative unclickable chips.
 
 ## One Home Per Concept
-| Concept | Single Surviving Home | Delete Duplicates |
+| Concept | Single Surviving Home | Delete / Avoid Duplicates |
 |---|---|---|
-| Provider + API key + Decision BYOK | `Settings -> Providers` | Standalone Connect config path, Customizations providers |
-| Model & Reasoning effort | Composer | Customizations model/effort |
-| Project instructions | `AGENTS.md` + rules | Global-only Customizations blob (move user defaults to Settings) |
-| New work | One `New task` button per window | Extra `+` / duplicate rail buttons / `"New Session"` label |
-| Blocking file errors | Tab indicator + Problems + status area | 4-second auto-dismissing toast |
+| Provider + API key + Decision BYOK | `Settings -> Trust & Providers` + `ConnectModal` | Duplicate sidebar settings routes |
+| Model & Reasoning effort | Composer | Separate duplicate global pickers |
+| Project instructions | `AGENTS.md` + `.skarn/rules` + `Rules in effect` popover | Hidden precedence rules |
+| New work | `AgentSessionTabs` new button / Command Palette | Duplicate `+` rail clutter |
+| Blocking file errors | Tab indicator + Problems + status area | Auto-dismissing error-only toasts |
 
-## Motion & Frequency Gate
-- Triggered 100+/day or keyboard-initiated: **0 ms** (instant).
-- State feedback / micro-transitions: **<= 150 ms**, explicit properties only (`opacity`, `transform`, `color`, `background-color`, `border-color`).
-- Disclosure / drawer motion: **<= 300 ms**, no overshoot springs, no 2,400 ms composer border beam.
-- Max 4 easing tokens; no `ease-in`.
+## Elevation & Motion Gate
+- **Closed elevation tokens only:** `--bevel-top`, `--bevel-inset`, `--elev-well`, `--elev-key`, `--elev-key-hover`, `--elev-key-active`, `--elev-card`, `--elev-floating`.
+- **Shadow blur ceiling:** `<= 6px` on inline controls/cards; `<= 24px` paired with `1px solid var(--grid-major)` on non-scrolling floating modals. Zero `box-shadow` on virtualized/scrolling rows.
+- **Triggered 100+/day or keyboard-initiated:** `0 ms` (instant).
+- **Tactile press (`:active`):** `80 ms` (`--dur-press`), `translateY(1px)` on raised buttons/pills only.
+- **Hover feedback:** `120 ms` (`--dur-hover`), explicit `color`, `background-color`, `border-color`, `box-shadow`.
+- **Disclosure / modal motion:** `200 ms` (`--dur-panel`, max `300 ms`), `--ease-out: cubic-bezier(0.22, 1, 0.36, 1)`, zero `ease-in`.
 
-## CSS Consolidation Targets
-- Collapse the 3 `*-polish.css` files into their base stylesheets and delete the polish files.
-- Remove duplicate class aliases (`agent-session-tabs-strip` vs `agent-sessiontabs-strip`, etc.).
-- Eliminate the 20 `!important` overrides in `shell.css`.
-- Target >= 20% total CSS line reduction with zero unintended visual diff.
+## `--strict` Audit Gate
+`node .agents/skills/skarn-craft-constitution/scripts/css-audit.mjs --strict` fails (`exit 1`) on any nonzero count of:
+- `*-polish.css` files
+- `transition: all`
+- `--glow-*` / `--glass-*` / `--grad-*` / `backdrop-filter` / unapproved gradients
+- Raw `px` `border-radius` bypasses
+- Raw literal `box-shadow` declarations outside `--elev-*` / `--bevel-*` definitions in `tokens.css`, `palette.css`, `theme-galaxy.css`
+- With `--strict-no-legacy-c`: any remaining `var(--c-*)` reference.

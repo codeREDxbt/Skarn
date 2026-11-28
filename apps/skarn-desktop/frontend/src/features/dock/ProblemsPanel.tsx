@@ -227,7 +227,7 @@ export function ProblemsPanel() {
               <div className="problems-file-header" title={group.path}>
                 <span className="problems-file-name">{fileName(group.path)}</span>
                 <span className="problems-file-path">{parentPath(group.path)}</span>
-                <span className="problems-file-count">{group.total}</span>
+                <span className="problems-file-count tabular-nums">{group.total}</span>
               </div>
 
               {group.severities.map((severityGroup) => (
@@ -237,7 +237,7 @@ export function ProblemsPanel() {
                       <Icon name={severityIcon(severityGroup.severity)} size={11} />
                     </span>
                     <span>{SEVERITY_LABEL[severityGroup.severity]}</span>
-                    <span className="problems-severity-count">{severityGroup.items.length}</span>
+                    <span className="problems-severity-count tabular-nums">{severityGroup.items.length}</span>
                   </div>
 
                   {severityGroup.items.map((problem, index) => {

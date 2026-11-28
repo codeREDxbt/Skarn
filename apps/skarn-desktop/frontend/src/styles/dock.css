@@ -177,26 +177,27 @@
 }
 
 .problems-badge-all {
-  background: var(--ink-hi);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-major);
   color: var(--fg-default);
 }
 
 .problems-badge-error {
-  background: var(--c-rgba-220-38-38-0p18);
+  background: var(--tint-err);
   color: var(--err);
-  border: 1px solid var(--c-rgba-220-38-38-0p35);
+  border: 1px solid var(--err);
 }
 
 .problems-badge-warning {
-  background: var(--c-rgba-212-160-23-0p18);
+  background: var(--tint-warn);
   color: var(--warn);
-  border: 1px solid var(--c-rgba-212-160-23-0p35);
+  border: 1px solid var(--warn);
 }
 
 .problems-badge-info {
-  background: var(--c-rgba-107-114-128-0p18);
+  background: var(--tint-info);
   color: var(--info);
-  border: 1px solid var(--c-rgba-107-114-128-0p35);
+  border: 1px solid var(--info);
 }
 
 .problems-search-wrap {
@@ -386,10 +387,11 @@
 
 .problem-location {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--type-xs);
   color: var(--fg-muted);
   text-decoration: none;
-  transition: color var(--dur-instant) var(--ease-calm);
+  transition: color var(--dur-hover) var(--ease-out);
 }
 
 .problem-location:hover {
@@ -903,8 +905,9 @@ button.problem-row {
   height: 22px;
   padding: 0 var(--space-2);
   background: var(--ink-mid);
-  border: 1px solid var(--ink-hi);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
   color: var(--fg-default);
   font-size: var(--type-xs);
   cursor: pointer;
@@ -924,12 +927,12 @@ button.problem-row {
 }
 
 .decision-trace-list {
-  border-right: var(--border-hairline);
+  border-right: 1px solid var(--grid-major);
   overflow-y: auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--ink-faint);
+  background: var(--ink-low);
 }
 
 .decision-trace-list-item {
@@ -938,14 +941,14 @@ button.problem-row {
   gap: 3px;
   padding: var(--space-2) var(--space-3);
   border: 0;
-  border-bottom: 1px solid var(--hairline-subtle);
+  border-bottom: 1px solid var(--grid-minor);
   border-left: 2px solid transparent;
   background: transparent;
   color: var(--fg-default);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
 }
 
 .decision-trace-list-item:hover {
@@ -963,7 +966,7 @@ button.problem-row {
 
 .decision-trace-list-item.is-selected {
   background: var(--ink-mid);
-  border-left-color: var(--fg-default);
+  border-left-color: var(--focus-color);
 }
 
 .decision-list-item-top {
@@ -1034,9 +1037,10 @@ button.problem-row {
   flex-direction: column;
   gap: var(--space-1);
   padding: var(--space-2);
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
 }
 
 .decision-detail-heading {
@@ -1075,6 +1079,7 @@ button.problem-row {
 .decision-detail-value {
   color: var(--fg-default);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   word-break: break-word;
 }
 
@@ -1090,6 +1095,7 @@ button.problem-row {
   align-items: center;
   gap: var(--space-2);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--type-xs);
 }
 
@@ -1102,9 +1108,10 @@ button.problem-row {
 
 .decision-prob-bar-track {
   height: 6px;
-  background: var(--surface-3);
-  border: 1px solid var(--hairline-faint);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   overflow: hidden;
 }
 
@@ -1115,6 +1122,7 @@ button.problem-row {
 
 .decision-prob-pct {
   text-align: right;
+  font-variant-numeric: tabular-nums;
   color: var(--fg-muted);
 }
 

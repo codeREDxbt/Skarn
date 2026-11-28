@@ -5,6 +5,9 @@
 // The active view comes from the live layout store.
 import { lazy, Suspense, useEffect, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import type { SurfaceId } from '../bridge/bridge';
+import { getAppSnapshot, subscribeApp } from '../app/app-store';
+import { agentStore } from '../features/agent/agent-store';
+import { editorStore } from '../features/editor/editor-store';
 import { getLayoutSnapshot, subscribeLayout, type LayoutState } from '../features/layout/layout-store';
 import { layoutStore } from '../features/layout/layout-store';
 import { Icon } from '../components/Icon';
@@ -59,11 +62,35 @@ function BottomDockContent({ view }: { view: SurfaceId }) {
   );
 }
 
+const NO_ISSUES: readonly unknown[] = [];
+const subscribeEditor = (listener: () => void) =>
+  typeof editorStore.subscribe === 'function' ? editorStore.subscribe(listener) : () => undefined;
+const subscribeAgent = (listener: () => void) =>
+  typeof agentStore.subscribe === 'function' ? agentStore.subscribe(listener) : () => undefined;
+const getBlockingIssuesCount = () =>
+  typeof editorStore.getSnapshot === 'function'
+    ? editorStore.getSnapshot().blockingIssues.length
+    : NO_ISSUES.length;
+const getDecisionTracesCount = () =>
+  typeof agentStore.getSnapshot === 'function'
+    ? agentStore.getSnapshot().allDecisionTraces.length
+    : 0;
+
 export function BottomDock() {
   const state: LayoutState = useSyncExternalStore(subscribeLayout, getLayoutSnapshot);
+  const appState = useSyncExternalStore(subscribeApp, getAppSnapshot);
+  const blockingIssuesCount = useSyncExternalStore(subscribeEditor, getBlockingIssuesCount);
+  const decisionsCount = useSyncExternalStore(subscribeAgent, getDecisionTracesCount);
   const layout = state.layout;
   if (!layout) return null;
   const view = layout.bottom_view;
+
+  const problemsCount = (appState.bootstrap?.diagnostics?.length ?? 0) + blockingIssuesCount;
+  const tabCountFor = (surface: SurfaceId): number => {
+    if (surface === 'problems') return problemsCount;
+    if (surface === 'decisions') return decisionsCount;
+    return 0;
+  };
 
   const focusTab = (surface: SurfaceId) => {
     document.getElementById(`bottom-tab-${surface}`)?.focus();
@@ -105,22 +132,30 @@ export function BottomDock() {
   return (
     <div className="bottom-dock">
       <div className="bottom-tabstrip" role="tablist" aria-label="Bottom dock views">
-        {BOTTOM_TABS.map((tab, index) => (
-          <button
-            key={tab.surface}
-            id={`bottom-tab-${tab.surface}`}
-            type="button"
-            role="tab"
-            className={`bottom-tab${view === tab.surface ? ' is-active' : ''}`}
-            aria-selected={view === tab.surface}
-            aria-controls="bottom-dock-panel"
-            tabIndex={view === tab.surface ? 0 : -1}
-            onClick={() => void layoutStore.toggle(tab.surface)}
-            onKeyDown={(event) => handleTabKeyDown(event, index)}
-          >
-            {tab.label}
-          </button>
-        ))}
+        {BOTTOM_TABS.map((tab, index) => {
+          const count = tabCountFor(tab.surface);
+          return (
+            <button
+              key={tab.surface}
+              id={`bottom-tab-${tab.surface}`}
+              type="button"
+              role="tab"
+              className={`bottom-tab${view === tab.surface ? ' is-active' : ''}`}
+              aria-selected={view === tab.surface}
+              aria-controls="bottom-dock-panel"
+              tabIndex={view === tab.surface ? 0 : -1}
+              onClick={() => void layoutStore.toggle(tab.surface)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+            >
+              <span>{tab.label}</span>
+              {count > 0 ? (
+                <span className="bottom-tab-count" aria-hidden="true">
+                  {count}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
         <button
           type="button"
           className="bottom-close"

@@ -8,29 +8,45 @@
 import type { ITheme } from '@xterm/xterm';
 
 const DARK_FALLBACK = {
-  background: '#000000',
-  foreground: '#e5e5e5',
-  muted: '#8a8a8a',
-  faint: '#5a5a5a',
-  cursor: '#ffffff',
-  selection: '#2a2a2a',
-  ok: '#22c55e',
-  warn: '#d4a017',
-  err: '#dc2626',
-  info: '#6b7280',
+  background: '#0d0f13',
+  foreground: '#dcd7f2',
+  muted: '#9ba3b4',
+  faint: '#6b7280',
+  cursor: '#f3f4f6',
+  selection: '#262d38',
+  inactiveSelection: '#252b36',
+  ok: '#4ade80',
+  warn: '#fbbf24',
+  err: '#f87171',
+  info: '#93c5fd',
+} as const;
+
+const GALAXY_FALLBACK = {
+  background: '#05040d',
+  foreground: '#dcd7f2',
+  muted: '#a9a1ca',
+  faint: '#8e86b0',
+  cursor: '#edeafc',
+  selection: '#272148',
+  inactiveSelection: '#2c254d',
+  ok: '#4ade80',
+  warn: '#fbbf24',
+  err: '#fb7185',
+  info: '#93c5fd',
 } as const;
 
 const LIGHT_FALLBACK = {
-  background: '#f7f8fa',
-  foreground: '#171a20',
+  background: '#fafbfc',
+  foreground: '#1f2530',
   muted: '#4b5563',
-  faint: '#5c6675',
-  cursor: '#0b0d10',
-  selection: '#cfd9e6',
+  faint: '#596373',
+  cursor: '#11161d',
+  selection: '#d9e0ea',
+  inactiveSelection: '#cbd3df',
   ok: '#15803d',
-  warn: '#8a5300',
+  warn: '#92400e',
   err: '#b91c1c',
-  info: '#4b5563',
+  info: '#1d4ed8',
 } as const;
 
 function token(styles: CSSStyleDeclaration, name: string, fallback: string): string {
@@ -50,7 +66,11 @@ export function isLightTerminalTheme(root: HTMLElement = document.documentElemen
  */
 export function readTerminalTheme(root: HTMLElement = document.documentElement): ITheme {
   const light = isLightTerminalTheme(root);
-  const fallback = light ? LIGHT_FALLBACK : DARK_FALLBACK;
+  const fallback = light
+    ? LIGHT_FALLBACK
+    : root.dataset.theme === 'galaxy'
+      ? GALAXY_FALLBACK
+      : DARK_FALLBACK;
   const styles = getComputedStyle(root);
   const foreground = token(styles, '--fg-default', fallback.foreground);
   const muted = token(styles, '--fg-muted', fallback.muted);
@@ -65,7 +85,7 @@ export function readTerminalTheme(root: HTMLElement = document.documentElement):
     cursor: token(styles, '--fg-bright', fallback.cursor),
     cursorAccent: token(styles, '--ink-canvas', fallback.background),
     selectionBackground: token(styles, '--selection-bg', fallback.selection),
-    selectionInactiveBackground: token(styles, '--ink-hi', fallback.selection),
+    selectionInactiveBackground: token(styles, '--grid-major', fallback.inactiveSelection),
     black: token(styles, '--ink-canvas', fallback.background),
     red: err,
     green: ok,

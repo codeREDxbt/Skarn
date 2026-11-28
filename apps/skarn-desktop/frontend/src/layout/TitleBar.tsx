@@ -5,7 +5,7 @@
 // Right: Native-acting window controls with sleek micro-interactions.
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Bot, Columns, Code2, GitBranch, Search } from '../components/icons';
+import { Bot, Columns, Code2, Search } from '../components/icons';
 import { Icon } from '../components/Icon';
 import { NotificationCenter } from '../components/NotificationCenter';
 import { SkarnMark } from '../components/SkarnMark';
@@ -226,12 +226,6 @@ export function TitleBar({
   const activeSubagentId =
     (agentState as { activeSubagentId?: string | null }).activeSubagentId ?? null;
 
-  const workspaceDisplay =
-    bootstrap?.workspace?.display_name && bootstrap.workspace.display_name !== 'No workspace open'
-      ? bootstrap.workspace.display_name
-      : 'Agent Workspace';
-  const gitBranch = bootstrap?.git?.branch ?? null;
-
   return (
     <header className="titlebar" data-tauri-drag-region="">
       <div className="titlebar-identity">
@@ -250,7 +244,7 @@ export function TitleBar({
         <TitleBarMenu kind="help" commands={commands} onRunCommand={onRunCommand} />
       </nav>
 
-      {/* Modern Center Bar with Search Pill, Workspace Breadcrumb & View Switcher */}
+      {/* Clean 3-Zone Center Bar: Command Search Pill, Active Session Companions & View Mode Switcher */}
       <div className="titlebar-center" data-tauri-drag-region="">
         {/* Quick-action command search trigger pill */}
         <button
@@ -264,18 +258,6 @@ export function TitleBar({
           <span className="titlebar-search-text">Search or type a command...</span>
           <kbd className="titlebar-search-kbd">Ctrl+Shift+P&#x200E;</kbd>
         </button>
-
-        {/* Workspace Session badge */}
-        <div className="titlebar-session-badge" title={`Active workspace: ${workspaceDisplay}`}>
-          <span className="session-status-dot" aria-hidden="true" />
-          <span className="session-title-text">{workspaceDisplay}</span>
-        </div>
-
-        {/* Git branch pill */}
-        {gitBranch ? <div className="titlebar-git-pill" title={`Current git branch: ${gitBranch}`}>
-          <GitBranch size={12} className="git-icon" aria-hidden="true" />
-          <span className="git-branch-text">{gitBranch}</span>
-        </div> : null}
 
         {/* Subagent pet worlds: one badge per child of the active session */}
         <SubagentPets
