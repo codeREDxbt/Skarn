@@ -1,17 +1,18 @@
 /* ==========================================================================
-   Skarn — Design Tokens (Single-Owner Source of Truth, Craft Constitution v2)
+   Skarn Studio v3 — Design Tokens (Single-Owner Source of Truth)
    --------------------------------------------------------------------------
-   Enforces the Precision Hardware Machined Instrument aesthetic:
+   Mineral Material System — Basalt Dark (warm volcanic hornfels, C <= 0.017):
    - 5-step Dark surface ladder (--ink-well -> --ink-canvas -> --ink-low ->
      --ink-mid -> --surface-3 -> --surface-floating);
    - Architectural 1px gridlines (--grid-major, --grid-minor, --grid-intersect);
-   - Closed tactile elevation & directional top-bevel physics (--bevel-*, --elev-*);
-   - Saturated color only via --ok / --warn / --err / --info where status or
-     diagnostics carry meaning;
-   - Sharp radius identity: 0 / 2px / 4px / pill (max 4 tokens);
-   - Motion discipline: zero ease-in, keyboard-initiated transitions = 0ms,
-     tactile press = 80ms, hover = 120ms, panel disclosure = 200ms (<= 300ms),
-     and two-path reduced-motion support.
+   - Pyrite Ochre accent (#D99B52) strictly for brand, focus & selection ticks;
+   - Semantic truth (--ok, --warn, --err, --info + tinted *-well) isolated;
+   - Calibrated -90° overhead light elevation tokens (--elev-*, --bevel-*);
+   - Bundled SIL OFL typography: Schibsted Grotesk (UI 400/500/600) +
+     CommitMono (400 dark / 450 daylight / 700 syntax keywords only);
+   - Sharp radius identity: 0 / 2px / 4px / pill;
+   - Motion discipline: zero ease-in, keyboard-initiated = 0ms, press = 80ms,
+     hover = 120ms, panel = 200ms (<= 300ms), dual reduced-motion support.
 
    This file declares custom properties ONLY. Element defaults live in
    base.css.
@@ -19,124 +20,140 @@
 
 :root {
   --font-scale: 1;
-  /* --- 1. Color tokens (Skarn Dark — Machined Obsidian Slate) ----------- */
+  /* --- 1. Color tokens (Skarn Basalt Dark — Volcanic Hornfels) ---------- */
 
   /* 1.1 The 5-step physical ink & surface ladder */
-  --ink-well: #090a0d; /* Step 0: recessed wells, inputs, composer trough, terminal floor */
-  --ink-canvas: #0e1015; /* Step 1: active editor plane, seamless active tab cap */
-  --ink-faint: #11141b; /* subtle surface lift, hovered list rows */
-  --ink-low: #14171e; /* Step 2: machined chassis (TitleBar, ActivityBar, Sidebars, Docks, StatusBar) */
-  --ink-mid: #1b1f28; /* Step 3: raised cards (ToolCard, WorkflowCard, Settings cards, Composer deck) */
+  --ink-well: #0d0c0b; /* Step 0: recessed wells, inputs, composer trough, terminal floor */
+  --ink-canvas: #131210; /* Step 1: active editor plane, seamless active tab cap */
+  --ink-faint: #161512; /* subtle surface lift, hovered list rows */
+  --ink-low: #191815; /* Step 2: machined chassis (TitleBar, ActivityBar, Sidebars, Docks, StatusBar) */
+  --ink-mid: #211f1c; /* Step 3: raised cards (ToolCard, WorkflowCard, Settings cards, Composer deck) */
 
   /* Architectural gridline seams */
-  --grid-major: #2a3140; /* primary pane seams */
-  --grid-minor: #1f2430; /* internal card/table hairlines */
-  --grid-intersect: #3b4457; /* T-junction & resize grip ticks */
+  --grid-major: #36322d; /* primary pane seams */
+  --grid-minor: #262320; /* internal card/table hairlines */
+  --grid-intersect: #4a453e; /* T-junction & resize grip ticks */
   --ink-hi: var(--grid-major); /* structural border alias */
   --ink-rule: var(--grid-minor); /* internal hairline alias */
 
-  /* 1.2 Foreground */
-  --fg-default: #dce1ea; /* body text, code */
-  --fg-muted: #9ea7b8; /* secondary text, labels */
-  --fg-faint: #8892a4; /* tertiary text, line numbers, timestamps */
-  --fg-disabled: #647084; /* disabled controls, locked grants, placeholders */
-  --fg-bright: #f2f4f8; /* primary headers & high-contrast inverted keycaps */
+  /* 1.2 Foreground (WCAG 2.1 AA+ on Basalt surfaces) */
+  --fg-default: #ddd8ce; /* body text, code */
+  --fg-muted: #a49e93; /* secondary text, labels */
+  --fg-faint: #8f897e; /* tertiary text, line numbers, timestamps */
+  --fg-disabled: #666057; /* disabled controls, locked grants, placeholders */
+  --fg-bright: #f0ede6; /* primary headers & high-contrast inverted keycaps */
 
-  /* 1.3 Focus & Functional semantics — actionable truth only */
-  --focus-color: #7aa2f7; /* crisp keyboard focus indicator */
-  --ok: #34d399; /* live, trusted, verified, local-only lock */
-  --warn: #fbbf24; /* dirty, pending approval, caution, free-tier notice */
-  --err: #f87171; /* error, high/critical risk, policy blocked */
-  --info: #60a5fa; /* indexing, auto-edit, informational telemetry */
+  /* 1.3 Brand Accent, Focus & Functional Semantics (Pyrite vs. Warning) */
+  --focus-color: #d99b52; /* Pyrite Ochre crisp keyboard focus indicator */
+  --accent: #d99b52; /* Pyrite Ochre brand/selection accent */
+  --accent-ink: #0d0c0b; /* dark ink on inverted/accent fills */
+  --ok: #4ebf8b; /* live, trusted, verified, local-only lock */
+  --warn: #e0a64b; /* dirty, pending approval, caution, free-tier notice */
+  --err: #e06c65; /* error, high/critical risk, policy blocked */
+  --info: #6fa6d9; /* indexing, auto-edit, informational telemetry */
 
-  /* 1.4 Syntax palette */
-  --syn-default: #dce1ea;
-  --syn-keyword: #c0caf5;
-  --syn-fn: #f2f4f8;
-  --syn-type: #a9b1d6;
-  --syn-string: #9ece6a;
-  --syn-number: #ff9e64;
-  --syn-comment: #8892a4; /* italics per §2.5; >= 4.5:1 on --ink-low/--ink-canvas */
-  --syn-punct: #9ea7b8;
-  --syn-var: #dce1ea;
-  --syn-attr: #b4bece;
+  /* Semantic tinted wells (zero neon 1px card borders) */
+  --ok-well: #15261e;
+  --warn-well: #282013;
+  --err-well: #2b1716;
+  --info-well: #16212c;
+  --diff-add-bg: #15261e;
+  --diff-del-bg: #2b1716;
+
+  /* 1.4 Syntax palette (Board 02 CodePane/Basalt) */
+  --syn-default: #ddd8ce;
+  --syn-keyword: #d99b52;
+  --syn-fn: #f0ede6;
+  --syn-type: #b8c7d9;
+  --syn-string: #82c9a2;
+  --syn-number: #e0a64b;
+  --syn-comment: #8f897e; /* italics; >= 4.5:1 on --ink-low/--ink-canvas */
+  --syn-punct: #a49e93;
+  --syn-var: #ddd8ce;
+  --syn-attr: #c7b9a5;
 
   /* 1.5 Diagnostic squiggles */
-  --diag-err: #f87171;
-  --diag-warn: #fbbf24;
-  --diag-info: #60a5fa;
+  --diag-err: #e06c65;
+  --diag-warn: #e0a64b;
+  --diag-info: #6fa6d9;
 
   /* 1.6 Overlay scrim — the one sanctioned backdrop dim */
-  --scrim: rgb(0 0 0 / 0.6);
+  --scrim: rgb(13 12 11 / 0.64);
 
   /* 1.7 Stepped Surface & Elevation Aliases */
   --surface-canvas: var(--ink-canvas);
   --surface-sunken: var(--ink-well);
   --surface-1: var(--ink-low);
   --surface-2: var(--ink-mid);
-  --surface-3: #222733; /* Step 4: resting tactile keycaps, chips, segmented thumbs */
-  --surface-floating: #1d222c; /* Step 5: floating modals, CommandPalette, trace popovers */
+  --surface-3: #2a2723; /* Step 4: resting tactile keycaps, chips, segmented thumbs */
+  --surface-floating: #24221f; /* Step 5: floating modals, CommandPalette, trace popovers */
   --surface-raised: var(--surface-3);
-  --surface-hover: #262c3a;
-  --surface-active: #2c3344;
+  --surface-hover: #2e2b26;
+  --surface-active: #36322d;
 
-  /* Neutral monochrome tone ramp */
-  --mono-100: #f2f4f8;
-  --mono-200: #dce1ea;
-  --mono-300: #c3cbd8;
-  --mono-400: #9ea7b8;
-  --mono-500: #8892a4;
-  --mono-600: #727c8f;
-  --mono-700: #5d6678;
+  /* Warm Basalt neutral tone ramp */
+  --mono-100: #f0ede6;
+  --mono-200: #ddd8ce;
+  --mono-300: #c2bcb1;
+  --mono-400: #a49e93;
+  --mono-500: #8f897e;
+  --mono-600: #787268;
+  --mono-700: #666057;
 
   /* Hairline borders */
-  --hairline-subtle: rgba(235, 240, 250, 0.06);
-  --hairline-faint: rgba(235, 240, 250, 0.09);
-  --hairline-active: rgba(235, 240, 250, 0.18);
+  --hairline-subtle: rgba(240, 237, 230, 0.06);
+  --hairline-faint: rgba(240, 237, 230, 0.09);
+  --hairline-active: rgba(240, 237, 230, 0.18);
 
   /* Flat semantic surface tints (zero glow/blur) */
-  --tint-accent: rgba(122, 162, 247, 0.14);
-  --tint-accent-strong: rgba(122, 162, 247, 0.24);
-  --tint-ok: rgba(52, 211, 153, 0.12);
-  --tint-ok-strong: rgba(52, 211, 153, 0.22);
-  --tint-warn: rgba(251, 191, 36, 0.14);
-  --tint-err: rgba(248, 113, 113, 0.14);
-  --tint-info: rgba(96, 165, 250, 0.14);
+  --tint-accent: rgba(217, 155, 82, 0.14);
+  --tint-accent-strong: rgba(217, 155, 82, 0.24);
+  --tint-ok: rgba(78, 191, 139, 0.14);
+  --tint-ok-strong: rgba(78, 191, 139, 0.24);
+  --tint-warn: rgba(224, 166, 75, 0.14);
+  --tint-err: rgba(224, 108, 101, 0.14);
+  --tint-info: rgba(111, 166, 217, 0.14);
 
   /* Compatibility aliases */
-  --accent: var(--focus-color);
   --fg-normal: var(--fg-default);
   --fg-secondary: var(--fg-muted);
   --selection-bg: var(--surface-active);
 
-  /* --- 2. Typography ---------------------------------------------------- */
+  /* --- 2. Typography (Bundled SIL OFL) ---------------------------------- */
 
-  --font-sans: "Space Grotesk", system-ui, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --font-sans: "Schibsted Grotesk", system-ui, sans-serif;
+  --font-mono: "CommitMono", monospace;
+  --font-code-weight: 400;
 
   /* 2.2 Type scale — size / line-height pairs */
+  --type-eyebrow: calc(10px * var(--font-scale));
+  --type-eyebrow-lh: calc(16px * var(--font-scale));
   --type-xs: calc(11px * var(--font-scale));
   --type-xs-lh: calc(16px * var(--font-scale));
   --type-sm: calc(12px * var(--font-scale));
-  --type-sm-lh: calc(18px * var(--font-scale));
+  --type-sm-lh: calc(16px * var(--font-scale));
   --type-md: calc(13px * var(--font-scale));
   --type-md-lh: calc(20px * var(--font-scale));
   --type-lg: calc(15px * var(--font-scale));
-  --type-lg-lh: calc(24px * var(--font-scale));
+  --type-lg-lh: calc(20px * var(--font-scale));
   --type-xl: calc(18px * var(--font-scale));
   --type-xl-lh: calc(26px * var(--font-scale));
+  --type-title: calc(20px * var(--font-scale));
+  --type-title-lh: calc(28px * var(--font-scale));
   --type-xxl: calc(24px * var(--font-scale));
   --type-xxl-lh: calc(32px * var(--font-scale));
 
-  /* 2.3 Weights — 400 / 500 / 600 only */
+  /* 2.3 Weights — 400 / 500 / 600 strictly for UI */
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
 
   /* 2.4 Letter-spacing */
-  --tracking-tight: -0.01em;
+  --tracking-tight: -0.025em;
+  --tracking-heading: -0.015em;
   --tracking-normal: 0;
-  --tracking-wide: 0.04em;
+  --tracking-meta: 0.01em;
+  --tracking-wide: 0.08em;
 
   /* --- 3. Spacing — 4px base grid --------------------------------------- */
   --space-0: 0;
@@ -159,15 +176,17 @@
   --border-focus: 1px solid var(--focus-color);
   --border-error: 1px solid var(--err);
 
-  /* --- 6. Closed Elevation & Tactile Bevel Physics (WebView2 60fps Safe) - */
-  --bevel-top: inset 0 1px 0 rgba(235, 240, 250, 0.08);
-  --bevel-inset: inset 0 1px 2px rgba(0, 0, 0, 0.62), inset 0 -1px 0 rgba(235, 240, 250, 0.05);
+  /* --- 6. Calibrated -90° Elevation & Tactile Bevel Physics ------------- */
+  --bevel-top: inset 0 1px 0 rgba(240, 237, 230, 0.094);
+  --bevel-inset: inset 0 1.5px 2.5px rgba(5, 4, 3, 0.69), inset 0 -1px 0 rgba(240, 237, 230, 0.05);
   --elev-well: var(--bevel-inset);
-  --elev-key: var(--bevel-top), 0 1px 2px rgba(0, 0, 0, 0.52), 0 2px 4px -1px rgba(0, 0, 0, 0.34);
-  --elev-key-hover: inset 0 1px 0 rgba(235, 240, 250, 0.13), 0 2px 3px rgba(0, 0, 0, 0.56), 0 3px 6px -1px rgba(0, 0, 0, 0.38);
-  --elev-key-active: inset 0 2px 3px rgba(0, 0, 0, 0.68), inset 0 -1px 0 rgba(235, 240, 250, 0.04);
-  --elev-card: var(--bevel-top), 0 1px 3px rgba(0, 0, 0, 0.44);
-  --elev-floating: inset 0 1px 0 rgba(235, 240, 250, 0.09), 0 12px 24px -6px rgba(0, 0, 0, 0.64), 0 4px 8px -2px rgba(0, 0, 0, 0.42);
+  --elev-flat: none;
+  --elev-card: var(--bevel-top), 0 1px 3px rgba(5, 4, 3, 0.46);
+  --elev-key: inset 0 1px 0 rgba(240, 237, 230, 0.145), 0 1.5px 2px rgba(5, 4, 3, 0.62), 0 2px 4px -1px rgba(5, 4, 3, 0.48);
+  --elev-key-hover: inset 0 1px 0 rgba(240, 237, 230, 0.21), 0 2px 3px rgba(5, 4, 3, 0.66), 0 3px 6px -1px rgba(5, 4, 3, 0.52);
+  --elev-key-pressed: inset 0 2px 3.5px rgba(5, 4, 3, 0.88), inset 0 -1px 0 rgba(240, 237, 230, 0.05);
+  --elev-key-active: var(--elev-key-pressed);
+  --elev-floating: var(--bevel-top), 0 12px 24px -6px rgba(4, 3, 2, 0.72), 0 4px 8px -2px rgba(5, 4, 3, 0.46);
 
   /* --- 7. Motion — zero ease-in, <= 300ms non-splash -------------------- */
   --ease-precise: cubic-bezier(0.23, 1, 0.32, 1); /* enter/exit: modals, drawers, menus */
@@ -184,6 +203,7 @@
   --dur-base: 200ms; /* modal open, dropdown, drawer */
   --dur-max: 300ms; /* non-splash ceiling */
   --dur-splash: 1800ms; /* splash / first-run welcome only */
+  --press-travel: 1px;
 
   --motion-loops: 1;
 
@@ -209,13 +229,15 @@
 
 /* --------------------------------------------------------------------------
    Reduced-motion override strategy (two paths: OS + in-app setting):
-   Both paths flip --motion-loops to 0 and zero interactive durations.
+   Both paths flip --motion-loops to 0, zero interactive durations, and
+   collapse --press-travel to 0px.
    -------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-press: 0ms;
     --dur-hover: 0ms;
     --dur-panel: 0ms;
+    --press-travel: 0px;
     --motion-loops: 0;
   }
 }
@@ -224,5 +246,6 @@
   --dur-press: 0ms;
   --dur-hover: 0ms;
   --dur-panel: 0ms;
+  --press-travel: 0px;
   --motion-loops: 0;
 }

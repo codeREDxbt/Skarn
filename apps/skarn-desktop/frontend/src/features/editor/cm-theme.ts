@@ -1,9 +1,10 @@
-// Skarn — Phase Z4 CodeMirror theme.
+// Skarn — Studio v3 CodeMirror theme.
 //
 // The editor reads the design-token layer at paint time by referencing CSS
 // custom properties directly. That makes the theme a real token remap: when
-// the root flips to `data-theme="light"`, CodeMirror repaints from the light
-// palette with no duplicated color table and no filter.
+// the root flips to `data-theme="light"` (Alabaster Daylight) or
+// `data-theme="galaxy"` (Cordierite Galaxy), CodeMirror repaints from the
+// mineral palette with no duplicated color table and no filter.
 import type { Extension } from '@codemirror/state';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { EditorView } from '@codemirror/view';
@@ -32,12 +33,14 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
       },
       '.cm-scroller': {
         fontFamily: 'var(--font-mono)',
+        fontWeight: 'var(--font-code-weight, 400)',
+        fontFeatureSettings: '"calt" 1, "liga" 0',
         fontSize: 'var(--type-md)',
         lineHeight: 'var(--type-md-lh)',
         overflow: 'auto',
       },
       '.cm-content': {
-        caretColor: token('--fg-default'),
+        caretColor: token('--accent'),
         padding: '12px 0 60px',
       },
       '.cm-line': {
@@ -55,7 +58,7 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         fontVariantNumeric: 'tabular-nums',
       },
       '.cm-activeLine': {
-        backgroundColor: token('--hairline-faint'),
+        backgroundColor: token('--hairline-subtle'),
       },
       '.cm-activeLineGutter': {
         backgroundColor: 'transparent',
@@ -66,13 +69,13 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         padding: '0 2px',
       },
       '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-        backgroundColor: token('--hairline-active'),
+        backgroundColor: token('--tint-accent-strong'),
       },
       '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
-        backgroundColor: token('--hairline-active'),
+        backgroundColor: token('--tint-accent-strong'),
       },
       '.cm-cursor, .cm-dropCursor': {
-        borderLeftColor: token('--fg-default'),
+        borderLeftColor: token('--accent'),
         borderLeftWidth: '2px',
       },
       '.cm-panels': {
@@ -117,8 +120,8 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         outline: `1px solid ${token('--grid-minor')}`,
       },
       '.cm-searchMatch.cm-searchMatch-selected': {
-        backgroundColor: token('--hairline-active'),
-        outline: `1px solid ${token('--fg-faint')}`,
+        backgroundColor: token('--tint-accent-strong'),
+        outline: `1px solid ${token('--accent')}`,
       },
       '.cm-tooltip': {
         backgroundColor: token('--surface-floating'),
@@ -128,6 +131,7 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
       },
       '.cm-tooltip-autocomplete > ul': {
         fontFamily: 'var(--font-mono)',
+        fontFeatureSettings: '"calt" 1, "liga" 0',
       },
       '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
         backgroundColor: token('--surface-3'),
@@ -177,7 +181,7 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
         tags.definitionKeyword,
       ],
       color: token('--syn-keyword'),
-      fontWeight: '500',
+      fontWeight: '700',
     },
     {
       tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.macroName],
@@ -220,7 +224,7 @@ export function createSkarnTheme(theme: ResolvedTheme = currentTheme()): Extensi
     {
       tag: tags.heading,
       color: token('--syn-keyword'),
-      fontWeight: '600',
+      fontWeight: '700',
     },
     {
       tag: tags.link,

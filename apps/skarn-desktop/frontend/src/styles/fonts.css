@@ -1,0 +1,110 @@
+/* ==========================================================================
+   Skarn Studio v3 — Offline SIL OFL Font Declarations
+   --------------------------------------------------------------------------
+   Zero external CDN requests; bundled into dist/assets/ via Vite and locked
+   to `font-src 'self'` in src-tauri/tauri.conf.json.
+
+   Licenses (SIL Open Font License 1.1, copies ship in src/assets/fonts/):
+   - OFL-SchibstedGrotesk.txt — Schibsted Grotesk (400 / 500 / 600 + Italic)
+   - LICENSE-CommitMono.txt   — CommitMono (400 dark, 450 daylight, 700 syntax)
+
+   UI typography uses strictly 400 / 500 / 600 (700 bold UI is banned in dark
+   themes to prevent halation bleed; CommitMono 700 is reserved exclusively for
+   CodeMirror syntax keywords).
+   ========================================================================== */
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-Regular.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-Italic.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-Medium.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: italic;
+  font-weight: 500;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-MediumItalic.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-SemiBold.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: italic;
+  font-weight: 600;
+  font-display: swap;
+  src: url("../assets/fonts/SchibstedGrotesk-SemiBoldItalic.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-400-Regular.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-400-Italic.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: normal;
+  font-weight: 450;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-450-Regular.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: italic;
+  font-weight: 450;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-450-Italic.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-700-Regular.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "CommitMono";
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+  src: url("../assets/fonts/CommitMono-700-Italic.ttf") format("truetype");
+}

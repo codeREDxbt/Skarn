@@ -1,22 +1,26 @@
-// The Skarn orbital brand mark, rendered in code (DESIGN §9 — never a
-// raster). Geometry ported from crates/skarn-ui/src/brand.rs's 32px
-// reference construction: 8px core orb, 16×4 ring tilted 20°, 2px satellite
-// at the ring's far end (theta = 0 — the static pose), 1px ring stroke.
+// Skarn — Studio v3 Brand Mark (Hexagonal Mineral Prism).
+//
+// Ported verbatim from design/Skarn-Studio-v3.figcraft Board 03 (`skarn-mark`):
+// pixel-snapped outer & inner hexagon facets with three vertex struts at 1.5px
+// optical stroke weight (`currentColor`).
+import { V3_ICONS } from './icons/v3-icons';
+
 export function SkarnMark({ size }: { size: number }) {
+  const use20 = size >= 20;
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <ellipse
-        cx="16"
-        cy="16"
-        rx="8"
-        ry="2"
-        transform="rotate(20 16 16)"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1"
-      />
-      <circle cx="16" cy="16" r="4" fill="currentColor" />
-      <circle cx="23.52" cy="18.74" r="1" fill="currentColor" />
+    <svg
+      width={size}
+      height={size}
+      viewBox={use20 ? '0 0 20 20' : '0 0 16 16'}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {use20 ? V3_ICONS['skarn-mark'].s20 : V3_ICONS['skarn-mark'].s16}
     </svg>
   );
 }

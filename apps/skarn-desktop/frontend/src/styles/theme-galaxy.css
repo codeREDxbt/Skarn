@@ -1,114 +1,127 @@
 /* ==========================================================================
-   Skarn — "Galaxy" theme palette (Nebula Precision Indigo).
+   Skarn Studio v3 — "Galaxy" Theme Palette (Cordierite Indigo).
    --------------------------------------------------------------------------
    Strict contract (galaxy.test.ts):
    - Zero pure-white hex or full-white RGB triplet literals anywhere in this file;
    - Re-declares every property from :root in tokens.css;
    - Keeps lum(--ink-canvas) < 0.02 and lum(--fg-bright) < 0.95;
-   - All bevel highlights use tinted lavender rgba(230, 227, 245, ...).
+   - All bevel highlights use tinted starlight rgba(220, 224, 245, ...).
    ========================================================================== */
 
 [data-theme="galaxy"] {
   color-scheme: dark;
 
-  /* --- Base ink & surface ladder: near-black indigo --------------------- */
-  --ink-well: #030208;
-  --ink-canvas: #05040d;
-  --ink-faint: #090714;
-  --ink-low: #0b0917;
-  --ink-mid: #131024;
+  /* --- Base ink & surface ladder: Cordierite charcoal-indigo ------------ */
+  --ink-well: #08080e;
+  --ink-canvas: #0d0d16;
+  --ink-faint: #10101b;
+  --ink-low: #131320;
+  --ink-mid: #1a1a2b;
 
-  --grid-major: #2c254d;
-  --grid-minor: #1b1633;
-  --grid-intersect: #3f356b;
+  --grid-major: #302f4c;
+  --grid-minor: #212136;
+  --grid-intersect: #434269;
   --ink-hi: var(--grid-major);
   --ink-rule: var(--grid-minor);
 
-  /* --- Foreground: starlight, never pure white ------------------------- */
-  --fg-default: #dcd7f2;
-  --fg-muted: #a9a1ca;
-  --fg-faint: #8e86b0;
-  --fg-disabled: #6f6794;
-  --fg-bright: #edeafc;
+  /* --- Foreground: starlight, never pure-white glare -------------------- */
+  --fg-default: #cecce2;
+  --fg-muted: #9694b2;
+  --fg-faint: #8381a2;
+  --fg-disabled: #5d5b78;
+  --fg-bright: #e4e2f2;
 
-  /* --- Focus & Status colors -------------------------------------------- */
-  --focus-color: #a78bfa;
-  --ok: #4ade80;
-  --warn: #fbbf24;
-  --err: #fb7185;
-  --info: #93c5fd;
+  /* --- Brand Accent, Focus & Status colors ------------------------------ */
+  --focus-color: #d4a359;
+  --accent: #d4a359;
+  --accent-ink: #08080e;
+  --ok: #56c28f;
+  --warn: #dfaa53;
+  --err: #e2737d;
+  --info: #7baee3;
 
-  /* --- Syntax palette: violet/cyan tinted, readable on indigo canvas ---- */
-  --syn-default: #dcd7f2;
-  --syn-keyword: #c4b5fd;
-  --syn-fn: #7dd3fc;
-  --syn-type: #b9d4ff;
-  --syn-string: #9fe8d0;
-  --syn-number: #e9b8ff;
-  --syn-comment: #8e86b0;
-  --syn-punct: #a9a1ca;
-  --syn-var: #dcd7f2;
-  --syn-attr: #c9c2e8;
+  --ok-well: #11241e;
+  --warn-well: #261e14;
+  --err-well: #28151d;
+  --info-well: #151f30;
+  --diff-add-bg: #11241e;
+  --diff-del-bg: #28151d;
+
+  /* --- Syntax palette (Board 07c Cordierite Galaxy) --------------------- */
+  --syn-default: #cecce2;
+  --syn-keyword: #d4a359;
+  --syn-fn: #e4e2f2;
+  --syn-type: #9fc4eb;
+  --syn-string: #72d0a4;
+  --syn-number: #dfaa53;
+  --syn-comment: #8381a2;
+  --syn-punct: #9694b2;
+  --syn-var: #cecce2;
+  --syn-attr: #b7b3d6;
 
   /* --- Diagnostics ------------------------------------------------------ */
-  --diag-err: #fb7185;
-  --diag-warn: #fbbf24;
-  --diag-info: #93c5fd;
+  --diag-err: #e2737d;
+  --diag-warn: #dfaa53;
+  --diag-info: #7baee3;
 
   /* --- Overlay scrim ---------------------------------------------------- */
-  --scrim: rgb(2 1 8 / 0.72);
+  --scrim: rgb(8 8 14 / 0.72);
 
   /* --- Surface & monochrome tone ramp ----------------------------------- */
   --surface-canvas: var(--ink-canvas);
   --surface-sunken: var(--ink-well);
   --surface-1: var(--ink-low);
   --surface-2: var(--ink-mid);
-  --surface-3: #1b1732;
-  --surface-floating: #161229;
+  --surface-3: #222238;
+  --surface-floating: #1e1e32;
   --surface-raised: var(--surface-3);
-  --surface-hover: #211c3d;
-  --surface-active: #272148;
+  --surface-hover: #26263f;
+  --surface-active: #2a2a44;
 
-  --mono-100: #edeafc;
-  --mono-200: #dcd7f2;
-  --mono-300: #c5bee3;
-  --mono-400: #a9a1ca;
-  --mono-500: #8e86b0;
-  --mono-600: #787099;
-  --mono-700: #625a82;
+  --mono-100: #e4e2f2;
+  --mono-200: #cecce2;
+  --mono-300: #b2b0cc;
+  --mono-400: #9694b2;
+  --mono-500: #8381a2;
+  --mono-600: #6f6d8d;
+  --mono-700: #5d5b78;
 
-  --hairline-subtle: rgba(167, 139, 250, 0.09);
-  --hairline-faint: rgba(167, 139, 250, 0.14);
-  --hairline-active: rgba(167, 139, 250, 0.34);
+  --hairline-subtle: rgba(220, 224, 245, 0.06);
+  --hairline-faint: rgba(220, 224, 245, 0.10);
+  --hairline-active: rgba(220, 224, 245, 0.20);
 
-  --tint-accent: rgba(139, 92, 246, 0.14);
-  --tint-accent-strong: rgba(139, 92, 246, 0.24);
-  --tint-ok: rgba(74, 222, 128, 0.14);
-  --tint-ok-strong: rgba(74, 222, 128, 0.24);
-  --tint-warn: rgba(251, 191, 36, 0.15);
-  --tint-err: rgba(251, 113, 133, 0.15);
-  --tint-info: rgba(147, 197, 253, 0.14);
+  --tint-accent: rgba(212, 163, 89, 0.14);
+  --tint-accent-strong: rgba(212, 163, 89, 0.24);
+  --tint-ok: rgba(86, 194, 143, 0.14);
+  --tint-ok-strong: rgba(86, 194, 143, 0.24);
+  --tint-warn: rgba(223, 170, 83, 0.15);
+  --tint-err: rgba(226, 115, 125, 0.15);
+  --tint-info: rgba(123, 174, 227, 0.14);
 
-  --accent: var(--focus-color);
   --fg-normal: var(--fg-default);
   --fg-secondary: var(--fg-muted);
   --selection-bg: var(--surface-active);
 
   /* --- Typography ------------------------------------------------------- */
   --font-scale: 1;
-  --font-sans: "Space Grotesk", system-ui, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --font-sans: "Schibsted Grotesk", system-ui, sans-serif;
+  --font-mono: "CommitMono", monospace;
+  --font-code-weight: 400;
 
+  --type-eyebrow: calc(10px * var(--font-scale));
+  --type-eyebrow-lh: calc(16px * var(--font-scale));
   --type-xs: calc(11px * var(--font-scale));
   --type-xs-lh: calc(16px * var(--font-scale));
   --type-sm: calc(12px * var(--font-scale));
-  --type-sm-lh: calc(18px * var(--font-scale));
+  --type-sm-lh: calc(16px * var(--font-scale));
   --type-md: calc(13px * var(--font-scale));
   --type-md-lh: calc(20px * var(--font-scale));
   --type-lg: calc(15px * var(--font-scale));
-  --type-lg-lh: calc(24px * var(--font-scale));
+  --type-lg-lh: calc(20px * var(--font-scale));
   --type-xl: calc(18px * var(--font-scale));
   --type-xl-lh: calc(26px * var(--font-scale));
+  --type-title: calc(20px * var(--font-scale));
+  --type-title-lh: calc(28px * var(--font-scale));
   --type-xxl: calc(24px * var(--font-scale));
   --type-xxl-lh: calc(32px * var(--font-scale));
 
@@ -116,9 +129,11 @@
   --weight-medium: 500;
   --weight-semibold: 600;
 
-  --tracking-tight: -0.01em;
+  --tracking-tight: -0.025em;
+  --tracking-heading: -0.015em;
   --tracking-normal: 0;
-  --tracking-wide: 0.04em;
+  --tracking-meta: 0.01em;
+  --tracking-wide: 0.08em;
 
   /* --- Spacing ---------------------------------------------------------- */
   --space-0: 0;
@@ -141,15 +156,17 @@
   --border-focus: 1px solid var(--focus-color);
   --border-error: 1px solid var(--err);
 
-  /* --- Closed Elevation & Bevel Tokens (tinted lavender, zero white) --- */
-  --bevel-top: inset 0 1px 0 rgba(230, 227, 245, 0.09);
-  --bevel-inset: inset 0 1px 2px rgba(3, 2, 8, 0.72), inset 0 -1px 0 rgba(230, 227, 245, 0.05);
+  /* --- Calibrated -90° Elevation & Bevel Tokens (tinted starlight) ------ */
+  --bevel-top: inset 0 1px 0 rgba(220, 224, 245, 0.102);
+  --bevel-inset: inset 0 1.5px 2.5px rgba(3, 3, 8, 0.72), inset 0 -1px 0 rgba(220, 224, 245, 0.05);
   --elev-well: var(--bevel-inset);
-  --elev-key: var(--bevel-top), 0 1px 2px rgba(3, 2, 8, 0.62), 0 2px 4px -1px rgba(3, 2, 8, 0.42);
-  --elev-key-hover: inset 0 1px 0 rgba(230, 227, 245, 0.14), 0 2px 3px rgba(3, 2, 8, 0.66), 0 3px 6px -1px rgba(3, 2, 8, 0.46);
-  --elev-key-active: inset 0 2px 3px rgba(3, 2, 8, 0.76), inset 0 -1px 0 rgba(230, 227, 245, 0.04);
-  --elev-card: var(--bevel-top), 0 1px 3px rgba(3, 2, 8, 0.54);
-  --elev-floating: inset 0 1px 0 rgba(230, 227, 245, 0.10), 0 12px 24px -6px rgba(3, 2, 8, 0.72), 0 4px 8px -2px rgba(3, 2, 8, 0.48);
+  --elev-flat: none;
+  --elev-card: var(--bevel-top), 0 1px 3px rgba(3, 3, 8, 0.52);
+  --elev-key: inset 0 1px 0 rgba(220, 224, 245, 0.145), 0 1.5px 2px rgba(3, 3, 8, 0.66), 0 2px 4px -1px rgba(3, 3, 8, 0.52);
+  --elev-key-hover: inset 0 1px 0 rgba(220, 224, 245, 0.21), 0 2px 3px rgba(3, 3, 8, 0.70), 0 3px 6px -1px rgba(3, 3, 8, 0.56);
+  --elev-key-pressed: inset 0 2px 3.5px rgba(3, 3, 8, 0.88), inset 0 -1px 0 rgba(220, 224, 245, 0.05);
+  --elev-key-active: var(--elev-key-pressed);
+  --elev-floating: var(--bevel-top), 0 12px 24px -6px rgba(3, 3, 8, 0.76), 0 4px 8px -2px rgba(3, 3, 8, 0.52);
 
   /* --- Motion ----------------------------------------------------------- */
   --ease-precise: cubic-bezier(0.23, 1, 0.32, 1);
@@ -166,6 +183,7 @@
   --dur-base: 200ms;
   --dur-max: 300ms;
   --dur-splash: 1800ms;
+  --press-travel: 1px;
 
   --motion-loops: 1;
 
@@ -184,5 +202,5 @@
   --galaxy-accent-violet: #a78bfa;
   --galaxy-accent-cyan: #22d3ee;
   --galaxy-accent-indigo: #6366f1;
-  --galaxy-nebula: rgba(139, 92, 246, 0.18);
+  --galaxy-nebula: rgba(167, 139, 250, 0.16);
 }

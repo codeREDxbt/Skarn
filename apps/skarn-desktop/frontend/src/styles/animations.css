@@ -145,6 +145,25 @@
   animation: blink-cursor var(--dur-max, 300ms) steps(2, start) infinite;
 }
 
+/* 2.1 -90° Tactile Keycap Press Utility */
+.tactile-press {
+  box-shadow: var(--elev-key);
+  transition:
+    transform var(--dur-press, 80ms) var(--ease-out),
+    box-shadow var(--dur-hover, 120ms) var(--ease-out),
+    background-color var(--dur-hover, 120ms) var(--ease-calm),
+    border-color var(--dur-hover, 120ms) var(--ease-calm);
+}
+
+.tactile-press:hover:not(:disabled):not([aria-disabled="true"]) {
+  box-shadow: var(--elev-key-hover);
+}
+
+.tactile-press:active:not(:disabled):not([aria-disabled="true"]) {
+  transform: translateY(var(--press-travel, 1px));
+  box-shadow: var(--elev-key-pressed);
+}
+
 /* --- 3. Reduced Motion Overrides ------------------------------------------ */
 
 @media (prefers-reduced-motion: reduce) {

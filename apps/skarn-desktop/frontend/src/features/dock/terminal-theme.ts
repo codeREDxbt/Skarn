@@ -1,52 +1,51 @@
-// Skarn — xterm theme derived from the live design tokens.
+// Skarn — Studio v3 xterm theme derived from the live mineral design tokens.
 //
-// The terminal is a monochrome surface: chrome and ANSI slots read the same
-// CSS custom properties as the rest of the shell, so `data-theme="light"`
-// swaps the terminal palette with no second hardcoded light/dark map. The
-// literal fallbacks only cover a document without the token sheet (tests,
-// first paint before CSS). Saturated color stays on status semantics.
+// The terminal reads the same CSS custom properties as the rest of the shell,
+// so Basalt Dark, Alabaster Daylight (`data-theme="light"`), and Cordierite
+// Galaxy (`data-theme="galaxy"`) swap the terminal palette with no duplicated
+// runtime table. Literal fallbacks only cover tests or pre-CSS first paint.
 import type { ITheme } from '@xterm/xterm';
 
 const DARK_FALLBACK = {
-  background: '#0d0f13',
-  foreground: '#dcd7f2',
-  muted: '#9ba3b4',
-  faint: '#6b7280',
-  cursor: '#f3f4f6',
-  selection: '#262d38',
-  inactiveSelection: '#252b36',
-  ok: '#4ade80',
-  warn: '#fbbf24',
-  err: '#f87171',
-  info: '#93c5fd',
+  background: '#131210',
+  foreground: '#ddd8ce',
+  muted: '#a49e93',
+  faint: '#8f897e',
+  cursor: '#d99b52',
+  selection: '#36322d',
+  inactiveSelection: '#262320',
+  ok: '#4ebf8b',
+  warn: '#e0a64b',
+  err: '#e06c65',
+  info: '#6fa6d9',
 } as const;
 
 const GALAXY_FALLBACK = {
-  background: '#05040d',
-  foreground: '#dcd7f2',
-  muted: '#a9a1ca',
-  faint: '#8e86b0',
-  cursor: '#edeafc',
-  selection: '#272148',
-  inactiveSelection: '#2c254d',
-  ok: '#4ade80',
-  warn: '#fbbf24',
-  err: '#fb7185',
-  info: '#93c5fd',
+  background: '#0d0d16',
+  foreground: '#cecce2',
+  muted: '#9694b2',
+  faint: '#8381a2',
+  cursor: '#d4a359',
+  selection: '#2a2a44',
+  inactiveSelection: '#302f4c',
+  ok: '#56c28f',
+  warn: '#dfaa53',
+  err: '#e2737d',
+  info: '#7baee3',
 } as const;
 
 const LIGHT_FALLBACK = {
-  background: '#fafbfc',
-  foreground: '#1f2530',
-  muted: '#4b5563',
-  faint: '#596373',
-  cursor: '#11161d',
-  selection: '#d9e0ea',
-  inactiveSelection: '#cbd3df',
-  ok: '#15803d',
-  warn: '#92400e',
-  err: '#b91c1c',
-  info: '#1d4ed8',
+  background: '#faf8f4',
+  foreground: '#26231e',
+  muted: '#575147',
+  faint: '#686156',
+  cursor: '#8f5b14',
+  selection: '#dfd8cb',
+  inactiveSelection: '#c9c2b5',
+  ok: '#1b6e47',
+  warn: '#8a5600',
+  err: '#a82a24',
+  info: '#255e8f',
 } as const;
 
 function token(styles: CSSStyleDeclaration, name: string, fallback: string): string {
@@ -60,9 +59,9 @@ export function isLightTerminalTheme(root: HTMLElement = document.documentElemen
 }
 
 /**
- * Build the xterm ITheme from the current tokens. ANSI slots use the mono
- * syntax ramp; red/green/yellow keep their status meaning because they carry
- * diagnostics and process failure in real shell output.
+ * Build the xterm ITheme from the current mineral tokens. ANSI slots read
+ * from the Basalt / Alabaster / Galaxy ramps; green/yellow/red/blue carry
+ * semantic status and diagnostic meaning.
  */
 export function readTerminalTheme(root: HTMLElement = document.documentElement): ITheme {
   const light = isLightTerminalTheme(root);
@@ -82,11 +81,11 @@ export function readTerminalTheme(root: HTMLElement = document.documentElement):
   return {
     background: token(styles, '--ink-canvas', fallback.background),
     foreground,
-    cursor: token(styles, '--fg-bright', fallback.cursor),
+    cursor: token(styles, '--accent', fallback.cursor),
     cursorAccent: token(styles, '--ink-canvas', fallback.background),
     selectionBackground: token(styles, '--selection-bg', fallback.selection),
     selectionInactiveBackground: token(styles, '--grid-major', fallback.inactiveSelection),
-    black: token(styles, '--ink-canvas', fallback.background),
+    black: token(styles, '--ink-well', fallback.background),
     red: err,
     green: ok,
     yellow: warn,
@@ -101,7 +100,7 @@ export function readTerminalTheme(root: HTMLElement = document.documentElement):
     brightBlue: info,
     brightMagenta: token(styles, '--syn-keyword', muted),
     brightCyan: token(styles, '--syn-string', muted),
-    brightWhite: token(styles, '--fg-bright', fallback.cursor),
+    brightWhite: token(styles, '--fg-bright', foreground),
   };
 }
 
@@ -119,5 +118,5 @@ export function terminalFontSize(root: HTMLElement = document.documentElement): 
 
 /** xterm wants a concrete family; the CSS stack is already font-mono. */
 export function terminalFontFamily(root: HTMLElement = document.documentElement): string {
-  return token(getComputedStyle(root), '--font-mono', 'Consolas, monospace');
+  return token(getComputedStyle(root), '--font-mono', 'CommitMono, monospace');
 }
