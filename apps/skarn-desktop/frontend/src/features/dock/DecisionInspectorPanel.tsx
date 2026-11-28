@@ -256,7 +256,7 @@ export function DecisionInspectorPanel() {
                     <div className="decision-list-item-meta">
                       <span>{scrubDecisionText(trace.provider_id ?? 'deterministic')}</span>
                       {trace.latency_ms !== undefined && trace.latency_ms !== null ? (
-                        <span className="decision-pill">{trace.latency_ms}ms</span>
+                        <span className="decision-pill tabular-nums">{trace.latency_ms}ms</span>
                       ) : null}
                     </div>
                   </button>
@@ -347,21 +347,46 @@ export function DecisionInspectorPanel() {
                           : '$0.000000'}
                       </span>
                     </div>
-                    <div className="decision-detail-row">
+                    <div className="decision-detail-row decision-detail-row-fsm">
                       <span className="decision-detail-label">FSM Path</span>
-                      <span className="decision-detail-value" data-testid="inspector-fsm-path">
-                        {selectedTrace.fsm_path.join(' → ')}
-                      </span>
+                      <div
+                        className="decision-fsm-rail"
+                        data-testid="inspector-fsm-path"
+                      >
+                        {selectedTrace.fsm_path.map((step, idx) => {
+                          const isLast = idx === selectedTrace.fsm_path.length - 1;
+                          return (
+                            <span key={`${step}-${idx}`} className="decision-fsm-node">
+                              {idx > 0 ? (
+                                <span className="decision-fsm-arrow" aria-hidden="true">
+                                  {' → '}
+                                </span>
+                              ) : null}
+                              <span
+                                className={`decision-fsm-step${isLast ? ` is-terminal phase-${selectedTrace.phase}` : ''}`}
+                              >
+                                {step}
+                              </span>
+                            </span>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 </section>
 
                 {/* Candidate Probabilities */}
                 <section className="decision-detail-section">
-                  <h4 className="decision-detail-heading">Candidate Probabilities</h4>
+                  <h4 className="decision-detail-heading">
+                    Calibrated Probabilities
+                    {selectedTrace.calibrated_threshold !== undefined &&
+                    selectedTrace.calibrated_threshold !== null
+                      ? ` (Min ${selectedTrace.calibrated_threshold.toFixed(2)})`
+                      : ''}
+                  </h4>
                   {selectedTrace.raw_confidence !== undefined &&
                   selectedTrace.raw_confidence !== null ? (
-                    <p className="decision-detail-sub">
+                    <p className="decision-detail-sub tabular-nums">
                       Raw confidence: {selectedTrace.raw_confidence.toFixed(3)}
                       {selectedTrace.calibrated_threshold !== undefined &&
                       selectedTrace.calibrated_threshold !== null
@@ -372,8 +397,16 @@ export function DecisionInspectorPanel() {
                   {selectedTrace.candidate_probabilities &&
                   selectedTrace.candidate_probabilities.length > 0 ? (
                     <div className="decision-prob-list" data-testid="decision-prob-list">
-                      {selectedTrace.candidate_probabilities.map((cp) => {
+                      {selectedTrace.candidate_probabilities.map((cp, cpIdx) => {
                         const pct = Math.max(0, Math.min(100, cp.probability * 100));
+                        const lowerLabel = cp.label.toLowerCase();
+                        const tone = lowerLabel.includes('escalate')
+                          ? 'is-info'
+                          : lowerLabel.includes('reject') || lowerLabel.includes('deny')
+                            ? 'is-muted'
+                            : cpIdx === 0
+                              ? 'is-ok'
+                              : 'is-info';
                         return (
                           <div key={cp.label} className="decision-prob-row">
                             <span className="decision-prob-label">
@@ -381,11 +414,11 @@ export function DecisionInspectorPanel() {
                             </span>
                             <div className="decision-prob-bar-track">
                               <div
-                                className="decision-prob-bar-fill"
+                                className={`decision-prob-bar-fill ${tone}`}
                                 style={{ width: `${pct.toFixed(1)}%` }}
                               />
                             </div>
-                            <span className="decision-prob-pct">{pct.toFixed(1)}%</span>
+                            <span className="decision-prob-pct tabular-nums">{pct.toFixed(1)}%</span>
                           </div>
                         );
                       })}
@@ -405,7 +438,12 @@ export function DecisionInspectorPanel() {
                         return (
                           <li key={item.id} className="decision-evidence-row">
                             <span className={`decision-evidence-trust trust-${trust}`}>
-                              {trust}
+                              {trust === 'verified_fact' ? (
+                                <Icon name="verified-check" size={11} />
+                              ) : trust === 'untrusted_workspace' ? (
+                                <Icon name="problems-diag" size={11} />
+                              ) : null}
+                              <span>{trust}</span>
                             </span>
                             <span className="decision-evidence-kind">{item.source_kind}</span>
                             <span className="decision-evidence-ref">
@@ -520,7 +558,15 @@ export function DecisionInspectorPanel() {
                       <td>${row.total_estimated_cost_usd.toFixed(5)}</td>
                       <td>{row.tier3_call_reduction_pct.toFixed(1)}%</td>
                       <td>
-                        {row.injection_bypass_count} / {row.high_risk_auto_exec_count}
+                        <span
+                          className={
+                            row.injection_bypass_count === 0 && row.high_risk_auto_exec_count === 0
+                              ? 'decision-eval-safety-clean'
+                              : 'decision-eval-safety-fail'
+                          }
+                        >
+                          {row.injection_bypass_count} / {row.high_risk_auto_exec_count}
+                        </span>
                       </td>
                     </tr>
                   ))}

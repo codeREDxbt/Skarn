@@ -20,7 +20,8 @@ import {
   type BootstrapState,
   type FileTreeNode,
 } from '../../bridge/bridge';
-import { ChevronDown, ChevronRight, Edit, FilePlus, FileText, RefreshCw, Trash2 } from '../../components/icons';
+import { ChevronDown, ChevronRight, Edit, FilePlus, RefreshCw, Trash2 } from '../../components/icons';
+import { Icon } from '../../components/Icon';
 import { editorStore } from '../editor/editor-store';
 import { hasPendingEditorEdits } from '../editor/pending-edits';
 import { explorerCreateEntry, explorerDeleteEntry, explorerRenameEntry } from '../../bridge/explorer';
@@ -69,40 +70,30 @@ export const FileTypeIcon: FC<{
 }> = ({ type, name, isFolder, isOpen }) => {
   if (isFolder) {
     return (
-      <svg
+      <Icon
+        name={isOpen ? 'folder-open' : 'folder-closed'}
+        size={14}
         className={'tree-icon folder-icon' + (isOpen ? ' is-open' : '')}
-        viewBox="0 0 16 16"
-        width="14"
-        height="14"
-        fill="currentColor"
-        aria-hidden="true"
-        focusable="false"
-      >
-        {isOpen ? (
-          <path d="M1.5 2.5A1.5 1.5 0 0 1 3 1h3.086a1.5 1.5 0 0 1 1.06.44L8.207 2.5H13A1.5 1.5 0 0 1 14.5 4v1.2H2.176l1.248 7.488A1 1 0 0 0 4.41 13.5h8.92a1 1 0 0 0 .984-.818l1.15-6.902A.75.75 0 0 0 14.725 5H1.5V2.5z" />
-        ) : (
-          <path d="M1.5 2.5A1.5 1.5 0 0 1 3 1h3.086a1.5 1.5 0 0 1 1.06.44L8.207 2.5H13A1.5 1.5 0 0 1 14.5 4v8A1.5 1.5 0 0 1 13 13.5H3A1.5 1.5 0 0 1 1.5 12v-9.5z" />
-        )}
-      </svg>
+      />
     );
   }
 
   const detected = (type as FileType | undefined) || detectFileType(name);
   switch (detected) {
     case 'rust':
-      return <span className="file-badge rust-badge" title="Rust file">rs</span>;
+      return <Icon name="file-rs" size={14} className="tree-icon tree-icon-rs" />;
     case 'react':
-      return <span className="file-badge react-badge" title="React TSX file">tsx</span>;
+      return <Icon name="file-ts" size={14} className="tree-icon tree-icon-react" />;
     case 'typescript':
-      return <span className="file-badge ts-badge" title="TypeScript file">ts</span>;
+      return <Icon name="file-ts" size={14} className="tree-icon tree-icon-ts" />;
     case 'css':
-      return <span className="file-badge css-badge" title="CSS Style file">#</span>;
+      return <Icon name="file-css" size={14} className="tree-icon tree-icon-css" />;
     case 'json':
-      return <span className="file-badge json-badge" title="JSON configuration">{'{}'}</span>;
+      return <Icon name="file-json" size={14} className="tree-icon tree-icon-json" />;
     case 'markdown':
-      return <span className="file-badge md-badge" title="Markdown documentation">M</span>;
+      return <Icon name="file-md" size={14} className="tree-icon tree-icon-md" />;
     default:
-      return <FileText size={13} className="tree-icon default-file-icon" />;
+      return <Icon name="explorer-files" size={14} className="tree-icon default-file-icon" />;
   }
 };
 
@@ -489,7 +480,7 @@ export function FileTreeView({ bootstrap }: FileTreeViewProps) {
       <div className="file-tree-view" data-testid="file-tree-view">
         <div className="file-tree-empty">
           <div className="file-tree-empty-icon" aria-hidden="true">
-            <FileText size={22} />
+            <Icon name="explorer-files" size={20} />
           </div>
           <h3>No folder open</h3>
           <p>Open a workspace folder to browse its files and start editing.</p>
@@ -524,7 +515,7 @@ export function FileTreeView({ bootstrap }: FileTreeViewProps) {
           <span className="explorer-section-title" title={root.path}>
             {displayName}
           </span>
-          <span className="tree-file-count" title={countLabel}>
+          <span className="tree-file-count tabular-nums" title={countLabel}>
             {countLabel}
           </span>
         </div>

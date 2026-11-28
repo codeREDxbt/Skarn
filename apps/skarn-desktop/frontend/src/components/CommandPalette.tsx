@@ -38,17 +38,19 @@ const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
 };
 
 const COMMAND_ICONS: Record<string, IconName> = {
-  'skarn.togglePrimarySidebar': 'file',
-  'skarn.toggleAgentDock': 'chat',
-  'skarn.toggleBottomDock': 'command',
-  'skarn.showFiles': 'file',
+  'skarn.togglePrimarySidebar': 'explorer-files',
+  'skarn.toggleAgentDock': 'agent-spark',
+  'skarn.toggleBottomDock': 'terminal-prompt',
+  'skarn.showFiles': 'explorer-files',
   'skarn.showSearch': 'search',
   'skarn.showGit': 'git-branch',
-  'skarn.showProblems': 'error',
-  'skarn.showSettings': 'settings',
-  'skarn.showTerminal': 'command',
-  'skarn.showDecisions': 'lock',
-  'skarn.saveLayout': 'check',
+  'skarn.showProblems': 'problems-diag',
+  'skarn.showSettings': 'settings-gear',
+  'skarn.showTerminal': 'terminal-prompt',
+  'skarn.showDecisions': 'decisions-tree',
+  'skarn.saveLayout': 'verified-check',
+  'skarn.openAgentsWindow': 'agents-window',
+  'skarn.openCheatSheet': 'rules-scroll',
 };
 
 const CATEGORY_TABS: Array<{ key: CategoryKey; label: string; icon: IconName }> = [
@@ -261,7 +263,7 @@ export function CommandPalette({ open, commands, onRun, onClose }: CommandPalett
         {/* Top search input row */}
         <div className="palette-input-row">
           <span className="palette-prefix" aria-hidden="true">
-            <Icon name="command" />
+            <Icon name="search" size={14} />
           </span>
           <input
             ref={inputRef}

@@ -112,7 +112,7 @@ export function ProblemsPanel() {
               onClick={() => setActiveFilter('all')}
             >
               <span>All</span>
-              <span className="problems-badge problems-badge-all">{counts.all}</span>
+              <span className="problems-badge problems-badge-all tabular-nums">{counts.all}</span>
             </button>
             {SEVERITY_ORDER.map((severity) => (
               <button
@@ -124,7 +124,7 @@ export function ProblemsPanel() {
                 key={severity}
               >
                 <span>{SEVERITY_LABEL[severity]}</span>
-                <span className={'problems-badge problems-badge-' + severity}>{counts[severity]}</span>
+                <span className={'problems-badge tabular-nums problems-badge-' + severity}>{counts[severity]}</span>
               </button>
             ))}
           </div>

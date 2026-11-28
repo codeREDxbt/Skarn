@@ -5,7 +5,7 @@
 // list; creation and splitting stay out of the chrome until the core supports
 // them.
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
-import { X } from '../icons';
+import { Icon } from '../Icon';
 import { TabContextMenu, type TabMenuAction } from './TabContextMenu';
 
 export type EditorTabView = {
@@ -51,37 +51,23 @@ type TabMenuState = {
 };
 
 function FileTypeIcon({ language, filename }: { language: string; filename: string }) {
-  if (filename.endsWith('.rs') || language === 'rust') {
-    return (
-      <svg className="tab-file-icon tab-icon-rust" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeWidth="1.2" strokeDasharray="2 1.5" />
-        <path d="M6 5.5H8.5C9.3 5.5 10 6.1 10 7C10 7.8 9.4 8.4 8.6 8.5L10.2 11H8.6L7.2 8.7H6V11H4.8V5.5H6ZM6 6.6V7.7H8.4C8.8 7.7 9 7.4 9 7.1C9 6.8 8.7 6.6 8.4 6.6H6Z" fill="currentColor" />
-      </svg>
-    );
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.rs') || language === 'rust') {
+    return <Icon name="file-rs" size={14} className="tab-file-icon tab-icon-rust" />;
   }
-  if (filename.endsWith('.tsx') || filename.endsWith('.ts') || language === 'typescript') {
-    return (
-      <svg className="tab-file-icon tab-icon-tsx" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <rect x="2" y="2" width="12" height="12" rx="2" stroke="currentColor" strokeWidth="1.2" />
-        <path d="M4.5 6H7.5M6 6V11.5" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
-        <path d="M8.5 10.5C9 11.2 9.8 11.5 10.7 11.1C11.5 10.7 11.4 9.8 10.6 9.4L9.8 9C9 8.6 8.9 7.8 9.6 7.3C10.3 6.9 11.2 7.2 11.5 7.8" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
-      </svg>
-    );
+  if (lower.endsWith('.tsx') || lower.endsWith('.ts') || lower.endsWith('.jsx') || lower.endsWith('.js') || language === 'typescript') {
+    return <Icon name="file-ts" size={14} className="tab-file-icon tab-icon-tsx" />;
   }
-  if (filename.endsWith('.css') || language === 'css') {
-    return (
-      <svg className="tab-file-icon tab-icon-css" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M3 2.5L4 13.5L8 14.5L12 13.5L13 2.5H3Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-        <path d="M5.5 5.5H10.5L10 8.5H5.8L6.1 11.5L8 12.1L9.9 11.5L10 10.2" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
+  if (lower.endsWith('.css') || lower.endsWith('.scss') || language === 'css') {
+    return <Icon name="file-css" size={14} className="tab-file-icon tab-icon-css" />;
   }
-  return (
-    <svg className="tab-file-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M3 2H9.5L13 5.5V14H3V2Z" stroke="currentColor" strokeWidth="1.2" />
-      <path d="M9 2V6H13" stroke="currentColor" strokeWidth="1.2" />
-    </svg>
-  );
+  if (lower.endsWith('.json') || lower.endsWith('.toml') || lower.endsWith('.yaml') || lower.endsWith('.yml') || language === 'json') {
+    return <Icon name="file-json" size={14} className="tab-file-icon tab-icon-json" />;
+  }
+  if (lower.endsWith('.md') || language === 'markdown') {
+    return <Icon name="file-md" size={14} className="tab-file-icon tab-icon-md" />;
+  }
+  return <Icon name="explorer-files" size={14} className="tab-file-icon" />;
 }
 
 export function EditorTabBar({
@@ -282,11 +268,11 @@ export function EditorTabBar({
                 ) : null}
                 {tab.externallyChanged ? (
                   <span
-                    className="tab-conflict-indicator"
+                    className="tab-conflict-badge"
                     title="File changed on disk"
                     aria-hidden="true"
                   >
-                    ↻
+                    Drift conflict
                   </span>
                 ) : null}
                 {tab.isDirty ? (
@@ -305,7 +291,7 @@ export function EditorTabBar({
                   requestClose(tab.id);
                 }}
               >
-                <X size={12} />
+                <Icon name="win-close" size={12} />
               </button>
               {isActive && <div className="tab-active-glow" aria-hidden="true" />}
             </div>

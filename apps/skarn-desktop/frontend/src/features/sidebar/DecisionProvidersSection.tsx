@@ -19,6 +19,7 @@ import {
   type LayaProfileDto,
 } from '../../bridge/bridge';
 import { decisionStore, scrubDecisionText } from '../decisions/decision-store';
+import { Icon } from '../../components/Icon';
 
 export interface DecisionProvidersSectionProps {
   bootstrap: BootstrapState;
@@ -286,13 +287,16 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
       </div>
 
       {localOnlyLocked ? (
-        <p
-          className="settings-card-hint is-warning"
+        <div
+          className="settings-lock-banner"
           role="status"
           data-testid="decision-local-only-lock"
         >
-          Local-only privacy mode is active: cloud decision providers (TypeSafe Jev, Google Gemini, Custom) are blocked at the orchestrator boundary.
-        </p>
+          <Icon name="local-only-lock" size={14} />
+          <span>
+            Local-only privacy mode is active: cloud decision providers (TypeSafe Jev, Google Gemini, Custom) are blocked at the orchestrator boundary.
+          </span>
+        </div>
       ) : null}
 
       {actionError ? (
@@ -301,38 +305,24 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
         </p>
       ) : null}
 
-      {/* 1. Laya (Local Default) Hardware Plate */}
+      {/* 1. Laya (Local Default) Hardware Plate — 3-band telemetry, 5 profiles, 4 states */}
       <div className="settings-card settings-decision-plate" data-testid="decision-provider-laya-card">
         <div className="settings-card-header settings-decision-plate-header">
-          <span className="settings-card-title">Laya (Local Default)</span>
-          <span
-            className={`settings-status-pill ${lifecycleClass}`}
-            data-testid="laya-lifecycle-pill"
-          >
-            {lifecycleLabel}
-          </span>
-        </div>
-        <p className="settings-card-hint">
-          On-device Tier 2 decision runtime. Workspace source is never uploaded.
-        </p>
-        {lifecycle.state === 'failed' ? (
-          <p className="settings-card-hint is-warning" role="alert">
-            {scrubDecisionText(lifecycle.reason)}
-          </p>
-        ) : null}
-        {lifecycle.state === 'installing' ? (
-          <p className="settings-card-hint" role="status">
-            Stage: {lifecycle.stage} ({lifecycle.progress_pct}%)
-          </p>
-        ) : null}
-
-        <div className="settings-row">
-          <label className="settings-label" htmlFor="decision-laya-enabled">
-            Enable Laya
-          </label>
-          <label className="settings-switch">
+          <div className="settings-plate-title-group">
+            <Icon name="agent-spark" size={14} className="settings-plate-icon" />
+            <span className="settings-card-title">Laya (Local Default)</span>
+            <span className="settings-plate-badge">Local</span>
+            <span
+              className={`settings-status-pill ${lifecycleClass}`}
+              data-testid="laya-lifecycle-pill"
+            >
+              {lifecycleLabel}
+            </span>
+          </div>
+          <label className="settings-switch" title="Enable Laya">
             <input
               id="decision-laya-enabled"
+              aria-label="Enable Laya"
               type="checkbox"
               checked={status.laya_enabled}
               disabled={isBusy}
@@ -341,15 +331,95 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
             <span className="switch-slider" />
           </label>
         </div>
+        <p className="settings-card-hint">
+          On-device Tier 2 decision runtime. Workspace source is never uploaded.
+        </p>
 
-        <div className="settings-row">
-          <label className="settings-label" htmlFor="decision-laya-profile">
-            Laya profile
-          </label>
+        {/* Band 2: Hardware Probe & Self-Test Telemetry + 5-Profile Deployment Selector */}
+        {hardware || lastSelfTest ? (
+          <div className="settings-hardware-grid" data-testid="laya-hardware-summary">
+            <div className="settings-hardware-cell">
+              <span className="settings-hardware-label">Host / Cores</span>
+              <span className="settings-hardware-val tabular-nums">
+                {hardware
+                  ? `${hardware.os}/${hardware.arch} · ${hardware.logical_cpu_cores}c`
+                  : 'Not probed'}
+              </span>
+            </div>
+            <div className="settings-hardware-cell">
+              <span className="settings-hardware-label">Memory</span>
+              <span className="settings-hardware-val tabular-nums">
+                {hardware
+                  ? `${formatBytes(hardware.available_ram_bytes)} / ${formatBytes(hardware.total_ram_bytes)}`
+                  : '—'}
+              </span>
+            </div>
+            <div className="settings-hardware-cell">
+              <span className="settings-hardware-label">Accelerator</span>
+              <span className="settings-hardware-val tabular-nums">
+                {hardware
+                  ? `${hardware.gpu_present ? (hardware.gpu_name ?? 'Accelerator') : 'CPU'} · ${formatBytes(hardware.free_disk_bytes)}`
+                  : '—'}
+              </span>
+            </div>
+            <div className="settings-hardware-cell">
+              <span className="settings-hardware-label">Self-Test</span>
+              <span
+                className={`settings-hardware-val tabular-nums ${
+                  lastSelfTest ? (lastSelfTest.passed ? 'is-ok' : 'is-err') : ''
+                }`}
+              >
+                {lastSelfTest
+                  ? `${lastSelfTest.passed ? 'Passed' : 'Failed'} · ${lastSelfTest.latency_ms}ms`
+                  : 'Not run'}
+              </span>
+            </div>
+          </div>
+        ) : null}
+
+        {lastSelfTest ? (
+          <p className="settings-card-hint tabular-nums" data-testid="laya-selftest-summary" role="status">
+            Self-Test: {lastSelfTest.passed ? 'Passed' : 'Failed'} ({lastSelfTest.checks_run}{' '}
+            checks, {lastSelfTest.latency_ms}ms) — {scrubDecisionText(lastSelfTest.detail)}
+          </p>
+        ) : null}
+
+        <div className="settings-profile-block">
+          <div className="settings-profile-header">
+            <label className="settings-label" htmlFor="decision-laya-profile">
+              5-Profile Deployment Selector
+            </label>
+            {hardware ? (
+              <span className="settings-card-hint">
+                Recommended: {hardware.recommended_profile}
+              </span>
+            ) : null}
+          </div>
+          <div className="settings-profile-pills" role="group" aria-label="Laya deployment profiles">
+            {LAYA_PROFILE_OPTIONS.map((opt) => {
+              const active = layaProfile === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={isBusy}
+                  aria-pressed={active}
+                  className={`settings-profile-pill${active ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setLayaProfile(opt.value);
+                    void onPatchDecisionProviders({ laya_profile: opt.value });
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
           <select
             id="decision-laya-profile"
             aria-label="Laya profile"
-            className="settings-select"
+            className="visually-hidden"
+            tabIndex={-1}
             value={layaProfile}
             disabled={isBusy}
             onChange={(e) => {
@@ -366,6 +436,7 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           </select>
         </div>
 
+        {/* Band 3: Lifecycle Actions + Progress / Failure Banner */}
         <div className="settings-decision-plate-footer">
           <div className="settings-decision-actions">
             <button
@@ -422,7 +493,7 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
             </button>
             <button
               type="button"
-              className="settings-secondary-btn"
+              className="settings-destructive-btn"
               disabled={isBusy || lifecycle.state === 'not_installed'}
               onClick={() =>
                 void runAction('uninstall-laya', async () => {
@@ -435,27 +506,25 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
             </button>
           </div>
 
-          {hardware ? (
-            <div className="settings-decision-meta" data-testid="laya-hardware-summary">
-              <span>
-                Host: {hardware.os}/{hardware.arch} · {hardware.logical_cpu_cores} cores
-              </span>
-              <span>
-                RAM: {formatBytes(hardware.available_ram_bytes)} free /{' '}
-                {formatBytes(hardware.total_ram_bytes)} total
-              </span>
-              <span>
-                GPU: {hardware.gpu_present ? hardware.gpu_name ?? 'Accelerator detected' : 'None'} · Free disk: {formatBytes(hardware.free_disk_bytes)}
-              </span>
-              <span>Recommended: {hardware.recommended_profile}</span>
+          {lifecycle.state === 'installing' ? (
+            <div className="settings-state-banner is-info" role="status">
+              <div className="settings-state-banner-head tabular-nums">
+                <span>State: Installing · {lifecycle.progress_pct}%</span>
+                <span>{lifecycle.stage}</span>
+              </div>
+              <div className="settings-progress-track">
+                <div
+                  className="settings-progress-fill"
+                  style={{ width: `${Math.max(0, Math.min(100, lifecycle.progress_pct))}%` }}
+                />
+              </div>
             </div>
           ) : null}
 
-          {lastSelfTest ? (
-            <p className="settings-card-hint tabular-nums" data-testid="laya-selftest-summary" role="status">
-              Self-Test: {lastSelfTest.passed ? 'Passed' : 'Failed'} ({lastSelfTest.checks_run}{' '}
-              checks, {lastSelfTest.latency_ms}ms) — {scrubDecisionText(lastSelfTest.detail)}
-            </p>
+          {lifecycle.state === 'failed' ? (
+            <div className="settings-state-banner is-error" role="alert">
+              <span>{scrubDecisionText(lifecycle.reason)}</span>
+            </div>
           ) : null}
         </div>
       </div>
@@ -613,7 +682,10 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
       {/* 3. Google Gemini Decisions API (BYOK) Hardware Plate */}
       <div className="settings-card settings-decision-plate" data-testid="decision-provider-gemini-card">
         <div className="settings-card-header settings-decision-plate-header">
-          <span className="settings-card-title">Google Gemini Decisions API (BYOK)</span>
+          <div className="settings-plate-title-group">
+            <span className="settings-card-title">Google Gemini Decisions API (BYOK)</span>
+            <span className="settings-plate-badge tabular-nums">$0.10 / 1M input</span>
+          </div>
           <span
             className={`settings-status-pill ${
               status.gemini_key_configured ? 'is-connected' : 'is-disconnected'
@@ -757,20 +829,29 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
               Free-tier disclosure: prompts and workspace evidence sent under Gemini Free tier may be logged and reviewed to improve Google products. Do not use Free tier on sensitive repositories without acknowledgement.
             </p>
             <div className="settings-row">
-              <label className="settings-label" htmlFor="decision-gemini-free-ack">
-                Acknowledge Gemini Free-tier data retention terms
+              <label className="vector-checkbox-label" htmlFor="decision-gemini-free-ack">
+                <input
+                  id="decision-gemini-free-ack"
+                  type="checkbox"
+                  className="vector-checkbox-input"
+                  checked={status.gemini_free_tier_acknowledged}
+                  disabled={isBusy}
+                  onChange={(e) =>
+                    void onPatchDecisionProviders({
+                      gemini_free_tier_acknowledged: e.target.checked,
+                    })
+                  }
+                />
+                <span className="vector-checkbox-box" aria-hidden="true">
+                  <Icon
+                    name={status.gemini_free_tier_acknowledged ? 'checkbox-checked' : 'checkbox-unchecked'}
+                    size={16}
+                  />
+                </span>
+                <span className="settings-label">
+                  Acknowledge Gemini Free-tier data retention terms
+                </span>
               </label>
-              <input
-                id="decision-gemini-free-ack"
-                type="checkbox"
-                checked={status.gemini_free_tier_acknowledged}
-                disabled={isBusy}
-                onChange={(e) =>
-                  void onPatchDecisionProviders({
-                    gemini_free_tier_acknowledged: e.target.checked,
-                  })
-                }
-              />
             </div>
             {geminiFreeBlocked ? (
               <p
@@ -813,7 +894,10 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
       {/* 4. Custom Decision Provider Hardware Plate */}
       <div className="settings-card settings-decision-plate" data-testid="decision-provider-custom-card">
         <div className="settings-card-header settings-decision-plate-header">
-          <span className="settings-card-title">Custom Decision Provider</span>
+          <div className="settings-plate-title-group">
+            <span className="settings-card-title">Custom Decision Provider</span>
+            <span className="settings-plate-badge is-info">HTTPS · Cloud</span>
+          </div>
           <span
             className={`settings-status-pill ${
               status.custom_decision_key_configured ? 'is-connected' : 'is-disconnected'
@@ -824,9 +908,10 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
           </span>
         </div>
         {localOnlyLocked ? (
-          <p className="settings-card-hint is-warning" data-testid="custom-local-only-blocked">
-            Blocked by local-only privacy mode.
-          </p>
+          <div className="settings-lock-banner is-compact" data-testid="custom-local-only-blocked">
+            <Icon name="local-only-lock" size={13} />
+            <span>Blocked by local-only privacy mode.</span>
+          </div>
         ) : null}
         <p className="settings-card-hint">
           Structured decision endpoints only (noul / choice / score). Generic chat-completion endpoints are rejected. Requires HTTPS or loopback.
@@ -987,33 +1072,47 @@ export const DecisionProvidersSection: FC<DecisionProvidersSectionProps> = ({
         </p>
 
         <ul className="settings-provider-list" aria-label="Global decision provider order">
-          {globalOrder.map((provider, idx) => (
-            <li key={`global-${provider}`} className="settings-provider-item">
-              <span className="settings-label">
-                {idx + 1}. {PROVIDER_LABELS[provider]}
-              </span>
-              <div className="settings-decision-actions">
-                <button
-                  type="button"
-                  className="settings-secondary-btn"
-                  disabled={isBusy || idx === 0}
-                  aria-label={`Move ${provider} up in global order`}
-                  onClick={() => moveOrder(globalOrder, idx, -1, 'global')}
+          {globalOrder.map((provider, idx) => {
+            const isCloud = provider !== 'laya';
+            const blockedByLocal = localOnlyLocked && isCloud;
+            return (
+              <li key={`global-${provider}`} className="settings-provider-item">
+                <span className="settings-order-index tabular-nums">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                <span className="settings-label">
+                  {PROVIDER_LABELS[provider]}
+                </span>
+                <span
+                  className={`settings-order-state ${
+                    blockedByLocal ? 'is-blocked' : idx === 0 ? 'is-active' : ''
+                  }`}
                 >
-                  Up
-                </button>
-                <button
-                  type="button"
-                  className="settings-secondary-btn"
-                  disabled={isBusy || idx === globalOrder.length - 1}
-                  aria-label={`Move ${provider} down in global order`}
-                  onClick={() => moveOrder(globalOrder, idx, 1, 'global')}
-                >
-                  Down
-                </button>
-              </div>
-            </li>
-          ))}
+                  {blockedByLocal ? 'Blocked (local-only)' : idx === 0 ? 'Active' : 'Standby'}
+                </span>
+                <div className="settings-decision-actions">
+                  <button
+                    type="button"
+                    className="settings-secondary-btn"
+                    disabled={isBusy || idx === 0}
+                    aria-label={`Move ${provider} up in global order`}
+                    onClick={() => moveOrder(globalOrder, idx, -1, 'global')}
+                  >
+                    Up
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-secondary-btn"
+                    disabled={isBusy || idx === globalOrder.length - 1}
+                    aria-label={`Move ${provider} down in global order`}
+                    onClick={() => moveOrder(globalOrder, idx, 1, 'global')}
+                  >
+                    Down
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
 
         <div className="settings-row">

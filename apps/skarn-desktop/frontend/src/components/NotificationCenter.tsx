@@ -71,8 +71,8 @@ function BellIcon() {
       fill="none"
       stroke="currentColor"
       strokeWidth="1.5"
-      strokeLinecap="square"
-      strokeLinejoin="miter"
+      strokeLinecap="round"
+      strokeLinejoin="round"
       aria-hidden="true"
       focusable="false"
     >

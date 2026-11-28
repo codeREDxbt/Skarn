@@ -56,7 +56,7 @@
   display: flex;
   align-items: center;
   min-width: 120px;
-  max-width: 220px;
+  max-width: 240px;
   border-right: 1px solid var(--grid-minor);
   background: var(--ink-low);
 }
@@ -110,7 +110,7 @@
   left: 0;
   right: 0;
   height: 2px;
-  background: var(--focus-color);
+  background: var(--accent);
   pointer-events: none;
 }
 
@@ -118,8 +118,31 @@
   flex-shrink: 0;
   color: var(--fg-muted);
 }
+.tab-icon-tsx {
+  color: var(--info);
+}
+.tab-icon-rust {
+  color: var(--warn);
+}
+.tab-icon-css {
+  color: var(--info);
+}
+.tab-icon-json {
+  color: var(--warn);
+}
+.tab-icon-md {
+  color: var(--fg-muted);
+}
 .editor-tab.is-active .tab-file-icon {
   color: var(--fg-default);
+}
+.editor-tab.is-active .tab-icon-tsx,
+.editor-tab.is-active .tab-icon-css {
+  color: var(--info);
+}
+.editor-tab.is-active .tab-icon-rust,
+.editor-tab.is-active .tab-icon-json {
+  color: var(--warn);
 }
 
 .tab-title {
@@ -158,12 +181,36 @@
   width: 100%;
 }
 
-.tab-conflict-indicator {
-  font-size: var(--type-xs);
-  line-height: 1;
+.tab-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-1);
+  background: var(--warn-well);
+  border: 1px solid var(--warn);
   color: var(--warn);
-  margin-right: 2px;
-  display: inline-block;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: var(--weight-medium);
+  line-height: 14px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tab-blocking-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: var(--radius-pill);
+  background: var(--err-well);
+  border: 1px solid var(--err);
+  color: var(--err);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: var(--weight-semibold);
 }
 
 /* --- 2b. External-change banner (P2 gap 3) ------------------------------ */
@@ -225,8 +272,10 @@
   height: 18px;
   border-radius: var(--radius-1);
   color: var(--fg-faint);
-  opacity: 0.6;
-  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+  opacity: 0;
+  transition: opacity var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .editor-tab-shell:hover .tab-close-btn,
@@ -243,12 +292,12 @@
 /* --- 3. Breadcrumbs Bar ------------------------------------------------- */
 
 .editor-breadcrumbs {
-  height: 26px;
-  background: var(--ink-faint);
-  border-bottom: 1px solid var(--ink-hi);
+  height: var(--chrome-breadcrumbs-h);
+  background: var(--ink-canvas);
+  border-bottom: 1px solid var(--grid-minor);
   display: flex;
   align-items: center;
-  padding: 0 16px;
+  padding: 0 var(--space-4);
   user-select: none;
   flex-shrink: 0;
   font-family: var(--font-sans);
@@ -326,9 +375,10 @@
   left: 0;
   margin-top: 4px;
   min-width: 180px;
-  background: var(--ink-mid);
-  border: 1px solid var(--ink-rule);
+  background: var(--surface-floating);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-floating);
   padding: 4px 0;
   z-index: 100;
   font-family: var(--font-mono);
@@ -793,8 +843,17 @@
   overflow: auto;
 }
 
-.glowing-skarn-mark {
-  color: var(--fg-default);
+.empty-skarn-mark {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 72px;
+  border-radius: var(--radius-2);
+  background: var(--ink-low);
+  border: 1px solid var(--grid-major);
+  box-shadow: var(--elev-card);
 }
 
 .empty-recent-files {

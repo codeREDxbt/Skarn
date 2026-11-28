@@ -18,6 +18,7 @@ import {
   type SearchHit,
 } from '../../bridge/bridge';
 import { CloseIcon, Search } from '../../components/icons';
+import { Icon } from '../../components/Icon';
 import { editorStore } from '../editor/editor-store';
 import { FileTypeIcon } from './FileTreeView';
 
@@ -292,7 +293,7 @@ export const SearchPanelView: FC<SearchPanelViewProps> = ({ bootstrap, onNavigat
                 aria-pressed={matchWholeWord}
                 onClick={() => setMatchWholeWord((previous) => !previous)}
               >
-                {'\\b'}
+                ab
               </button>
               <button
                 type="button"
@@ -341,12 +342,12 @@ export const SearchPanelView: FC<SearchPanelViewProps> = ({ bootstrap, onNavigat
                 aria-expanded={!isCollapsed}
               >
                 <span className="search-file-chevron" aria-hidden="true">
-                  {isCollapsed ? <span>›</span> : <span>⌄</span>}
+                  <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} size={12} />
                 </span>
                 <FileTypeIcon name={fileName(group.path)} />
                 <span className="search-file-name">{fileName(group.path)}</span>
                 <span className="search-file-path-hint">{parentPath(group.path)}</span>
-                <span className="search-count-badge" title={String(group.hits.length) + ' matches'}>
+                <span className="search-count-badge tabular-nums" title={String(group.hits.length) + ' matches'}>
                   {group.hits.length}
                 </span>
               </button>
@@ -364,7 +365,7 @@ export const SearchPanelView: FC<SearchPanelViewProps> = ({ bootstrap, onNavigat
                         title={hit.path + ':' + hit.line + ':' + hit.column}
                         aria-label={'Open ' + hit.path + ' at line ' + String(hit.line)}
                       >
-                        <span className="match-line-number" title={'Line ' + String(hit.line) + ', column ' + String(hit.column)}>
+                        <span className="match-line-number tabular-nums" title={'Line ' + String(hit.line) + ', column ' + String(hit.column)}>
                           {hit.line}:{hit.column}
                         </span>
                         <div className="match-preview-slot">

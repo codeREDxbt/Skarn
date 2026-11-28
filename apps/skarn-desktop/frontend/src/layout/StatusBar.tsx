@@ -8,11 +8,7 @@ import { layoutStore } from '../features/layout/layout-store';
 import { agentStore } from '../features/agent/agent-store';
 import { editorStore, type EditorBlockingIssue } from '../features/editor/editor-store';
 import { SkarnMark } from '../components/SkarnMark';
-import {
-  GitBranch,
-  DangerIcon,
-  AlertCircle,
-} from '../components/icons';
+import { Icon } from '../components/Icon';
 
 const subscribeEditorStore = (listener: () => void) =>
   typeof editorStore.subscribe === 'function' ? editorStore.subscribe(listener) : () => undefined;
@@ -140,12 +136,12 @@ export function StatusBar({
         {gitBranch ? (
           <button
             type="button"
-            className="statusbar-item statusbar-git"
+            className="statusbar-item statusbar-git tabular-nums"
             aria-label={`Git branch ${gitBranch}`}
             onClick={() => void layoutStore.toggle('git')}
             title={`Git branch: ${gitBranch} (click to toggle Git)`}
           >
-            <GitBranch size={11} className="git-icon" aria-hidden="true" />
+            <Icon name="git-branch" size={11} className="git-icon" aria-hidden="true" />
             <span>{gitBranch}</span>
           </button>
         ) : null}
@@ -172,6 +168,7 @@ export function StatusBar({
             }`}
             aria-hidden="true"
           />
+          <Icon name="agent-spark" size={11} aria-hidden="true" />
           <span className="agent-status-label">{agentLabel}</span>
         </button>
         <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
@@ -179,7 +176,7 @@ export function StatusBar({
         </span>
       </div>
 
-      {/* Right zone: Blocking file errors, LSP diagnostics, Connection status */}
+      {/* Right zone: Blocking file errors, Local-Only boundary, LSP diagnostics, Connection status */}
       <div className="statusbar-zone statusbar-right">
         {firstBlockingIssue ? (
           <button
@@ -189,7 +186,7 @@ export function StatusBar({
             title={firstBlockingIssue.detail}
             onClick={() => editorStore.setActive?.(firstBlockingIssue.bufferId)}
           >
-            <DangerIcon size={11} aria-hidden="true" />
+            <Icon name="severity-error" size={11} aria-hidden="true" />
             <span>
               {blockingIssues.length === 1
                 ? `${firstBlockingIssue.filename}: ${firstBlockingIssue.summary}`
@@ -198,19 +195,29 @@ export function StatusBar({
           </button>
         ) : null}
 
+        {bootstrap.settings.effective_local_only ? (
+          <span
+            className="statusbar-item statusbar-local-lock"
+            title="Local-only privacy boundary active (cloud decision providers blocked)"
+          >
+            <Icon name="local-only-lock" size={11} aria-hidden="true" />
+            <span>Local-Only</span>
+          </span>
+        ) : null}
+
         <button
           type="button"
-          className="statusbar-item statusbar-diagnostics"
+          className="statusbar-item statusbar-diagnostics tabular-nums"
           aria-label="Problems summary"
           onClick={() => void layoutStore.toggle('problems')}
           title={`Diagnostics: ${errorCount} errors, ${warningCount} warnings (click to toggle Problems)`}
         >
           <span className="diag-error">
-            <DangerIcon size={11} aria-hidden="true" />
+            <Icon name="severity-error" size={11} aria-hidden="true" />
             <span>{errorCount}</span>
           </span>
           <span className="diag-warning">
-            <AlertCircle size={11} aria-hidden="true" />
+            <Icon name="severity-warning" size={11} aria-hidden="true" />
             <span>{warningCount}</span>
           </span>
         </button>

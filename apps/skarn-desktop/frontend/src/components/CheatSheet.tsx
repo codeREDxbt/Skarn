@@ -134,12 +134,12 @@ export function CheatSheet({ open, commands, onClose }: CheatSheetProps) {
             aria-label="Close keyboard shortcuts"
             onClick={onClose}
           >
-            <Icon name="close" />
+            <Icon name="win-close" size={14} />
           </button>
         </header>
 
         <div className="cheatsheet-search-row">
-          <Icon name="search" />
+          <Icon name="search" size={14} />
           <input
             ref={inputRef}
             className="cheatsheet-search"
@@ -151,12 +151,12 @@ export function CheatSheet({ open, commands, onClose }: CheatSheetProps) {
             spellCheck={false}
             autoComplete="off"
           />
-          <span className="cheatsheet-esc" aria-hidden="true">
+          <kbd className="cheatsheet-esc" aria-hidden="true">
             Esc
-          </span>
+          </kbd>
         </div>
 
-        <div className="cheatsheet-body">
+        <div className="cheatsheet-body cheatsheet-grid-body">
           {groups.length === 0 ? (
             <p className="cheatsheet-empty" role="status">
               No matching shortcuts.
@@ -199,7 +199,7 @@ export function CheatSheet({ open, commands, onClose }: CheatSheetProps) {
           )}
         </div>
 
-        <footer className="cheatsheet-footer">
+        <footer className="cheatsheet-footer tabular-nums">
           <span aria-live="polite">
             {visibleCount} of {commands.length} commands
           </span>

@@ -5,7 +5,6 @@
 // Right: Native-acting window controls with sleek micro-interactions.
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Bot, Columns, Code2, Search } from '../components/icons';
 import { Icon } from '../components/Icon';
 import { NotificationCenter } from '../components/NotificationCenter';
 import { SkarnMark } from '../components/SkarnMark';
@@ -254,9 +253,9 @@ export function TitleBar({
           title="Open Command Palette (Ctrl+Shift+P)"
           aria-label="Open Command Palette"
         >
-          <Search size={12} className="titlebar-search-icon" aria-hidden="true" />
+          <Icon name="search" size={12} className="titlebar-search-icon" aria-hidden="true" />
           <span className="titlebar-search-text">Search or type a command...</span>
-          <kbd className="titlebar-search-kbd">Ctrl+Shift+P&#x200E;</kbd>
+          <kbd className="titlebar-search-kbd">Ctrl+Shift+P</kbd>
         </button>
 
         {/* Subagent pet worlds: one badge per child of the active session */}
@@ -278,7 +277,7 @@ export function TitleBar({
               aria-label="Agent View"
               aria-pressed={viewMode === 'agent'}
             >
-              <Bot size={13} aria-hidden="true" />
+              <Icon name="agent-spark" size={13} aria-hidden="true" />
               <span>Agent</span>
             </button>
             <button
@@ -289,7 +288,7 @@ export function TitleBar({
               aria-label="Split View"
               aria-pressed={viewMode === 'split'}
             >
-              <Columns size={13} aria-hidden="true" />
+              <Icon name="split" size={13} aria-hidden="true" />
               <span>Split</span>
             </button>
             <button
@@ -300,7 +299,7 @@ export function TitleBar({
               aria-label="Editor View"
               aria-pressed={viewMode === 'editor'}
             >
-              <Code2 size={13} aria-hidden="true" />
+              <Icon name="explorer-files" size={13} aria-hidden="true" />
               <span>Editor</span>
             </button>
           </div>
@@ -310,12 +309,12 @@ export function TitleBar({
       <div className="titlebar-right">
         <button
           type="button"
-          className="titlebar-menu-button"
+          className="titlebar-menu-button titlebar-agents-btn"
           title="Open Agents Window (Ctrl+Shift+Alt+A)"
           aria-label="Open Agents Window"
           onClick={() => onRunCommand('skarn.openAgentsWindow')}
         >
-          <Bot size={15} aria-hidden="true" />
+          <Icon name="agents-window" size={14} aria-hidden="true" />
           <span>Agents</span>
         </button>
         <NotificationCenter />

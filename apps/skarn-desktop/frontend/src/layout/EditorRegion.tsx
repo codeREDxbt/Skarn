@@ -277,7 +277,7 @@ export function EditorRegion() {
                   </em>
                 }
                 mark={
-                  <div className="glowing-skarn-mark">
+                  <div className="empty-skarn-mark">
                     <SkarnMark size={64} />
                   </div>
                 }
@@ -307,7 +307,7 @@ export function EditorRegion() {
               heading="No folder open"
               hint={<em>Open a folder to start editing.</em>}
               mark={
-                <div className="glowing-skarn-mark">
+                <div className="empty-skarn-mark">
                   <SkarnMark size={64} />
                 </div>
               }

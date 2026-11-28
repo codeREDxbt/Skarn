@@ -17,7 +17,6 @@ import { getLayoutSnapshot, subscribeLayout, type LayoutState, layoutStore } fro
 import { getAppSnapshot, subscribeApp } from '../app/app-store';
 import { agentStore } from '../features/agent/agent-store';
 import { Icon, type IconName } from '../components/Icon';
-import { Zap } from '../components/icons';
 import type { BootstrapState, SurfaceId } from '../bridge/bridge';
 
 type ActivityTarget = SurfaceId | 'settings';
@@ -38,19 +37,25 @@ type Activity = {
 export const WORKFLOWS_SURFACE: SurfaceId = 'workflows';
 
 const ACTIVITIES: Activity[] = [
-  { surface: 'files', label: 'Files', icon: 'file', shortcut: 'Ctrl+Shift+E' },
+  { surface: 'files', label: 'Files', icon: 'explorer-files', shortcut: 'Ctrl+Shift+E' },
   { surface: 'search', label: 'Search', icon: 'search', shortcut: 'Ctrl+Shift+F' },
   { surface: 'git', label: 'Git', icon: 'git-branch', shortcut: 'Ctrl+Shift+G' },
-  { surface: 'agent', label: 'Agent', icon: 'chat', shortcut: 'Ctrl+L' },
   // No keybind ships with the panel slice (ROADMAP 8d is the panel, not the
   // keymap), so the tooltip shows the label alone.
-  { surface: WORKFLOWS_SURFACE, label: 'Workflows', icon: 'play', shortcut: '' },
+  { surface: WORKFLOWS_SURFACE, label: 'Workflows', icon: 'workflows', shortcut: '' },
 ];
+
+const AGENT_ACTIVITY: Activity = {
+  surface: 'agent',
+  label: 'Agent',
+  icon: 'agent-spark',
+  shortcut: 'Ctrl+L',
+};
 
 const SETTINGS: Activity = {
   surface: 'settings',
   label: 'Settings',
-  icon: 'settings',
+  icon: 'settings-gear',
   shortcut: 'Ctrl+,',
 };
 
@@ -97,11 +102,11 @@ function ActivityButton({
         onClick={onClick}
       >
         <span className="activity-icon">
-          <Icon name={activity.icon} />
+          <Icon name={activity.icon} size={20} />
         </span>
         {badge ? (
           <span
-            className={`activity-badge is-${badge.variant}${badge.pulse ? ' is-pulse' : ''}`}
+            className={`activity-badge tabular-nums is-${badge.variant}${badge.pulse ? ' is-pulse' : ''}`}
             aria-hidden="true"
           >
             {badge.count !== undefined ? (badge.count > 99 ? '99+' : badge.count) : '•'}
@@ -219,15 +224,20 @@ export function ActivityBar({
           activity={activity}
           badge={getBadgeForActivity(activity.surface)}
           selected={
-            activity.surface === 'agent'
-              ? viewMode === 'agent' || layout.agent_dock_open
-              : layout.primary_sidebar_open && layout.activity_view === activity.surface
+            layout.primary_sidebar_open && layout.activity_view === activity.surface
           }
           onClick={() => handleActivityClick(activity.surface)}
         />
       ))}
 
       <div className="activity-spacer" aria-hidden="true" />
+
+      <ActivityButton
+        activity={AGENT_ACTIVITY}
+        badge={getBadgeForActivity('agent')}
+        selected={viewMode === 'agent' || layout.agent_dock_open}
+        onClick={() => handleActivityClick('agent')}
+      />
 
       {/* Motion / Calm mode toggle (a real button with switch semantics) */}
       <div className="activity-item-wrapper">
@@ -244,7 +254,7 @@ export function ActivityBar({
               : 'Motion effects active — Click to enable Calm Mode'
           }
         >
-          <Zap size={15} aria-hidden="true" />
+          <Icon name="auto-edit-bolt" size={16} aria-hidden="true" />
         </button>
         <div className="activity-tooltip" role="tooltip" aria-hidden="true">
           <span className="activity-tooltip-label">

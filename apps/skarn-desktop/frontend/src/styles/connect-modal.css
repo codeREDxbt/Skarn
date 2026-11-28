@@ -188,7 +188,7 @@
 
 .connect-workspace-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  grid-template-columns: minmax(210px, 0.38fr) minmax(0, 1fr);
   gap: var(--space-4);
   align-items: start;
 }
@@ -296,16 +296,16 @@
 /* Preset Grid & Cards */
 .connect-preset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: var(--space-2);
+  grid-template-columns: 1fr;
+  gap: 6px;
 }
 
 .connect-preset-card {
-  background: var(--ink-mid);
+  background: var(--ink-low);
   border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
   box-shadow: var(--elev-key);
-  padding: 9px 11px;
+  padding: 8px 10px;
   text-align: left;
   cursor: pointer;
   transition: background-color var(--dur-hover) var(--ease-out),
@@ -314,24 +314,24 @@
     transform var(--dur-press) var(--ease-out);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 3px;
   position: relative;
 }
 
 .connect-preset-card:hover {
-  background: var(--surface-3);
+  background: var(--ink-mid);
   border-color: var(--grid-major);
   box-shadow: var(--elev-key-hover);
 }
 
 .connect-preset-card:active {
-  transform: translateY(1px);
+  transform: translateY(var(--press-travel));
   box-shadow: var(--elev-key-active);
 }
 
 .connect-preset-card.is-selected {
-  background: var(--tint-ok);
-  border-color: var(--ok);
+  background: var(--ink-mid);
+  border-color: var(--accent);
 }
 
 .connect-preset-top {
@@ -490,9 +490,32 @@
 }
 
 .connect-alert.is-error {
-  background: var(--tint-err);
+  background: var(--err-well);
   border: 1px solid var(--err);
   color: var(--err);
+}
+
+.connect-alert.is-keyring-recovery {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.connect-recovery-btn {
+  margin-left: auto;
+  padding: 4px 10px;
+  border-radius: var(--radius-1);
+  background: var(--fg-bright);
+  border: 1px solid var(--fg-bright);
+  color: var(--accent-ink);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--elev-key);
+  cursor: pointer;
+}
+
+.connect-recovery-btn:hover {
+  opacity: 0.92;
 }
 
 .connect-alert.is-success {
@@ -590,9 +613,9 @@
 }
 
 .connect-btn-submit {
-  background: var(--ok);
-  border: 1px solid var(--ok);
-  color: var(--ink-canvas);
+  background: var(--fg-bright);
+  border: 1px solid var(--fg-bright);
+  color: var(--accent-ink);
   box-shadow: var(--elev-key);
   font-size: 12.5px;
   font-weight: var(--weight-semibold);

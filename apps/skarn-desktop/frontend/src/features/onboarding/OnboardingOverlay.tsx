@@ -6,30 +6,63 @@
 // trap, Escape, and focus restoration. It disappears permanently after Finish
 // or Skip (persisted by onboarding-store).
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { BrandMark, OnboardingHero } from './BrandFx';
+import { Icon } from '../../components/Icon';
+import { SkarnMark } from '../../components/SkarnMark';
 import { useReducedMotion } from './motion';
 import { onboardingStore } from './onboarding-store';
 
 const STEPS = [
   {
-    short: 'Welcome',
-    eyebrow: 'WELCOME',
-    title: 'Skarn',
-    body: 'The editor born connected. Open a folder and work with a real file tree, editor, and language intelligence in one surface.',
+    short: 'Open workspace folder',
+    detail: 'Starts Restricted by default',
+    eyebrow: 'FIRST-RUN WORKSTATION SETUP',
+    title: 'Welcome to Skarn',
+    body: 'Machined desktop IDE with bounded local intelligence. Open a folder to inspect files, search the tree, review Git diffs, and run approval-gated agent turns.',
   },
   {
-    short: 'Workspace',
-    eyebrow: 'WORKSPACE',
-    title: 'Your whole workspace, in view.',
-    body: 'Browse files, search the tree, review Git changes, and jump to diagnostics without leaving the editor.',
+    short: 'Pick Local Laya or BYOK',
+    detail: 'Keys stay in OS keyring',
+    eyebrow: 'INTELLIGENCE & DECISION PROVIDER',
+    title: 'Local Laya or BYOK Cloud',
+    body: 'Route fast structured decisions through Local Laya on-device, or connect Anthropic, OpenAI, DeepSeek, OpenRouter, Gemini, or Local Ollama using your OS keyring.',
   },
   {
-    short: 'Agent',
-    eyebrow: 'AGENT',
-    title: 'Agent on your terms.',
-    body: 'Every agent tool call is visible. Writes wait for your approval, and you can stop a turn at any point.',
+    short: 'Review permission modes',
+    detail: 'Cycle anytime with Shift+Tab',
+    eyebrow: 'FOUR CANONICAL PERMISSION MODES',
+    title: 'Explicit trust boundaries.',
+    body: 'Every workspace starts Restricted. High and critical actions never auto-execute without your explicit approval.',
   },
 ] as const;
+
+const PERMISSION_MODES: ReadonlyArray<{
+  label: string;
+  icon: 'read-only-eye' | 'ask-shield' | 'auto-edit-bolt' | 'full-access-core';
+  desc: string;
+  isDefault?: boolean;
+}> = [
+  {
+    label: 'Read-only',
+    icon: 'read-only-eye',
+    desc: 'Explores & plans · zero writes',
+  },
+  {
+    label: 'Ask before changes',
+    icon: 'ask-shield',
+    desc: 'Default · writes & bash gate',
+    isDefault: true,
+  },
+  {
+    label: 'Auto-edit',
+    icon: 'auto-edit-bolt',
+    desc: 'Edits auto-apply · bash asks',
+  },
+  {
+    label: 'Full access',
+    icon: 'full-access-core',
+    desc: 'Trusted runs · high risk asks',
+  },
+];
 
 export function OnboardingOverlay() {
   const state = useSyncExternalStore(onboardingStore.subscribe, onboardingStore.getSnapshot);
@@ -121,28 +154,83 @@ export function OnboardingOverlay() {
         onPointerLeave={handlePointerLeave}
       >
         <div className="onboarding-visual">
-          <OnboardingHero step={step} />
+          <div className="onboarding-rail-head">
+            <span className="onboarding-brand-badge" aria-hidden="true">
+              <SkarnMark size={20} />
+            </span>
+            <h2 className="onboarding-rail-title">Welcome to Skarn</h2>
+            <p className="onboarding-rail-subtitle">
+              Machined desktop IDE with bounded local intelligence.
+            </p>
+          </div>
+
+          <div className="onboarding-step-list" role="tablist" aria-label="Onboarding steps">
+            {STEPS.map((item, index) => {
+              const active = index === step;
+              return (
+                <button
+                  key={item.short}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`onboarding-step-item${active ? ' is-active' : ''}`}
+                  onClick={() => setStep(index)}
+                >
+                  <span className="onboarding-step-num tabular-nums">
+                    {String(index + 1).padStart(2, '0')}
+                  </span>
+                  <span className="onboarding-step-copy">
+                    <span className="onboarding-step-name">{item.short}</span>
+                    <span className="onboarding-step-detail">{item.detail}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="onboarding-visual-meta">
-            <span className="onboarding-visual-step">STEP {step + 1} / {STEPS.length}</span>
-            <span className="onboarding-visual-rule" aria-hidden="true" />
+            <span className="onboarding-visual-step">
+              Esc skips · zero telemetry uploaded
+            </span>
           </div>
         </div>
 
         <div className="onboarding-content">
           <div className="onboarding-topline">
-            <BrandMark className="onboarding-content-mark" />
+            <span className="onboarding-eyebrow">{current.eyebrow}</span>
             <button type="button" className="onboarding-skip" onClick={close}>
-              Skip
+              Skip (Esc)
             </button>
           </div>
 
-          <p className="onboarding-eyebrow">{current.eyebrow}</p>
           <h1 id="onboarding-title" className="onboarding-title">
             {current.title}
           </h1>
           <p id="onboarding-body" className="onboarding-body">
             {current.body}
           </p>
+
+          {step === 2 ? (
+            <div className="onboarding-modes-grid" aria-label="Canonical permission modes">
+              {PERMISSION_MODES.map((mode) => (
+                <div
+                  key={mode.label}
+                  className={`onboarding-mode-card${mode.isDefault ? ' is-default' : ''}`}
+                >
+                  <div className="onboarding-mode-head">
+                    <span className="onboarding-mode-pill">
+                      <Icon name={mode.icon} size={12} />
+                      <span>{mode.label}</span>
+                    </span>
+                    {mode.isDefault ? (
+                      <span className="onboarding-mode-default">DEFAULT</span>
+                    ) : null}
+                  </div>
+                  <span className="onboarding-mode-desc">{mode.desc}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
           <div className="onboarding-dots" aria-label="Onboarding progress">
             {STEPS.map((item, index) => (
@@ -177,7 +265,6 @@ export function OnboardingOverlay() {
               {isLast ? 'Finish' : 'Next'}
             </button>
           </footer>
-          <p className="onboarding-hint">Press Esc to skip.</p>
         </div>
       </section>
     </div>

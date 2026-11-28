@@ -149,7 +149,7 @@ export function BottomDock() {
             >
               <span>{tab.label}</span>
               {count > 0 ? (
-                <span className="bottom-tab-count" aria-hidden="true">
+                <span className="bottom-tab-count tabular-nums" aria-hidden="true">
                   {count}
                 </span>
               ) : null}
@@ -162,7 +162,7 @@ export function BottomDock() {
           aria-label="Close bottom dock"
           onClick={() => void layoutStore.toggle(layout.bottom_view)}
         >
-          <Icon name="close" />
+          <Icon name="win-close" size={12} />
         </button>
       </div>
       <div

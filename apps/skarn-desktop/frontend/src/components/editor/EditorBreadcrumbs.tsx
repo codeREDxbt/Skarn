@@ -4,7 +4,8 @@
 // Includes clickable chevron dropdowns for rapid sibling switching and symbol exploration.
 import { useState, useRef, useEffect, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { BreadcrumbSegment } from './editor-types';
-import { ChevronRight, ChevronDown, Code2, FileText } from '../icons';
+import { Code2 } from '../icons';
+import { Icon } from '../Icon';
 
 export type EditorBreadcrumbsProps = {
   segments: BreadcrumbSegment[];
@@ -13,22 +14,13 @@ export type EditorBreadcrumbsProps = {
 
 function SegmentKindIcon({ kind }: { kind: BreadcrumbSegment['kind'] }) {
   if (kind === 'workspace') {
-    return (
-      <svg className="breadcrumb-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M2 3H14V13H2V3Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-        <path d="M6 3V13" stroke="currentColor" strokeWidth="1.1" />
-      </svg>
-    );
+    return <Icon name="skarn-mark" size={12} className="breadcrumb-icon" />;
   }
   if (kind === 'dir') {
-    return (
-      <svg className="breadcrumb-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M2 3.5H6.5L8 5.5H14V12.5H2V3.5Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-      </svg>
-    );
+    return <Icon name="folder-closed" size={12} className="breadcrumb-icon" />;
   }
   if (kind === 'file') {
-    return <FileText size={12} className="breadcrumb-icon" />;
+    return <Icon name="explorer-files" size={12} className="breadcrumb-icon" />;
   }
   // symbol
   return <Code2 size={12} className="breadcrumb-icon breadcrumb-icon-symbol" />;
@@ -148,7 +140,7 @@ export function EditorBreadcrumbs({ segments, onSelectSibling }: EditorBreadcrum
                   <span className="breadcrumb-label">{segment.label}</span>
                   {hasSiblings && (
                     <span className="breadcrumb-chevron-btn" aria-hidden="true">
-                      {isDropdownOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                      <Icon name={isDropdownOpen ? 'chevron-down' : 'chevron-right'} size={10} />
                     </span>
                   )}
                 </button>
@@ -188,7 +180,7 @@ export function EditorBreadcrumbs({ segments, onSelectSibling }: EditorBreadcrum
 
               {!isLast && (
                 <span className="breadcrumb-separator" aria-hidden="true">
-                  <ChevronRight size={10} />
+                  <Icon name="chevron-right" size={10} />
                 </span>
               )}
             </li>

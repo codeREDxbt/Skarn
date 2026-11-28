@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import type { BootstrapState } from '../bridge/bridge';
 import { SettingsPanelView } from '../features/sidebar/SettingsPanelView';
 import { Icon } from './Icon';
+import { SkarnMark } from './SkarnMark';
 import '../styles/cheatsheet.css';
 import '../styles/sidebar.css';
 
@@ -72,22 +73,32 @@ export function SettingsDialog({ open, bootstrap, onClose, onOpenConnect }: Sett
       >
         <header className="cheatsheet-header">
           <div className="cheatsheet-heading">
-            <h2 id="settings-dialog-title" className="cheatsheet-title">
-              Settings
-            </h2>
+            <div className="cheatsheet-title-row">
+              <span className="cheatsheet-brand-badge" aria-hidden="true">
+                <SkarnMark size={16} />
+              </span>
+              <h2 id="settings-dialog-title" className="cheatsheet-title">
+                Settings
+              </h2>
+            </div>
             <p className="cheatsheet-subtitle">
-              Providers, editor preferences, theme, and keyboard shortcuts.
+              Providers, trust boundaries, editor preferences, theme, and keyboard shortcuts.
             </p>
           </div>
-          <button
-            ref={closeRef}
-            type="button"
-            className="cheatsheet-close"
-            aria-label="Close settings"
-            onClick={onClose}
-          >
-            <Icon name="close" />
-          </button>
+          <div className="cheatsheet-header-actions">
+            <kbd className="cheatsheet-esc" aria-hidden="true">
+              Esc to close
+            </kbd>
+            <button
+              ref={closeRef}
+              type="button"
+              className="cheatsheet-close"
+              aria-label="Close settings"
+              onClick={onClose}
+            >
+              <Icon name="win-close" size={14} />
+            </button>
+          </div>
         </header>
 
         <div className="cheatsheet-body">

@@ -10,13 +10,7 @@ import {
   type EnvelopeContext,
   type SettingsPatch,
 } from '../../bridge/bridge';
-import {
-  Key,
-  Code2,
-  Eye,
-  Terminal,
-  Search,
-} from '../../components/icons';
+import { Icon } from '../../components/Icon';
 import { buildCommandList, commandCategory, validateKeymapConflicts } from '../keymap/commands';
 import { canonicalKeybind, parseKeybind } from '../keymap/keybind';
 import { THEME_OPTIONS, normalizeThemeValue } from '../theme/theme';
@@ -239,9 +233,9 @@ const restartServer = (language: string): void => {
           type="button"
           className={`settings-tab-btn ${activeTab === 'providers' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('providers')}
-          title="Providers & Keys"
+          title="Trust & Providers"
         >
-          <Key size={12} />
+          <Icon name="local-only-lock" size={14} />
           <span>Providers</span>
         </button>
         <button
@@ -250,7 +244,7 @@ const restartServer = (language: string): void => {
           onClick={() => setActiveTab('editor')}
           title="Editor Preferences"
         >
-          <Code2 size={12} />
+          <Icon name="explorer-files" size={14} />
           <span>Editor</span>
         </button>
         <button
@@ -259,7 +253,7 @@ const restartServer = (language: string): void => {
           onClick={() => setActiveTab('appearance')}
           title="Appearance & Theme"
         >
-          <Eye size={12} />
+          <Icon name="read-only-eye" size={14} />
           <span>Theme</span>
         </button>
         <button
@@ -268,7 +262,7 @@ const restartServer = (language: string): void => {
           onClick={() => setActiveTab('keybindings')}
           title="Keyboard Shortcuts"
         >
-          <Terminal size={12} />
+          <Icon name="terminal-prompt" size={14} />
           <span>Keymap</span>
         </button>
       </nav>
@@ -280,22 +274,40 @@ const restartServer = (language: string): void => {
           aria-label="Workstation security summary"
         >
           <div className="settings-trust-metric">
-            <span className="settings-trust-label">Execution Trust</span>
-            <span className="settings-trust-val">
-              {settings.workspace_trusted ? 'Trusted workspace' : 'Restricted sandbox'}
+            <span className="settings-trust-label">Workstation Trust</span>
+            <span
+              className={`settings-trust-val ${
+                settings.workspace_trusted ? 'is-ok' : 'is-warn'
+              }`}
+            >
+              <Icon
+                name={settings.workspace_trusted ? 'verified-check' : 'blocked-shield'}
+                size={12}
+              />
+              <span>{settings.workspace_trusted ? 'Trusted workspace' : 'Restricted sandbox'}</span>
             </span>
           </div>
           <div className="settings-trust-metric">
-            <span className="settings-trust-label">Data Boundary</span>
-            <span className="settings-trust-val">
-              {effectiveLocalOnly ? 'On-device only' : 'Cloud endpoints'}
+            <span className="settings-trust-label">Effective Privacy</span>
+            <span
+              className={`settings-trust-val ${effectiveLocalOnly ? 'is-ok' : ''}`}
+            >
+              <Icon
+                name={effectiveLocalOnly ? 'local-only-lock' : 'full-access-core'}
+                size={12}
+              />
+              <span>{effectiveLocalOnly ? 'Local-Only Lock Active' : 'Cloud endpoints allowed'}</span>
             </span>
           </div>
           <div className="settings-trust-metric">
-            <span className="settings-trust-label">Active Providers</span>
+            <span className="settings-trust-label">Scoped Grant Ceiling</span>
             <span className="settings-trust-val tabular-nums">
-              {PROVIDER_PRESETS.filter((p) => !isProviderDisabled(disabledProviders, p.id)).length}
-              /{PROVIDER_PRESETS.length}
+              <Icon name="ask-shield" size={12} />
+              <span>
+                Low / Med Only ·{' '}
+                {PROVIDER_PRESETS.filter((p) => !isProviderDisabled(disabledProviders, p.id)).length}
+                /{PROVIDER_PRESETS.length} providers
+              </span>
             </span>
           </div>
         </div>
@@ -528,7 +540,10 @@ const restartServer = (language: string): void => {
           <div className="settings-card" data-testid="scoped-grants-card">
             <div className="settings-card-header">
               <span className="settings-card-title">Scoped Grants</span>
-              <span className="settings-card-hint">{scopedGrants.length} active</span>
+              <span className="settings-card-hint tabular-nums">
+                <span>{scopedGrants.length} active</span>
+                <span> · High/Crit locked</span>
+              </span>
             </div>
             <p className="settings-card-hint">
               Session and project-level approval/denial rules. High and critical risk actions never persist allow grants.
@@ -824,7 +839,7 @@ const restartServer = (language: string): void => {
 
           {/* Filter Input */}
           <div className="keybind-search-wrapper">
-            <Search size={12} className="keybind-search-icon" />
+            <Icon name="search" size={12} className="keybind-search-icon" />
             <input
               className="keybind-search-input"
               type="text"

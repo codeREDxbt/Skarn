@@ -245,7 +245,119 @@ function diffLineClass(line: string): string {
   return 'is-same';
 }
 
+type SplitDiffRow = {
+  kind: 'hunk' | 'pair';
+  hunk?: string;
+  oldNum?: number;
+  oldText?: string;
+  oldClass?: 'is-del' | 'is-same' | 'is-empty';
+  newNum?: number;
+  newText?: string;
+  newClass?: 'is-add' | 'is-same' | 'is-empty';
+};
+
+function parseSplitDiff(text: string): SplitDiffRow[] {
+  const rows: SplitDiffRow[] = [];
+  const rawLines = text.split('\n');
+  let oldLine = 0;
+  let newLine = 0;
+  let pendingDels: Array<{ num: number; text: string }> = [];
+  let pendingAdds: Array<{ num: number; text: string }> = [];
+
+  const flushChanges = () => {
+    const maxLen = Math.max(pendingDels.length, pendingAdds.length);
+    for (let i = 0; i < maxLen; i++) {
+      const del = pendingDels[i];
+      const add = pendingAdds[i];
+      rows.push({
+        kind: 'pair',
+        oldNum: del?.num,
+        oldText: del?.text ?? '',
+        oldClass: del ? 'is-del' : 'is-empty',
+        newNum: add?.num,
+        newText: add?.text ?? '',
+        newClass: add ? 'is-add' : 'is-empty',
+      });
+    }
+    pendingDels = [];
+    pendingAdds = [];
+  };
+
+  for (const line of rawLines) {
+    if (
+      line.startsWith('diff --git') ||
+      line.startsWith('index ') ||
+      line.startsWith('---') ||
+      line.startsWith('+++')
+    ) {
+      continue;
+    }
+    const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    if (hunkMatch) {
+      flushChanges();
+      oldLine = Number.parseInt(hunkMatch[1], 10);
+      newLine = Number.parseInt(hunkMatch[2], 10);
+      rows.push({ kind: 'hunk', hunk: line });
+      continue;
+    }
+    if (line.startsWith('-') && oldLine > 0) {
+      pendingDels.push({ num: oldLine++, text: line.slice(1) });
+      continue;
+    }
+    if (line.startsWith('+') && newLine > 0) {
+      pendingAdds.push({ num: newLine++, text: line.slice(1) });
+      continue;
+    }
+    flushChanges();
+    if (oldLine > 0 || newLine > 0) {
+      const content = line.startsWith(' ') ? line.slice(1) : line;
+      rows.push({
+        kind: 'pair',
+        oldNum: oldLine > 0 ? oldLine++ : undefined,
+        oldText: content,
+        oldClass: 'is-same',
+        newNum: newLine > 0 ? newLine++ : undefined,
+        newText: content,
+        newClass: 'is-same',
+      });
+    }
+  }
+  flushChanges();
+  return rows;
+}
+
 function diffLines(text: string, label: string) {
+  const splitRows = parseSplitDiff(text);
+  if (splitRows.length > 0) {
+    return (
+      <div className="git-split-diff git-diff-readonly" role="region" aria-label={label}>
+        <div className="git-split-head">
+          <span className="git-split-head-cell">ORIGINAL · HEAD</span>
+          <span className="git-split-head-cell">PROPOSED · WORKING TREE</span>
+        </div>
+        <div className="git-split-body">
+          {splitRows.map((row, index) =>
+            row.kind === 'hunk' ? (
+              <div className="git-diff-line is-hunk" key={`h-${index}`}>
+                <span className="diff-line-content">{row.hunk}</span>
+              </div>
+            ) : (
+              <div className="git-split-row" key={`p-${index}`}>
+                <div className={`git-split-cell ${row.oldClass ?? 'is-same'}`}>
+                  <span className="diff-line-no tabular-nums">{row.oldNum ?? ''}</span>
+                  <span className="diff-line-content">{row.oldText || ' '}</span>
+                </div>
+                <div className={`git-split-cell ${row.newClass ?? 'is-same'}`}>
+                  <span className="diff-line-no tabular-nums">{row.newNum ?? ''}</span>
+                  <span className="diff-line-content">{row.newText || ' '}</span>
+                </div>
+              </div>
+            ),
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="git-diff-lines git-diff-readonly" role="region" aria-label={label}>
       {text.split('\n').map((line, index) => (

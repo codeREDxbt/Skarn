@@ -768,13 +768,20 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
 
                 {/* Alert Messages */}
                 {!error && !successMsg && (keyStatus?.source === 'keyring_error' || Boolean(keyStatus?.last_error?.trim())) && (
-                  <div className="connect-alert is-error" role="alert">
+                  <div className="connect-alert is-error is-keyring-recovery" role="alert">
                     <AlertCircle size={15} className="connect-alert-icon" aria-hidden="true" />
                     <span className="connect-alert-text">
                       {keyStatus?.source === 'keyring_error'
                         ? 'Saved key could not be read from Windows Credential Manager — please re-enter your API key.'
                         : keyStatus?.last_error}
                     </span>
+                    <button
+                      type="button"
+                      className="connect-recovery-btn"
+                      onClick={() => document.getElementById('api-key-input')?.focus()}
+                    >
+                      Re-enter API Key
+                    </button>
                   </div>
                 )}
 
