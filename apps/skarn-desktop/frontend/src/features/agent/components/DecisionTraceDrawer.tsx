@@ -1,5 +1,11 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, ShieldCheck } from '../../../components/icons';
+import {
+  ChevronDown,
+  ChevronRight,
+  ProblemsDiagGlyph,
+  TraceInspectGlyph,
+  VerifiedCheckGlyph,
+} from '../../../components/icons';
 import type { DecisionPhaseDto, DecisionTraceDto, ExecutionTierDto } from '../../../bridge/bridge';
 import { scrubDecisionText } from '../../decisions/decision-store';
 
@@ -86,24 +92,43 @@ export const DecisionTraceDrawer: React.FC<DecisionTraceDrawerProps> = ({
         }}
       >
         {open ? <ChevronDown size={11} aria-hidden="true" /> : <ChevronRight size={11} aria-hidden="true" />}
-        <ShieldCheck size={11} aria-hidden="true" />
+        <TraceInspectGlyph size={11} aria-hidden="true" />
         <span>Decision trace</span>
         <span className="decision-trace-pill">{tierLabel(trace.selected_tier)}</span>
-        <span className={`decision-trace-pill phase-${trace.phase}`}>{trace.phase}</span>
+        <span className={`decision-trace-pill phase-${trace.phase}`}>
+          {(trace.phase === 'verified' || trace.phase === 'executed') && (
+            <VerifiedCheckGlyph size={10} aria-hidden="true" />
+          )}
+          <span>{trace.phase}</span>
+        </span>
       </button>
 
       {open && (
         <div className="decision-trace-body">
+          <div className="decision-trace-section">
+            <div className="decision-trace-eyebrow">FSM Path</div>
+            <div className="decision-trace-fsm-rail" data-testid="decision-trace-fsm">
+              {trace.fsm_path.length > 1 ? (
+                <>
+                  <span className="decision-trace-fsm-trail">
+                    {`${trace.fsm_path.slice(0, -1).join(' → ')} → `}
+                  </span>
+                  <span className={`decision-trace-fsm-step is-terminal phase-${trace.phase}`}>
+                    {trace.fsm_path[trace.fsm_path.length - 1]}
+                  </span>
+                </>
+              ) : (
+                <span className={`decision-trace-fsm-step is-terminal phase-${trace.phase}`}>
+                  {trace.fsm_path[0]}
+                </span>
+              )}
+            </div>
+          </div>
+
           <div className="decision-trace-grid">
             <div className="decision-trace-row">
-              <span className="decision-trace-label">FSM Path</span>
-              <span className="decision-trace-value" data-testid="decision-trace-fsm">
-                {trace.fsm_path.join(' → ')}
-              </span>
-            </div>
-            <div className="decision-trace-row">
               <span className="decision-trace-label">Tier / Provider</span>
-              <span className="decision-trace-value">
+              <span className="decision-trace-value tabular-nums">
                 {tierLabel(trace.selected_tier)}
                 {trace.provider_id ? ` · ${scrubSecretText(trace.provider_id)}` : ''}
                 {trace.model_id ? ` (${scrubSecretText(trace.model_id)})` : ''}
@@ -129,7 +154,7 @@ export const DecisionTraceDrawer: React.FC<DecisionTraceDrawerProps> = ({
             (trace.calibrated_threshold !== undefined && trace.calibrated_threshold !== null) ? (
               <div className="decision-trace-row">
                 <span className="decision-trace-label">Calibration</span>
-                <span className="decision-trace-value">
+                <span className="decision-trace-value tabular-nums">
                   {trace.raw_confidence !== undefined && trace.raw_confidence !== null
                     ? `raw ${trace.raw_confidence.toFixed(2)}`
                     : 'raw —'}
@@ -141,14 +166,55 @@ export const DecisionTraceDrawer: React.FC<DecisionTraceDrawerProps> = ({
             ) : null}
           </div>
 
+          {trace.candidate_probabilities && trace.candidate_probabilities.length > 0 && (
+            <div className="decision-trace-section">
+              <div className="decision-trace-eyebrow tabular-nums">
+                Calibrated Probabilities
+                {trace.calibrated_threshold !== undefined && trace.calibrated_threshold !== null
+                  ? ` (min ${trace.calibrated_threshold.toFixed(2)})`
+                  : ''}
+              </div>
+              <div className="decision-trace-probs">
+                {trace.candidate_probabilities.map((cp, cpIdx) => {
+                  const pct = Math.max(0, Math.min(100, cp.probability * 100));
+                  const lower = cp.label.toLowerCase();
+                  const tone = lower.includes('escalate')
+                    ? 'is-info'
+                    : lower.includes('reject') || lower.includes('deny')
+                      ? 'is-muted'
+                      : cpIdx === 0
+                        ? 'is-ok'
+                        : 'is-info';
+                  return (
+                    <div key={cp.label} className="decision-trace-prob-row">
+                      <span className="decision-trace-prob-label">{scrubSecretText(cp.label)}</span>
+                      <div className="decision-trace-prob-track">
+                        <div
+                          className={`decision-trace-prob-fill ${tone}`}
+                          style={{ width: `${pct.toFixed(1)}%` }}
+                        />
+                      </div>
+                      <span className="decision-trace-prob-pct tabular-nums">{pct.toFixed(1)}%</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {items.length > 0 && (
             <div className="decision-trace-evidence" aria-label="Evidence trust tags">
-              <span className="decision-trace-label">Evidence Trust</span>
+              <span className="decision-trace-eyebrow">Evidence Trust Tags (Scrubbed)</span>
               <ul className="decision-trace-evidence-list">
                 {items.map((item, idx) => (
                   <li key={`${item.source_ref}-${idx}`} className="decision-trace-evidence-item">
                     <span className={`decision-evidence-trust trust-${item.trust}`}>
-                      {item.trust}
+                      {item.trust === 'verified_fact' ? (
+                        <VerifiedCheckGlyph size={10} aria-hidden="true" />
+                      ) : item.trust === 'untrusted_workspace' ? (
+                        <ProblemsDiagGlyph size={10} aria-hidden="true" />
+                      ) : null}
+                      <span>{item.trust}</span>
                     </span>
                     <span className="decision-evidence-ref">
                       {scrubSecretText(item.source_ref)}

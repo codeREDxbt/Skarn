@@ -77,7 +77,7 @@ export const AgentPlanCard: React.FC<AgentPlanCardProps> = ({
         <ol className="agent-plan-steps">
           {prompt.steps.map((step, index) => (
             <li key={`${index}-${step.title}`} className="agent-plan-step">
-              <span className="agent-plan-step-index" aria-hidden="true">
+              <span className="agent-plan-step-index tabular-nums" aria-hidden="true">
                 {index + 1}
               </span>
               <span className="agent-plan-step-body">

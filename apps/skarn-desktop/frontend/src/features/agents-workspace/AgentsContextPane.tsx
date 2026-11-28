@@ -1,22 +1,30 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { refreshTree, revealInExplorer, type BootstrapState, type FileTreeNode } from '../../bridge/bridge';
 import {
-  ChevronDown,
   ChevronRight,
   Copy,
   FolderOpen,
   Paperclip,
+  ProblemsDiagGlyph,
   RefreshCw,
+  VerifiedCheckGlyph,
 } from '../../components/icons';
+import { agentStore } from '../agent/agent-store';
 import { FileTypeIcon } from '../sidebar/FileTreeView';
 import { AgentsFilePreview, attachAgentFile } from './AgentsFilePreview';
 import { AgentsChangesView } from './AgentsChangesView';
 import './agents-context.css';
 
-type Tab = 'files' | 'changes';
+type Tab = 'files' | 'changes' | 'rules';
 const TAB_KEY = 'skarn:agents-last-context-tab';
 function initialTab(): Tab {
-  try { return localStorage.getItem(TAB_KEY) === 'changes' ? 'changes' : 'files'; } catch { return 'files'; }
+  try {
+    const saved = localStorage.getItem(TAB_KEY);
+    if (saved === 'changes' || saved === 'rules') return saved;
+    return 'files';
+  } catch {
+    return 'files';
+  }
 }
 
 export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) {
@@ -24,15 +32,35 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([bootstrap.file_tree.root?.path ?? '']));
   const [selected, setSelected] = useState<{ workspaceId: string; path: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [rulesSnapshot, setRulesSnapshot] = useState(() => {
+    const snap = typeof agentStore.getSnapshot === 'function' ? agentStore.getSnapshot() : undefined;
+    return {
+      rulesInEffect: snap?.rulesInEffect ?? bootstrap.rules_in_effect ?? [],
+      workspaceTrusted: snap?.workspaceTrusted ?? Boolean(bootstrap.settings?.workspace_trusted),
+    };
+  });
   const treeRef = useRef<HTMLDivElement>(null);
   const workspaceId = bootstrap.workspace.id;
   const selectedPath = selected?.workspaceId === workspaceId ? selected.path : null;
   const context = { core_instance_id: bootstrap.core_instance_id, workspace_id: workspaceId, session_id: null };
 
   useEffect(() => {
+    if (typeof agentStore.subscribe !== 'function') return;
+    const sync = () => {
+      const snap = agentStore.getSnapshot();
+      setRulesSnapshot({
+        rulesInEffect: snap.rulesInEffect ?? bootstrap.rules_in_effect ?? [],
+        workspaceTrusted: snap.workspaceTrusted ?? Boolean(bootstrap.settings?.workspace_trusted),
+      });
+    };
+    sync();
+    return agentStore.subscribe(sync);
+  }, [bootstrap]);
+
+  useEffect(() => {
     const listener = (event: Event) => {
       const requested = (event as CustomEvent<{ tab?: unknown }>).detail?.tab;
-      if (requested === 'files' || requested === 'changes') setTab(requested);
+      if (requested === 'files' || requested === 'changes' || requested === 'rules') setTab(requested);
     };
     window.addEventListener('skarn:agents-context-tab', listener);
     return () => window.removeEventListener('skarn:agents-context-tab', listener);
@@ -125,20 +153,134 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
   };
 
   const totalChanges = (bootstrap.git.files?.length ?? 0) || (bootstrap.git.changed_paths.length + bootstrap.git.staged_paths.length);
+  const rules = rulesSnapshot.rulesInEffect;
+  const activeRulesCount = rules.filter((rule) => rule.active).length;
+  const contextFiles = Array.from(
+    new Map(
+      [
+        ...(bootstrap.git.files ?? []).map((file) => [
+          file.path,
+          { path: file.path, status: file.staged ? 'A' : 'M' },
+        ]),
+        ...(bootstrap.git.changed_paths ?? []).map((path) => [path, { path, status: 'M' }]),
+        ...(bootstrap.buffers ?? [])
+          .filter((buf) => buf.dirty)
+          .map((buf) => [buf.path, { path: buf.path, status: 'M' }]),
+      ] as Array<[string, { path: string; status: string }]>,
+    ).values(),
+  );
 
   return <aside className="agents-context-pane" aria-label="Agent workspace context">
     <div className="agents-context-tabs" role="tablist" aria-label="Workspace context">
       <button id="agents-files-tab" role="tab" aria-selected={tab === 'files'} aria-controls="agents-context-content" onClick={() => setTab('files')}>Files</button>
       <button id="agents-changes-tab" role="tab" aria-selected={tab === 'changes'} aria-controls="agents-context-content" onClick={() => setTab('changes')}>
-        Changes
-        {totalChanges > 0 && <span className="agents-context-tab-counter" aria-hidden="true">{totalChanges}</span>}
+        <span>Changes</span>
+        {totalChanges > 0 && <span className="agents-context-tab-counter tabular-nums" aria-hidden="true">{totalChanges}</span>}
       </button>
-      <button type="button" title="Refresh workspace tree" aria-label="Refresh workspace tree"
+      <button id="agents-rules-tab" role="tab" aria-selected={tab === 'rules'} aria-controls="agents-context-content" onClick={() => setTab('rules')}>
+        <span>Rules</span>
+        {rules.length > 0 && (
+          <span className="agents-context-tab-counter tabular-nums" aria-hidden="true">
+            {activeRulesCount}/{rules.length}
+          </span>
+        )}
+      </button>
+      <button type="button" className="agents-context-refresh-btn" title="Refresh workspace tree" aria-label="Refresh workspace tree"
         onClick={() => perform(() => refreshTree(context))}><RefreshCw size={14} /></button>
     </div>
     {error && <p role="alert">{error}</p>}
-    <div id="agents-context-content" role="tabpanel" aria-labelledby={tab === 'files' ? 'agents-files-tab' : 'agents-changes-tab'}>
-      {!bootstrap.workspace.root ? <div className="agents-context-empty">Open a workspace in the Editor window.</div>
+    <div
+      id="agents-context-content"
+      role="tabpanel"
+      aria-labelledby={tab === 'files' ? 'agents-files-tab' : tab === 'changes' ? 'agents-changes-tab' : 'agents-rules-tab'}
+    >
+      {tab === 'rules' ? (
+        <div className="agents-rules-view" data-testid="agents-rules-view">
+          <div className={`agents-rules-boundary ${rulesSnapshot.workspaceTrusted ? 'is-trusted' : 'is-untrusted'}`}>
+            <div className="agents-rules-boundary-title">
+              {rulesSnapshot.workspaceTrusted ? (
+                <VerifiedCheckGlyph size={13} aria-hidden="true" />
+              ) : (
+                <ProblemsDiagGlyph size={13} aria-hidden="true" />
+              )}
+              <span>
+                {rulesSnapshot.workspaceTrusted
+                  ? 'Trusted workspace boundary'
+                  : 'Untrusted workspace boundary'}
+              </span>
+            </div>
+            <p className="agents-rules-boundary-desc">
+              {rulesSnapshot.workspaceTrusted
+                ? 'Workspace and global instruction sources are active.'
+                : 'Workspace rules are skipped until trusted.'}
+            </p>
+          </div>
+
+          <h3 className="agents-rules-heading">Loaded Instruction Sources</h3>
+          {rules.length === 0 ? (
+            <p className="agents-context-muted">No AGENTS.md or .skarn/rules sources loaded.</p>
+          ) : (
+            <ul className="agents-rules-cards">
+              {rules.map((rule) => {
+                const untrustedSkip =
+                  !rule.active &&
+                  (rule.inactive_reason === 'workspace_untrusted' || !rulesSnapshot.workspaceTrusted);
+                return (
+                  <li
+                    key={`${rule.scope}:${rule.path}`}
+                    className={`agents-rule-card ${rule.active ? 'is-active' : 'is-skipped'}`}
+                  >
+                    <div className="agents-rule-card-head">
+                      <span className="agents-rule-scope">{rule.scope}</span>
+                      <span className={`agents-rule-status ${rule.active ? 'is-active' : 'is-skipped'}`}>
+                        {rule.active ? (
+                          <VerifiedCheckGlyph size={10} aria-hidden="true" />
+                        ) : (
+                          <ProblemsDiagGlyph size={10} aria-hidden="true" />
+                        )}
+                        <span>
+                          {rule.active
+                            ? 'Active'
+                            : untrustedSkip
+                            ? 'Skipped (untrusted)'
+                            : rule.inactive_reason ?? 'Skipped'}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="agents-rule-path" title={rule.path}>{rule.path}</div>
+                    {rule.digest && (
+                      <div className="agents-rule-meta tabular-nums">
+                        sha256: {rule.digest.slice(0, 12)}
+                        {rule.scope === 'global' && rule.active ? ' · trusted user profile' : ''}
+                      </div>
+                    )}
+                    {untrustedSkip && (
+                      <div className="agents-rule-note">Cannot widen mode or override local_only</div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {contextFiles.length > 0 && (
+            <>
+              <h3 className="agents-rules-heading">Workspace Context Files</h3>
+              <ul className="agents-rules-files">
+                {contextFiles.slice(0, 12).map((file) => (
+                  <li key={file.path} className="agents-rules-file-row">
+                    <FileTypeIcon name={file.path.split(/[\\/]/).pop() || file.path} />
+                    <span className="agents-rules-file-path" title={file.path}>{file.path}</span>
+                    <span className={`agents-rules-file-badge status-${file.status.toLowerCase()}`}>
+                      {file.status}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      ) : !bootstrap.workspace.root ? <div className="agents-context-empty">Open a workspace in the Editor window.</div>
         : tab === 'changes' ? <AgentsChangesView key={workspaceId} bootstrap={bootstrap} />
         : <>
           <div ref={treeRef} className="agents-context-tree" role="tree" aria-label="Workspace files">

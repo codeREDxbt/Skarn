@@ -7,15 +7,21 @@
 // - User message bubble actions: Copy, Rewind, Edit, Retry with sleek tooltips
 import React, { useRef, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import {
-  AlertCircle,
-  BrainCircuit,
-  ChevronDown,
+  ProblemsDiagGlyph,
   Copy,
   Check,
   Edit,
-  RotateLeft,
+  UndoTurnGlyph,
+  ReapplyGlyph,
   DirectSend,
   X,
+  FileText,
+  FileTsGlyph,
+  FileRsGlyph,
+  FileCssGlyph,
+  FileJsonGlyph,
+  FileMdGlyph,
+  VerifiedCheckGlyph,
 } from '../../../components/icons';
 import type { ChatMessage, ThinkingState, AgentMetrics, QueuedPrompt } from '../types';
 import type { TurnCheckpointSummaryDto } from '../../../bridge/bridge';
@@ -42,6 +48,18 @@ const SUGGESTIONS = [
   'Find TODOs and unhandled edge cases',
   'Review the workspace for bugs',
 ];
+
+function conflictFileIcon(path: string) {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.rs')) return <FileRsGlyph size={12} aria-hidden="true" />;
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.js') || lower.endsWith('.jsx')) {
+    return <FileTsGlyph size={12} aria-hidden="true" />;
+  }
+  if (lower.endsWith('.css') || lower.endsWith('.scss')) return <FileCssGlyph size={12} aria-hidden="true" />;
+  if (lower.endsWith('.json') || lower.endsWith('.toml')) return <FileJsonGlyph size={12} aria-hidden="true" />;
+  if (lower.endsWith('.md')) return <FileMdGlyph size={12} aria-hidden="true" />;
+  return <FileText size={12} aria-hidden="true" />;
+}
 
 /** Distance from the bottom (px) that still counts as "following" the stream. */
 const NEAR_BOTTOM_THRESHOLD_PX = 120;
@@ -320,7 +338,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                         title="Rewind conversation to this checkpoint (restores draft & rolls back turns)"
                         aria-label="Rewind here"
                       >
-                        <RotateLeft size={12} />
+                        <UndoTurnGlyph size={12} />
                         <span className="btn-tooltip-label">Rewind</span>
                       </button>
 
@@ -349,7 +367,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                         title="Retry this prompt (removes the failed tail and re-sends once)"
                         aria-label="Retry from this prompt"
                       >
-                        <RotateLeft size={12} />
+                        <ReapplyGlyph size={12} />
                         <span className="btn-tooltip-label">Retry</span>
                       </button>
                     </div>
@@ -440,31 +458,36 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                     const busy = storeState.checkpointBusyTurnId === cp.turn_id;
                     return (
                       <div className="turn-checkpoint-actions" data-testid={`turn-checkpoint-${cp.turn_id}`}>
-                        <span className="turn-checkpoint-files">
-                          {cp.files.length} {cp.files.length === 1 ? 'file' : 'files'}
-                          {cp.undone ? ' · undone' : ''}
+                        <span className="turn-checkpoint-files tabular-nums">
+                          <VerifiedCheckGlyph size={11} className="turn-checkpoint-check" aria-hidden="true" />
+                          <span>
+                            Turn {cp.turn_id} · {cp.files.length} {cp.files.length === 1 ? 'file' : 'files'}
+                            {cp.undone ? ' · undone' : ''}
+                          </span>
                         </span>
-                        {cp.undone ? (
-                          <button
-                            type="button"
-                            className="turn-checkpoint-btn"
-                            disabled={busy || inFlight}
-                            onClick={() => void agentStore.reapplyTurn(cp.turn_id)}
-                          >
-                            <RotateLeft size={11} aria-hidden="true" />
-                            <span>{busy ? 'Reapplying…' : 'Reapply'}</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="turn-checkpoint-btn"
-                            disabled={busy || inFlight}
-                            onClick={() => void agentStore.undoTurn(cp.turn_id)}
-                          >
-                            <RotateLeft size={11} aria-hidden="true" />
-                            <span>{busy ? 'Undoing…' : 'Undo turn'}</span>
-                          </button>
-                        )}
+                        <div className="turn-checkpoint-buttons">
+                          {cp.undone ? (
+                            <button
+                              type="button"
+                              className="turn-checkpoint-btn"
+                              disabled={busy || inFlight}
+                              onClick={() => void agentStore.reapplyTurn(cp.turn_id)}
+                            >
+                              <ReapplyGlyph size={11} aria-hidden="true" />
+                              <span>{busy ? 'Reapplying…' : 'Reapply'}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="turn-checkpoint-btn"
+                              disabled={busy || inFlight}
+                              onClick={() => void agentStore.undoTurn(cp.turn_id)}
+                            >
+                              <UndoTurnGlyph size={11} aria-hidden="true" />
+                              <span>{busy ? 'Undoing…' : 'Undo turn'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })()}
@@ -485,31 +508,36 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                   className="turn-checkpoint-actions"
                   data-testid={`turn-checkpoint-${cp.turn_id}`}
                 >
-                  <span className="turn-checkpoint-files">
-                    Turn {cp.turn_id} · {cp.files.map((f) => f.path).join(', ')}
-                    {cp.undone ? ' (undone)' : ''}
+                  <span className="turn-checkpoint-files tabular-nums">
+                    <VerifiedCheckGlyph size={11} className="turn-checkpoint-check" aria-hidden="true" />
+                    <span>
+                      Turn {cp.turn_id} · {cp.files.map((f) => f.path).join(', ')}
+                      {cp.undone ? ' (undone)' : ''}
+                    </span>
                   </span>
-                  {cp.undone ? (
-                    <button
-                      type="button"
-                      className="turn-checkpoint-btn"
-                      disabled={busy || inFlight}
-                      onClick={() => void agentStore.reapplyTurn(cp.turn_id)}
-                    >
-                      <RotateLeft size={11} aria-hidden="true" />
-                      <span>{busy ? 'Reapplying…' : 'Reapply'}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="turn-checkpoint-btn"
-                      disabled={busy || inFlight}
-                      onClick={() => void agentStore.undoTurn(cp.turn_id)}
-                    >
-                      <RotateLeft size={11} aria-hidden="true" />
-                      <span>{busy ? 'Undoing…' : 'Undo turn'}</span>
-                    </button>
-                  )}
+                  <div className="turn-checkpoint-buttons">
+                    {cp.undone ? (
+                      <button
+                        type="button"
+                        className="turn-checkpoint-btn"
+                        disabled={busy || inFlight}
+                        onClick={() => void agentStore.reapplyTurn(cp.turn_id)}
+                      >
+                        <ReapplyGlyph size={11} aria-hidden="true" />
+                        <span>{busy ? 'Reapplying…' : 'Reapply'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="turn-checkpoint-btn"
+                        disabled={busy || inFlight}
+                        onClick={() => void agentStore.undoTurn(cp.turn_id)}
+                      >
+                        <UndoTurnGlyph size={11} aria-hidden="true" />
+                        <span>{busy ? 'Undoing…' : 'Undo turn'}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -525,32 +553,50 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
             data-testid="checkpoint-conflict-dialog"
           >
             <div className="checkpoint-conflict-header">
-              <AlertCircle size={13} aria-hidden="true" />
-              <strong id="checkpoint-conflict-title">
-                {checkpointConflict.action === 'undo' ? 'Undo turn' : 'Reapply'} aborted — manual edits detected
-              </strong>
+              <div className="checkpoint-conflict-title-wrap">
+                <ProblemsDiagGlyph size={14} className="checkpoint-conflict-icon" aria-hidden="true" />
+                <strong id="checkpoint-conflict-title">
+                  {checkpointConflict.action === 'undo' ? 'Undo turn' : 'Reapply'} aborted — manual edits detected
+                </strong>
+              </div>
+              <span className="checkpoint-conflict-tag">CheckpointConflict</span>
             </div>
-            {checkpointConflict.message && (
-              <p className="checkpoint-conflict-message">{checkpointConflict.message}</p>
-            )}
+            <p className="checkpoint-conflict-message">
+              {checkpointConflict.message ||
+                'All-or-nothing preflight halted before touching workspace files. Inspect buffer drift below:'}
+            </p>
             {checkpointConflict.conflicts.length > 0 && (
-              <ul className="checkpoint-conflict-list">
-                {checkpointConflict.conflicts.map((conflict) => (
-                  <li key={`${conflict.path}:${conflict.reason}`} className="checkpoint-conflict-item">
-                    <span className="checkpoint-conflict-path">{conflict.path}</span>
-                    <span className="checkpoint-conflict-reason">{conflict.reason}</span>
-                  </li>
-                ))}
-              </ul>
+              <div className="checkpoint-conflict-well">
+                <div className="checkpoint-conflict-cols" aria-hidden="true">
+                  <span>Drifted File Path</span>
+                  <span>Preflight Reason</span>
+                </div>
+                <ul className="checkpoint-conflict-list">
+                  {checkpointConflict.conflicts.map((conflict) => (
+                    <li key={`${conflict.path}:${conflict.reason}`} className="checkpoint-conflict-item">
+                      <span className="checkpoint-conflict-path">
+                        <span className="checkpoint-conflict-file-icon">{conflictFileIcon(conflict.path)}</span>
+                        <span>{conflict.path}</span>
+                      </span>
+                      <span className="checkpoint-conflict-reason">{conflict.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
-            <div className="checkpoint-conflict-actions">
-              <button
-                type="button"
-                className="checkpoint-conflict-dismiss"
-                onClick={() => agentStore.dismissCheckpointConflict()}
-              >
-                Dismiss
-              </button>
+            <div className="checkpoint-conflict-footer">
+              <span className="checkpoint-conflict-meta tabular-nums">
+                Turn {checkpointConflict.turnId} snapshot preserved · 0 bytes overwritten
+              </span>
+              <div className="checkpoint-conflict-actions">
+                <button
+                  type="button"
+                  className="checkpoint-conflict-dismiss"
+                  onClick={() => agentStore.dismissCheckpointConflict()}
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
         )}

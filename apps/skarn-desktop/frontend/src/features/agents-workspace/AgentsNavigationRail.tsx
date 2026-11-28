@@ -5,14 +5,14 @@ import { agentStore } from '../agent/agent-store';
 import { AgentSessionContextMenu } from '../agent/components/AgentSessionContextMenu';
 import {
   Add,
+  AgentSparkGlyph,
   CloseIcon,
-  DirectSend,
   GitBranch,
   Messages1,
   More,
   Search,
   Setting2,
-  Zap,
+  WorkflowsGlyph,
 } from '../../components/icons';
 import {
   filterNavigationSessions, formatSessionDate, groupNavigationSessions, mergeNavigationSessions, sessionAttention,
@@ -94,8 +94,8 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
         {(['conversation', 'automations', 'customizations'] as const).map((item) => (
           <button key={item} className="agents-nav-page-btn" type="button" aria-current={page === item ? 'page' : undefined}
             onClick={() => onNavigate(item)}>
-            {item === 'conversation' ? <><DirectSend size={14} aria-hidden="true" /><span>Conversations</span></>
-              : item === 'automations' ? <><Zap size={14} aria-hidden="true" /><span>Automations</span></>
+            {item === 'conversation' ? <><AgentSparkGlyph size={14} aria-hidden="true" /><span>Conversations</span></>
+              : item === 'automations' ? <><WorkflowsGlyph size={14} aria-hidden="true" /><span>Automations</span></>
               : <><Setting2 size={14} aria-hidden="true" /><span>Customizations</span></>}
           </button>
         ))}
@@ -124,29 +124,22 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
           </select>
         </label>
         <div className="agents-nav-filter-chips" role="group" aria-label="Quick filters">
-          <button type="button" className={`agents-nav-chip${filter === 'all' ? ' is-active' : ''}`} onClick={() => setFilter('all')}>
+          <button type="button" className={`agents-nav-chip${filter === 'all' ? ' is-active' : ''}`} onClick={() => setFilter('all')} title="All sessions">
             <span>All</span>
-            <span className="agents-nav-chip-count">{rows.length}</span>
+            <span className="agents-nav-chip-count tabular-nums">{rows.length}</span>
           </button>
-          {runningCount > 0 && (
-            <button type="button" className={`agents-nav-chip${filter === 'running' ? ' is-active' : ''}`} onClick={() => setFilter('running')}>
-              <span className="agents-nav-dot-pulse" aria-hidden="true" />
-              <span>Running</span>
-              <span className="agents-nav-chip-count">{runningCount}</span>
-            </button>
-          )}
-          {attentionCount > 0 && (
-            <button type="button" className={`agents-nav-chip${filter === 'attention' ? ' is-active' : ''}`} onClick={() => setFilter('attention')}>
-              <span>Attention</span>
-              <span className="agents-nav-chip-count">{attentionCount}</span>
-            </button>
-          )}
-          {pinnedCount > 0 && (
-            <button type="button" className={`agents-nav-chip${filter === 'pinned' ? ' is-active' : ''}`} onClick={() => setFilter('pinned')}>
-              <span>Pinned</span>
-              <span className="agents-nav-chip-count">{pinnedCount}</span>
-            </button>
-          )}
+          <button type="button" className={`agents-nav-chip${filter === 'running' ? ' is-active' : ''}`} onClick={() => setFilter('running')} title="Running sessions">
+            <span>Run</span>
+            <span className="agents-nav-chip-count tabular-nums">{runningCount}</span>
+          </button>
+          <button type="button" className={`agents-nav-chip${filter === 'attention' ? ' is-active' : ''}`} onClick={() => setFilter('attention')} title="Sessions needing attention">
+            <span>Attn</span>
+            <span className="agents-nav-chip-count tabular-nums">{attentionCount}</span>
+          </button>
+          <button type="button" className={`agents-nav-chip${filter === 'pinned' ? ' is-active' : ''}`} onClick={() => setFilter('pinned')} title="Pinned sessions">
+            <span>Pin</span>
+            <span className="agents-nav-chip-count tabular-nums">{pinnedCount}</span>
+          </button>
         </div>
       </div>
       {(error || state.sessionError) && <p role="alert">{error || state.sessionError}</p>}

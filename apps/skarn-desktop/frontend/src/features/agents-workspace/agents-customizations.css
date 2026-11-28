@@ -42,14 +42,15 @@
   min-width: 0;
   margin: 0;
   padding: 20px var(--space-5);
-  background: var(--agents-surface-card);
-  border: 1px solid var(--agents-border-card);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-2);
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  box-shadow: var(--elev-card);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .agents-workspace .agents-customizations-card:hover {
-  border-color: var(--agents-border-hover);
+  border-color: var(--grid-intersect);
 }
 
 .agents-workspace .agents-customizations-card h2 {
@@ -64,25 +65,26 @@
   box-sizing: border-box;
   width: 100%;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--agents-border-subtle);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
-  background: var(--agents-canvas);
+  background: var(--ink-well);
+  box-shadow: var(--elev-well);
   color: var(--fg-default);
   font: inherit;
   font-size: var(--type-sm);
   outline: none;
-  transition: border-color var(--dur-instant) var(--ease-calm);
+  transition: border-color var(--dur-hover) var(--ease-out);
 }
 
 .agents-workspace .agents-customizations-card select:focus-visible,
 .agents-workspace .agents-customizations-card textarea:focus-visible {
-  border-color: var(--fg-default);
+  border-color: var(--focus-color);
 }
 
 .agents-workspace .agents-customizations-card select:disabled,
 .agents-workspace .agents-customizations-card textarea:disabled {
   color: var(--fg-disabled);
-  border-color: var(--ink-hi);
+  border-color: var(--grid-minor);
   cursor: default;
 }
 
@@ -97,33 +99,38 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
-  border: 1px solid var(--agents-border-card);
+  padding: 6px 14px;
+  border: 1px solid var(--fg-bright);
   border-radius: var(--radius-1);
-  background: var(--agents-surface-card);
-  color: var(--fg-bright);
+  background: var(--fg-bright);
+  box-shadow: var(--elev-key);
+  color: var(--accent-ink);
   font-size: var(--type-xs);
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-semibold);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  transition: opacity var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .agents-workspace .agents-customizations-card button:hover:not(:disabled) {
-  background: var(--agents-surface-hover);
-  border-color: var(--agents-border-hover);
+  opacity: 0.92;
+  box-shadow: var(--elev-key-hover);
 }
 
 .agents-workspace .agents-customizations-card button:active:not(:disabled) {
-  background: var(--agents-surface-active);
+  transform: translateY(var(--press-travel));
+  box-shadow: var(--elev-key-active);
 }
 
 .agents-workspace .agents-customizations-card button:disabled {
   cursor: default;
   color: var(--fg-disabled);
-  border-color: var(--ink-hi);
-  background: transparent;
+  border-color: var(--grid-minor);
+  background: var(--ink-low);
+  box-shadow: none;
 }
 
 .agents-workspace .agents-customizations-card button:focus-visible {

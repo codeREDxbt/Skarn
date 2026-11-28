@@ -9,7 +9,17 @@
 // SwitchSession commands; a rejected command shows its message and creates
 // nothing locally.
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
-import { Code2, Columns, ShieldCheck, Square } from '../../../components/icons';
+import {
+  AgentSparkGlyph,
+  AgentsWindowGlyph,
+  AskShieldGlyph,
+  AutoEditBoltGlyph,
+  Code2,
+  Columns,
+  GitBranch,
+  StopSquareGlyph,
+  VerifiedCheckGlyph,
+} from '../../../components/icons';
 import { agentStore, getComposerGate } from '../agent-store';
 import { AgentSessionTabs } from './AgentSessionTabs';
 import { AgentSessionContextMenu } from './AgentSessionContextMenu';
@@ -145,8 +155,12 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
               role="status"
               title="Auto-edit is active: file writes, edits and deletes apply immediately for this session. Bash commands still ask for approval."
             >
-              <ShieldCheck size={11} aria-hidden="true" />
-              Auto-edit
+              {state.permissionMode === 'auto_edit' ? (
+                <AutoEditBoltGlyph size={11} aria-hidden="true" />
+              ) : (
+                <AskShieldGlyph size={11} aria-hidden="true" />
+              )}
+              <span>{state.permissionMode === 'full_access' ? 'Full access' : 'Auto-edit'}</span>
             </span>
           )}
 
@@ -158,7 +172,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
             title={state.inFlight ? 'Stop the running agent turn (Esc)' : 'No agent turn is running'}
             aria-label="Stop agent run"
           >
-            <Square size={11} aria-hidden="true" />
+            <StopSquareGlyph size={11} aria-hidden="true" />
             <span>Stop</span>
           </button>
         </div>
@@ -176,7 +190,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
           </button>
           <button
             type="button"
-            className={`agent-view-tab ${activeTab === 'plan' ? 'is-active' : ''}`}
+            className={`agent-view-tab tabular-nums ${activeTab === 'plan' ? 'is-active' : ''}`}
             onClick={() => setActiveTab('plan')}
             aria-pressed={activeTab === 'plan'}
             disabled={Boolean(activeChild)}
@@ -188,7 +202,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
 
           <button
             type="button"
-            className={`agent-view-tab ${tracePopoverOpen ? 'is-active' : ''}`}
+            className={`agent-view-tab tabular-nums ${tracePopoverOpen ? 'is-active' : ''}`}
             onClick={() => setTracePopoverOpen((open) => !open)}
             aria-expanded={tracePopoverOpen}
             aria-controls={tracePopoverOpen ? 'session-trace-popover' : undefined}
@@ -205,7 +219,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
                  childId: state.activeSubagentId ?? undefined, workspaceId: state.workspace?.id }))
                  .catch((error: unknown) => setWindowError(error instanceof Error ? error.message : String(error)));
             }}>
-            <Columns size={12} aria-hidden="true" />
+            <AgentsWindowGlyph size={12} aria-hidden="true" />
           </button>
 
           <div className="agent-exit-group" role="group" aria-label="Switch workspace view">
@@ -311,58 +325,117 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
         aria-labelledby={presentation === 'sidebar' ? activeSessionTabId : undefined}
       >
         <div className="agent-parent-layer" aria-hidden={activeChild ? true : undefined}>
-        {activeTab === 'feed' ? (
           <div className="agent-feed-column">
-            <div className="agent-chat-content">
-              {hasMessages ? (
-                <AgentExecutionFeed
-                  scrollKey={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${presentation}`}
-                  surface={presentation === 'agents' ? 'agents' : 'main'}
-                  messages={state.messages}
-                  inFlight={state.inFlight}
-                  thinkingState={state.thinkingState}
-                  metrics={state.metrics}
-                  promptQueue={state.promptQueue}
-                />
-              ) : (
-                <div className="agent-body">
-                  <div className="agent-welcome">
-                    <div className="agent-welcome-brand" aria-hidden="true">
-                      <div className="agent-welcome-brand-ambient" />
-                      <div className="agent-welcome-brand-stage">
-                        <BrandMark className="agent-welcome-brand-mark" />
-                        <span className="agent-welcome-pulse-ring" />
+            {activeTab === 'feed' ? (
+              <>
+                {presentation === 'agents' && state.todos.length > 0 && (
+                  <section className="agents-plan-summary-card" aria-label="Active session plan">
+                    <div className="agents-plan-summary-header">
+                      <div className="agents-plan-summary-title">
+                        <AgentSparkGlyph size={12} className="agents-plan-summary-spark" aria-hidden="true" />
+                        <span>Plan{activeSession?.title ? ` · ${activeSession.title}` : ''}</span>
+                      </div>
+                      <div className="agents-plan-summary-meta">
+                        <span className="agents-plan-step-counter tabular-nums">
+                          {state.todos.filter((t) => t.status === 'completed').length} / {state.todos.length} steps
+                        </span>
+                        {bootstrap?.git && ((bootstrap.git.changed_paths?.length ?? 0) > 0 || bootstrap.git.branch) && (
+                          <span className="agents-plan-git-pill tabular-nums">
+                            {(bootstrap.git.changed_paths?.length ?? 0) > 0 && (
+                              <span className="agents-plan-git-files">+{bootstrap.git.changed_paths.length} files</span>
+                            )}
+                            {bootstrap.git.branch && (
+                              <span className="agents-plan-git-branch">
+                                <GitBranch size={10} aria-hidden="true" />
+                                <span>{bootstrap.git.branch}</span>
+                              </span>
+                            )}
+                          </span>
+                        )}
                       </div>
                     </div>
-                    <h2 className="agent-welcome-heading">What are we building today?</h2>
-                    <p className="agent-welcome-sub">Ask about the code, or describe a change.</p>
-                    {workspaceName ? (
-                      <p className="agent-welcome-workspace" title={workspaceName}>
-                        {workspaceName}
-                      </p>
-                    ) : null}
-                    <div className="agent-suggestions" role="group" aria-label="Suggested prompts">
-                      {suggestions.map((suggestion) => (
-                        <button
-                          key={suggestion}
-                          type="button"
-                          className="agent-chip"
-                          disabled={!gate.ready}
-                          title={gate.ready ? undefined : gate.message ?? undefined}
-                          onClick={() => {
-                             const context = presentation === 'agents' ? undefined : activeEditorContext();
-                            if (context) agentStore.sendUserMessage(suggestion, false, context);
-                            else agentStore.sendUserMessage(suggestion);
-                          }}
-                        >
-                          {suggestion}
-                        </button>
+                    <ul className="agents-plan-summary-list">
+                      {state.todos.map((todo) => (
+                        <li key={todo.id} className={`agents-plan-summary-row is-${todo.status}`}>
+                          <span className="agents-plan-row-icon" aria-hidden="true">
+                            {todo.status === 'completed' ? (
+                              <VerifiedCheckGlyph size={12} />
+                            ) : (
+                              <span className={`agents-plan-row-dot is-${todo.status}`} />
+                            )}
+                          </span>
+                          <span className="agents-plan-row-text">{todo.text}</span>
+                          <span className="agents-plan-row-status">
+                            {todo.status === 'completed'
+                              ? 'Completed'
+                              : todo.status === 'in_progress'
+                              ? 'In Progress'
+                              : 'Pending'}
+                          </span>
+                        </li>
                       ))}
+                    </ul>
+                  </section>
+                )}
+                <div className="agent-chat-content">
+                  {hasMessages ? (
+                    <AgentExecutionFeed
+                      scrollKey={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${presentation}`}
+                      surface={presentation === 'agents' ? 'agents' : 'main'}
+                      messages={state.messages}
+                      inFlight={state.inFlight}
+                      thinkingState={state.thinkingState}
+                      metrics={state.metrics}
+                      promptQueue={state.promptQueue}
+                    />
+                  ) : (
+                    <div className="agent-body">
+                      <div className="agent-welcome">
+                        <div className="agent-welcome-brand" aria-hidden="true">
+                          <div className="agent-welcome-brand-ambient" />
+                          <div className="agent-welcome-brand-stage">
+                            <BrandMark className="agent-welcome-brand-mark" />
+                            <span className="agent-welcome-pulse-ring" />
+                          </div>
+                        </div>
+                        <h2 className="agent-welcome-heading">What are we building today?</h2>
+                        <p className="agent-welcome-sub">Ask about the code, or describe a change.</p>
+                        {workspaceName ? (
+                          <p className="agent-welcome-workspace" title={workspaceName}>
+                            {workspaceName}
+                          </p>
+                        ) : null}
+                        <div className="agent-suggestions" role="group" aria-label="Suggested prompts">
+                          {suggestions.map((suggestion) => (
+                            <button
+                              key={suggestion}
+                              type="button"
+                              className="agent-chip"
+                              disabled={!gate.ready}
+                              title={gate.ready ? undefined : gate.message ?? undefined}
+                              onClick={() => {
+                                 const context = presentation === 'agents' ? undefined : activeEditorContext();
+                                if (context) agentStore.sendUserMessage(suggestion, false, context);
+                                else agentStore.sendUserMessage(suggestion);
+                              }}
+                            >
+                              {suggestion}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </>
+            ) : (
+              <div className="agent-plan-scroll">
+                <AgentPlanSpine
+                  todos={state.todos}
+                  gitStatus={bootstrap?.git}
+                />
+              </div>
+            )}
 
             <AgentComposer
               surface={presentation === 'agents' ? 'agents' : 'main'}
@@ -376,25 +449,6 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
               promptHistory={state.promptHistory}
             />
           </div>
-        ) : (
-<div className="agent-feed-column">
-            <div className="agent-plan-scroll">
-              <AgentPlanSpine
-                todos={state.todos}
-                gitStatus={bootstrap?.git}
-              />
-            </div>
-
-            <AgentComposer
-              surface={presentation === 'agents' ? 'agents' : 'main'}
-              inFlight={state.inFlight}
-              streamingActivityLevel={state.streamingActivityLevel}
-              permissionMode={state.permissionMode}
-              reasoningEffort={state.reasoningEffort}
-              promptHistory={state.promptHistory}
-            />
-          </div>
-        )}
         </div>
         {activeChild && (
           <div className="subagent-session-layer">

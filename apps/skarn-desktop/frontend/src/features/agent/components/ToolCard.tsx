@@ -18,9 +18,12 @@ import {
   X,
   ChevronDown,
   ChevronRight,
-  ShieldAlert,
+  AskShieldGlyph,
+  BlockedShieldGlyph,
+  LocalOnlyLockGlyph,
+  VerifiedCheckGlyph,
+  CountdownClockGlyph,
   Copy,
-  Clock,
   Columns,
 } from '../../../components/icons';
 import type { AgentToolCall } from '../types';
@@ -326,7 +329,9 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
     <div
       className={`agent-tool-card tool-${tool.toolName} status-${tool.status} ${
         expanded ? 'is-expanded' : ''
-      } ${isApproval ? 'is-approval-pending' : ''}`}
+      } ${isApproval ? 'is-approval-pending' : ''} ${
+        highOrCriticalRisk ? 'is-high-risk' : ''
+      } ${tool.policyBlocked ? 'is-policy-blocked' : ''}`}
       tabIndex={isApproval ? 0 : undefined}
       onKeyDown={handleCardKeyDown}
       role={isApproval ? 'group' : undefined}
@@ -395,7 +400,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
 
           {/* Diff badge if present (+X -Y) */}
           {tool.diff && (
-            <span className="tool-diff-badge" title={`+${tool.diff.added} / -${tool.diff.removed}`}>
+            <span className="tool-diff-badge tabular-nums" title={`+${tool.diff.added} / -${tool.diff.removed}`}>
               <span className="diff-add">+{tool.diff.added}</span>
               <span className="diff-remove">-{tool.diff.removed}</span>
             </span>
@@ -404,10 +409,10 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
           {/* Elapsed Duration Badge */}
           {durationText && (
             <span
-              className={`tool-duration-badge ${isRunning ? 'is-running' : ''}`}
+              className={`tool-duration-badge tabular-nums ${isRunning ? 'is-running' : ''}`}
               title="Execution duration"
             >
-              <Clock size={10} className="duration-icon" />
+              <CountdownClockGlyph size={10} className="duration-icon" />
               <span>{durationText}</span>
             </span>
           )}
@@ -419,12 +424,13 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
               title="Blocked by Skarn policy"
               data-testid="tool-blocked-badge"
             >
-              Blocked
+              <BlockedShieldGlyph size={11} aria-hidden="true" />
+              <span>Blocked</span>
             </span>
           ) : (
             tool.exitCode !== undefined && (
               <span
-                className={`tool-exit-badge ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
+                className={`tool-exit-badge tabular-nums ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
                 title="Exit code"
               >
                 exit {tool.exitCode}
@@ -434,19 +440,42 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
 
           {/* Status Indicator */}
           <span className="tool-status-glyph">
-            {isRunning && <span className="tool-spinner" aria-label="Running" />}
+            {isRunning && (
+              <svg
+                className="tool-running-arc"
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-label="Running"
+              >
+                <circle
+                  cx="8"
+                  cy="8"
+                  r="5.5"
+                  stroke="var(--grid-major)"
+                  strokeWidth="1.5"
+                />
+                <path
+                  d="M 8 2.5 A 5.5 5.5 0 1 1 2.5 8"
+                  stroke="var(--info)"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            )}
             {isApproval && (
               <span className="tool-approval-pill">
-                <ShieldAlert size={11} />
-                Review
+                <AskShieldGlyph size={11} aria-hidden="true" />
+                <span>Review</span>
               </span>
             )}
             {isSuccess && (
               <span className="tool-glyph-ok" aria-label="Completed">
-                <Check size={12} />
+                <VerifiedCheckGlyph size={12} />
               </span>
             )}
-            {isError && (
+            {isError && !tool.policyBlocked && (
               <span className="tool-glyph-err" aria-label="Error">
                 <X size={12} />
               </span>
@@ -627,7 +656,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
               )}
               {highOrCriticalRisk && (
                 <div className="approval-risk-ceiling" data-testid="approval-risk-ceiling">
-                  <ShieldAlert size={11} aria-hidden="true" />
+                  <BlockedShieldGlyph size={12} aria-hidden="true" />
                   <span>{effectiveRisk} risk: persistent session/project allow disabled</span>
                 </div>
               )}
@@ -636,6 +665,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                   <button
                     type="button"
                     className="btn-deny"
+                    aria-label="Deny once"
                     disabled={tool.decisionSubmitting}
                     onClick={() =>
                       void agentStore.handleScopedApprovalDecision(
@@ -646,12 +676,15 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                     }
                     title="Deny this action once (Esc)"
                   >
-                    <X size={12} className="btn-icon" />
-                    <span>Deny once</span>
+                    <X size={12} className="btn-icon" aria-hidden="true" />
+                    <span>
+                      Deny once <span className="approval-key-hint">(Esc)</span>
+                    </span>
                   </button>
                   <button
                     type="button"
                     className="btn-approve"
+                    aria-label="Allow once"
                     disabled={tool.decisionSubmitting}
                     onClick={() =>
                       void agentStore.handleScopedApprovalDecision(
@@ -662,50 +695,26 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                     }
                     title="Allow this action once (Enter)"
                   >
-                    <Check size={12} className="btn-icon" />
-                    <span>Allow once</span>
+                    <VerifiedCheckGlyph size={12} className="btn-icon" aria-hidden="true" />
+                    <span>
+                      Allow once <span className="approval-key-hint">(Enter)</span>
+                    </span>
                   </button>
                 </div>
 
-                <div className="approval-actions approval-actions-scoped">
-                  <div className="approval-actions-deny-group">
-                    <button
-                      type="button"
-                      className="btn-deny btn-deny-scoped"
-                      disabled={tool.decisionSubmitting}
-                      onClick={() =>
-                        void agentStore.handleScopedApprovalDecision(
-                          tool.approvalId!,
-                          'deny_session',
-                          targetInfo?.path,
-                        )
-                      }
-                      title="Always deny matching target for this session"
-                    >
-                      <span>Always deny (session)</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-deny btn-deny-scoped"
-                      disabled={tool.decisionSubmitting}
-                      onClick={() =>
-                        void agentStore.handleScopedApprovalDecision(
-                          tool.approvalId!,
-                          'deny_project',
-                          targetInfo?.path,
-                        )
-                      }
-                      title="Always deny matching target for this project"
-                    >
-                      <span>Always deny (project)</span>
-                    </button>
-                  </div>
+                <div className="approval-scope-header">
+                  {highOrCriticalRisk
+                    ? 'Scoped persistence (ceiling enforced)'
+                    : 'Scoped persistence'}
+                </div>
 
-                  {persistentAllowAllowed && (
-                    <div className="approval-actions-allow-group">
+                <div className="approval-actions-grid">
+                  {persistentAllowAllowed ? (
+                    <>
                       <button
                         type="button"
                         className="btn-approve-all"
+                        aria-label="Always allow (session)"
                         disabled={tool.decisionSubmitting}
                         onClick={() =>
                           void agentStore.handleScopedApprovalDecision(
@@ -716,11 +725,12 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                         }
                         title="Always allow matching target for this session"
                       >
-                        <span>Always allow (session)</span>
+                        <span>Allow session</span>
                       </button>
                       <button
                         type="button"
                         className="btn-approve-all"
+                        aria-label="Always allow (project)"
                         disabled={tool.decisionSubmitting}
                         onClick={() =>
                           void agentStore.handleScopedApprovalDecision(
@@ -731,10 +741,66 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
                         }
                         title="Always allow matching target for this project"
                       >
-                        <span>Always allow (project)</span>
+                        <span>Allow project</span>
                       </button>
-                    </div>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-grant-locked"
+                        disabled
+                        aria-label="Session (Locked)"
+                        title="Persistent session allow disabled on high/critical risk"
+                      >
+                        <LocalOnlyLockGlyph size={11} aria-hidden="true" />
+                        <span>Session (Locked)</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-grant-locked"
+                        disabled
+                        aria-label="Project (Locked)"
+                        title="Persistent project allow disabled on high/critical risk"
+                      >
+                        <LocalOnlyLockGlyph size={11} aria-hidden="true" />
+                        <span>Project (Locked)</span>
+                      </button>
+                    </>
                   )}
+
+                  <button
+                    type="button"
+                    className="btn-deny btn-deny-scoped"
+                    aria-label="Always deny (session)"
+                    disabled={tool.decisionSubmitting}
+                    onClick={() =>
+                      void agentStore.handleScopedApprovalDecision(
+                        tool.approvalId!,
+                        'deny_session',
+                        targetInfo?.path,
+                      )
+                    }
+                    title="Always deny matching target for this session"
+                  >
+                    <span>Deny session</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-deny btn-deny-scoped"
+                    aria-label="Always deny (project)"
+                    disabled={tool.decisionSubmitting}
+                    onClick={() =>
+                      void agentStore.handleScopedApprovalDecision(
+                        tool.approvalId!,
+                        'deny_project',
+                        targetInfo?.path,
+                      )
+                    }
+                    title="Always deny matching target for this project"
+                  >
+                    <span>Deny project</span>
+                  </button>
                 </div>
               </div>
             </div>

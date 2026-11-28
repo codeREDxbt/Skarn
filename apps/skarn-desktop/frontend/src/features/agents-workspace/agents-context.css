@@ -10,10 +10,10 @@
   min-width: 0;
   overflow: hidden;
   color: var(--fg-default);
-  background: var(--agents-surface-rail);
+  background: var(--ink-low);
   font-family: var(--font-sans);
   font-size: var(--type-sm);
-  border-left: 1px solid var(--agents-border-subtle);
+  border-left: 1px solid var(--grid-major);
 }
 
 .agents-context-pane button {
@@ -23,14 +23,14 @@
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-1);
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .agents-context-pane button:hover:not(:disabled) {
-  background: var(--agents-surface-hover);
-  border-color: var(--agents-border-subtle);
+  background: var(--surface-hover);
+  border-color: var(--grid-minor);
 }
 
 .agents-context-pane button:disabled {
@@ -51,18 +51,18 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-2);
-  background: var(--agents-surface-header);
-  border-bottom: 1px solid var(--agents-border-subtle);
+  background: var(--ink-low);
+  border-bottom: 1px solid var(--grid-major);
 }
 
 .agents-context-tabs button[role="tab"] {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 26px;
-  padding: 0 10px;
+  padding: 0 var(--space-2);
   border: 1px solid transparent;
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-1);
   background: transparent;
   color: var(--fg-muted);
   font-size: var(--type-xs);
@@ -71,26 +71,28 @@
 
 .agents-context-tabs button[role="tab"]:hover {
   color: var(--fg-default);
-  background: var(--agents-surface-hover);
+  background: var(--ink-faint);
 }
 
 .agents-context-tabs button[role="tab"][aria-selected="true"] {
   color: var(--fg-bright);
-  background: var(--agents-surface-active);
-  border-color: var(--agents-border-active);
+  background: var(--ink-mid);
+  border-color: var(--grid-major);
+  box-shadow: var(--elev-key);
 }
 
 .agents-context-tab-counter {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10px;
   padding: 0 5px;
-  border-radius: var(--radius-pill);
-  background: var(--agents-surface-card);
-  border: 1px solid var(--agents-border-subtle);
+  border-radius: var(--radius-1);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
   color: var(--fg-muted);
 }
 
-.agents-context-tabs button:last-child {
+.agents-context-tabs button:last-child,
+.agents-context-tabs .agents-context-refresh-btn {
   margin-inline-start: auto;
   width: 26px;
   height: 26px;
@@ -514,4 +516,176 @@
   font-size: var(--type-xs);
   color: var(--agents-approval-fg);
   overflow-wrap: anywhere;
+}
+
+/* --- Rules Tab View (Board 12) --- */
+.agents-rules-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+}
+
+.agents-rules-boundary {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-2);
+  border: 1px solid var(--grid-major);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agents-rules-boundary.is-untrusted {
+  background: var(--warn-well);
+  border-color: var(--warn);
+}
+
+.agents-rules-boundary.is-trusted {
+  background: var(--ok-well);
+  border-color: var(--ok);
+}
+
+.agents-rules-boundary-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-semibold);
+}
+
+.agents-rules-boundary.is-untrusted .agents-rules-boundary-title {
+  color: var(--warn);
+}
+
+.agents-rules-boundary.is-trusted .agents-rules-boundary-title {
+  color: var(--ok);
+}
+
+.agents-rules-boundary .agents-rules-boundary-desc {
+  margin: 0;
+  padding: 0;
+  font-size: var(--type-xs);
+  color: var(--fg-muted);
+}
+
+.agents-rules-heading {
+  margin: var(--space-1) 0 0;
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+
+.agents-rules-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.agents-rule-card {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-2);
+  border: 1px solid var(--grid-major);
+  background: var(--ink-mid);
+  box-shadow: var(--elev-card);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.agents-rule-card.is-active {
+  border-color: var(--ok);
+}
+
+.agents-rule-card.is-skipped {
+  border-color: var(--warn);
+}
+
+.agents-rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.agents-rule-scope {
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.agents-rule-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-1);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: var(--weight-medium);
+  border: 1px solid var(--grid-minor);
+}
+
+.agents-rule-status.is-active {
+  background: var(--ok-well);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.agents-rule-status.is-skipped {
+  background: var(--warn-well);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.agents-rule-path {
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  color: var(--fg-bright);
+  overflow-wrap: anywhere;
+}
+
+.agents-rule-meta,
+.agents-rule-note {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-faint);
+}
+
+.agents-rules-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.agents-rules-file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  color: var(--fg-default);
+}
+
+.agents-rules-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-rules-file-badge {
+  font-size: 10px;
+  font-weight: var(--weight-semibold);
+  color: var(--warn);
+}
+
+.agents-rules-file-badge.status-a {
+  color: var(--ok);
 }

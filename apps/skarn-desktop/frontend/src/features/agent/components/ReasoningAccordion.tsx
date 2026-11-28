@@ -201,10 +201,10 @@ export const ReasoningAccordion: React.FC<ReasoningAccordionProps> = ({
 
             <BrainCircuit size={13} className="reasoning-brain-icon" />
 
-            <span className="reasoning-header-title">{thoughtLabel}</span>
+            <span className="reasoning-header-title tabular-nums">{thoughtLabel}</span>
 
             {steps.length > 0 && (
-              <span className="reasoning-checkpoint-chip" title={`${steps.length} thinking checkpoints`}>
+              <span className="reasoning-checkpoint-chip tabular-nums" title={`${steps.length} thinking checkpoints`}>
                 {steps.length} {steps.length === 1 ? 'step' : 'steps'}
               </span>
             )}

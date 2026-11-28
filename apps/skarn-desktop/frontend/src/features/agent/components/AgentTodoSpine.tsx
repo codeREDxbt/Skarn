@@ -5,6 +5,7 @@
 // list is absent the spine says "No todos yet" — it never seeds steps from the
 // prompt or from markdown in the assistant's prose.
 import React from 'react';
+import { VerifiedCheckGlyph } from '../../../components/icons';
 import type { AgentTodo } from '../types';
 
 export type AgentTodoSpineProps = {
@@ -20,7 +21,7 @@ export const AgentTodoSpine: React.FC<AgentTodoSpineProps> = ({ todos, inFlight 
     <section className="agent-todo-spine" aria-label="Session todos">
       <header className="agent-todo-spine-header">
         <h2 className="agent-todo-spine-title">Todos</h2>
-        <span className="agent-todo-spine-count" aria-label={`${completed} of ${todos.length} complete`}>
+        <span className="agent-todo-spine-count tabular-nums" aria-label={`${completed} of ${todos.length} complete`}>
           {todos.length > 0 ? `${completed}/${todos.length}` : '0'}
         </span>
         {inFlight ? (
@@ -52,7 +53,11 @@ export const AgentTodoSpine: React.FC<AgentTodoSpineProps> = ({ todos, inFlight 
               data-status={todo.status}
             >
               <span className="agent-todo-spine-glyph" aria-hidden="true">
-                {todo.status === 'completed' ? '✓' : todo.status === 'in_progress' ? '›' : '○'}
+                {todo.status === 'completed' ? (
+                  <VerifiedCheckGlyph size={11} />
+                ) : (
+                  <span className={`agent-todo-spine-dot is-${todo.status}`} />
+                )}
               </span>
               <span className="agent-todo-spine-text">{todo.text}</span>
               <span className="visually-hidden">

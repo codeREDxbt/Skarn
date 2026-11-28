@@ -44,30 +44,37 @@
   height: 32px;
   padding: 0 var(--space-3);
   margin-bottom: var(--space-1);
-  background: var(--surface-2);
-  border: 1px solid var(--agents-border-card);
-  border-radius: var(--radius-2);
+  background: var(--surface-3);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
   color: var(--fg-bright);
   font-weight: var(--weight-medium);
   font-size: var(--type-sm);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .agents-navigation-rail .agents-nav-new-btn:hover:not(:disabled) {
   background: var(--surface-hover);
-  border-color: var(--agents-border-hover);
+  border-color: var(--grid-intersect);
+  box-shadow: var(--elev-key-hover);
 }
 
 .agents-navigation-rail .agents-nav-new-btn:active:not(:disabled) {
   background: var(--surface-active);
+  box-shadow: var(--elev-key-active);
+  transform: translateY(var(--press-travel));
 }
 
 .agents-navigation-rail .agents-nav-new-btn:disabled {
   color: var(--fg-disabled);
-  border-color: var(--ink-hi);
+  border-color: var(--grid-minor);
+  box-shadow: none;
   background: transparent;
   cursor: default;
 }
@@ -79,6 +86,7 @@
   height: 30px;
   padding: 0 10px;
   border: 1px solid transparent;
+  border-left: 2px solid transparent;
   border-radius: var(--radius-1);
   background: transparent;
   color: var(--fg-muted);
@@ -86,21 +94,22 @@
   font-weight: var(--weight-medium);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .agents-navigation-rail .agents-nav-page-btn:hover:not(:disabled) {
   color: var(--fg-default);
-  background: var(--surface-2);
-  border-color: var(--hairline-faint);
+  background: var(--ink-faint);
+  border-color: var(--grid-minor);
 }
 
 .agents-navigation-rail .agents-nav-page-btn[aria-current="page"] {
   color: var(--fg-bright);
-  background: var(--surface-3);
-  border-color: var(--hairline-active);
+  background: var(--ink-mid);
+  border-color: var(--grid-major);
+  border-left-color: var(--accent);
 }
 
 .agents-navigation-rail button:focus-visible {
@@ -144,15 +153,16 @@
   box-sizing: border-box;
   height: 30px;
   padding: 4px 28px 4px 30px;
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-faint);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
   color: var(--fg-default);
   font-family: inherit;
   font-size: var(--type-sm);
   outline: none;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
 }
 
 .agents-navigation-search input::placeholder {
@@ -160,13 +170,11 @@
 }
 
 .agents-navigation-search input:hover {
-  background: var(--surface-2);
-  border-color: var(--hairline-active);
+  border-color: var(--grid-intersect);
 }
 
 .agents-navigation-search input:focus-visible {
-  background: var(--surface-2);
-  border-color: var(--fg-default);
+  border-color: var(--focus-color);
 }
 
 .agents-nav-search-clear {
@@ -200,41 +208,44 @@
 }
 
 .agents-nav-filter-chips {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-1);
   align-items: center;
 }
 
 .agents-nav-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
   font-size: var(--type-xs);
   font-weight: var(--weight-medium);
   font-family: var(--font-sans);
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--hairline-faint);
-  background: var(--surface-1);
+  border-radius: var(--radius-1);
+  border: 1px solid var(--grid-minor);
+  background: var(--ink-canvas);
   color: var(--fg-muted);
   cursor: pointer;
-  transition: color var(--dur-instant) var(--ease-calm),
-    background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
   user-select: none;
 }
 
 .agents-nav-chip:hover {
   color: var(--fg-default);
-  background: var(--surface-hover);
-  border-color: var(--hairline-active);
+  background: var(--ink-mid);
+  border-color: var(--grid-major);
 }
 
 .agents-nav-chip.is-active {
   color: var(--fg-bright);
   background: var(--surface-3);
-  border-color: var(--fg-default);
+  border-color: var(--accent);
+  box-shadow: var(--elev-key);
 }
 
 .agents-nav-chip-count {
@@ -344,23 +355,23 @@
   display: flex;
   align-items: stretch;
   margin-bottom: var(--space-1);
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-subtle);
+  background: var(--ink-canvas);
+  border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    border-color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
 }
 
 .agents-navigation-session:hover {
-  background: var(--surface-hover);
-  border-color: var(--hairline-active);
+  background: var(--ink-faint);
+  border-color: var(--grid-major);
 }
 
 .agents-navigation-session.is-active,
 .agents-navigation-session:has(> button:first-child[aria-current="page"]) {
-  background: var(--surface-3);
-  border-color: var(--hairline-active);
-  border-left: 2px solid var(--fg-default);
+  background: var(--ink-mid);
+  border-color: var(--accent);
+  box-shadow: var(--elev-card);
 }
 
 .agents-navigation-session > button:first-child {

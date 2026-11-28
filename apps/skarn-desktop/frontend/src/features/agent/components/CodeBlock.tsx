@@ -117,7 +117,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
         <div className="code-header-left">
           <Code2 size={12} className="code-lang-icon" />
           <span className="code-lang-badge">{cleanLang}</span>
-          <span className="code-line-count-badge">
+          <span className="code-line-count-badge tabular-nums">
             {lines.length} {lines.length === 1 ? 'line' : 'lines'}
           </span>
         </div>
@@ -156,7 +156,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             {lines.map((lineText, lineIdx) => (
               <div key={lineIdx} className="code-line-row">
                 {showLineNumbers && (
-                  <span className="code-line-number" aria-hidden="true">
+                  <span className="code-line-number tabular-nums" aria-hidden="true">
                     {lineIdx + 1}
                   </span>
                 )}

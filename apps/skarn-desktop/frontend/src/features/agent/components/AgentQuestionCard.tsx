@@ -5,7 +5,15 @@
 // routes the answer through `agentStore.answerQuestion` (the existing
 // AgentDecision command plus the additive `resolution` payload).
 import React, { useEffect, useId, useState } from 'react';
-import { Check, Clock, DirectSend } from '../../../components/icons';
+import {
+  CountdownClockGlyph,
+  DirectSend,
+  PauseGlyph,
+  RadioOffGlyph,
+  RadioOnGlyph,
+  ResumeGlyph,
+  VerifiedCheckGlyph,
+} from '../../../components/icons';
 import type {
   AgentDecisionResolution,
   AgentQuestionPrompt,
@@ -79,6 +87,17 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
     <section
       className="agent-decision-card agent-question-card"
       aria-label="Agent question"
+      onKeyDown={(event) => {
+        if (submitting || timedOut || Boolean(answered)) return;
+        if (event.ctrlKey || event.altKey || event.metaKey) return;
+        const target = event.target as HTMLElement | null;
+        if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
+        const idx = Number.parseInt(event.key, 10) - 1;
+        if (Number.isInteger(idx) && idx >= 0 && idx < prompt.options.length && idx < 9) {
+          event.preventDefault();
+          setSelected(prompt.options[idx]!.id);
+        }
+      }}
     >
       <header className="agent-decision-header">
         <span className="agent-decision-kind">Question</span>
@@ -95,12 +114,17 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
               Unanswered, auto-continued
             </span>
           ) : (
-            <span className="agent-question-countdown" data-testid="question-countdown">
-              <Clock size={11} aria-hidden="true" />
-              <span>
-                {paused
-                  ? `Paused · ${formatCountdown(remainingSeconds)}`
-                  : `Auto-continue in ${formatCountdown(remainingSeconds)}`}
+            <span className="agent-question-countdown-group">
+              <span
+                className={`agent-question-countdown tabular-nums${paused ? ' is-paused' : ''}`}
+                data-testid="question-countdown"
+              >
+                <CountdownClockGlyph size={11} aria-hidden="true" />
+                <span>
+                  {paused
+                    ? `Paused · ${formatCountdown(remainingSeconds)}`
+                    : `Auto-continue in ${formatCountdown(remainingSeconds)}`}
+                </span>
               </span>
               {onToggleCountdownPaused && (
                 <button
@@ -109,7 +133,12 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
                   disabled={submitting}
                   onClick={() => onToggleCountdownPaused(!paused)}
                 >
-                  {paused ? 'Resume' : 'Pause'}
+                  {paused ? (
+                    <ResumeGlyph size={10} aria-hidden="true" />
+                  ) : (
+                    <PauseGlyph size={10} aria-hidden="true" />
+                  )}
+                  <span>{paused ? 'Resume' : 'Pause'}</span>
                 </button>
               )}
             </span>
@@ -121,11 +150,12 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
 
       {answered ? (
         <div className="agent-decision-answered" role="status">
-          <Check size={12} aria-hidden="true" />
+          <VerifiedCheckGlyph size={12} aria-hidden="true" />
           <span>{answered}</span>
         </div>
       ) : timedOut ? (
         <div className="agent-decision-answered is-timed-out" role="status">
+          <CountdownClockGlyph size={12} aria-hidden="true" />
           <span>Unanswered, auto-continued</span>
         </div>
       ) : (
@@ -133,30 +163,44 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
           {prompt.options.length > 0 ? (
             <fieldset className="agent-question-options">
               <legend className="agent-question-legend">Choose an answer</legend>
-              {prompt.options.map((option, index) => (
-                <label key={option.id} className="agent-question-option">
-                  <input
-                    type="radio"
-                    className="agent-question-option-input"
-                    name={groupName}
-                    value={option.id}
-                    checked={selected === option.id}
-                    disabled={submitting}
-                    onChange={() => setSelected(option.id)}
-                  />
-                  <span className="agent-question-option-body">
-                    <span className="agent-question-option-label">
-                      {option.label}
-                      {index === 0 ? <span className="visually-hidden"> (first option)</span> : null}
+              {prompt.options.map((option, index) => {
+                const isSelected = selected === option.id;
+                return (
+                  <label
+                    key={option.id}
+                    className={`agent-question-option${isSelected ? ' is-selected' : ''}`}
+                  >
+                    <input
+                      type="radio"
+                      className="agent-question-option-input"
+                      name={groupName}
+                      value={option.id}
+                      checked={isSelected}
+                      disabled={submitting}
+                      onChange={() => setSelected(option.id)}
+                    />
+                    <span className="agent-question-radio-glyph" aria-hidden="true">
+                      {isSelected ? <RadioOnGlyph size={14} /> : <RadioOffGlyph size={14} />}
                     </span>
-                    {option.description ? (
-                      <span className="agent-question-option-desc">
-                        {option.description}
+                    <span className="agent-question-option-body">
+                      <span className="agent-question-option-label">
+                        {option.label}
+                        {index === 0 ? <span className="visually-hidden"> (first option)</span> : null}
                       </span>
-                    ) : null}
-                  </span>
-                </label>
-              ))}
+                      {option.description ? (
+                        <span className="agent-question-option-desc">
+                          {option.description}
+                        </span>
+                      ) : null}
+                    </span>
+                    {index < 9 && (
+                      <kbd className="agent-question-shortcut tabular-nums" aria-hidden="true">
+                        {index + 1}
+                      </kbd>
+                    )}
+                  </label>
+                );
+              })}
             </fieldset>
           ) : null}
 

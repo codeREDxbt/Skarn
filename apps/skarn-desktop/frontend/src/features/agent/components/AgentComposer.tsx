@@ -21,21 +21,30 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from 'react';
 import {
   Plus,
-  ShieldCheck,
-  Lightbulb,
-  ShieldAlert,
+  ReadOnlyEyeGlyph,
+  AskShieldGlyph,
+  AutoEditBoltGlyph,
+  FullAccessCoreGlyph,
+  RulesScrollGlyph,
+  AttachPinGlyph,
+  SendArrowGlyph,
+  StopSquareGlyph,
   ChevronDown,
   Sparkles,
   Zap,
-  ArrowUp,
-  Square,
   X,
   Check,
   Key,
   DirectSend,
   Search,
-  Paperclip,
   FileText,
+  FileTsGlyph,
+  FileRsGlyph,
+  FileCssGlyph,
+  FileJsonGlyph,
+  FileMdGlyph,
+  VerifiedCheckGlyph,
+  ProblemsDiagGlyph,
 } from '../../../components/icons';
 import { VoiceBeam } from '../presence/VoiceBeam';
 import type { AttachmentDto, FileTreeNode, Model, ToolCapability } from '../../../bridge/bridge';
@@ -75,21 +84,21 @@ const MODE_OPTIONS: Array<{
   id: PermissionMode;
   label: string;
   description: string;
-  icon: typeof ShieldCheck;
+  icon: typeof AskShieldGlyph;
   colorClass: string;
 }> = [
   {
     id: 'read_only',
     label: 'Read-only',
     description: 'Explores and plans without writing any files.',
-    icon: Lightbulb,
+    icon: ReadOnlyEyeGlyph,
     colorClass: 'mode-icon-plan',
   },
   {
     id: 'ask_before_changes',
     label: 'Ask before changes',
     description: 'Every file write and bash command pauses for your approval.',
-    icon: ShieldAlert,
+    icon: AskShieldGlyph,
     colorClass: 'mode-icon-ask',
   },
   {
@@ -97,15 +106,15 @@ const MODE_OPTIONS: Array<{
     label: 'Auto-edit',
     description:
       'File writes, edits and deletes apply immediately for this session. Bash commands still ask for approval.',
-    icon: ShieldCheck,
-    colorClass: 'mode-icon-full',
+    icon: AutoEditBoltGlyph,
+    colorClass: 'mode-icon-auto',
   },
   {
     id: 'full_access',
     label: 'Full access',
     description:
       'File edits and trusted workspace commands run without pausing (high-risk actions still ask).',
-    icon: Zap,
+    icon: FullAccessCoreGlyph,
     colorClass: 'mode-icon-full',
   },
 ];
@@ -128,6 +137,18 @@ function flattenFileTree(node: FileTreeNode | null, out: string[] = []): string[
   if (node.kind === 'file') out.push(node.path);
   for (const child of node.children ?? []) flattenFileTree(child, out);
   return out;
+}
+
+function attachmentFileIcon(path: string) {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.rs')) return <FileRsGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.js') || lower.endsWith('.jsx')) {
+    return <FileTsGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
+  }
+  if (lower.endsWith('.css') || lower.endsWith('.scss')) return <FileCssGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
+  if (lower.endsWith('.json') || lower.endsWith('.toml')) return <FileJsonGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
+  if (lower.endsWith('.md')) return <FileMdGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
+  return <FileText size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
 }
 
 function baseName(path: string): string {
@@ -618,7 +639,8 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         <div className="agent-attach-chips" role="list" aria-label="Attached files">
           {attachments.map((path) => (
             <span className="agent-attach-chip" role="listitem" key={path} title={path}>
-              <FileText size={11} aria-hidden="true" />
+              <span className="agent-attach-chip-at" aria-hidden="true">@</span>
+              {attachmentFileIcon(path)}
               <button type="button" className="agent-attach-chip-name" aria-label={`Preview attachment ${baseName(path)}`}
                 onClick={() => onPreviewAttachment ? onPreviewAttachment(path) : void editorStore.openPath(path, { preview: true })}>{baseName(path)}</button>
               <button
@@ -670,7 +692,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           role="status"
           aria-live="polite"
         >
-          <ShieldAlert size={12} className="text-amber-400" aria-hidden="true" />
+          <ProblemsDiagGlyph size={12} className="composer-blocked-icon" aria-hidden="true" />
           <span>{gate.message}</span>
         </div>
       )}
@@ -974,42 +996,68 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           }}
         >
           <div className="composer-rules-header">
-            <span className="composer-rules-title">Rules in effect ({activeRulesCount})</span>
+            <span className="composer-rules-title">
+              Rules in effect ({activeRulesCount} active / {rulesInEffect.length - activeRulesCount} skipped)
+            </span>
             <span
               className={`composer-rules-trust-pill ${
                 storeState.workspaceTrusted ? 'is-trusted' : 'is-untrusted'
               }`}
             >
-              {storeState.workspaceTrusted ? 'Trusted workspace' : 'Untrusted workspace'}
+              {storeState.workspaceTrusted ? (
+                <VerifiedCheckGlyph size={11} aria-hidden="true" />
+              ) : (
+                <ProblemsDiagGlyph size={11} aria-hidden="true" />
+              )}
+              <span>{storeState.workspaceTrusted ? 'Trusted workspace' : 'Untrusted workspace'}</span>
             </span>
           </div>
           {rulesInEffect.length === 0 ? (
             <p className="composer-rules-empty">No AGENTS.md or .skarn/rules sources loaded.</p>
           ) : (
             <ul className="composer-rules-list">
-              {rulesInEffect.map((rule) => (
-                <li
-                  key={`${rule.scope}:${rule.path}`}
-                  className={`composer-rule-item ${rule.active ? 'is-active' : 'is-skipped'}`}
-                >
-                  <div className="composer-rule-row">
-                    <span className="composer-rule-scope">{rule.scope}</span>
-                    <span className="composer-rule-path" title={rule.path}>
+              {rulesInEffect.map((rule) => {
+                const untrustedSkip =
+                  !rule.active &&
+                  (rule.inactive_reason === 'workspace_untrusted' || !storeState.workspaceTrusted);
+                return (
+                  <li
+                    key={`${rule.scope}:${rule.path}`}
+                    className={`composer-rule-item ${rule.active ? 'is-active' : 'is-skipped'}`}
+                  >
+                    <div className="composer-rule-top">
+                      <span className="composer-rule-scope">{rule.scope}</span>
+                      <span className={`composer-rule-status ${rule.active ? 'is-active' : 'is-skipped'}`}>
+                        {rule.active ? (
+                          <VerifiedCheckGlyph size={10} aria-hidden="true" />
+                        ) : (
+                          <ProblemsDiagGlyph size={10} aria-hidden="true" />
+                        )}
+                        <span>
+                          {rule.active
+                            ? 'Active'
+                            : untrustedSkip
+                            ? 'Skipped (untrusted)'
+                            : rule.inactive_reason ?? 'Skipped'}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="composer-rule-path" title={rule.path}>
                       {rule.path}
-                    </span>
-                    <span className={`composer-rule-status ${rule.active ? 'is-active' : 'is-skipped'}`}>
-                      {rule.active
-                        ? 'Active'
-                        : rule.inactive_reason === 'workspace_untrusted' || !storeState.workspaceTrusted
-                        ? 'Skipped (untrusted)'
-                        : rule.inactive_reason ?? 'Skipped'}
-                    </span>
-                  </div>
-                  {rule.digest && (
-                    <span className="composer-rule-digest">{rule.digest.slice(0, 12)}</span>
-                  )}
-                </li>
-              ))}
+                    </div>
+                    {rule.digest && (
+                      <span className="composer-rule-digest tabular-nums">
+                        sha256: {rule.digest.slice(0, 12)}
+                      </span>
+                    )}
+                    {untrustedSkip && (
+                      <span className="composer-rule-note">
+                        Cannot widen mode or override local_only
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -1017,30 +1065,8 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
 
       {/* 5. Bottom Toolbar */}
       <div className="composer-toolbar">
-        <div className="toolbar-left">
-          {/* Attach workspace files. Paths only, read by the agent's tools. */}
-          <button
-            type="button"
-            className={`composer-pill attach-pill${attachOpen ? ' is-open' : ''}`}
-            onClick={() => setAttachOpen((open) => !open)}
-            disabled={workspaceFiles.length === 0}
-            title={
-              workspaceFiles.length === 0
-                ? 'Open a folder to attach workspace files'
-                : 'Attach workspace files for this prompt'
-            }
-            aria-label="Attach workspace files"
-            aria-haspopup="dialog"
-            aria-expanded={attachOpen}
-          >
-            <Paperclip size={13} />
-            <span className="pill-text">Attach</span>
-            {attachments.length > 0 && (
-              <span className="agent-attach-count">{attachments.length}</span>
-            )}
-          </button>
-
-          {/* Permission Mode pill (ZCode V4ComposerModeControls) */}
+        <div className="toolbar-row toolbar-row-policy">
+          {/* Permission Mode pill (4 canonical modes + Shift+Tab keycap hint) */}
           <button
             type="button"
             className="composer-pill mode-pill"
@@ -1052,6 +1078,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           >
             <CurrentModeIcon size={13} className={currentMode.colorClass} />
             <span className="pill-text">{currentMode.label}</span>
+            <kbd className="composer-kbd-hint" aria-hidden="true">Shift+Tab</kbd>
             <ChevronDown size={11} className="pill-chevron" />
           </button>
 
@@ -1065,112 +1092,138 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
             aria-expanded={rulesOpen}
             aria-controls={rulesOpen ? 'composer-rules-popover' : undefined}
           >
-            <FileText size={12} />
+            <RulesScrollGlyph size={12} />
             <span className="pill-text">Rules in effect ({activeRulesCount})</span>
           </button>
 
           {/* Prompt word count (measured, not estimated) */}
           {text.trim() && (
-            <span className="composer-token-pill" title="Word count for this prompt">
+            <span className="composer-token-pill tabular-nums" title="Word count for this prompt">
               {wordCount}w
             </span>
           )}
         </div>
 
-        <div className="toolbar-right">
-          {/* Model Selector Pill with Provider Indicator */}
-          <button
-            ref={modelTriggerRef}
-            type="button"
-            className="composer-pill model-pill"
-            title="Active Model: click to switch or search"
-            onClick={() => setActiveMenu((cur) => (cur === 'model' ? null : 'model'))}
-            aria-haspopup="menu"
-            aria-expanded={activeMenu === 'model'}
-            aria-controls={activeMenu === 'model' ? 'composer-model-menu' : undefined}
-          >
-            <span className="model-dot" />
-            <span className="pill-text">{displayModelName}</span>
-            <ChevronDown size={11} className="pill-chevron" />
-          </button>
-
-          {/* Reasoning Effort Pill */}
-          <button
-            type="button"
-            className="composer-pill effort-pill"
-            onClick={() => setActiveMenu((cur) => (cur === 'effort' ? null : 'effort'))}
-            title="Reasoning effort"
-            aria-haspopup="menu"
-            aria-expanded={activeMenu === 'effort'}
-            aria-controls={activeMenu === 'effort' ? 'composer-effort-menu' : undefined}
-          >
-            <Zap size={12} className="effort-icon" />
-            <span className="pill-text">{currentEffort.label}</span>
-            <ChevronDown size={11} className="pill-chevron" />
-          </button>
-
-          {/* In-Flight Actions vs Send/Stop Button */}
-          {inFlight && (text.trim() || attachments.length > 0) ? (
-            <div className="composer-inflight-actions-group">
-              {/* Steer button (Ctrl+Enter) */}
-              <button
-                type="button"
-                className="composer-action-pill composer-steer-btn"
-                onClick={handleSteer}
-                disabled={!gate.ready}
-                title="Steer active run (Ctrl+Enter): inject urgent course correction directive"
-                aria-label="Steer active run"
-              >
-                <DirectSend size={12} className="btn-icon" />
-                <span className="pill-text">Steer</span>
-              </button>
-
-              {/* Queue button (Enter) */}
-              <button
-                type="button"
-                className="composer-action-pill composer-queue-btn"
-                onClick={handleQueue}
-                disabled={!gate.ready}
-                title="Queue prompt (Enter): runs automatically when active turn completes"
-                aria-label="Queue prompt"
-              >
-                <Plus size={12} className="btn-icon" />
-                <span className="pill-text">Queue</span>
-              </button>
-
-              {/* Stop button (Esc) */}
-              <button
-                type="button"
-                className="composer-send-btn is-stop"
-                onClick={() => agentStore.stopActiveTurn()}
-                title="Stop execution (Esc)"
-                aria-label="Stop"
-              >
-                <Square size={12} />
-              </button>
-            </div>
-          ) : (
-            /* Functional Glowing Green Send / Morphing Stop Action Button */
+        <div className="toolbar-row toolbar-row-controls">
+          <div className="toolbar-left">
+            {/* Attach workspace files. Paths only, read by the agent's tools. */}
             <button
               type="button"
-              className={`composer-send-btn ${inFlight ? 'is-stop' : ''} ${
-                (text.trim() || attachments.length > 0) && gate.ready ? 'has-text' : ''
-              } ${sendBlocked ? 'is-blocked' : ''}`}
-              onClick={handleSubmit}
-              disabled={sendBlocked}
-              aria-disabled={sendBlocked}
+              className={`composer-pill attach-pill${attachOpen ? ' is-open' : ''}`}
+              onClick={() => setAttachOpen((open) => !open)}
+              disabled={workspaceFiles.length === 0}
               title={
-                sendBlocked
-                  ? gate.message ?? 'Sending is unavailable'
-                  : inFlight
-                  ? 'Stop execution (Esc)'
-                  : 'Send prompt (Enter)'
+                workspaceFiles.length === 0
+                  ? 'Open a folder to attach workspace files'
+                  : 'Attach workspace files for this prompt'
               }
-              aria-label={inFlight ? 'Stop' : 'Send'}
+              aria-label="Attach workspace files"
+              aria-haspopup="dialog"
+              aria-expanded={attachOpen}
             >
-              {inFlight ? <Square size={12} /> : <ArrowUp size={14} />}
+              <AttachPinGlyph size={12} />
+              <span className="pill-text">Attach</span>
+              {attachments.length > 0 && (
+                <span className="agent-attach-count tabular-nums">{attachments.length}</span>
+              )}
             </button>
-          )}
+
+            {/* Model Selector Pill with Provider Indicator */}
+            <button
+              ref={modelTriggerRef}
+              type="button"
+              className="composer-pill model-pill"
+              title="Active Model: click to switch or search"
+              onClick={() => setActiveMenu((cur) => (cur === 'model' ? null : 'model'))}
+              aria-haspopup="menu"
+              aria-expanded={activeMenu === 'model'}
+              aria-controls={activeMenu === 'model' ? 'composer-model-menu' : undefined}
+            >
+              <span className="model-dot" />
+              <span className="pill-text">{displayModelName}</span>
+              <ChevronDown size={11} className="pill-chevron" />
+            </button>
+
+            {/* Reasoning Effort Pill */}
+            <button
+              type="button"
+              className="composer-pill effort-pill"
+              onClick={() => setActiveMenu((cur) => (cur === 'effort' ? null : 'effort'))}
+              title="Reasoning effort"
+              aria-haspopup="menu"
+              aria-expanded={activeMenu === 'effort'}
+              aria-controls={activeMenu === 'effort' ? 'composer-effort-menu' : undefined}
+            >
+              <AutoEditBoltGlyph size={12} className="effort-icon" />
+              <span className="pill-text">{currentEffort.label}</span>
+              <ChevronDown size={11} className="pill-chevron" />
+            </button>
+          </div>
+
+          <div className="toolbar-right">
+            {/* In-Flight Actions vs Send/Stop Button */}
+            {inFlight && (text.trim() || attachments.length > 0) ? (
+              <div className="composer-inflight-actions-group">
+                {/* Steer button (Ctrl+Enter) */}
+                <button
+                  type="button"
+                  className="composer-action-pill composer-steer-btn"
+                  onClick={handleSteer}
+                  disabled={!gate.ready}
+                  title="Steer active run (Ctrl+Enter): inject urgent course correction directive"
+                  aria-label="Steer active run"
+                >
+                  <DirectSend size={12} className="btn-icon" />
+                  <span className="pill-text">Steer</span>
+                </button>
+
+                {/* Queue button (Enter) */}
+                <button
+                  type="button"
+                  className="composer-action-pill composer-queue-btn"
+                  onClick={handleQueue}
+                  disabled={!gate.ready}
+                  title="Queue prompt (Enter): runs automatically when active turn completes"
+                  aria-label="Queue prompt"
+                >
+                  <Plus size={12} className="btn-icon" />
+                  <span className="pill-text">Queue</span>
+                </button>
+
+                {/* Stop button (Esc) */}
+                <button
+                  type="button"
+                  className="composer-send-btn is-stop"
+                  onClick={() => agentStore.stopActiveTurn()}
+                  title="Stop execution (Esc)"
+                  aria-label="Stop"
+                >
+                  <StopSquareGlyph size={12} />
+                </button>
+              </div>
+            ) : (
+              /* Primary Inverted Send / Crimson Stop Keycap */
+              <button
+                type="button"
+                className={`composer-send-btn ${inFlight ? 'is-stop' : ''} ${
+                  (text.trim() || attachments.length > 0) && gate.ready ? 'has-text' : ''
+                } ${sendBlocked ? 'is-blocked' : ''}`}
+                onClick={handleSubmit}
+                disabled={sendBlocked}
+                aria-disabled={sendBlocked}
+                title={
+                  sendBlocked
+                    ? gate.message ?? 'Sending is unavailable'
+                    : inFlight
+                    ? 'Stop execution (Esc)'
+                    : 'Send prompt (Enter)'
+                }
+                aria-label={inFlight ? 'Stop' : 'Send'}
+              >
+                {inFlight ? <StopSquareGlyph size={12} /> : <SendArrowGlyph size={14} />}
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

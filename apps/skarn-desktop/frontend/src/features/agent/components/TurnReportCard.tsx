@@ -74,12 +74,12 @@ export const TurnReportCard: React.FC<TurnReportCardProps> = ({ report }) => {
           aria-expanded={!collapsed}
         >
           <span className="turn-report-badge">Turn report</span>
-          <span className="turn-report-headline">{headline}</span>
+          <span className="turn-report-headline tabular-nums">{headline}</span>
         </button>
 
         <div className="turn-report-actions">
           {report.denied > 0 && (
-            <span className="turn-report-denied">{report.denied} denied</span>
+            <span className="turn-report-denied tabular-nums">{report.denied} denied</span>
           )}
           <button
             type="button"
@@ -120,7 +120,7 @@ export const TurnReportCard: React.FC<TurnReportCardProps> = ({ report }) => {
                     </span>
                     <span className="turn-report-kind">{file.kind}</span>
                     {fileDelta(file) && (
-                      <span className="turn-report-delta">{fileDelta(file)}</span>
+                      <span className="turn-report-delta tabular-nums">{fileDelta(file)}</span>
                     )}
                   </li>
                 ))}
@@ -161,7 +161,7 @@ export const TurnReportCard: React.FC<TurnReportCardProps> = ({ report }) => {
             </div>
           )}
 
-          <div className="turn-report-footline">
+          <div className="turn-report-footline tabular-nums">
             {report.plan && (
               <span>
                 Plan {report.plan.completed}/{report.plan.total}

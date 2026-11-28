@@ -320,11 +320,11 @@ export const AgentPlanSpine: React.FC<AgentPlanSpineProps> = ({
                 </span>
               )}
 
-              <span className="zcode-pill zcode-pill-idle">
+              <span className="zcode-pill zcode-pill-idle tabular-nums">
                 {completedCount} of {todos.length} steps complete
               </span>
 
-              <span className="zcode-pill zcode-pill-idle" style={{ fontFamily: 'var(--font-mono)' }}>
+              <span className="zcode-pill zcode-pill-idle tabular-nums" style={{ fontFamily: 'var(--font-mono)' }}>
                 {progressPct}%
               </span>
             </div>
@@ -343,7 +343,7 @@ export const AgentPlanSpine: React.FC<AgentPlanSpineProps> = ({
                 <div className="plan-progress-shimmer-sheen" />
               </div>
             </div>
-            <span className="zcode-plan-progress-pct">{progressPct}%</span>
+            <span className="zcode-plan-progress-pct tabular-nums">{progressPct}%</span>
           </div>
         </div>
 

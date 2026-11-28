@@ -6,7 +6,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
-  margin: 0 0 var(--space-2);
+  margin: 0 0 var(--space-1);
 }
 
 .agent-attach-chip {
@@ -16,18 +16,34 @@
   max-width: 220px;
   height: 22px;
   padding: 0 var(--space-1) 0 var(--space-2);
-  border: var(--border-hairline);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-1);
-  background: var(--ink-low);
-  color: var(--fg-muted);
+  background: var(--surface-3);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
   font-size: var(--type-xs);
   line-height: 1;
+}
+
+.agent-attach-chip-at {
+  color: var(--fg-faint);
+  font-weight: var(--weight-medium);
+}
+
+.agent-attach-chip-glyph {
+  flex-shrink: 0;
+  color: var(--info);
 }
 
 .agent-attach-chip-name {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.agent-attach-chip-name:hover {
+  color: var(--fg-bright);
 }
 
 .agent-attach-chip-remove {
@@ -42,13 +58,13 @@
   background: transparent;
   color: var(--fg-faint);
   cursor: pointer;
-  transition: color var(--dur-instant) var(--ease-calm), background-color var(--dur-instant) var(--ease-calm);
+  transition: color var(--dur-hover) var(--ease-out), background-color var(--dur-hover) var(--ease-out);
 }
 
 .agent-attach-chip-remove:hover,
 .agent-attach-chip-remove:focus-visible {
-  color: var(--fg-default);
-  background: var(--ink-hi);
+  color: var(--fg-bright);
+  background: var(--surface-hover);
 }
 
 .agent-attach-chip-remove:focus-visible {
@@ -58,23 +74,18 @@
 
 .composer-pill.attach-pill {
   gap: var(--space-1);
-  padding: 0 7px;
-}
-
-/* Icon-first: the dock can be 360px wide and already holds four controls. */
-.attach-pill .pill-text {
-  display: none;
+  padding: 0 var(--space-2);
 }
 
 .composer-pill.attach-pill.is-open {
-  color: var(--fg-default);
-  background: var(--ink-mid);
-  border-color: var(--ink-rule);
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--focus-color);
 }
 
 .composer-pill.attach-pill:disabled {
   color: var(--fg-disabled);
-  border-color: var(--ink-hi);
+  border-color: var(--grid-minor);
   cursor: not-allowed;
 }
 
@@ -86,9 +97,11 @@
   height: 14px;
   padding: 0 3px;
   border-radius: var(--radius-pill);
-  background: var(--ink-hi);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-major);
   color: var(--fg-default);
-  font-size: var(--type-xs);
+  font-family: var(--font-mono);
+  font-size: 10px;
   line-height: 1;
 }
 
@@ -96,15 +109,16 @@
   position: absolute;
   left: var(--space-2);
   right: var(--space-2);
-  bottom: 48px;
-  z-index: 30;
+  bottom: calc(100% + 6px);
+  z-index: 40;
   display: flex;
   flex-direction: column;
   max-height: 280px;
   padding: var(--space-2);
-  border: var(--border-hairline);
+  border: 1px solid var(--grid-major);
   border-radius: var(--radius-2);
-  background: var(--ink-mid);
+  background: var(--surface-floating);
+  box-shadow: var(--elev-floating);
 }
 
 .agent-attach-menu-head {
