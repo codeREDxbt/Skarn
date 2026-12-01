@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=../frontend/dist");
     // `WindowsAttributes::new()` embeds tauri-build's default application
     // manifest, which declares the Common-Controls v6 side-by-side
     // dependency. Without it the loader binds comctl32 v5 and the binary dies
