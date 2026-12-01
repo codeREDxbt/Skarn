@@ -45,16 +45,41 @@ import {
   FileMdGlyph,
   VerifiedCheckGlyph,
   ProblemsDiagGlyph,
+  ToggleOffGlyph,
+  ToggleOnGlyph,
 } from '../../../components/icons';
 import { VoiceBeam } from '../presence/VoiceBeam';
-import type { AttachmentDto, FileTreeNode, Model, ToolCapability } from '../../../bridge/bridge';
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  type AllowedImageMime,
+  type AttachmentDto,
+  type FileTreeNode,
+  type Model,
+  type ReasoningCapabilityDto,
+  type ToolCapability,
+} from '../../../bridge/bridge';
 import type { PermissionMode, ReasoningEffort } from '../types';
-import { agentStore, getComposerGate, resolveModelId } from '../agent-store';
+import { agentStore, findCatalogModel, getComposerGate, resolveModelId } from '../agent-store';
+import {
+  formatReasoningLevelLabel,
+  getReasoningLevelOptions,
+  isReasoningControlVisible,
+  modelReasoningCapability,
+  resolveEffectiveReasoningEffort,
+} from '../reasoning';
 import { activeEditorContext, editorStore } from '../../editor/editor-store';
 import { getAppSnapshot, subscribeApp } from '../../../app/app-store';
 import { providerIdForModel } from '../../auth/provider-visibility';
 import { safeWorkspaceRelativePath } from './chat-safety';
-import { readAgentDraft, writeAgentDraft, clearAgentDraft, type AgentDraft } from '../draft-store';
+import {
+  readAgentDraft,
+  writeAgentDraft,
+  clearAgentDraft,
+  type AgentDraft,
+  type DraftImageAttachment,
+} from '../draft-store';
 import './agent-attachments.css';
 
 export type AgentComposerProps = {
@@ -76,8 +101,8 @@ type ModelItem = {
   colorClass: string;
   available: boolean;
   toolCapability: ToolCapability;
-  reasoningCapability: 'native' | 'unsupported' | 'unknown';
-  reasoningModes: string[];
+  reasoningCapability: ReasoningCapabilityDto;
+  supportsVision: boolean;
 };
 
 const MODE_OPTIONS: Array<{
@@ -119,18 +144,127 @@ const MODE_OPTIONS: Array<{
   },
 ];
 
-const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; label: string; desc: string }> = [
-  { id: 'none', label: 'Off', desc: 'Disable provider thinking when supported' },
-  { id: 'max', label: 'Max', desc: 'Thorough, multi-step chain of thought' },
-  { id: 'standard', label: 'Standard', desc: 'Balanced speed and analysis' },
-  { id: 'quick', label: 'Quick', desc: 'Fast, minimal thought overhead' },
-];
-
 /**
- * Attachments are typed workspace-relative references (`AttachmentDto[]`) sent
- * directly in `AgentRequestDto.attachments` without mutating user prompt prose.
+ * Attachments are typed workspace-relative references (`AttachmentDto[]`) and
+ * bounded image payloads (`kind: 'image'`) sent directly in
+ * `AgentRequestDto.attachments` without mutating user prompt prose.
  */
 const MAX_ATTACHMENTS = 8;
+
+function isAllowedImageMime(mime: string): mime is AllowedImageMime {
+  return (ALLOWED_IMAGE_MIMES as readonly string[]).includes(mime);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+async function readFileBytes(file: File): Promise<Uint8Array> {
+  if (typeof file.arrayBuffer === 'function') {
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) {
+          resolve(new Uint8Array(reader.result));
+          return;
+        }
+        reject(new Error('Could not read image bytes.'));
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Could not read image bytes.'));
+      reader.readAsArrayBuffer(file);
+    });
+  }
+  throw new Error('Image reading is unavailable in this environment.');
+}
+
+function extractImageDimensions(
+  bytes: Uint8Array,
+  mime: AllowedImageMime,
+): { width: number; height: number } | undefined {
+  if (mime === 'image/png' && bytes.length >= 24) {
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const width = view.getUint32(16, false);
+      const height = view.getUint32(20, false);
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  if (mime === 'image/gif' && bytes.length >= 10) {
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const width = view.getUint16(6, true);
+      const height = view.getUint16(8, true);
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  if (mime === 'image/jpeg' && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    while (offset + 4 < bytes.length) {
+      if (bytes[offset] !== 0xff) break;
+      const marker = bytes[offset + 1];
+      offset += 2;
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01) continue;
+      if (offset + 2 > bytes.length) break;
+      const segmentLength = view.getUint16(offset, false);
+      if (
+        (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) &&
+        offset + 7 < bytes.length
+      ) {
+        const height = view.getUint16(offset + 3, false);
+        const width = view.getUint16(offset + 5, false);
+        if (width > 0 && height > 0) return { width, height };
+        break;
+      }
+      if (segmentLength < 2) break;
+      offset += segmentLength;
+    }
+  }
+  if (
+    mime === 'image/webp' &&
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
+      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8 ' && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8L' && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  return undefined;
+}
+
+function formatImageSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 function flattenFileTree(node: FileTreeNode | null, out: string[] = []): string[] {
   if (!node || out.length >= 5000) return out;
@@ -156,12 +290,24 @@ function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-function toAttachmentDtos(paths: readonly string[]): AttachmentDto[] {
-  return paths.map((path) => ({
+function toAttachmentDtos(
+  paths: readonly string[],
+  images: readonly DraftImageAttachment[] = [],
+): AttachmentDto[] {
+  const fileDtos: AttachmentDto[] = paths.map((path) => ({
     path,
     kind: 'file',
     label: baseName(path),
   }));
+  const imageDtos: AttachmentDto[] = images.map((img) => ({
+    kind: 'image',
+    mime_type: img.mime_type,
+    data_base64: img.data_base64,
+    name: img.name,
+    ...(img.width !== undefined ? { width: img.width } : {}),
+    ...(img.height !== undefined ? { height: img.height } : {}),
+  }));
+  return [...fileDtos, ...imageDtos];
 }
 
 /** Provider label derived from the real backend model id (no fake metadata). */
@@ -169,8 +315,8 @@ function describeModel(model: Model): ModelItem {
   const idLower = `${model.id} ${model.display_name}`.toLowerCase();
   const available = model.available;
   const toolCapability: ToolCapability = model.tool_capability ?? 'unknown';
-  const reasoningCapability = model.reasoning_capability ?? 'unknown';
-  const reasoningModes = model.reasoning_modes ?? ['none', 'quick', 'standard', 'max'];
+  const reasoningCapability = modelReasoningCapability(model);
+  const supportsVision = Boolean(model.supports_vision);
   const providerMeta = (() => {
     if (idLower.includes('claude') || idLower.includes('anthropic')) {
       return { provider: 'Anthropic', colorClass: 'provider-anthropic' };
@@ -205,7 +351,7 @@ function describeModel(model: Model): ModelItem {
     available,
     toolCapability,
     reasoningCapability,
-    reasoningModes,
+    supportsVision,
   };
 }
 
@@ -246,9 +392,14 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   }, [workspaceId, sessionId, surface]);
   const text = draft.text;
   const attachments = draft.attachments;
+  const images = draft.images ?? [];
   const setText = useCallback((value: string) => updateDraft({ text: value }), [updateDraft]);
   const setAttachments = useCallback((value: string[] | ((current: string[]) => string[])) => {
     updateDraft({ attachments: typeof value === 'function' ? value(draftRef.current.attachments) : value });
+  }, [updateDraft]);
+  const setImages = useCallback((value: DraftImageAttachment[] | ((current: DraftImageAttachment[]) => DraftImageAttachment[])) => {
+    const currentImages = draftRef.current.images ?? [];
+    updateDraft({ images: typeof value === 'function' ? value(currentImages) : value });
   }, [updateDraft]);
   const clearAcceptedDraft = useCallback((revision: number) => {
     if (draftRef.current.revision !== revision) return;
@@ -267,6 +418,8 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const [attachQuery, setAttachQuery] = useState('');
   const [rulesOpen, setRulesOpen] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [customEffortInput, setCustomEffortInput] = useState('');
   const workspaceRoot = storeState.workspace?.root ?? null;
 
   const editor = useSyncExternalStore(editorStore.subscribe, editorStore.getSnapshot);
@@ -301,17 +454,129 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     return () => window.removeEventListener('skarn:attach-agent-file', attach);
   }, [workspaceRoot, workspaceId, sessionId, surface, setAttachments]);
 
+  const attachImageFiles = useCallback(async (files: File[]) => {
+    if (files.length === 0) return;
+    setImageError(null);
+    const existingCount = (draftRef.current.images ?? []).length;
+    const remainingSlots = MAX_IMAGES_PER_MESSAGE - existingCount;
+    if (remainingSlots <= 0) {
+      setImageError(`Up to ${MAX_IMAGES_PER_MESSAGE} images can be attached per message.`);
+      return;
+    }
+
+    const accepted: DraftImageAttachment[] = [];
+    const errors: string[] = [];
+
+    for (const file of files) {
+      const mime = (file.type || '').toLowerCase();
+      if (!isAllowedImageMime(mime)) {
+        errors.push(`Unsupported image format (${mime || 'unknown'}). Allowed: PNG, JPEG, WebP, GIF.`);
+        continue;
+      }
+      if (accepted.length >= remainingSlots) {
+        errors.push(`Up to ${MAX_IMAGES_PER_MESSAGE} images can be attached per message.`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        errors.push(
+          `Image "${file.name || 'pasted-image'}" exceeds the 5 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`,
+        );
+        continue;
+      }
+      try {
+        const bytes = await readFileBytes(file);
+        if (bytes.byteLength === 0) {
+          errors.push(`Image "${file.name || 'pasted-image'}" is empty.`);
+          continue;
+        }
+        if (bytes.byteLength > MAX_IMAGE_BYTES) {
+          errors.push(
+            `Image "${file.name || 'pasted-image'}" exceeds the 5 MB limit (${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MB).`,
+          );
+          continue;
+        }
+        const dimensions = extractImageDimensions(bytes, mime);
+        const data_base64 = bytesToBase64(bytes);
+        const ext = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1] || 'png';
+        const fallbackName = `pasted-image-${existingCount + accepted.length + 1}.${ext}`;
+        accepted.push({
+          id: `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'image',
+          mime_type: mime,
+          data_base64,
+          name: file.name?.trim() || fallbackName,
+          byte_length: bytes.byteLength,
+          ...(dimensions ? { width: dimensions.width, height: dimensions.height } : {}),
+        });
+      } catch {
+        errors.push(`Could not read image "${file.name || 'pasted-image'}".`);
+      }
+    }
+
+    if (accepted.length > 0) {
+      setImages((current) => [...current, ...accepted].slice(0, MAX_IMAGES_PER_MESSAGE));
+    }
+    if (errors.length > 0) {
+      setImageError(errors[0]!);
+    }
+  }, [setImages]);
+
+  const removeImageAttachment = useCallback((imageId: string) => {
+    setImageError(null);
+    setImages((current) => current.filter((img) => img.id !== imageId));
+  }, [setImages]);
+
+  const handlePaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const imageFiles: File[] = [];
+    if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === 'file' || item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file && (file.type.startsWith('image/') || item.type.startsWith('image/'))) {
+            imageFiles.push(file);
+          }
+        }
+      }
+    }
+    if (imageFiles.length === 0 && clipboard.files && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        if (file.type.startsWith('image/')) {
+          imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    void attachImageFiles(imageFiles);
+  }, [attachImageFiles]);
+
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragOver(false);
-    const dropped = Array.from(event.dataTransfer.files)
-      .map((file) => {
-        const path = (file as File & { path?: string }).path ?? '';
-        if (!/^(?:[A-Za-z]:[\\/]|[\\/])/.test(path)) return null;
-        return safeWorkspaceRelativePath(workspaceRoot, path);
-      })
-      .filter((path): path is string => path !== null);
-    setAttachments((current) => Array.from(new Set([...current, ...dropped])).slice(0, MAX_ATTACHMENTS));
+    const files = Array.from(event.dataTransfer.files);
+    const imageFiles: File[] = [];
+    const workspacePaths: string[] = [];
+
+    for (const file of files) {
+      const mime = (file.type || '').toLowerCase();
+      if (mime.startsWith('image/')) {
+        imageFiles.push(file);
+        continue;
+      }
+      const path = (file as File & { path?: string }).path ?? '';
+      if (!/^(?:[A-Za-z]:[\\/]|[\\/])/.test(path)) continue;
+      const safe = safeWorkspaceRelativePath(workspaceRoot, path);
+      if (safe) workspacePaths.push(safe);
+    }
+
+    if (workspacePaths.length > 0) {
+      setAttachments((current) => Array.from(new Set([...current, ...workspacePaths])).slice(0, MAX_ATTACHMENTS));
+    }
+    if (imageFiles.length > 0) {
+      void attachImageFiles(imageFiles);
+    }
   };
 
   const filteredFiles = useMemo(() => {
@@ -417,43 +682,50 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const handleQueue = useCallback(async () => {
     if (!gate.ready) return;
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    const hasAnyAttachment = attachments.length > 0 || images.length > 0;
+    if (!trimmed && !hasAnyAttachment) return;
     const revision = draftRef.current.revision;
     const context = surface === 'main' ? activeEditorContext() ?? undefined : undefined;
-    const attachmentDtos = attachments.length > 0 ? toAttachmentDtos(attachments) : undefined;
+    const attachmentDtos = hasAnyAttachment ? toAttachmentDtos(attachments, images) : undefined;
     const queued = await agentStore.queuePrompt(trimmed, permissionMode, context, attachmentDtos);
     if (!queued) return;
     clearAcceptedDraft(revision);
+    setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [gate.ready, text, permissionMode, attachments, surface, clearAcceptedDraft]);
+  }, [gate.ready, text, permissionMode, attachments, images, surface, clearAcceptedDraft]);
 
   const handleSteer = useCallback(async () => {
     if (!gate.ready) return;
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    const hasAnyAttachment = attachments.length > 0 || images.length > 0;
+    if (!trimmed && !hasAnyAttachment) return;
     const revision = draftRef.current.revision;
-    const attachmentDtos = attachments.length > 0 ? toAttachmentDtos(attachments) : undefined;
-    const expectedPrompt = trimmed || 'Please review the attached workspace files.';
+    const attachmentDtos = hasAnyAttachment ? toAttachmentDtos(attachments, images) : undefined;
+    const expectedPrompt =
+      trimmed ||
+      (attachments.length > 0 ? 'Please review the attached workspace files.' : 'Please inspect the attached image.');
     const previousMessages = agentStore.getSnapshot().messages;
     await agentStore.steerActiveTurn(trimmed, attachmentDtos);
     if (!agentStore.getSnapshot().messages.some((message) => message.role === 'user' && message.content === expectedPrompt && !previousMessages.includes(message))) return;
     clearAcceptedDraft(revision);
+    setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [gate.ready, text, attachments, clearAcceptedDraft]);
+  }, [gate.ready, text, attachments, images, clearAcceptedDraft]);
 
   const handleSubmit = useCallback(() => {
+    const hasAnyAttachment = attachments.length > 0 || images.length > 0;
     if (inFlight) {
       if (!gate.ready) return;
       const trimmed = text.trim();
-      if (trimmed || attachments.length > 0) {
+      if (trimmed || hasAnyAttachment) {
         void handleQueue();
       } else {
         agentStore.stopActiveTurn();
@@ -462,21 +734,21 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     }
     if (!gate.ready) return;
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && !hasAnyAttachment) return;
     const context = surface === 'main' ? activeEditorContext() ?? undefined : undefined;
     const revision = draftRef.current.revision;
-    const accepted =
-      attachments.length > 0
-        ? agentStore.sendUserMessage(trimmed, false, context, toAttachmentDtos(attachments))
-        : agentStore.sendUserMessage(trimmed, false, context);
+    const accepted = hasAnyAttachment
+      ? agentStore.sendUserMessage(trimmed, false, context, toAttachmentDtos(attachments, images))
+      : agentStore.sendUserMessage(trimmed, false, context);
     if (!accepted) return;
     clearAcceptedDraft(revision);
+    setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [inFlight, gate.ready, text, attachments, handleQueue, surface, clearAcceptedDraft]);
+  }, [inFlight, gate.ready, text, attachments, images, handleQueue, surface, clearAcceptedDraft]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Tab' && e.shiftKey) {
@@ -502,7 +774,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       }
       if (inFlight) {
         if (!gate.ready) return;
-        if (text.trim() || attachments.length > 0) {
+        if (text.trim() || attachments.length > 0 || images.length > 0) {
           void handleQueue();
         } else {
           agentStore.stopActiveTurn();
@@ -572,22 +844,27 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       .map(describeModel);
   }, [availableModels, selectedModelId, appSnapshot.bootstrap?.settings.disabled_providers]);
 
+  const sendableModelId = resolveModelId(storeState);
+  const rawMatchedModel = findCatalogModel(
+    availableModels,
+    sendableModelId ?? selectedModelId,
+  );
   const matchedModel = resolvedModels.find(
-    (m) => m.id === selectedModelId || m.name === selectedModelId,
+    (m) => m.id === selectedModelId || m.name === selectedModelId || m.id === sendableModelId,
   );
 
-  const availableEffortOptions = useMemo(() => {
-    const modes = matchedModel?.reasoningModes;
-    if (!modes || modes.length === 0) return EFFORT_OPTIONS;
-    const filtered = EFFORT_OPTIONS.filter((opt) => modes.includes(opt.id));
-    return filtered.length > 0 ? filtered : EFFORT_OPTIONS;
-  }, [matchedModel]);
-
-  const currentEffort =
-    availableEffortOptions.find((e) => e.id === reasoningEffort) ||
-    EFFORT_OPTIONS.find((e) => e.id === reasoningEffort) ||
-    availableEffortOptions[0] ||
-    EFFORT_OPTIONS[2];
+  const reasoningCapability = modelReasoningCapability(rawMatchedModel);
+  const effortControlVisible = isReasoningControlVisible(reasoningCapability);
+  const effectiveEffort = resolveEffectiveReasoningEffort(
+    reasoningEffort ?? storeState.reasoningEffort,
+    reasoningCapability,
+  );
+  const availableEffortOptions = useMemo(
+    () => getReasoningLevelOptions(reasoningCapability),
+    [reasoningCapability],
+  );
+  const showNonVisionWarning =
+    images.length > 0 && rawMatchedModel !== undefined && rawMatchedModel.supports_vision === false;
 
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -600,7 +877,6 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     );
   }, [resolvedModels, modelSearch]);
 
-  const sendableModelId = resolveModelId(storeState);
   const displayModelName = matchedModel
     ? matchedModel.available
       ? matchedModel.name
@@ -634,7 +910,61 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       }}
       onDrop={handleDrop}
     >
-      {/* 1. Attached workspace files. Paths only: the agent reads them. */}
+      {/* 1. Attached images (in-memory base64 thumbnails) */}
+      {images.length > 0 && (
+        <div className="agent-image-chips" role="list" aria-label="Attached images">
+          {images.map((img) => (
+            <div className="agent-image-chip" role="listitem" key={img.id} title={img.name}>
+              <img
+                className="agent-image-thumb"
+                src={`data:${img.mime_type};base64,${img.data_base64}`}
+                alt={img.name}
+              />
+              <div className="agent-image-meta">
+                <span className="agent-image-name">{img.name}</span>
+                <span className="agent-image-dims tabular-nums">
+                  {img.width && img.height ? `${img.width}×${img.height} · ` : ''}
+                  {formatImageSize(img.byte_length)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="agent-attach-chip-remove"
+                aria-label={`Remove image ${img.name}`}
+                onClick={() => removeImageAttachment(img.id)}
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {imageError && (
+        <div className="composer-image-error" role="alert">
+          <ProblemsDiagGlyph size={12} className="composer-blocked-icon" aria-hidden="true" />
+          <span className="composer-image-error-text">{imageError}</span>
+          <button
+            type="button"
+            className="agent-attach-chip-remove"
+            aria-label="Dismiss image error"
+            onClick={() => setImageError(null)}
+          >
+            <X size={10} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {showNonVisionWarning && (
+        <div className="composer-vision-warning" role="status" aria-live="polite">
+          <ProblemsDiagGlyph size={12} className="composer-blocked-icon" aria-hidden="true" />
+          <span>
+            {matchedModel?.name ?? rawMatchedModel?.id} does not support vision inputs. Switch to a vision-capable model or remove attached images.
+          </span>
+        </div>
+      )}
+
+      {/* 1b. Attached workspace files. Paths only: the agent reads them. */}
       {attachments.length > 0 && (
         <div className="agent-attach-chips" role="list" aria-label="Attached files">
           {attachments.map((path) => (
@@ -675,6 +1005,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           className="composer-textarea"
           value={text}
           onChange={(e) => setText(e.target.value)}
+          onPaste={handlePaste}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
@@ -843,7 +1174,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                             <span className={`provider-badge ${m.colorClass}`}>
                               {m.provider}
                             </span>
-                            {m.reasoningCapability === 'native' && (
+                            {m.reasoningCapability.kind !== 'none' && (
                               <span className="provider-badge provider-custom">
                                 Thinking
                               </span>
@@ -886,18 +1217,39 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         </div>
       )}
 
-      {/* Reasoning Depth Dropdown */}
-      {activeMenu === 'effort' && (
+      {/* Dynamic Reasoning Effort / Budget / Passthrough Dropdown */}
+      {activeMenu === 'effort' && effortControlVisible && reasoningCapability.kind !== 'toggle' && (
         <div id="composer-effort-menu" className="composer-floating-menu effort-menu scale-in-menu" role="menu">
           <div className="floating-menu-header">
-            {matchedModel?.reasoningCapability === 'unsupported'
-              ? 'Prompt Depth (No Native Thinking)'
-              : matchedModel?.reasoningCapability === 'native'
-              ? 'Native Thinking Mode'
-              : 'Reasoning Depth'}
+            {reasoningCapability.kind === 'budget'
+              ? 'Thinking Budget'
+              : reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none'
+              ? 'Reasoning Passthrough'
+              : 'Reasoning Effort'}
           </div>
+          {reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none' && (
+            <button
+              type="button"
+              className={`floating-menu-item ${!effectiveEffort ? 'is-selected' : ''}`}
+              role="menuitem"
+              onClick={() => {
+                void agentStore.setReasoningEffort(null);
+                setActiveMenu(null);
+              }}
+            >
+              <Zap size={13} className="text-amber-400 flex-shrink-0" />
+              <div className="menu-item-text">
+                <div className="item-title-row">
+                  <span className="item-title">Default</span>
+                  <span className="effort-default-badge">Omit</span>
+                </div>
+                <div className="item-desc">Leave reasoning_effort unset on the request</div>
+              </div>
+              {!effectiveEffort && <Check size={13} className="menu-check text-ok" />}
+            </button>
+          )}
           {availableEffortOptions.map((opt) => {
-            const isSelected = opt.id === reasoningEffort;
+            const isSelected = effectiveEffort?.toLowerCase() === opt.id.toLowerCase();
             return (
               <button
                 key={opt.id}
@@ -905,19 +1257,51 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                 className={`floating-menu-item ${isSelected ? 'is-selected' : ''}`}
                 role="menuitem"
                 onClick={() => {
-                  agentStore.setReasoningEffort(opt.id);
+                  void agentStore.setReasoningEffort(opt.id);
                   setActiveMenu(null);
                 }}
               >
                 <Zap size={13} className="text-amber-400 flex-shrink-0" />
                 <div className="menu-item-text">
-                  <div className="item-title">{opt.label}</div>
-                  <div className="item-desc">{opt.desc}</div>
+                  <div className="item-title-row">
+                    <span className="item-title">{opt.label}</span>
+                    {opt.isDefault && <span className="effort-default-badge">Default</span>}
+                  </div>
+                  <div className="item-desc">{opt.description}</div>
                 </div>
                 {isSelected && <Check size={13} className="menu-check text-ok" />}
               </button>
             );
           })}
+          {reasoningCapability.supports_custom_passthrough && (
+            <form
+              className="effort-custom-row"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const trimmedCustom = customEffortInput.trim();
+                if (!trimmedCustom) return;
+                void agentStore.setReasoningEffort(trimmedCustom);
+                setCustomEffortInput('');
+                setActiveMenu(null);
+              }}
+            >
+              <input
+                type="text"
+                className="effort-custom-input"
+                value={customEffortInput}
+                onChange={(event) => setCustomEffortInput(event.target.value)}
+                placeholder="Custom effort value…"
+                aria-label="Custom reasoning effort"
+              />
+              <button
+                type="submit"
+                className="effort-custom-apply"
+                disabled={!customEffortInput.trim()}
+              >
+                Set
+              </button>
+            </form>
+          )}
         </div>
       )}
 
@@ -1144,25 +1528,65 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               <ChevronDown size={11} className="pill-chevron" />
             </button>
 
-            {/* Reasoning Effort Pill */}
-            <button
-              type="button"
-              className="composer-pill effort-pill"
-              onClick={() => setActiveMenu((cur) => (cur === 'effort' ? null : 'effort'))}
-              title="Reasoning effort"
-              aria-haspopup="menu"
-              aria-expanded={activeMenu === 'effort'}
-              aria-controls={activeMenu === 'effort' ? 'composer-effort-menu' : undefined}
-            >
-              <AutoEditBoltGlyph size={12} className="effort-icon" />
-              <span className="pill-text">{currentEffort.label}</span>
-              <ChevronDown size={11} className="pill-chevron" />
-            </button>
+            {/* Dynamic Reasoning Effort Control ("Live or Absent") */}
+            {effortControlVisible && (
+              reasoningCapability.kind === 'toggle' ? (
+                reasoningCapability.mandatory ? (
+                  <button
+                    type="button"
+                    className="composer-pill effort-pill effort-toggle is-locked"
+                    disabled
+                    aria-pressed="true"
+                    title="Thinking is always enabled on this model"
+                  >
+                    <ToggleOnGlyph size={14} className="effort-icon" />
+                    <span className="pill-text">Thinking on</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={`composer-pill effort-pill effort-toggle${effectiveEffort === 'enabled' ? ' is-open' : ''}`}
+                    aria-pressed={effectiveEffort === 'enabled'}
+                    title={effectiveEffort === 'enabled' ? 'Disable model thinking' : 'Enable model thinking'}
+                    onClick={() =>
+                      void agentStore.setReasoningEffort(effectiveEffort === 'enabled' ? 'disabled' : 'enabled')
+                    }
+                  >
+                    {effectiveEffort === 'enabled' ? (
+                      <ToggleOnGlyph size={14} className="effort-icon" />
+                    ) : (
+                      <ToggleOffGlyph size={14} className="effort-icon" />
+                    )}
+                    <span className="pill-text">Thinking</span>
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  className="composer-pill effort-pill"
+                  onClick={() => setActiveMenu((cur) => (cur === 'effort' ? null : 'effort'))}
+                  title={
+                    reasoningCapability.kind === 'budget'
+                      ? 'Thinking budget'
+                      : reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none'
+                      ? 'Custom reasoning passthrough'
+                      : 'Reasoning effort'
+                  }
+                  aria-haspopup="menu"
+                  aria-expanded={activeMenu === 'effort'}
+                  aria-controls={activeMenu === 'effort' ? 'composer-effort-menu' : undefined}
+                >
+                  <AutoEditBoltGlyph size={12} className="effort-icon" />
+                  <span className="pill-text">{formatReasoningLevelLabel(effectiveEffort, reasoningCapability)}</span>
+                  <ChevronDown size={11} className="pill-chevron" />
+                </button>
+              )
+            )}
           </div>
 
           <div className="toolbar-right">
             {/* In-Flight Actions vs Send/Stop Button */}
-            {inFlight && (text.trim() || attachments.length > 0) ? (
+            {inFlight && (text.trim() || attachments.length > 0 || images.length > 0) ? (
               <div className="composer-inflight-actions-group">
                 {/* Steer button (Ctrl+Enter) */}
                 <button
@@ -1206,7 +1630,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               <button
                 type="button"
                 className={`composer-send-btn ${inFlight ? 'is-stop' : ''} ${
-                  (text.trim() || attachments.length > 0) && gate.ready ? 'has-text' : ''
+                  (text.trim() || attachments.length > 0 || images.length > 0) && gate.ready ? 'has-text' : ''
                 } ${sendBlocked ? 'is-blocked' : ''}`}
                 onClick={handleSubmit}
                 disabled={sendBlocked}

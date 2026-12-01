@@ -50,7 +50,7 @@ export type ComposerGate = {
   message: string | null;
 };
 
-export type ReasoningEffort = 'none' | 'quick' | 'standard' | 'max';
+export type ReasoningEffort = string;
 
 export type ToolType =
   | 'read_file'
@@ -144,14 +144,16 @@ export type QueuedPrompt = {
   error?: import('../../bridge/bridge').ProtocolError | null;
 };
 
-export type TodoStatus = 'pending' | 'in_progress' | 'completed';
+export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'blocked';
 
-/** A backend-authored todo (`manage_todo`); never created locally. */
+/** A backend-authored todo (`manage_todo` or explicit user task command). */
 export type AgentTodo = {
   id: string;
-  /** Authoritative task text (`text` in the protocol; `title` on local plans). */
+  /** Authoritative task text (`title` in W1 protocol; `text` legacy alias). */
   text: string;
   status: TodoStatus;
+  activeForm?: string;
+  updatedAt?: number;
   assignedSubagent?: string;
 };
 
@@ -218,6 +220,8 @@ export type AgentSession = {
   isRunning?: boolean;
   durable?: boolean;
   modelId?: string | null;
+  pinned?: boolean;
+  reasoningEffort?: string | null;
 };
 
 /**
@@ -233,6 +237,10 @@ export type ResumableAgentSession = {
   pending?: { kind: string; summary: string };
   compacted: boolean;
   messageCount: number;
+  createdAt?: number | null;
+  branchName?: string | null;
+  pinned?: boolean;
+  reasoningEffort?: string | null;
 };
 
 export type AgentMetrics = {

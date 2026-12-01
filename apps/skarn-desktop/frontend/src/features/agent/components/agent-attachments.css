@@ -261,3 +261,89 @@
 .agent-composer.is-drag-over {
   outline: 1px solid var(--ok);
 }
+
+.agent-image-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-1);
+}
+
+.agent-image-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 240px;
+  padding: var(--space-1);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--surface-3);
+  color: var(--fg-default);
+}
+
+.agent-image-thumb {
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: var(--radius-1);
+  border: 1px solid var(--grid-minor);
+  background: var(--ink-well);
+  flex-shrink: 0;
+}
+
+.agent-image-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.agent-image-name {
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  line-height: 1.2;
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-image-dims {
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
+  line-height: 1.1;
+  color: var(--fg-faint);
+}
+
+.composer-image-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--type-xs);
+  line-height: 1.35;
+  color: var(--err);
+  background: var(--err-well);
+  border: 1px solid var(--err);
+  border-radius: var(--radius-1);
+}
+
+.composer-image-error-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.composer-vision-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--type-xs);
+  line-height: 1.35;
+  color: var(--warn);
+  background: var(--warn-well);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-1);
+}

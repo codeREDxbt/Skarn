@@ -17,6 +17,7 @@ import {
   Code2,
   Columns,
   GitBranch,
+  HistoryGlyph,
   StopSquareGlyph,
   VerifiedCheckGlyph,
 } from '../../../components/icons';
@@ -25,6 +26,8 @@ import { AgentSessionTabs } from './AgentSessionTabs';
 import { AgentSessionContextMenu } from './AgentSessionContextMenu';
 import { AgentExecutionFeed } from './AgentExecutionFeed';
 import { AgentPlanSpine } from './AgentPlanSpine';
+import { AgentTaskList } from './AgentTaskList';
+import { AgentThreadDrawer } from './AgentThreadDrawer';
 import { AgentComposer } from './AgentComposer';
 import { SubagentResults } from './SubagentResults';
 import { SubagentSessionView } from './SubagentSessionView';
@@ -61,8 +64,16 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
 
   const [activeTab, setActiveTab] = useState<'feed' | 'plan'>('feed');
   const [tracePopoverOpen, setTracePopoverOpen] = useState(false);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [windowError, setWindowError] = useState<string | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (presentation !== 'sidebar') return;
+    const handleToggleHistory = () => setHistoryDrawerOpen((open) => !open);
+    window.addEventListener('skarn:toggle-agent-thread-history', handleToggleHistory);
+    return () => window.removeEventListener('skarn:toggle-agent-thread-history', handleToggleHistory);
+  }, [presentation]);
 
   const activeSession =
     state.sessions.find((session) => session.id === state.activeSessionId) ?? null;
@@ -146,6 +157,18 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
               {activeSession ? activeSession.title : 'No task'}
             </span>
           </span>
+
+          <button
+            type="button"
+            className={`agent-history-btn${historyDrawerOpen ? ' is-active' : ''}`}
+            onClick={() => setHistoryDrawerOpen((open) => !open)}
+            aria-label="Thread history"
+            aria-expanded={historyDrawerOpen}
+            aria-controls={historyDrawerOpen ? 'agent-thread-drawer' : undefined}
+            title="Thread history (Ctrl+Shift+H)"
+          >
+            <HistoryGlyph size={13} aria-hidden="true" />
+          </button>
         </div>
 
         <div className="agent-header-run" role="group" aria-label="Run">
@@ -437,6 +460,8 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
               </div>
             )}
 
+            {state.todos.length > 0 && <AgentTaskList todos={state.todos} />}
+
             <AgentComposer
               surface={presentation === 'agents' ? 'agents' : 'main'}
               onPreviewAttachment={presentation === 'agents' ? (path) => window.dispatchEvent(new CustomEvent('skarn:preview-agent-file', {
@@ -450,6 +475,12 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
             />
           </div>
         </div>
+        {presentation === 'sidebar' && (
+          <AgentThreadDrawer
+            open={historyDrawerOpen}
+            onClose={() => setHistoryDrawerOpen(false)}
+          />
+        )}
         {activeChild && (
           <div className="subagent-session-layer">
             <SubagentSessionView

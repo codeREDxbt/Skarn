@@ -26,6 +26,7 @@ type CategoryMeta = {
 const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
   'skarn.togglePrimarySidebar': { id: 'view', label: 'View & Layout' },
   'skarn.toggleAgentDock': { id: 'agent', label: 'Agent Tools' },
+  'skarn.toggleAgentThreadHistory': { id: 'agent', label: 'Agent Tools' },
   'skarn.toggleBottomDock': { id: 'view', label: 'View & Layout' },
   'skarn.showFiles': { id: 'files', label: 'File Actions' },
   'skarn.showSearch': { id: 'files', label: 'File Actions' },
@@ -40,6 +41,7 @@ const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
 const COMMAND_ICONS: Record<string, IconName> = {
   'skarn.togglePrimarySidebar': 'explorer-files',
   'skarn.toggleAgentDock': 'agent-spark',
+  'skarn.toggleAgentThreadHistory': 'agent-spark',
   'skarn.toggleBottomDock': 'terminal-prompt',
   'skarn.showFiles': 'explorer-files',
   'skarn.showSearch': 'search',

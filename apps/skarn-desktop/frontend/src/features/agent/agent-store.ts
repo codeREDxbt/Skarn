@@ -48,6 +48,11 @@ import {
   reapplyAgentTurn,
   revokeScopedGrant as bridgeRevokeScopedGrant,
   setQuestionCountdown as bridgeSetQuestionCountdown,
+  setSessionReasoningEffort as bridgeSetSessionReasoningEffort,
+  setSessionPinned as bridgeSetSessionPinned,
+  toggleSessionTask as bridgeToggleSessionTask,
+  mutateSessionTasks as bridgeMutateSessionTasks,
+  renameAgentSession as bridgeRenameAgentSession,
   type ActionClassDto,
   type AgentPreferencesDto,
   type AgentRequestDto,
@@ -91,6 +96,7 @@ import {
 import { toastStore } from '../toasts/toast-store';
 import { playCue } from '../sound/sound-store';
 import { getFrontendSurface, isNativeFrontend } from '../../app/surface';
+import { modelReasoningCapability, resolveEffectiveReasoningEffort } from './reasoning';
 
 export type ModelSettings = {
   temperature: number;
@@ -427,7 +433,7 @@ let state: AgentState = {
   inFlight: false,
   thinkingState: 'breathing',
   permissionMode: DEFAULT_PERMISSION_MODE,
-  reasoningEffort: 'max',
+  reasoningEffort: 'medium',
   selectedModel: '',
   availableModels: [],
   workspace: null,
@@ -462,9 +468,23 @@ let state: AgentState = {
   checkpointBusyTurnId: null,
 };
 
+function normalizeTodoStatus(status: string | undefined): TodoStatus {
+  if (status === 'completed') return 'completed';
+  if (status === 'in_progress') return 'in_progress';
+  if (status === 'blocked') return 'blocked';
+  return 'pending';
+}
+
 /** Protocol todo → the plan-spine row shape. Text is the task; no invented fields. */
 function todoFromDto(todo: TodoDto): AgentTodo {
-  return { id: todo.id, text: todo.text ?? todo.title ?? '', status: todo.status };
+  return {
+    id: todo.id,
+    text: (todo.title ?? todo.text ?? '').trim(),
+    status: normalizeTodoStatus(todo.status),
+    ...(todo.active_form ? { activeForm: todo.active_form } : {}),
+    ...(typeof todo.updated_at === 'number' ? { updatedAt: todo.updated_at } : {}),
+    ...(todo.assigned_subagent ? { assignedSubagent: todo.assigned_subagent } : {}),
+  };
 }
 
 /**
@@ -568,24 +588,8 @@ const PENDING_APPROVAL_PREFIX = 'msg_pending_';
 export function parseSessionTodos(todos: ChatTodoDto[] | undefined): AgentTodo[] {
   if (!todos || todos.length === 0) return [];
   return todos
-    .map((todo) => ({
-      id: todo.id,
-      // `text` is the authoritative Phase 9b field; `title` is the 9a spelling
-      // older payloads and local plans carry.
-      text: (todo.text ?? todo.title ?? '').trim(),
-      status: todo.status,
-      ...(todo.assigned_subagent ? { assignedSubagent: todo.assigned_subagent } : {}),
-    }))
-    .filter((todo) => todo.text !== '')
-    .map((todo) => ({
-      ...todo,
-      status:
-        todo.status === 'completed'
-          ? 'completed'
-          : todo.status === 'in_progress'
-            ? 'in_progress'
-            : 'pending',
-    }));
+    .map((todo) => todoFromDto(todo))
+    .filter((todo) => todo.text !== '');
 }
 
 function updateToolCallCard(
@@ -941,12 +945,9 @@ export function todosFromSnapshot(items: Array<TodoItem | TodoDto> | undefined):
       return [{
         id: item.id || `todo_${title}`,
         text: title,
-        status:
-          item.status === 'completed'
-            ? 'completed' as const
-            : item.status === 'in_progress'
-              ? 'in_progress' as const
-              : 'pending' as const,
+        status: normalizeTodoStatus(item.status),
+        ...(item.active_form ? { activeForm: item.active_form } : {}),
+        ...(typeof item.updated_at === 'number' ? { updatedAt: item.updated_at } : {}),
       }];
     });
 }
@@ -1019,7 +1020,10 @@ export function workflowApprovalFromArgs(
 let context: EnvelopeContext | null = null;
 let activeRequestId: string | null = null;
 type SessionView = Pick<AgentState, 'messages' | 'todos' | 'plan' | 'planPhase' | 'inFlight' |
-  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode'> & { requestId: string | null };
+  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode'> & {
+  requestId: string | null;
+  reasoningEffort: string | null;
+};
 const sessionViews = new Map<string, SessionView>();
 // Explicit Retry invalidates metadata on its old tail. Weak keys disappear
 // with those messages, without granting a replacement turn their old status.
@@ -1032,14 +1036,43 @@ let selectedWorkspaceId: string | null = null;
 let selectedSessionId = '';
 let refreshProjection: (() => Promise<void>) | null = null;
 
+function activeCatalogModel(snapshot: AgentState = state): Model | undefined {
+  const target = resolveModelId(snapshot) ?? snapshot.selectedModel;
+  return target ? findCatalogModel(snapshot.availableModels, target) : undefined;
+}
+
+function resolvedEffortForState(
+  rawEffort: string | null | undefined,
+  snapshot: AgentState = state,
+): string {
+  const model = activeCatalogModel(snapshot);
+  const resolved = resolveEffectiveReasoningEffort(rawEffort, modelReasoningCapability(model));
+  return resolved ?? '';
+}
+
 function applyPreferences(preferences: AgentPreferencesDto): void {
   if (preferences.revision < preferencesRevision) return;
   preferencesRevision = preferences.revision;
-  state = { ...state, modelSettings: {
-    temperature: preferences.temperature,
-    systemInstructions: preferences.systemInstructions,
-    customModelId: preferences.customModelId,
-  }, selectedModel: preferences.selectedModel, reasoningEffort: preferences.reasoningEffort };
+  const activeView = state.activeSessionId ? sessionViews.get(state.activeSessionId) : undefined;
+  const activeSession = state.sessions.find((s) => s.id === state.activeSessionId);
+  const sessionHasExplicitEffort = Boolean(activeView?.reasoningEffort ?? activeSession?.reasoningEffort);
+  const nextSelectedModel = preferences.selectedModel;
+  const nextSnapshot: AgentState = {
+    ...state,
+    modelSettings: {
+      temperature: preferences.temperature,
+      systemInstructions: preferences.systemInstructions,
+      customModelId: preferences.customModelId,
+    },
+    selectedModel: nextSelectedModel,
+  };
+  const nextEffort = sessionHasExplicitEffort
+    ? resolvedEffortForState(activeView?.reasoningEffort ?? activeSession?.reasoningEffort, nextSnapshot)
+    : resolvedEffortForState(preferences.reasoningEffort, nextSnapshot);
+  state = {
+    ...nextSnapshot,
+    reasoningEffort: nextEffort,
+  };
   notify();
 }
 
@@ -1066,9 +1099,11 @@ function capturedRequest(
   editorContext?: EditorContextDto,
   attachments?: AttachmentDto[],
 ): AgentRequestDto {
+  const effectiveEffort = resolvedEffortForState(state.reasoningEffort);
   return {
     session_id: state.activeSessionId, prompt: text, model_id: resolveModelId(state),
-    mode: toAgentMode(mode), reasoning_effort: state.reasoningEffort,
+    mode: toAgentMode(mode),
+    ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
     system_instructions: state.modelSettings.systemInstructions, temperature: state.modelSettings.temperature,
     ...(editorContext ? { editor_context: editorContext } : {}),
     ...(attachments && attachments.length > 0 ? { attachments } : {}),
@@ -1077,6 +1112,9 @@ function capturedRequest(
 
 function selectSessionView(sessionId: string, clearChildSelection = false) {
   const view = sessionViews.get(sessionId);
+  const session = state.sessions.find((entry) => entry.id === sessionId);
+  const rawEffort = view?.reasoningEffort ?? session?.reasoningEffort ?? state.reasoningEffort;
+  const nextEffort = resolvedEffortForState(rawEffort);
   activeRequestId = view?.requestId ?? null;
   state = {
     ...state,
@@ -1094,6 +1132,7 @@ function selectSessionView(sessionId: string, clearChildSelection = false) {
     promptQueue: view?.promptQueue ?? [],
     streamingActivityLevel: view?.streamingActivityLevel ?? 0,
     permissionMode: view?.permissionMode ?? DEFAULT_PERMISSION_MODE,
+    reasoningEffort: nextEffort,
     sessionTraces: state.tracesBySession[sessionId] ?? [],
   };
 }
@@ -1345,6 +1384,7 @@ function notify() {
       promptQueue: state.promptQueue, streamingActivityLevel: state.streamingActivityLevel,
       permissionMode: state.permissionMode,
       requestId: activeRequestId,
+      reasoningEffort: state.reasoningEffort || null,
     });
     state = {
       ...state,
@@ -1450,12 +1490,20 @@ export const agentStore = {
       workflowConfirmations.clear();
       completedSubagentIds.clear();
       terminalRequests.clear();
+      const nextPinned = new Set(state.pinnedSessionIds);
+      for (const session of snapshot.sessions) {
+        if (session.pinned === true) nextPinned.add(session.session_id);
+        else if (session.pinned === false) nextPinned.delete(session.session_id);
+      }
       state = { ...state, sessions: snapshot.sessions.map((session) => ({
         id: session.session_id, title: session.title,
         createdAt: session.created_at, updatedAt: session.updated_at,
         tokenCount: 0, costUsd: 0, durable: session.durable, modelId: session.model_id,
+        branchName: session.branch_name ?? undefined,
+        pinned: Boolean(session.pinned),
+        reasoningEffort: session.reasoning_effort ?? null,
         isRunning: Boolean(session.active_request_id),
-      })), transcripts: {}, todosBySession: {}, subagents: [], activeSubagentId: null };
+      })), pinnedSessionIds: [...nextPinned], transcripts: {}, todosBySession: {}, subagents: [], activeSubagentId: null };
       for (const session of snapshot.sessions) {
         activeRequestId = session.active_request_id;
         const messages: ChatMessage[] = session.messages.flatMap((message) =>
@@ -1584,6 +1632,7 @@ export const agentStore = {
           permissionMode,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0,
           requestId: session.active_request_id,
+          reasoningEffort: session.reasoning_effort ?? null,
         });
         for (const child of session.subagents) {
           this.handleSubagentActivity(child.started);
@@ -1711,15 +1760,24 @@ export const agentStore = {
 
     // The Rust snapshot is the source of truth for the session rail and the
     // transcript after a reload — never invent a synthetic session.
-    const sessions: AgentSession[] = bootstrap.chat.sessions.map((session) => ({
-      id: session.session_id,
-      title: session.title,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      tokenCount: 0,
-      costUsd: 0,
-      isRunning: session.active,
-    }));
+    const nextPinned = new Set(state.pinnedSessionIds);
+    const sessions: AgentSession[] = bootstrap.chat.sessions.map((session) => {
+      if (session.pinned === true) nextPinned.add(session.session_id);
+      else if (session.pinned === false) nextPinned.delete(session.session_id);
+      return {
+        id: session.session_id,
+        title: session.title,
+        createdAt: session.created_at ?? null,
+        updatedAt: session.updated_at ?? null,
+        tokenCount: 0,
+        costUsd: 0,
+        branchName: session.branch_name ?? undefined,
+        modelId: session.model_id ?? null,
+        pinned: Boolean(session.pinned),
+        reasoningEffort: session.reasoning_effort ?? null,
+        isRunning: session.active,
+      };
+    });
 
     const backendSessionId =
       bootstrap.chat.active_session_id ??
@@ -1748,16 +1806,24 @@ export const agentStore = {
     // Durable sessions come from `.selora/agent-sessions` — a read-only // skarn-v1-migration-compat
     // projection Rust owns. Never synthesized locally.
     const resumableSessions: ResumableAgentSession[] = (bootstrap.agent_sessions ?? []).map(
-      (session) => ({
-        id: session.session_id,
-        title: session.title,
-        updatedAt: session.updated_at,
-        ...(session.model ? { model: session.model } : {}),
-        mode: session.mode,
-        ...(session.pending ? { pending: session.pending } : {}),
-        compacted: session.compacted,
-        messageCount: session.message_count,
-      }),
+      (session) => {
+        if (session.pinned === true) nextPinned.add(session.session_id);
+        else if (session.pinned === false) nextPinned.delete(session.session_id);
+        return {
+          id: session.session_id,
+          title: session.title,
+          updatedAt: session.updated_at,
+          ...(session.model ? { model: session.model } : {}),
+          mode: session.mode,
+          ...(session.pending ? { pending: session.pending } : {}),
+          compacted: session.compacted,
+          messageCount: session.message_count,
+          ...(session.created_at !== undefined ? { createdAt: session.created_at } : {}),
+          ...(session.branch_name !== undefined ? { branchName: session.branch_name } : {}),
+          ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
+          ...(session.reasoning_effort !== undefined ? { reasoningEffort: session.reasoning_effort } : {}),
+        };
+      },
     );
 
     for (const message of bootstrap.chat.messages) {
@@ -1910,6 +1976,7 @@ export const agentStore = {
         permissionMode: previous?.permissionMode ?? DEFAULT_PERMISSION_MODE,
         streamingActivityLevel: liveSessions.has(session.session_id) ? previous?.streamingActivityLevel ?? 0 : 0,
         requestId: hydratedRequests.get(session.session_id) ?? null,
+        reasoningEffort: session.reasoning_effort ?? previous?.reasoningEffort ?? null,
       });
     }
 
@@ -2010,15 +2077,23 @@ export const agentStore = {
       bootstrap.settings.local_only ??
       false;
 
+    const nextSelectedModel =
+      isNativeFrontend() && preferencesRevision >= 0 && state.selectedModel.trim()
+        ? state.selectedModel
+        : modelToSelect;
+    const activeViewBeforeAssign = sessionViews.get(activeSessionId);
+    const rawActiveEffort =
+      activeSession?.reasoning_effort ??
+      activeViewBeforeAssign?.reasoningEffort ??
+      state.reasoningEffort;
+
     state = {
       ...state,
       availableModels: models,
-      selectedModel:
-        isNativeFrontend() && preferencesRevision >= 0 && state.selectedModel.trim()
-          ? state.selectedModel
-          : modelToSelect,
+      selectedModel: nextSelectedModel,
       workspace,
       sessions,
+      pinnedSessionIds: [...nextPinned],
       transcripts,
       todosBySession,
       messages: transcripts[activeSessionId] ?? [],
@@ -2042,6 +2117,10 @@ export const agentStore = {
       effectiveLocalOnly,
       turnCheckpoints: bootstrap.turn_checkpoints ?? [],
       sessionTraces: state.tracesBySession[activeSessionId] ?? [],
+    };
+    state = {
+      ...state,
+      reasoningEffort: resolvedEffortForState(rawActiveEffort, state),
     };
     const previousView = sessionViews.get(activeSessionId);
     if (previousView && state.inFlight) {
@@ -2074,10 +2153,14 @@ export const agentStore = {
         models.find((m) => m.available);
       modelToSelect = firstAvail?.id ?? '';
     }
-    state = {
+    const nextState: AgentState = {
       ...state,
       availableModels: models,
       selectedModel: modelToSelect,
+    };
+    state = {
+      ...nextState,
+      reasoningEffort: resolvedEffortForState(state.reasoningEffort, nextState),
     };
     notify();
   },
@@ -2771,12 +2854,41 @@ export const agentStore = {
   toggleSessionPinned(sessionId: string) {
     if (!state.sessions.some((session) => session.id === sessionId) &&
         !state.resumableSessions.some((session) => session.id === sessionId)) return;
-    const pinnedSessionIds = state.pinnedSessionIds.includes(sessionId)
+    const isCurrentlyPinned = state.pinnedSessionIds.includes(sessionId);
+    const nextPinned = !isCurrentlyPinned;
+    const pinnedSessionIds = isCurrentlyPinned
       ? state.pinnedSessionIds.filter((id) => id !== sessionId)
       : [...state.pinnedSessionIds, sessionId];
     savePinnedSessionIds(pinnedSessionIds);
-    state = { ...state, pinnedSessionIds };
+    state = {
+      ...state,
+      pinnedSessionIds,
+      sessions: state.sessions.map((session) =>
+        session.id === sessionId ? { ...session, pinned: nextPinned } : session,
+      ),
+      resumableSessions: state.resumableSessions.map((session) =>
+        session.id === sessionId ? { ...session, pinned: nextPinned } : session,
+      ),
+    };
     notify();
+    if (context) {
+      void bridgeSetSessionPinned(sessionId, nextPinned, context).catch((error: unknown) => {
+        toastStore.pushLocal('error', `Could not update pinned state: ${decisionErrorMessage(error)}`);
+      });
+    }
+  },
+
+  async renameSession(sessionId: string, title: string): Promise<boolean> {
+    const trimmed = title.trim();
+    if (!trimmed || !context) return false;
+    try {
+      await bridgeRenameAgentSession(sessionId, trimmed, context);
+      this.handleSessionRenamed({ session_id: sessionId, title: trimmed, updated_at: Date.now() });
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not rename thread: ${decisionErrorMessage(error)}`);
+      return false;
+    }
   },
 
   /** Phase 9d — open a durable session restored by Rust. */
@@ -2838,16 +2950,73 @@ export const agentStore = {
     notify();
   },
 
-  async setReasoningEffort(effort: ReasoningEffort): Promise<void> {
-    if (isNativeFrontend()) return patchPreferences({ reasoningEffort: effort });
-    state = { ...state, reasoningEffort: effort };
+  async setReasoningEffort(effort: ReasoningEffort | null): Promise<void> {
+    const normalized = effort?.trim() ?? '';
+    const sessionId = state.activeSessionId;
+    if (sessionId) {
+      const nextEffort = normalized;
+      const existingView = sessionViews.get(sessionId);
+      if (existingView) {
+        sessionViews.set(sessionId, { ...existingView, reasoningEffort: nextEffort || null });
+      }
+      state = {
+        ...state,
+        reasoningEffort: nextEffort,
+        sessions: state.sessions.map((session) =>
+          session.id === sessionId ? { ...session, reasoningEffort: nextEffort || null } : session,
+        ),
+      };
+      notify();
+      if (context) {
+        await bridgeSetSessionReasoningEffort(sessionId, nextEffort || null, context).catch(
+          (error: unknown) => {
+            toastStore.pushLocal(
+              'error',
+              `Could not save reasoning effort: ${decisionErrorMessage(error)}`,
+            );
+          },
+        );
+      }
+      return;
+    }
+    if (isNativeFrontend()) {
+      await patchPreferences({ reasoningEffort: normalized });
+      return;
+    }
+    state = { ...state, reasoningEffort: normalized };
     notify();
   },
 
   async setSelectedModel(model: string): Promise<void> {
-    if (isNativeFrontend()) return patchPreferences({ selectedModel: model });
-    state = { ...state, selectedModel: model };
-    notify();
+    const nextSnapshot: AgentState = { ...state, selectedModel: model };
+    const prevResolved = state.reasoningEffort;
+    const nextResolved = resolvedEffortForState(state.reasoningEffort, nextSnapshot);
+    const sessionId = state.activeSessionId;
+
+    if (isNativeFrontend()) {
+      await patchPreferences({ selectedModel: model });
+    } else {
+      state = { ...nextSnapshot, reasoningEffort: nextResolved };
+      notify();
+    }
+
+    if (sessionId && nextResolved !== prevResolved) {
+      const existingView = sessionViews.get(sessionId);
+      if (existingView) {
+        sessionViews.set(sessionId, { ...existingView, reasoningEffort: nextResolved || null });
+      }
+      state = {
+        ...state,
+        reasoningEffort: nextResolved,
+        sessions: state.sessions.map((session) =>
+          session.id === sessionId ? { ...session, reasoningEffort: nextResolved || null } : session,
+        ),
+      };
+      notify();
+      if (context) {
+        void bridgeSetSessionReasoningEffort(sessionId, nextResolved || null, context).catch(() => {});
+      }
+    }
   },
 
   async updateModelSettings(settings: Partial<ModelSettings>): Promise<void> {
@@ -2906,7 +3075,10 @@ export const agentStore = {
     const modelToSend = resolveModelId(state);
     if (!gate.ready || !sessionContext || !modelToSend) return false;
 
-    const displayPrompt = trimmed || 'Please review the attached workspace files.';
+    const hasFileAttachment = Boolean(attachments?.some((item) => item.kind !== 'image'));
+    const displayPrompt =
+      trimmed ||
+      (hasFileAttachment ? 'Please review the attached workspace files.' : 'Please inspect the attached image.');
     this.addPromptToHistory(displayPrompt);
 
     const targetSessionId = sessionContext.session_id ?? 'sess_default';
@@ -2934,13 +3106,14 @@ export const agentStore = {
 
     const mode = toAgentMode(state.permissionMode);
 
+    const effectiveEffort = resolvedEffortForState(state.reasoningEffort);
     const { requestId, promise } = sendAgent(
       promptToSend,
       mode,
       modelToSend,
       { ...sessionContext, session_id: targetSessionId },
       {
-        reasoningEffort: state.reasoningEffort,
+        ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
         systemInstructions: state.modelSettings.systemInstructions,
         temperature: state.modelSettings.temperature,
         ...(editorContext ? { editorContext } : {}),
@@ -3920,54 +4093,110 @@ export const agentStore = {
     );
   },
 
-  updateTodoStatus(todoId: string, status: TodoStatus) {
-    const updated = state.todos.map((todo) => {
-      if (todo.id === todoId) {
-        return { ...todo, status };
-      }
-      return todo;
-    });
-    state = {
-      ...state,
-      todos: updated,
-      todosBySession: {
-        ...state.todosBySession,
-        ...(state.activeSessionId ? { [state.activeSessionId]: updated } : {}),
-      },
-    };
-    notify();
+  async toggleSessionTask(taskId: string, status: TodoStatus): Promise<boolean> {
+    const sessionId = state.activeSessionId;
+    if (!context || !sessionId) return false;
+    try {
+      await bridgeToggleSessionTask(sessionId, taskId, status, context);
+      const updated = state.todos.map((todo) =>
+        todo.id === taskId ? { ...todo, status, updatedAt: Date.now() } : todo,
+      );
+      state = {
+        ...state,
+        todos: updated,
+        todosBySession: {
+          ...state.todosBySession,
+          [sessionId]: updated,
+        },
+      };
+      notify();
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not update task: ${decisionErrorMessage(error)}`);
+      return false;
+    }
   },
 
-  addTodo(title: string, assignedSubagent?: string) {
-    const newTodo: AgentTodo = {
-      id: `todo-${Date.now().toString(36)}`,
-      text: title,
-      status: 'pending',
-      assignedSubagent,
-    };
-    const updated = [...state.todos, newTodo];
-    state = {
-      ...state,
-      todos: updated,
-      todosBySession: {
-        ...state.todosBySession,
-        ...(state.activeSessionId ? { [state.activeSessionId]: updated } : {}),
-      },
-    };
-    notify();
+  async addSessionTask(title: string, activeForm?: string): Promise<boolean> {
+    const trimmed = title.trim();
+    const sessionId = state.activeSessionId;
+    if (!trimmed || !context || !sessionId) return false;
+    try {
+      await bridgeMutateSessionTasks(
+        sessionId,
+        {
+          kind: 'add',
+          title: trimmed,
+          ...(activeForm?.trim() ? { active_form: activeForm.trim() } : {}),
+        },
+        context,
+      );
+      const nextId = `todo-${state.todos.length + 1}`;
+      const newTodo: AgentTodo = {
+        id: nextId,
+        text: trimmed,
+        status: 'pending',
+        ...(activeForm?.trim() ? { activeForm: activeForm.trim() } : {}),
+        updatedAt: Date.now(),
+      };
+      const updated = [...state.todos, newTodo];
+      state = {
+        ...state,
+        todos: updated,
+        todosBySession: {
+          ...state.todosBySession,
+          [sessionId]: updated,
+        },
+      };
+      notify();
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not add task: ${decisionErrorMessage(error)}`);
+      return false;
+    }
   },
 
-  removeTodo(todoId: string) {
-    const updated = state.todos.filter((t) => t.id !== todoId);
-    state = {
-      ...state,
-      todos: updated,
-      todosBySession: {
-        ...state.todosBySession,
-        ...(state.activeSessionId ? { [state.activeSessionId]: updated } : {}),
-      },
-    };
-    notify();
+  async clearCompletedSessionTasks(): Promise<boolean> {
+    const sessionId = state.activeSessionId;
+    if (!context || !sessionId) return false;
+    try {
+      await bridgeMutateSessionTasks(sessionId, { kind: 'clear_completed' }, context);
+      const updated = state.todos.filter((todo) => todo.status !== 'completed');
+      state = {
+        ...state,
+        todos: updated,
+        todosBySession: {
+          ...state.todosBySession,
+          [sessionId]: updated,
+        },
+      };
+      notify();
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not clear completed tasks: ${decisionErrorMessage(error)}`);
+      return false;
+    }
+  },
+
+  async clearAllSessionTasks(): Promise<boolean> {
+    const sessionId = state.activeSessionId;
+    if (!context || !sessionId) return false;
+    try {
+      await bridgeMutateSessionTasks(sessionId, { kind: 'clear_all' }, context);
+      state = {
+        ...state,
+        todos: [],
+        todosBySession: {
+          ...state.todosBySession,
+          [sessionId]: [],
+        },
+      };
+      notify();
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not clear tasks: ${decisionErrorMessage(error)}`);
+      return false;
+    }
   },
 
   addArtifact(artifact: Omit<ArtifactItem, 'id' | 'createdAt'>) {

@@ -109,6 +109,13 @@ function AppInner() {
         toggle: (surface: SurfaceId) => {
           void layoutStore.toggle(surface);
         },
+        toggleAgentThreadHistory: () => {
+          const currentLayout = layoutStore.getSnapshot().layout;
+          if (currentLayout && !currentLayout.agent_dock_open) {
+            void layoutStore.toggle('agent');
+          }
+          window.dispatchEvent(new CustomEvent('skarn:toggle-agent-thread-history'));
+        },
         saveLayout: () => {
           void layoutStore.saveNow();
         },

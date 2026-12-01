@@ -5482,3 +5482,118 @@
 .agent-todo-spine-dot.is-in_progress {
   border-color: var(--info);
 }
+
+.agent-todo-spine-dot.is-blocked {
+  border-color: var(--err);
+}
+
+/* --- W2: Dynamic Reasoning Effort Controls & Header History Button --- */
+.composer-pill.effort-pill.effort-toggle.is-locked {
+  color: var(--fg-muted);
+  background: var(--ink-mid);
+  border-color: var(--grid-minor);
+  box-shadow: none;
+  cursor: default;
+}
+
+.composer-pill.effort-pill.effort-toggle.is-locked .effort-icon {
+  color: var(--accent);
+}
+
+.effort-default-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-1);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--ink-well);
+  color: var(--fg-faint);
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
+  line-height: 1.2;
+}
+
+.effort-custom-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) 2px;
+  margin-top: var(--space-1);
+  border-top: 1px solid var(--grid-minor);
+}
+
+.effort-custom-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--ink-well);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+}
+
+.effort-custom-input:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 0;
+}
+
+.effort-custom-apply {
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--surface-3);
+  color: var(--fg-bright);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.effort-custom-apply:disabled {
+  color: var(--fg-disabled);
+  cursor: not-allowed;
+}
+
+.agent-history-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 var(--space-1);
+  border: var(--border-hairline);
+  border-radius: var(--radius-1);
+  background: var(--surface-3);
+  box-shadow: var(--elev-key);
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.agent-history-btn:hover {
+  color: var(--fg-bright);
+  background: var(--surface-hover);
+  border-color: var(--grid-intersect);
+  box-shadow: var(--elev-key-hover);
+}
+
+.agent-history-btn:active {
+  transform: translateY(var(--press-travel));
+  box-shadow: var(--elev-key-active);
+}
+
+.agent-history-btn.is-active {
+  color: var(--accent);
+  background: var(--surface-active);
+  border-color: var(--accent);
+}
+
+.agent-history-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}

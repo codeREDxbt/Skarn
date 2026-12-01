@@ -57,7 +57,10 @@ export type V3IconName =
   | 'file-json'
   | 'file-md'
   | 'folder-closed'
-  | 'folder-open';
+  | 'folder-open'
+  | 'history-drawer'
+  | 'pin-tack'
+  | 'task-checklist';
 
 export interface V3IconSpec {
   s16: ReactNode;
@@ -739,6 +742,54 @@ export const V3_ICONS: Record<V3IconName, V3IconSpec> = {
       <>
         <path d="M 2.5 15.625 L 2.5 4.375 L 7.75 4.375 L 9.5 6.25 L 16 6.25 L 16 9" />
         <path d="M 2.5 15.625 L 4.75 9 L 18 9 L 15.75 15.625 L 2.5 15.625 Z" />
+      </>
+    ),
+  },
+  'history-drawer': {
+    s16: (
+      <>
+        <path d="M 2.6 5.4 C 3.6 3.5 5.6 2.2 8 2.2 C 11.2033 2.2 13.8 4.7967 13.8 8 C 13.8 11.2033 11.2033 13.8 8 13.8 C 5.1 13.8 2.7 11.7 2.3 8.9" />
+        <path d="M 2.2 2.8 L 2.5 5.6 L 5.3 5.3" />
+        <path d="M 8 5 L 8 8.2 L 10.4 9.6" />
+      </>
+    ),
+    s20: (
+      <>
+        <path d="M 3.25 6.75 C 4.5 4.375 7 2.75 10 2.75 C 14.0041 2.75 17.25 5.9959 17.25 10 C 17.25 14.0041 14.0041 17.25 10 17.25 C 6.375 17.25 3.375 14.625 2.875 11.125" />
+        <path d="M 2.75 3.5 L 3.125 7 L 6.625 6.625" />
+        <path d="M 10 6.25 L 10 10.25 L 13 12" />
+      </>
+    ),
+  },
+  'pin-tack': {
+    s16: (
+      <>
+        <path d="M 6.2 2.4 L 12.2 2.4 L 10.6 6.2 L 13.4 8.8 L 2.6 8.8 L 5.4 6.2 L 3.8 2.4 L 6.2 2.4 Z" />
+        <path d="M 8 8.8 L 8 14" />
+      </>
+    ),
+    s20: (
+      <>
+        <path d="M 7.75 3 L 15.25 3 L 13.25 7.75 L 16.75 11 L 3.25 11 L 6.75 7.75 L 4.75 3 L 7.75 3 Z" />
+        <path d="M 10 11 L 10 17.5" />
+      </>
+    ),
+  },
+  'task-checklist': {
+    s16: (
+      <>
+        <path d="M 2.4 4.8 L 3.9 6.3 L 6.4 3.4" />
+        <path d="M 8.2 5 L 13.6 5" />
+        <rect x="2.5" y="9.2" width="3.6" height="3.6" strokeLinejoin="miter" />
+        <path d="M 8.2 11 L 13.6 11" />
+      </>
+    ),
+    s20: (
+      <>
+        <path d="M 3 6 L 4.875 7.875 L 8 4.25" />
+        <path d="M 10.25 6.25 L 17 6.25" />
+        <rect x="3.125" y="11.5" width="4.5" height="4.5" strokeLinejoin="miter" />
+        <path d="M 10.25 13.75 L 17 13.75" />
       </>
     ),
   },

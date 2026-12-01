@@ -981,9 +981,9 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
               <div className="connect-effort-grid" role="group" aria-labelledby="reasoning-depth-label">
                 {[
                   { id: 'none' as const, label: 'Off', desc: 'Disable extended thinking when supported by model.' },
-                  { id: 'quick' as const, label: 'Quick', desc: 'Minimal thought overhead, fast responses.' },
-                  { id: 'standard' as const, label: 'Standard', desc: 'Balanced step-by-step verification.' },
-                  { id: 'max' as const, label: 'Max', desc: 'Exhaustive chain of thought & edge-case checks.' },
+                  { id: 'low' as const, label: 'Low', desc: 'Minimal thought overhead, fast responses.' },
+                  { id: 'medium' as const, label: 'Medium', desc: 'Balanced step-by-step verification.' },
+                  { id: 'high' as const, label: 'High', desc: 'Deep chain of thought & edge-case checks.' },
                 ].map((opt) => {
                   const isSel = agentSnapshot.reasoningEffort === opt.id;
                   return (

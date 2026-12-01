@@ -131,6 +131,9 @@ export const FileRsGlyph = makeV3Icon('file-rs');
 export const FileCssGlyph = makeV3Icon('file-css');
 export const FileJsonGlyph = makeV3Icon('file-json');
 export const FileMdGlyph = makeV3Icon('file-md');
+export const HistoryGlyph = makeV3Icon('history-drawer');
+export const PinGlyph = makeV3Icon('pin-tack');
+export const TaskChecklistGlyph = makeV3Icon('task-checklist');
 
 // --- 1. Actions & Controls ---
 export const Add = makeCustomIcon('Add', <path d="M 8 3 V 13 M 3 8 H 13" />);

@@ -68,6 +68,13 @@ export function useShortcuts({ settings, enabled, paletteOpen, onCommand, onClos
         onCommand('skarn.agentsNewSession');
         return;
       }
+      // Code Editor thread history drawer toggles even while typing in editor/composer.
+      const threadHistoryBinding = keymap.get('skarn.toggleAgentThreadHistory');
+      if (threadHistoryBinding && keybindMatches(threadHistoryBinding, event)) {
+        event.preventDefault();
+        onCommand('skarn.toggleAgentThreadHistory');
+        return;
+      }
       // Closing the editor stays live inside the CodeMirror surface: its
       // contenteditable would otherwise swallow Ctrl+F4, and the tab-menu hint
       // promises it works from the editor.

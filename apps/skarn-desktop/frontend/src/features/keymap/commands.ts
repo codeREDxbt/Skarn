@@ -20,6 +20,7 @@ export type CommandId =
   | 'skarn.agentsReturnEditor' | 'skarn.agentsNewSession'
   | 'skarn.togglePrimarySidebar'
   | 'skarn.toggleAgentDock'
+  | 'skarn.toggleAgentThreadHistory'
   | 'skarn.toggleBottomDock'
   | 'skarn.showFiles'
   | 'skarn.showSearch'
@@ -56,6 +57,7 @@ export type CommandAction =
   | { kind: 'open-agents-window' }
   | { kind: 'agents-command'; command: AgentsCommand }
   | { kind: 'toggle-surface'; surface: SurfaceId }
+  | { kind: 'toggle-agent-thread-history' }
   /** Ctrl+B: ToggleSurface{surface: current activity_view} (ARCHITECTURE §7.1). */
   | { kind: 'toggle-activity-view' }
   /** Ctrl+J: ToggleSurface{surface: current bottom_view}. */
@@ -117,6 +119,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'skarn.agentsNewSession', title: 'Agents: New Session', action: { kind: 'agents-command', command: 'new-session' }, fixedBinding: 'Ctrl+N', rebindable: null, scope: 'agents' },
   { id: 'skarn.togglePrimarySidebar', title: 'Toggle Primary Sidebar', action: { kind: 'toggle-activity-view' }, fixedBinding: 'Ctrl+B', rebindable: null },
   { id: 'skarn.toggleAgentDock', title: 'Toggle Agent Dock', action: { kind: 'toggle-surface', surface: 'agent' }, fixedBinding: null, rebindable: 'toggle_chat' },
+  { id: 'skarn.toggleAgentThreadHistory', title: 'Agent: Toggle Thread History', action: { kind: 'toggle-agent-thread-history' }, fixedBinding: 'Ctrl+Shift+H', rebindable: null },
   { id: 'skarn.toggleBottomDock', title: 'Toggle Bottom Dock', action: { kind: 'toggle-bottom-view' }, fixedBinding: 'Ctrl+J', rebindable: null },
   { id: 'skarn.showFiles', title: 'Show Files', action: { kind: 'toggle-surface', surface: 'files' }, fixedBinding: 'Ctrl+Shift+E', rebindable: null },
   { id: 'skarn.showSearch', title: 'Show Search', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: 'Ctrl+Shift+F', rebindable: null },
@@ -194,6 +197,7 @@ const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
   'skarn.agentsNewSession': 'Agent Tools',
   'skarn.togglePrimarySidebar': 'View & Layout',
   'skarn.toggleAgentDock': 'Agent Tools',
+  'skarn.toggleAgentThreadHistory': 'Agent Tools',
   'skarn.toggleBottomDock': 'View & Layout',
   'skarn.showFiles': 'File Actions',
   'skarn.showSearch': 'File Actions',
@@ -335,6 +339,7 @@ export function filterCommands(commands: CommandSpec[], query: string): CommandS
 export type CommandDeps = {
   openAgentsWindow?: () => void;
   agentsCommand?: (command: AgentsCommand) => void;
+  toggleAgentThreadHistory?: () => void;
   layout: () => Layout | null;
   toggle: (surface: SurfaceId) => void;
   saveLayout: () => void;
@@ -371,6 +376,10 @@ export function runCommandAction(id: CommandId | string, deps: CommandDeps): voi
       return;
     case 'agents-command':
       deps.agentsCommand?.(action.command);
+      return;
+    case 'toggle-agent-thread-history':
+      if (deps.toggleAgentThreadHistory) deps.toggleAgentThreadHistory();
+      else window.dispatchEvent(new CustomEvent('skarn:toggle-agent-thread-history'));
       return;
     case 'open-palette':
       deps.openPalette();

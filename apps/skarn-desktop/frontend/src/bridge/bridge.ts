@@ -150,15 +150,23 @@ export type EditorContextDto = {
   dirty: boolean;
 };
 export type ToolCapability = 'supported' | 'unsupported' | 'unknown';
-export type ReasoningCapability = 'native' | 'unsupported' | 'unknown';
+export type ReasoningKindDto = 'none' | 'toggle' | 'levels' | 'budget';
+export type ReasoningCapabilityDto = {
+  kind: ReasoningKindDto;
+  supported_levels: string[];
+  default_level?: string;
+  mandatory: boolean;
+  supports_custom_passthrough: boolean;
+};
 export type Model = {
   id: string;
   display_name: string;
   available: boolean;
   tool_capability?: ToolCapability;
-  reasoning_capability?: ReasoningCapability;
-  reasoning_modes?: string[];
+  reasoning_capability?: ReasoningCapabilityDto;
+  supports_vision?: boolean;
 };
+export type ModelDto = Model;
 export type SearchQuery = { query: string; case_sensitive: boolean; whole_word: boolean; use_regex: boolean };
 export type SearchHit = { path: string; line: number; column: number; preview: string };
 export type SessionDto = {
@@ -169,16 +177,42 @@ export type SessionDto = {
   plan_phase?: PlanPhase;
   plan?: PlanApproval;
   todos?: TodoDto[];
+  created_at?: number | null;
+  updated_at?: number | null;
+  model_id?: string | null;
+  branch_name?: string | null;
+  pinned?: boolean;
+  reasoning_effort?: string | null;
 };
 export type ChatSession = SessionDto;
 export type ChatMessage = { message_id: Id; session_id: Id; role: 'user' | 'assistant' | 'tool' | 'system'; text: string };
 /** Phase 9b: the session's plan phase. `executing` is the pre-9b default. */
 export type PlanPhase = 'planning' | 'executing';
 export type PlanApproval = { summary?: string | null; steps: string[] };
-export type TodoStatus = 'pending' | 'in_progress' | 'completed';
-export type TodoItem = { id: string; title: string; status: TodoStatus };
-export type TodoDto = { id: string; title?: string; text?: string; status: TodoStatus; session_id?: Id; assigned_subagent?: string };
+export type TodoStatusDto = 'pending' | 'in_progress' | 'completed' | 'blocked';
+export type TodoStatus = TodoStatusDto;
+export type TodoItem = {
+  id: string;
+  title: string;
+  status: TodoStatusDto;
+  active_form?: string;
+  updated_at?: number;
+};
+export type TodoDto = {
+  id: string;
+  title?: string;
+  text?: string;
+  status: TodoStatusDto;
+  active_form?: string;
+  updated_at?: number;
+  session_id?: Id;
+  assigned_subagent?: string;
+};
 export type ChatTodoDto = TodoDto;
+export type TaskMutationOp =
+  | { kind: 'add'; title: string; active_form?: string }
+  | { kind: 'clear_completed' }
+  | { kind: 'clear_all' };
 export type TextRange = { start: TextPosition; end: TextPosition };
 export type HoverResult = { buffer_id: Id; contents: string | null; range: TextRange | null };
 export type CompletionItem = { label: string; detail: string | null; insert_text: string | null; kind: string | null };
@@ -255,7 +289,12 @@ export type AgentSessionSummary = {
   pending?: { kind: string; summary: string };
   compacted: boolean;
   message_count: number;
+  created_at?: number | null;
+  branch_name?: string | null;
+  pinned?: boolean;
+  reasoning_effort?: string | null;
 };
+export type AgentSessionSummaryDto = AgentSessionSummary;
 
 export type WorkflowPersistedRun = {
   run_id: Id;
@@ -304,13 +343,23 @@ export type AgentMode =
   | 'auto';
 export type AgentPhase = 'thinking' | 'running_tool' | 'awaiting_approval' | 'done';
 
-export type AttachmentKindDto = 'file' | 'selection' | 'symbol';
+export const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMAGES_PER_MESSAGE = 4;
+
+export type AttachmentKindDto = 'file' | 'selection' | 'symbol' | 'image';
 
 export type AttachmentDto = {
-  path: string;
+  path?: string;
   kind: AttachmentKindDto;
   selection?: Selection;
   label?: string;
+  mime_type?: string;
+  data_base64?: string;
+  name?: string;
+  width?: number;
+  height?: number;
 };
 
 export type RiskLevelDto = 'low' | 'medium' | 'high' | 'critical';
@@ -731,7 +780,7 @@ export type PlanStateChangedPayload = {
 
 export type TodosChangedPayload = {
   session_id: Id;
-  todos: TodoItem[];
+  todos: TodoDto[];
 };
 
 export type AgentStateChangedPayload = {
@@ -849,11 +898,11 @@ export type AgentRequestDto = {
   prompt: string;
   model_id: string | null;
   mode: AgentMode;
-  reasoning_effort?: 'none' | 'quick' | 'standard' | 'max';
+  reasoning_effort?: string;
   system_instructions?: string;
   temperature?: number;
   editor_context?: EditorContextDto;
-  /** Stage 3: typed file/selection/symbol attachments (replaces prose header injection). */
+  /** Stage 3: typed file/selection/symbol/image attachments. */
   attachments?: AttachmentDto[];
 };
 
@@ -904,6 +953,9 @@ export type AgentSessionLiveDto = {
   todos: TodoDto[];
   queue: AgentQueueItemDto[];
   subagents: SubagentSnapshotDto[];
+  branch_name?: string | null;
+  pinned?: boolean;
+  reasoning_effort?: string | null;
 };
 
 export type AgentsSnapshotDto = {
@@ -921,7 +973,7 @@ export type AgentPreferences = {
   systemInstructions: string;
   customModelId: string;
   selectedModel: string;
-  reasoningEffort: 'none' | 'quick' | 'standard' | 'max';
+  reasoningEffort: string;
 };
 export type AgentPreferencesPatch = Partial<Omit<AgentPreferences, 'revision'>>;
 export type AgentPreferencesDto = AgentPreferences;
@@ -1068,13 +1120,17 @@ export type FrontendCommand =
   | { type: 'settings_update'; payload: { patch: SettingsPatch } }
   | { type: 'send_chat'; payload: { request_id: Id; request: { session_id: Id; message: string; model_id: string | null } } }
   | { type: 'stop_chat'; payload: { request_id: Id } }
-  | { type: 'send_agent'; payload: { request_id: Id; request: { session_id: Id; prompt: string; model_id: string | null; mode: AgentMode; reasoning_effort?: 'none' | 'quick' | 'standard' | 'max'; system_instructions?: string; temperature?: number; editor_context?: EditorContextDto; attachments?: AttachmentDto[] } } }
+  | { type: 'send_agent'; payload: { request_id: Id; request: AgentRequestDto } }
   | { type: 'agent_decision'; payload: { request_id: Id; approval_id: Id; decision: Decision; resolution?: AgentDecisionResolution } }
   | { type: 'retry_message'; payload: { session_id: Id; message_id: Id } }
   | { type: 'switch_session'; payload: { session_id: Id } }
   | { type: 'delete_session'; payload: { session_id: Id } }
   | { type: 'new_session' }
   | { type: 'rename_session'; payload: { session_id: Id; title: string } }
+  | { type: 'set_session_reasoning_effort'; payload: { session_id: Id; effort?: string | null } }
+  | { type: 'set_session_pinned'; payload: { session_id: Id; pinned: boolean } }
+  | { type: 'toggle_session_task'; payload: { session_id: Id; task_id: string; status: TodoStatusDto } }
+  | { type: 'mutate_session_tasks'; payload: { session_id: Id; op: TaskMutationOp } }
   | { type: 'queue_agent'; payload: { request_id: Id; request: AgentRequestDto } }
   | { type: 'update_queued_agent'; payload: { session_id: Id; request_id: Id; request: AgentRequestDto } }
   | { type: 'remove_queued_agent'; payload: { session_id: Id; request_id: Id } }
@@ -1655,7 +1711,7 @@ export const sendAgent = (
   modelId: string | null,
   ctx: EnvelopeContext,
   options?: {
-    reasoningEffort?: 'none' | 'quick' | 'standard' | 'max';
+    reasoningEffort?: string;
     systemInstructions?: string;
     temperature?: number;
     editorContext?: EditorContextDto;
@@ -1664,23 +1720,13 @@ export const sendAgent = (
 ): { requestId: string; promise: Promise<unknown> } => {
   const requestId = newRequestId();
   const sessionId = ctx.session_id ?? 'sess_default';
-  const request: {
-    session_id: Id;
-    prompt: string;
-    model_id: string | null;
-    mode: AgentMode;
-    reasoning_effort?: 'none' | 'quick' | 'standard' | 'max';
-    system_instructions?: string;
-    temperature?: number;
-    editor_context?: EditorContextDto;
-    attachments?: AttachmentDto[];
-  } = {
+  const request: AgentRequestDto = {
     session_id: sessionId,
     prompt,
     model_id: modelId,
     mode,
   };
-  if (options?.reasoningEffort !== undefined) {
+  if (options?.reasoningEffort !== undefined && options.reasoningEffort !== '') {
     request.reasoning_effort = options.reasoningEffort;
   }
   if (options?.systemInstructions !== undefined && options.systemInstructions.trim() !== '') {
@@ -1742,6 +1788,47 @@ export const newSession = (ctx: EnvelopeContext): Promise<unknown> =>
 
 export const renameAgentSession = (sessionId: Id, title: string, ctx: EnvelopeContext): Promise<unknown> =>
   dispatchZ2Command({ type: 'rename_session', payload: { session_id: sessionId, title } }, { ...ctx, session_id: sessionId });
+
+export const setSessionReasoningEffort = (
+  sessionId: Id,
+  effort: string | null | undefined,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'set_session_reasoning_effort', payload: { session_id: sessionId, effort: effort ?? null } },
+    { ...ctx, session_id: sessionId },
+  );
+
+export const setSessionPinned = (
+  sessionId: Id,
+  pinned: boolean,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'set_session_pinned', payload: { session_id: sessionId, pinned } },
+    { ...ctx, session_id: sessionId },
+  );
+
+export const toggleSessionTask = (
+  sessionId: Id,
+  taskId: string,
+  status: TodoStatusDto,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'toggle_session_task', payload: { session_id: sessionId, task_id: taskId, status } },
+    { ...ctx, session_id: sessionId },
+  );
+
+export const mutateSessionTasks = (
+  sessionId: Id,
+  op: TaskMutationOp,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'mutate_session_tasks', payload: { session_id: sessionId, op } },
+    { ...ctx, session_id: sessionId },
+  );
 
 export const queueAgentPrompt = (
   request: AgentRequestDto,

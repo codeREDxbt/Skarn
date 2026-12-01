@@ -1,0 +1,326 @@
+/* Skarn Studio v3 — Live Collapsible Task List Widget (Card W2) */
+
+.agent-task-list {
+  flex: none;
+  margin: 0 var(--space-3) var(--space-1);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-2);
+  background: var(--ink-mid);
+  box-shadow: var(--elev-card);
+  overflow: hidden;
+}
+
+.agent-task-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 32px;
+  padding: 0 var(--space-2);
+}
+
+.agent-task-bar-trigger {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--dur-hover) var(--ease-out);
+}
+
+.agent-task-bar-trigger:hover {
+  color: var(--fg-bright);
+}
+
+.agent-task-bar-trigger:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: -2px;
+}
+
+.agent-task-bar-glyph {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.agent-task-progress-ring {
+  flex-shrink: 0;
+}
+
+.agent-task-ring-track {
+  fill: none;
+  stroke: var(--grid-major);
+  stroke-width: 1.5;
+}
+
+.agent-task-ring-arc {
+  fill: none;
+  stroke: var(--fg-muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--dur-panel) var(--ease-out);
+}
+
+.agent-task-progress-ring.is-live .agent-task-ring-arc {
+  stroke: var(--accent);
+}
+
+.agent-task-progress-ring.is-complete .agent-task-ring-arc {
+  stroke: var(--ok);
+}
+
+.agent-task-bar-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-medium);
+}
+
+.agent-task-bar-count {
+  flex-shrink: 0;
+  color: var(--fg-faint);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+}
+
+.agent-task-bar-chevron {
+  flex-shrink: 0;
+  color: var(--fg-faint);
+}
+
+.agent-task-clear-inline,
+.agent-task-clear-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--surface-3);
+  color: var(--fg-muted);
+  font-family: var(--font-sans);
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.agent-task-clear-inline:hover,
+.agent-task-clear-btn:hover {
+  color: var(--fg-bright);
+  background: var(--surface-hover);
+  border-color: var(--grid-intersect);
+}
+
+.agent-task-clear-inline:focus-visible,
+.agent-task-clear-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.agent-task-body {
+  border-top: 1px solid var(--grid-minor);
+  background: var(--ink-well);
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.agent-task-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-task-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-1);
+  border-radius: var(--radius-1);
+  font-size: var(--type-xs);
+  line-height: 1.35;
+}
+
+.agent-task-row:hover {
+  background: var(--ink-faint);
+}
+
+.agent-task-row.is-completed .agent-task-title {
+  color: var(--fg-faint);
+  text-decoration: line-through;
+}
+
+.agent-task-row.is-in_progress .agent-task-title {
+  color: var(--fg-bright);
+  font-weight: var(--weight-medium);
+}
+
+.agent-task-row.is-blocked .agent-task-title {
+  color: var(--err);
+}
+
+.agent-task-toggle {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-1);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.agent-task-toggle:hover {
+  background: var(--surface-hover);
+}
+
+.agent-task-toggle:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.agent-task-icon-completed {
+  color: var(--ok);
+}
+
+.agent-task-icon-blocked {
+  color: var(--err);
+}
+
+.agent-task-active-arc {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.agent-task-icon-pending circle {
+  fill: none;
+  stroke: var(--fg-faint);
+  stroke-width: 1.5;
+}
+
+.agent-task-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agent-task-title {
+  color: var(--fg-default);
+  word-break: break-word;
+}
+
+.agent-task-active-form {
+  color: var(--accent);
+  font-size: var(--type-eyebrow);
+}
+
+.agent-task-blocked-badge {
+  flex-shrink: 0;
+  padding: 1px var(--space-1);
+  border: 1px solid var(--err);
+  border-radius: var(--radius-1);
+  background: var(--err-well);
+  color: var(--err);
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
+  line-height: 1.2;
+}
+
+.agent-task-empty {
+  margin: 0;
+  padding: var(--space-1);
+  color: var(--fg-faint);
+  font-size: var(--type-xs);
+}
+
+.agent-task-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--grid-minor);
+}
+
+.agent-task-add-form {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.agent-task-add-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--ink-low);
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+}
+
+.agent-task-add-input::placeholder {
+  color: var(--fg-disabled);
+}
+
+.agent-task-add-input:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 0;
+}
+
+.agent-task-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--surface-3);
+  color: var(--fg-bright);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.agent-task-add-btn:disabled {
+  color: var(--fg-disabled);
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-task-bar-trigger,
+  .agent-task-ring-arc,
+  .agent-task-clear-inline,
+  .agent-task-clear-btn {
+    transition: none;
+  }
+}
