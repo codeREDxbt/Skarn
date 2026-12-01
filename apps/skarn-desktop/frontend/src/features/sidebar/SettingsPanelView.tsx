@@ -1,5 +1,5 @@
 // Skarn — Interactive Settings Panel (DESIGN §3.3)
-import { useEffect, useState, useMemo, useSyncExternalStore, type FC } from 'react';
+import { useEffect, useRef, useState, useMemo, useSyncExternalStore, type FC } from 'react';
 import { localEditorPreferences } from '../editor/local-preferences';
 import {
   updateSettings,
@@ -16,7 +16,10 @@ import { canonicalKeybind, parseKeybind } from '../keymap/keybind';
 import { THEME_OPTIONS, normalizeThemeValue } from '../theme/theme';
 import { toastStore } from '../toasts/toast-store';
 import { getSnapshot as getSoundSnapshot, setEnabled as setSoundEnabled, subscribe as subscribeSound } from '../sound/sound-store';
+import { agentStore } from '../agent/agent-store';
+import { ModelPickerField } from '../agent/components/ModelPickerPopover';
 import { PROVIDER_PRESETS } from '../auth/ConnectModal';
+import { HarnessModelManager } from '../auth/HarnessModelManager';
 import {
   activeProviderId,
   isProviderDisabled,
@@ -70,8 +73,10 @@ function formatError(cause: unknown): string {
 
 export const SettingsPanelView: FC<SettingsPanelViewProps> = ({ bootstrap, onOpenConnect }) => {
   const localPreferences = useSyncExternalStore(localEditorPreferences.subscribe, localEditorPreferences.getSnapshot);
+  const agentSnapshot = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const settings = bootstrap.settings;
   const isConnected = bootstrap.connection === 'connected';
+  const harnessCardRef = useRef<HTMLDivElement>(null);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
   const [keybindQuery, setKeybindQuery] = useState('');
@@ -129,15 +134,28 @@ export const SettingsPanelView: FC<SettingsPanelViewProps> = ({ bootstrap, onOpe
   // already-active provider is never switched or disconnected here.
   const disabledProviders = settings.disabled_providers ?? [];
   const catalogModels = bootstrap.models ?? [];
-  const activeProvider = activeProviderId(bootstrap.active_model_id, catalogModels);
+  const activeProvider = activeProviderId(
+    bootstrap.active_model_id,
+    catalogModels,
+    bootstrap.active_provider_id,
+  );
+  const [harnessProviderId, setHarnessProviderId] = useState<string>(
+    () => activeProvider || 'custom',
+  );
+  useEffect(() => {
+    if (activeProvider) {
+      setHarnessProviderId(activeProvider);
+    }
+  }, [activeProvider]);
   const activeProviderPreset =
     PROVIDER_PRESETS.find((preset) => preset.id === activeProvider) ?? null;
   const activeProviderDisabled =
     activeProvider !== null && isProviderDisabled(disabledProviders, activeProvider);
+  const effectiveSelectedModel =
+    agentSnapshot.selectedModel.trim() || bootstrap.active_model_id || '';
   const activeModelLabel =
-    catalogModels.find((model) => model.id === bootstrap.active_model_id)?.display_name ??
-    bootstrap.active_model_id ??
-    'none';
+    catalogModels.find((model) => model.id === effectiveSelectedModel)?.display_name ??
+    (effectiveSelectedModel || 'none');
   const toggleProvider = (providerId: string, enabled: boolean): void => {
     persist({ disabled_providers: withProviderEnabled(disabledProviders, providerId, enabled) });
   };
@@ -350,6 +368,67 @@ const restartServer = (language: string): void => {
             </button>
           </div>
 
+          {(isConnected || catalogModels.length > 0) && (
+            <div className="settings-card" aria-labelledby="settings-active-model-label">
+              <div className="settings-card-header">
+                <span className="settings-card-title" id="settings-active-model-label">
+                  Active Model
+                </span>
+                <span className="settings-card-hint tabular-nums">
+                  {catalogModels.filter((m) => m.available).length} enabled
+                </span>
+              </div>
+              <ModelPickerField
+                id="settings-active-model-picker"
+                ariaLabelledBy="settings-active-model-label"
+                models={catalogModels}
+                selectedModelId={effectiveSelectedModel}
+                activeProviderId={bootstrap.active_provider_id ?? activeProvider}
+                disabledProviders={disabledProviders}
+                envelopeContext={context}
+                onSelectModel={(modelId) => void agentStore.setSelectedModel(modelId)}
+                onRefreshModels={() => agentStore.refreshModels()}
+                onManageProviderModels={() =>
+                  harnessCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                }
+              />
+            </div>
+          )}
+
+          {/* Card M2 — Per-Provider Harness Model Curation */}
+          <div
+            ref={harnessCardRef}
+            className="settings-card"
+            id="settings-harness-models"
+            aria-labelledby="settings-harness-models-title"
+          >
+            <div className="settings-card-header">
+              <span className="settings-card-title" id="settings-harness-models-title">
+                Curated Harness Catalog
+              </span>
+              <select
+                className="settings-select"
+                aria-label="Provider for harness models"
+                value={harnessProviderId}
+                onChange={(e) => setHarnessProviderId(e.target.value)}
+              >
+                {PROVIDER_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className="settings-card-hint">
+              Select which discovered models appear in Skarn&apos;s Active Model picker, test tool support, or add custom model IDs.
+            </p>
+            <HarnessModelManager
+              bootstrap={bootstrap}
+              providerId={harnessProviderId}
+              envelopeContext={context}
+            />
+          </div>
+
           {/* Assistant providers — persisted enable/disable gate. Visibility
               only: the stored key, live model and network state are untouched. */}
           <div className="settings-card" aria-labelledby="settings-assistant-providers-title">
@@ -376,9 +455,11 @@ const restartServer = (language: string): void => {
             <ul className="settings-provider-list">
               {PROVIDER_PRESETS.map((preset) => {
                 const enabled = !isProviderDisabled(disabledProviders, preset.id);
-                const detected = catalogModels.some(
-                  (model) => providerIdForModel(model.id, model.display_name) === preset.id,
-                );
+                const detected = bootstrap.active_provider_id
+                  ? bootstrap.active_provider_id === preset.id && catalogModels.length > 0
+                  : catalogModels.some(
+                      (model) => providerIdForModel(model.id, model.display_name) === preset.id,
+                    );
                 const isActive = activeProvider === preset.id;
                 return (
                   <li key={preset.id} className="settings-provider-item">

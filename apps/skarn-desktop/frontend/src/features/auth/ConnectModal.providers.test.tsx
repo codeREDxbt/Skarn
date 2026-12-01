@@ -2,7 +2,7 @@
 // hidden from the grid, while the current selection stays visible so a live
 // connection is never silently switched.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { makeBootstrap } from '../../testing/fixtures';
 
 const harness = vi.hoisted(() => ({
@@ -11,14 +11,23 @@ const harness = vi.hoisted(() => ({
   disconnectApiKey: vi.fn(),
   fetchModels: vi.fn(),
   openExternal: vi.fn(),
+  setProviderEnabledModels: vi.fn(),
+  addCustomProviderModel: vi.fn(),
+  removeCustomProviderModel: vi.fn(),
+  probeModelToolSupport: vi.fn(),
 }));
 
-vi.mock('../../bridge/bridge', () => ({
+vi.mock('../../bridge/bridge', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../bridge/bridge')>()),
   getApiKeyStatus: harness.getApiKeyStatus,
   connectApiKey: harness.connectApiKey,
   disconnectApiKey: harness.disconnectApiKey,
   fetchModels: harness.fetchModels,
   openExternal: harness.openExternal,
+  setProviderEnabledModels: harness.setProviderEnabledModels,
+  addCustomProviderModel: harness.addCustomProviderModel,
+  removeCustomProviderModel: harness.removeCustomProviderModel,
+  probeModelToolSupport: harness.probeModelToolSupport,
 }));
 
 import { ConnectModal } from './ConnectModal';
@@ -87,5 +96,71 @@ describe('ConnectModal assistant provider filter', () => {
     await waitFor(() => expect(harness.getApiKeyStatus).toHaveBeenCalled());
     expect(screen.getByRole('button', { name: /Anthropic Claude \(Direct\)/ })).toBeTruthy();
     expect(screen.queryByText(/hidden by Settings > Providers/)).toBeNull();
+  });
+
+  it('renders Harness Models manager in Model & Reasoning Settings tab and hides non-chat models by default', async () => {
+    harness.setProviderEnabledModels.mockResolvedValue({ acknowledged: true });
+    harness.addCustomProviderModel.mockResolvedValue({ acknowledged: true });
+    harness.removeCustomProviderModel.mockResolvedValue({ acknowledged: true });
+    harness.probeModelToolSupport.mockResolvedValue({ acknowledged: true });
+    harness.getApiKeyStatus.mockResolvedValue({
+      connected: true,
+      has_key: true,
+      source: 'keyring',
+      base_url: 'https://integrate.api.nvidia.com/v1',
+      key_hint: 'nvap••••1234',
+      active_model_id: 'minimaxai/minimax-m3.1-flash',
+    });
+
+    const bootstrap = makeBootstrap({
+      connection: 'connected',
+      active_provider_id: 'custom',
+      active_model_id: 'minimaxai/minimax-m3.1-flash',
+      models: [
+        {
+          id: 'minimaxai/minimax-m3.1-flash',
+          display_name: 'minimaxai/minimax-m3.1-flash',
+          available: true,
+          tool_capability: 'supported',
+          tool_support_status: 'verified',
+          model_category: 'chat',
+        },
+      ],
+      discovered_models: [
+        {
+          id: 'minimaxai/minimax-m3.1-flash',
+          display_name: 'minimaxai/minimax-m3.1-flash',
+          available: true,
+          tool_capability: 'supported',
+          tool_support_status: 'verified',
+          model_category: 'chat',
+        },
+        {
+          id: 'nvidia/nv-embedqa-e5-v5',
+          display_name: 'NV EmbedQA',
+          available: true,
+          tool_capability: 'unsupported',
+          tool_support_status: 'unsupported',
+          model_category: 'embedding',
+        },
+      ],
+    });
+
+    render(<ConnectModal open onClose={() => undefined} bootstrap={bootstrap} />);
+    await waitFor(() => expect(harness.getApiKeyStatus).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole('tab', { name: /Model & Reasoning Settings/i }));
+    expect(screen.getByTestId('harness-model-manager')).toBeTruthy();
+    expect(screen.queryByText(/\[Tools unverified\]/i)).toBeNull();
+    expect(screen.queryByText('nvidia/nv-embedqa-e5-v5')).toBeNull();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable minimaxai/minimax-m3.1-flash in Skarn harness' }));
+    await waitFor(() => {
+      expect(harness.setProviderEnabledModels).toHaveBeenCalledWith(
+        'custom',
+        [],
+        expect.objectContaining({ core_instance_id: 'core-0001' }),
+      );
+    });
   });
 });

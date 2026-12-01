@@ -99,6 +99,8 @@ export type SettingsView = {
   custom_decision_key_configured?: boolean;
   /** Stage 4: secret-free decision provider status & configuration. */
   decision_providers?: DecisionProviderStatusDto;
+  /** Card M1: per-provider harness model allowlists and custom model IDs. */
+  provider_models?: Record<string, ProviderHarnessConfigDto>;
 };
 
 /** The backend-supported writable subset of `SettingsView` (SettingsPatchDto). */
@@ -150,6 +152,22 @@ export type EditorContextDto = {
   dirty: boolean;
 };
 export type ToolCapability = 'supported' | 'unsupported' | 'unknown';
+export type ToolSupportStatusDto = 'verified' | 'unsupported' | 'unverified';
+export type ModelCategoryDto = 'chat' | 'embedding' | 'safety' | 'translation' | 'media' | 'other';
+export type ProviderIdDto =
+  | 'anthropic'
+  | 'openai'
+  | 'ollama'
+  | 'custom'
+  | 'deepseek'
+  | 'openrouter'
+  | 'glm';
+
+export type ProviderHarnessConfigDto = {
+  enabled_models: string[];
+  custom_models: string[];
+};
+
 export type ReasoningKindDto = 'none' | 'toggle' | 'levels' | 'budget';
 export type ReasoningCapabilityDto = {
   kind: ReasoningKindDto;
@@ -163,10 +181,26 @@ export type Model = {
   display_name: string;
   available: boolean;
   tool_capability?: ToolCapability;
+  tool_support_status?: ToolSupportStatusDto;
+  model_category?: ModelCategoryDto;
+  context_window?: number;
   reasoning_capability?: ReasoningCapabilityDto;
   supports_vision?: boolean;
 };
 export type ModelDto = Model;
+
+export function effectiveToolSupportStatus(
+  model: Pick<Model, 'tool_support_status' | 'tool_capability'>,
+): ToolSupportStatusDto {
+  if (model.tool_support_status) return model.tool_support_status;
+  if (model.tool_capability === 'supported') return 'verified';
+  if (model.tool_capability === 'unsupported') return 'unsupported';
+  return 'unverified';
+}
+
+export function effectiveModelCategory(model: Pick<Model, 'model_category'>): ModelCategoryDto {
+  return model.model_category ?? 'chat';
+}
 export type SearchQuery = { query: string; case_sensitive: boolean; whole_word: boolean; use_regex: boolean };
 export type SearchHit = { path: string; line: number; column: number; preview: string };
 export type SessionDto = {
@@ -238,6 +272,10 @@ export type BootstrapState = {
   active_buffer_id: Id | null;
   file_tree: { root: FileTreeNode | null };
   models: Model[];
+  /** Card M1: full uncurated discovered catalog (plus custom models) for provider harness curation. */
+  discovered_models?: Model[];
+  /** Card M1: canonical provider id inferred for the active gateway endpoint. */
+  active_provider_id?: ProviderIdDto | (string & {}) | null;
   active_model_id: string | null;
   connection: ConnectionStatus;
   chat: {
@@ -1212,6 +1250,11 @@ export type FrontendCommand =
   | { type: 'uninstall_laya' }
   | { type: 'get_decision_telemetry' }
   | { type: 'run_decision_eval'; payload: { include_live_cloud?: boolean } }
+  // Card M1 — per-provider model allowlist, custom models, and live tool probe.
+  | { type: 'set_provider_enabled_models'; payload: { provider_id: string; model_ids: string[] } }
+  | { type: 'add_custom_provider_model'; payload: { provider_id: string; model_id: string } }
+  | { type: 'remove_custom_provider_model'; payload: { provider_id: string; model_id: string } }
+  | { type: 'probe_model_tool_support'; payload: { provider_id: string; model_id: string } }
   | { type: 'open_external'; payload: { url: string } }
   | { type: 'open_logs' };
 
@@ -1222,6 +1265,12 @@ export type RequestEnvelope = {
   request_id: Id;
   session_id: Id | null;
   payload: FrontendCommand;
+};
+
+export type ModelsDto = {
+  models: ModelDto[];
+  discovered_models?: ModelDto[];
+  active_model_id: string | null;
 };
 
 // The complete protocol event union (ARCHITECTURE §2.5: the bridge enumerates
@@ -1267,7 +1316,7 @@ export type FrontendEvent =
       };
     }
   | { type: 'git_diff_ready'; payload: { path: string; unified_diff: string } }
-  | { type: 'models_changed'; payload: { models: Model[]; active_model_id: string | null } }
+  | { type: 'models_changed'; payload: ModelsDto }
   | {
       type: 'skarn_status_changed';
       payload: { status: ConnectionStatus; active_model_id: string | null; error?: string | null };
@@ -1349,7 +1398,7 @@ function reportCommandError(cause: unknown): void {
   for (const listener of commandErrorListeners) listener(error);
 }
 
-function normalizeCommandError(cause: unknown): BridgeCommandError {
+export function normalizeCommandError(cause: unknown): BridgeCommandError {
   if (typeof cause === 'object' && cause !== null) {
     const candidate = cause as { code?: unknown; message?: unknown; retryable?: unknown };
     if (typeof candidate.code === 'string' && typeof candidate.message === 'string') {
@@ -2202,6 +2251,60 @@ export const getApiKeyStatus = (): Promise<ApiKeyStatus> =>
 
 export const fetchModels = (): Promise<Model[]> =>
   invoke<Model[]>('fetch_models');
+
+// --- Card M1: Per-provider model allowlist, custom models, and tool probe ---
+
+export const setProviderEnabledModels = (
+  providerId: string,
+  modelIds: string[],
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'set_provider_enabled_models',
+      payload: { provider_id: providerId, model_ids: modelIds },
+    },
+    ctx,
+  );
+
+export const addCustomProviderModel = (
+  providerId: string,
+  modelId: string,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'add_custom_provider_model',
+      payload: { provider_id: providerId, model_id: modelId },
+    },
+    ctx,
+  );
+
+export const removeCustomProviderModel = (
+  providerId: string,
+  modelId: string,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'remove_custom_provider_model',
+      payload: { provider_id: providerId, model_id: modelId },
+    },
+    ctx,
+  );
+
+export const probeModelToolSupport = (
+  providerId: string,
+  modelId: string,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'probe_model_tool_support',
+      payload: { provider_id: providerId, model_id: modelId },
+    },
+    ctx,
+  );
 
 // --- In-app updates (UI_SPEC §11) -------------------------------------------
 

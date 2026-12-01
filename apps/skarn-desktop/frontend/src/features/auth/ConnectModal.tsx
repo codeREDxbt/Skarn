@@ -34,6 +34,8 @@ import {
 import { currentEnvelopeContext, refreshBootstrap } from '../../app/app-store';
 import { agentStore } from '../agent/agent-store';
 import { visiblePresets } from './provider-visibility';
+import { ModelPickerField } from '../agent/components/ModelPickerPopover';
+import { HarnessModelManager } from './HarnessModelManager';
 import '../../styles/connect-modal.css';
 
 export type ProviderPreset = {
@@ -233,6 +235,7 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const harnessSectionRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<'credentials' | 'settings'>('credentials');
   const [selectedPreset, setSelectedPreset] = useState<string>('');
   const [baseUrl, setBaseUrl] = useState<string>('');
@@ -894,40 +897,22 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
                 </button>
               </div>
               {agentSnapshot.availableModels.length > 0 ? (
-                <select
+                <ModelPickerField
                   id="model-select"
-                  className="connect-select"
-                  value={agentSnapshot.selectedModel}
-                  onChange={(e) => agentStore.setSelectedModel(e.target.value)}
-                >
-                  {agentSnapshot.selectedModel.trim() &&
-                    !agentSnapshot.availableModels.some(
-                      (m) =>
-                        m.id === agentSnapshot.selectedModel ||
-                        m.id.toLowerCase() === agentSnapshot.selectedModel.toLowerCase() ||
-                        m.display_name === agentSnapshot.selectedModel,
-                    ) && (
-                      <option value={agentSnapshot.selectedModel} disabled>
-                        {agentSnapshot.selectedModel} [Unavailable in catalog]
-                      </option>
-                    )}
-                  {agentSnapshot.availableModels.map((m) => {
-                    const capabilityNote = !m.available
-                      ? ' [Retired / Unavailable]'
-                      : m.tool_capability === 'unsupported'
-                      ? ' [Chat only — no tools]'
-                      : m.tool_capability === 'unknown' || !m.tool_capability
-                      ? ' [Tools unverified]'
-                      : '';
-                    return (
-                      <option key={m.id} value={m.id} disabled={!m.available}>
-                        {m.display_name || m.id}
-                        {m.id !== m.display_name ? ` (${m.id})` : ''}
-                        {capabilityNote}
-                      </option>
-                    );
-                  })}
-                </select>
+                  ariaLabel="Active Model"
+                  models={agentSnapshot.availableModels}
+                  selectedModelId={agentSnapshot.selectedModel}
+                  activeProviderId={
+                    bootstrap.active_provider_id ?? (selectedPreset || null)
+                  }
+                  disabledProviders={bootstrap.settings.disabled_providers ?? []}
+                  envelopeContext={currentEnvelopeContext()}
+                  onSelectModel={(modelId) => void agentStore.setSelectedModel(modelId)}
+                  onRefreshModels={handleRefreshModels}
+                  onManageProviderModels={() =>
+                    harnessSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                  }
+                />
               ) : (
                 <div className="connect-input-wrapper">
                   <Sparkles size={14} className="connect-input-icon text-muted" aria-hidden="true" />
@@ -945,11 +930,20 @@ export function ConnectModal({ open, onClose, bootstrap }: ConnectModalProps) {
                 {!isConnected && keyStatus?.last_error
                   ? `Last discovery error: ${keyStatus.last_error}`
                   : agentSnapshot.availableModels.length > 0
-                  ? `${agentSnapshot.availableModels.filter((m) => m.available).length} active models available from connected provider.`
+                  ? `${agentSnapshot.availableModels.filter((m) => m.available).length} active models enabled in Skarn harness.`
                   : isConnected
                   ? 'Click "Refresh Models" above to probe provider catalog.'
                   : 'Connect your provider in the Credentials tab to auto-discover models.'}
               </span>
+            </div>
+
+            {/* Per-Provider Curated Harness Model Manager */}
+            <div ref={harnessSectionRef} className="connect-field">
+              <HarnessModelManager
+                bootstrap={bootstrap}
+                providerId={selectedPreset || bootstrap.active_provider_id || 'custom'}
+                envelopeContext={currentEnvelopeContext()}
+              />
             </div>
 
             {/* Custom Model ID Override */}

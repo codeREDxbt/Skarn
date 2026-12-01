@@ -1032,6 +1032,11 @@ let routingSessionEvent = false;
 let hydratingSnapshot = false;
 let preferencesRevision = -1;
 let preferencesStarted = false;
+let pendingModelSelection: { id: string; token: number } | null = null;
+let nextModelSelectionToken = 0;
+let explicitModelSelection: string | null = null;
+let lastBootstrapSequence = -1;
+let lastBootstrapCoreId: string | null = null;
 let selectedWorkspaceId: string | null = null;
 let selectedSessionId = '';
 let refreshProjection: (() => Promise<void>) | null = null;
@@ -1056,7 +1061,14 @@ function applyPreferences(preferences: AgentPreferencesDto): void {
   const activeView = state.activeSessionId ? sessionViews.get(state.activeSessionId) : undefined;
   const activeSession = state.sessions.find((s) => s.id === state.activeSessionId);
   const sessionHasExplicitEffort = Boolean(activeView?.reasoningEffort ?? activeSession?.reasoningEffort);
-  const nextSelectedModel = preferences.selectedModel;
+  const prefModel = preferences.selectedModel.trim();
+  if (pendingModelSelection && prefModel.toLowerCase() === pendingModelSelection.id.trim().toLowerCase()) {
+    pendingModelSelection = null;
+  }
+  const nextSelectedModel =
+    pendingModelSelection !== null
+      ? pendingModelSelection.id
+      : preferences.selectedModel;
   const nextSnapshot: AgentState = {
     ...state,
     modelSettings: {
@@ -2071,16 +2083,49 @@ export const agentStore = {
       subagents,
     );
 
+    const isNewCoreEpoch =
+      lastBootstrapCoreId !== null && bootstrap.core_instance_id !== lastBootstrapCoreId;
+    if (isNewCoreEpoch) {
+      lastBootstrapSequence = -1;
+      pendingModelSelection = null;
+      explicitModelSelection = null;
+    }
+    const isStaleBootstrapSequence =
+      !isNewCoreEpoch &&
+      lastBootstrapCoreId === bootstrap.core_instance_id &&
+      bootstrap.snapshot_sequence < lastBootstrapSequence;
+    if (!isStaleBootstrapSequence) {
+      lastBootstrapCoreId = bootstrap.core_instance_id;
+      lastBootstrapSequence = bootstrap.snapshot_sequence;
+    }
+
     const effectiveLocalOnly =
       bootstrap.settings.effective_local_only ??
       bootstrap.settings.workspace_local_only ??
       bootstrap.settings.local_only ??
       false;
 
-    const nextSelectedModel =
-      isNativeFrontend() && preferencesRevision >= 0 && state.selectedModel.trim()
-        ? state.selectedModel
-        : modelToSelect;
+    const currentSelected = state.selectedModel.trim();
+    const disconnectedEmpty =
+      bootstrap.connection === 'disconnected' && models.length === 0 && !backendActive;
+    if (disconnectedEmpty) {
+      explicitModelSelection = null;
+    }
+    const explicitMatchesCatalog =
+      explicitModelSelection !== null &&
+      models.length > 0 &&
+      findCatalogModel(models, explicitModelSelection) !== undefined;
+    const preserveSelectedModel =
+      pendingModelSelection !== null ||
+      isStaleBootstrapSequence ||
+      (isNativeFrontend() && preferencesRevision >= 0 && Boolean(currentSelected)) ||
+      (explicitModelSelection !== null &&
+        currentSelected.toLowerCase() === explicitModelSelection.trim().toLowerCase() &&
+        explicitMatchesCatalog);
+
+    const nextSelectedModel = preserveSelectedModel
+      ? (pendingModelSelection?.id ?? state.selectedModel)
+      : modelToSelect;
     const activeViewBeforeAssign = sessionViews.get(activeSessionId);
     const rawActiveEffort =
       activeSession?.reasoning_effort ??
@@ -2131,19 +2176,33 @@ export const agentStore = {
   },
 
   setAvailableModels(models: Model[], activeModelId?: string | null) {
-    // Reconcile against the backend catalog while preserving explicit selections
-    // even when temporarily absent from the catalog (never silently switching
-    // to catalog[0]).
+    // Reconcile against the backend catalog while preserving explicit/pending
+    // selections even when temporarily absent from the catalog (never silently
+    // switching to catalog[0] or snapping back on stale ModelsChanged events).
     let modelToSelect = '';
-    const candidate =
-      activeModelId !== undefined
-        ? activeModelId?.trim() ?? ''
-        : state.selectedModel.trim();
+    const currentSelected = state.selectedModel.trim();
+    const incomingActive = activeModelId?.trim() ?? '';
+    const explicitInModels =
+      explicitModelSelection !== null &&
+      models.length > 0 &&
+      findCatalogModel(models, explicitModelSelection) !== undefined;
+    const preserveCurrentSelection =
+      pendingModelSelection !== null ||
+      (isNativeFrontend() && preferencesRevision >= 0 && Boolean(currentSelected)) ||
+      (explicitModelSelection !== null &&
+        currentSelected.toLowerCase() === explicitModelSelection.trim().toLowerCase() &&
+        (models.length === 0 ? Boolean(incomingActive) : explicitInModels));
+
+    const candidate = preserveCurrentSelection
+      ? (pendingModelSelection?.id ?? currentSelected)
+      : activeModelId !== undefined
+      ? incomingActive
+      : currentSelected;
     if (candidate) {
       if (models.length > 0) {
         const matched = findCatalogModel(models, candidate);
         modelToSelect = matched ? matched.id : candidate;
-      } else if (activeModelId !== undefined && activeModelId) {
+      } else if (preserveCurrentSelection || (activeModelId !== undefined && activeModelId)) {
         modelToSelect = candidate;
       }
     } else if (models.length > 0) {
@@ -2165,9 +2224,33 @@ export const agentStore = {
     notify();
   },
 
+  hasPendingOrExplicitModelSelection(): boolean {
+    return pendingModelSelection !== null || explicitModelSelection !== null;
+  },
+
+  getEnvelopeContext(): EnvelopeContext | null {
+    return context;
+  },
+
+  syncBackendActiveModel(modelId: string): void {
+    if (this.hasPendingOrExplicitModelSelection()) return;
+    const trimmed = modelId.trim();
+    if (!trimmed || state.selectedModel === trimmed) return;
+    const nextSnapshot: AgentState = { ...state, selectedModel: trimmed };
+    state = {
+      ...nextSnapshot,
+      reasoningEffort: resolvedEffortForState(state.reasoningEffort, nextSnapshot),
+    };
+    notify();
+  },
+
   reset() {
     sessionViews.clear();
     context = null;
+    pendingModelSelection = null;
+    explicitModelSelection = null;
+    lastBootstrapSequence = -1;
+    lastBootstrapCoreId = null;
     selectedWorkspaceId = null;
     selectedSessionId = '';
     activeRequestId = null;
@@ -2988,16 +3071,42 @@ export const agentStore = {
   },
 
   async setSelectedModel(model: string): Promise<void> {
+    const previousModel = state.selectedModel;
+    const token = ++nextModelSelectionToken;
+    pendingModelSelection = { id: model, token };
+    explicitModelSelection = model;
     const nextSnapshot: AgentState = { ...state, selectedModel: model };
     const prevResolved = state.reasoningEffort;
     const nextResolved = resolvedEffortForState(state.reasoningEffort, nextSnapshot);
     const sessionId = state.activeSessionId;
 
+    // Apply optimistically in both native and non-native modes so the trigger
+    // chip and reasoning control update immediately and resist stale events.
+    state = { ...nextSnapshot, reasoningEffort: nextResolved };
+    notify();
+
     if (isNativeFrontend()) {
-      await patchPreferences({ selectedModel: model });
+      try {
+        await patchPreferences({ selectedModel: model });
+      } catch (err) {
+        if (pendingModelSelection?.token === token) {
+          pendingModelSelection = null;
+          explicitModelSelection = previousModel || null;
+          const reverted: AgentState = { ...state, selectedModel: previousModel };
+          state = {
+            ...reverted,
+            reasoningEffort: resolvedEffortForState(state.reasoningEffort, reverted),
+          };
+          notify();
+        }
+        throw err;
+      } finally {
+        if (pendingModelSelection?.token === token) {
+          pendingModelSelection = null;
+        }
+      }
     } else {
-      state = { ...nextSnapshot, reasoningEffort: nextResolved };
-      notify();
+      pendingModelSelection = null;
     }
 
     if (sessionId && nextResolved !== prevResolved) {

@@ -41,6 +41,8 @@ export function makeBootstrap(overrides: Partial<BootstrapState> = {}): Bootstra
     active_buffer_id: null,
     file_tree: { root: null },
     models: [],
+    discovered_models: [],
+    active_provider_id: null,
     active_model_id: null,
     connection: 'disconnected',
     chat: {
@@ -62,6 +64,7 @@ export function makeBootstrap(overrides: Partial<BootstrapState> = {}): Bootstra
       editor_tab_size: 4,
       editor_word_wrap: false,
       check_for_updates: true,
+      provider_models: {},
     },
     layout: FIXTURE_LAYOUT,
     layout_constraints: FIXTURE_CONSTRAINTS,

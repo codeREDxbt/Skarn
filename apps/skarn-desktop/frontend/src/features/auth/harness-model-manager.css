@@ -1,0 +1,454 @@
+/* ==========================================================================
+   Skarn Studio v3 — Per-Provider Harness Model Manager
+   Mineral tokens & closed elevation only; zero horizontal overflow.
+   ========================================================================== */
+
+.harness-manager {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 10px 12px;
+  background: var(--ink-low);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-2);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.harness-manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.harness-manager-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.harness-manager-title {
+  font-size: var(--type-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--fg-bright);
+}
+
+.harness-manager-provider-tag {
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-medium);
+  padding: 1px 6px;
+  border-radius: var(--radius-1);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
+  color: var(--fg-muted);
+}
+
+.harness-manager-counter {
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  color: var(--fg-muted);
+}
+
+.harness-manager-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.harness-manager-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.harness-manager-search-box {
+  flex: 1;
+  min-width: 160px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
+  transition: border-color var(--dur-hover) var(--ease-out);
+}
+
+.harness-manager-search-box:focus-within {
+  border-color: var(--focus-color);
+}
+
+.harness-manager-search-icon {
+  color: var(--fg-faint);
+  flex-shrink: 0;
+}
+
+.harness-manager-search-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  color: var(--fg-default);
+}
+
+.harness-manager-search-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.harness-manager-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-1);
+  color: var(--fg-faint);
+  cursor: pointer;
+}
+
+.harness-manager-search-clear:hover {
+  color: var(--fg-bright);
+}
+
+.harness-manager-hide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.harness-manager-hide-toggle:hover {
+  background: var(--surface-3);
+  border-color: var(--grid-major);
+}
+
+.harness-manager-hide-toggle:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.harness-manager-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.harness-manager-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.harness-manager-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.harness-manager-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--grid-major);
+  color: var(--fg-bright);
+}
+
+.harness-manager-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
+}
+
+.harness-manager-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.harness-manager-btn:disabled {
+  color: var(--fg-disabled);
+  box-shadow: none;
+  cursor: default;
+}
+
+.harness-manager-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--grid-major) transparent;
+}
+
+.harness-manager-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--ink-canvas);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  box-sizing: border-box;
+  min-width: 0;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.harness-manager-row:hover {
+  background: var(--ink-faint);
+  border-color: var(--grid-major);
+}
+
+.harness-manager-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.harness-manager-check-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--fg-default);
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.harness-manager-check-btn:disabled {
+  color: var(--fg-disabled);
+  cursor: default;
+}
+
+.harness-manager-check-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.harness-manager-checkbox-glyph {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.harness-manager-check-btn[aria-checked="true"] .harness-manager-checkbox-glyph {
+  color: var(--ok);
+}
+
+.harness-manager-model-id {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  color: var(--fg-bright);
+}
+
+.harness-manager-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.harness-manager-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-1);
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
+}
+
+.harness-manager-remove-btn:hover:not(:disabled) {
+  background: var(--err-well);
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.harness-manager-remove-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.harness-manager-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-left: 20px;
+  min-width: 0;
+}
+
+.harness-manager-custom-badge {
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-medium);
+  padding: 1px 5px;
+  border-radius: var(--radius-1);
+  background: var(--tint-accent);
+  border: 1px solid var(--grid-minor);
+  color: var(--accent);
+}
+
+.harness-manager-category-badge {
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-medium);
+  padding: 1px 5px;
+  border-radius: var(--radius-1);
+  background: var(--ink-mid);
+  border: 1px solid var(--grid-minor);
+  color: var(--fg-muted);
+  text-transform: capitalize;
+}
+
+.harness-manager-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--grid-minor);
+  min-width: 0;
+}
+
+.harness-manager-add-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  box-shadow: var(--elev-well);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  outline: none;
+  transition: border-color var(--dur-hover) var(--ease-out);
+}
+
+.harness-manager-add-input:focus {
+  border-color: var(--focus-color);
+}
+
+.harness-manager-add-input::placeholder {
+  color: var(--fg-faint);
+  font-family: var(--font-sans);
+}
+
+.harness-manager-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  background: var(--surface-3);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  box-shadow: var(--elev-key);
+  color: var(--fg-bright);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.harness-manager-add-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.harness-manager-add-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--elev-key-active);
+}
+
+.harness-manager-add-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.harness-manager-add-btn:disabled {
+  color: var(--fg-disabled);
+  box-shadow: none;
+  cursor: default;
+}
+
+.harness-manager-status {
+  padding: 6px 8px;
+  border-radius: var(--radius-1);
+  background: var(--warn-well);
+  border: 1px solid var(--grid-minor);
+  color: var(--warn);
+  font-size: var(--type-xs);
+  line-height: 1.4;
+}
+
+.harness-manager-status.is-error {
+  background: var(--err-well);
+  color: var(--err);
+}
+
+.harness-manager-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: var(--type-xs);
+  color: var(--fg-muted);
+}

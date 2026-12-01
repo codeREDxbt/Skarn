@@ -38,17 +38,38 @@ export function providerIdForModel(modelId: string, displayName = ''): string | 
 }
 
 /**
- * The provider the live session is using, when it can be inferred from the
- * backend's `active_model_id`. `null` means "unknown", and callers must not
- * show a disabled-provider warning for an unknown provider.
+ * The provider the live session is using. Prefers the backend's authoritative
+ * `bootstrap.active_provider_id` so OpenAI-compatible/custom endpoints (e.g.
+ * NVIDIA NIM serving `google/gemma-3-4b-it`) are never misattributed by model
+ * ID prefix. Falls back to `providerIdForModel` only when `explicitProviderId`
+ * is absent (legacy/offline fixtures).
  */
 export function activeProviderId(
   activeModelId: string | null | undefined,
   models: readonly ProviderModel[],
+  explicitProviderId?: string | null,
 ): string | null {
+  const normalizedExplicit = explicitProviderId?.trim();
+  if (normalizedExplicit) return normalizedExplicit;
   if (!activeModelId) return null;
   const matched = models.find((model) => model.id === activeModelId);
   return providerIdForModel(matched?.id ?? activeModelId, matched?.display_name ?? '');
+}
+
+const PROVIDER_DISPLAY_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  ollama: 'Local Ollama',
+  custom: 'Custom',
+  deepseek: 'DeepSeek',
+  openrouter: 'OpenRouter',
+  glm: 'GLM / Zhipu',
+};
+
+export function providerDisplayLabel(providerId: string | null | undefined): string {
+  const normalized = providerId?.trim().toLowerCase();
+  if (!normalized) return 'Provider';
+  return PROVIDER_DISPLAY_LABELS[normalized] ?? normalized;
 }
 
 /** True when `providerId` is in the persisted disabled list. */

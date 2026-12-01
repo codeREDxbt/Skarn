@@ -30,13 +30,10 @@ import {
   SendArrowGlyph,
   StopSquareGlyph,
   ChevronDown,
-  Sparkles,
   Zap,
   X,
   Check,
-  Key,
   DirectSend,
-  Search,
   FileText,
   FileTsGlyph,
   FileRsGlyph,
@@ -56,9 +53,6 @@ import {
   type AllowedImageMime,
   type AttachmentDto,
   type FileTreeNode,
-  type Model,
-  type ReasoningCapabilityDto,
-  type ToolCapability,
 } from '../../../bridge/bridge';
 import type { PermissionMode, ReasoningEffort } from '../types';
 import { agentStore, findCatalogModel, getComposerGate, resolveModelId } from '../agent-store';
@@ -71,8 +65,8 @@ import {
 } from '../reasoning';
 import { activeEditorContext, editorStore } from '../../editor/editor-store';
 import { getAppSnapshot, subscribeApp } from '../../../app/app-store';
-import { providerIdForModel } from '../../auth/provider-visibility';
 import { safeWorkspaceRelativePath } from './chat-safety';
+import { ModelPickerPopover } from './ModelPickerPopover';
 import {
   readAgentDraft,
   writeAgentDraft,
@@ -93,17 +87,6 @@ export type AgentComposerProps = {
 };
 
 type MenuType = 'mode' | 'model' | 'effort' | null;
-
-type ModelItem = {
-  id: string;
-  name: string;
-  provider: string;
-  colorClass: string;
-  available: boolean;
-  toolCapability: ToolCapability;
-  reasoningCapability: ReasoningCapabilityDto;
-  supportsVision: boolean;
-};
 
 const MODE_OPTIONS: Array<{
   id: PermissionMode;
@@ -310,51 +293,6 @@ function toAttachmentDtos(
   return [...fileDtos, ...imageDtos];
 }
 
-/** Provider label derived from the real backend model id (no fake metadata). */
-function describeModel(model: Model): ModelItem {
-  const idLower = `${model.id} ${model.display_name}`.toLowerCase();
-  const available = model.available;
-  const toolCapability: ToolCapability = model.tool_capability ?? 'unknown';
-  const reasoningCapability = modelReasoningCapability(model);
-  const supportsVision = Boolean(model.supports_vision);
-  const providerMeta = (() => {
-    if (idLower.includes('claude') || idLower.includes('anthropic')) {
-      return { provider: 'Anthropic', colorClass: 'provider-anthropic' };
-    }
-    if (
-      idLower.includes('gpt') ||
-      idLower.includes('openai') ||
-      idLower.includes('o1') ||
-      idLower.includes('o3')
-    ) {
-      return { provider: 'OpenAI', colorClass: 'provider-openai' };
-    }
-    if (idLower.includes('deepseek')) {
-      return { provider: 'DeepSeek', colorClass: 'provider-deepseek' };
-    }
-    if (idLower.includes('glm') || idLower.includes('zhipu')) {
-      return { provider: 'Zhipu', colorClass: 'provider-zhipu' };
-    }
-    if (idLower.includes('gemini') || idLower.includes('google')) {
-      return { provider: 'Google', colorClass: 'provider-custom' };
-    }
-    if (idLower.includes('ollama') || idLower.includes('llama') || idLower.includes('qwen')) {
-      return { provider: 'Local', colorClass: 'provider-custom' };
-    }
-    return { provider: 'Provider', colorClass: 'provider-custom' };
-  })();
-  return {
-    id: model.id,
-    name: model.display_name || model.id,
-    provider: providerMeta.provider,
-    colorClass: providerMeta.colorClass,
-    available,
-    toolCapability,
-    reasoningCapability,
-    supportsVision,
-  };
-}
-
 export const AgentComposer: React.FC<AgentComposerProps> = (props) => {
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   return <SessionAgentComposer key={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${props.surface ?? 'main'}`} {...props} />;
@@ -412,7 +350,6 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const [savedDraft, setSavedDraft] = useState('');
   const [isFocused, setIsFocused] = useState(false);
   const [activeMenu, setActiveMenu] = useState<MenuType>(null);
-  const [modelSearch, setModelSearch] = useState('');
   const [modelError, setModelError] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachQuery, setAttachQuery] = useState('');
@@ -597,7 +534,6 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const modelSearchInputRef = useRef<HTMLInputElement>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -616,17 +552,10 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     el.style.height = `${Math.max(computedHeight, 26)}px`;
   }, [text]);
 
-  // Focus search input when model menu opens
   useEffect(() => {
     if (activeMenu !== 'model') {
-      setModelSearch('');
       setModelError(null);
-      return;
     }
-    const timer = window.setTimeout(() => {
-      modelSearchInputRef.current?.focus();
-    }, 50);
-    return () => window.clearTimeout(timer);
   }, [activeMenu]);
 
   // Click outside to close any open floating menus
@@ -671,12 +600,15 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     };
   }, [surface, sessionId, setText]);
 
-  const handleRefreshModels = useCallback(() => {
+  const handleRefreshModels = useCallback(async () => {
     setModelError(null);
-    void agentStore.refreshModels().catch((err: unknown) => {
+    try {
+      return await agentStore.refreshModels();
+    } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err ?? '');
       setModelError(message || 'Could not refresh models. Check the provider connection.');
-    });
+      return undefined;
+    }
   }, []);
 
   const handleQueue = useCallback(async () => {
@@ -829,28 +761,10 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     MODE_OPTIONS.find((m) => m.id === permissionMode) || MODE_OPTIONS[0];
   const CurrentModeIcon = currentMode.icon;
 
-  const resolvedModels: ModelItem[] = useMemo(() => {
-    // Settings > Providers can disable whole providers. Keep the currently
-    // selected model visible so a live session is never broken implicitly,
-    // while hiding retired/unavailable models from active recommendations.
-    const disabled = appSnapshot.bootstrap?.settings.disabled_providers ?? [];
-    return availableModels
-      .filter((model) => {
-        if (model.id === selectedModelId) return true;
-        if (!model.available) return false;
-        const provider = providerIdForModel(model.id, model.display_name ?? '');
-        return !provider || !disabled.includes(provider);
-      })
-      .map(describeModel);
-  }, [availableModels, selectedModelId, appSnapshot.bootstrap?.settings.disabled_providers]);
-
   const sendableModelId = resolveModelId(storeState);
   const rawMatchedModel = findCatalogModel(
     availableModels,
     sendableModelId ?? selectedModelId,
-  );
-  const matchedModel = resolvedModels.find(
-    (m) => m.id === selectedModelId || m.name === selectedModelId || m.id === sendableModelId,
   );
 
   const reasoningCapability = modelReasoningCapability(rawMatchedModel);
@@ -866,21 +780,10 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const showNonVisionWarning =
     images.length > 0 && rawMatchedModel !== undefined && rawMatchedModel.supports_vision === false;
 
-  const filteredModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
-    if (!q) return resolvedModels;
-    return resolvedModels.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        m.provider.toLowerCase().includes(q),
-    );
-  }, [resolvedModels, modelSearch]);
-
-  const displayModelName = matchedModel
-    ? matchedModel.available
-      ? matchedModel.name
-      : `${matchedModel.name} (Unavailable)`
+  const displayModelName = rawMatchedModel
+    ? rawMatchedModel.available
+      ? rawMatchedModel.display_name || rawMatchedModel.id
+      : `${rawMatchedModel.display_name || rawMatchedModel.id} (Unavailable)`
     : sendableModelId ??
       (selectedModelId.trim()
         ? `${selectedModelId.trim()} (Unavailable)`
@@ -959,7 +862,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         <div className="composer-vision-warning" role="status" aria-live="polite">
           <ProblemsDiagGlyph size={12} className="composer-blocked-icon" aria-hidden="true" />
           <span>
-            {matchedModel?.name ?? rawMatchedModel?.id} does not support vision inputs. Switch to a vision-capable model or remove attached images.
+            {rawMatchedModel?.display_name ?? rawMatchedModel?.id} does not support vision inputs. Switch to a vision-capable model or remove attached images.
           </span>
         </div>
       )}
@@ -1064,157 +967,39 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         </div>
       )}
 
-      {/* Model Selector Dropdown — backend catalog only */}
+      {/* Model Selector Popover — Studio v3 searchable 2-row layout */}
       {activeMenu === 'model' && (
-        <div id="composer-model-menu" className="composer-floating-menu model-menu scale-in-menu" role="menu">
-          <div className="floating-menu-header">Inference Model &amp; Provider</div>
-
-          {availableModels.length === 0 ? (
-            <div className="model-no-results" role="status">
-              <div className="item-title">
-                Choose a provider to start
-              </div>
-              <div className="item-desc">
-                No models were reported by the backend. Choose a provider, then refresh
-                the catalog.
-              </div>
-              <button
-                type="button"
-                className="floating-menu-item"
-                role="menuitem"
-                onClick={handleRefreshModels}
-              >
-                <Zap size={13} className="text-amber-400 flex-shrink-0" />
-                <span className="item-title">Refresh models</span>
-              </button>
-              {modelError && (
-                <div className="item-desc model-no-results-error">
-                  {modelError}
-                </div>
-              )}
-            </div>
-          ) : (
-            <>
-              {/* Real-time Search Filter Input */}
-              <div className="model-search-box">
-                <Search size={13} className="model-search-icon" />
-                <input
-                  ref={modelSearchInputRef}
-                  type="text"
-                  className="model-search-input"
-                  placeholder="Search models or providers..."
-                  value={modelSearch}
-                  onChange={(e) => setModelSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key !== 'Escape') return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setActiveMenu(null);
-                    modelTriggerRef.current?.focus();
-                  }}
-                  aria-label="Search models"
-                />
-                {modelSearch && (
-                  <button
-                    type="button"
-                    className="model-search-clear"
-                    onClick={() => setModelSearch('')}
-                    title="Clear search"
-                    aria-label="Clear search"
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
-
-              <div className="model-items-list">
-                {filteredModels.length === 0 ? (
-                  <div className="model-no-results">No matching models found</div>
-                ) : (
-                  filteredModels.map((m) => {
-                    const isSelected =
-                      selectedModelId === m.id ||
-                      selectedModelId === m.name ||
-                      sendableModelId === m.id;
-                    const disabledForAgent =
-                      !m.available || m.toolCapability === 'unsupported';
-                    const capabilityTag = !m.available
-                      ? 'Unavailable'
-                      : m.toolCapability === 'unsupported'
-                      ? 'No tools'
-                      : m.toolCapability === 'unknown'
-                      ? 'Unverified'
-                      : null;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`floating-menu-item ${isSelected ? 'is-selected' : ''}`}
-                        role="menuitem"
-                        disabled={disabledForAgent}
-                        title={
-                          !m.available
-                            ? 'Model is retired/unavailable and cannot be used.'
-                            : m.toolCapability === 'unsupported'
-                            ? 'Model does not support tool calling for agent turns.'
-                            : m.toolCapability === 'unknown'
-                            ? 'Tool support is unverified and will be validated before running agent tools.'
-                            : undefined
-                        }
-                        onClick={() => {
-                          if (disabledForAgent) return;
-                          agentStore.setSelectedModel(m.id);
-                          setActiveMenu(null);
-                        }}
-                      >
-                        <Sparkles size={13} className="text-emerald-400 flex-shrink-0" />
-                        <div className="menu-item-text">
-                          <div className="item-title-row">
-                            <span className="item-title">{m.name}</span>
-                            <span className={`provider-badge ${m.colorClass}`}>
-                              {m.provider}
-                            </span>
-                            {m.reasoningCapability.kind !== 'none' && (
-                              <span className="provider-badge provider-custom">
-                                Thinking
-                              </span>
-                            )}
-                            {capabilityTag && (
-                              <span className="provider-badge provider-custom">
-                                {capabilityTag}
-                              </span>
-                            )}
-                          </div>
-                          {m.id !== m.name && <div className="item-desc">{m.id}</div>}
-                        </div>
-                        {isSelected && <Check size={13} className="menu-check text-ok" />}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </>
-          )}
-
-          <div className="menu-divider" />
-          <button
-            type="button"
-            className="floating-menu-item model-settings-item"
-            role="menuitem"
-            onClick={() => {
-              window.dispatchEvent(
-                new CustomEvent(surface === 'main' ? 'skarn:open-settings' : 'skarn:open-connect'),
-              );
-              setActiveMenu(null);
-            }}
-          >
-            <Key size={13} className="text-accent flex-shrink-0" />
-            <div className="menu-item-text">
-              <div className="item-title">Provider Settings…</div>
-              <div className="item-desc">Configure providers and API keys</div>
-            </div>
-          </button>
-        </div>
+        <ModelPickerPopover
+          id="composer-model-menu"
+          models={availableModels}
+          selectedModelId={selectedModelId}
+          activeProviderId={appSnapshot.bootstrap?.active_provider_id ?? null}
+          disabledProviders={appSnapshot.bootstrap?.settings.disabled_providers ?? []}
+          envelopeContext={
+            appSnapshot.bootstrap
+              ? {
+                  core_instance_id: appSnapshot.bootstrap.core_instance_id,
+                  workspace_id: appSnapshot.bootstrap.workspace.id,
+                  session_id: null,
+                }
+              : agentStore.getEnvelopeContext()
+          }
+          placement="up"
+          refreshError={modelError}
+          onSelectModel={(modelId) => {
+            void agentStore.setSelectedModel(modelId);
+            setActiveMenu(null);
+          }}
+          onClose={() => setActiveMenu(null)}
+          onRefreshModels={handleRefreshModels}
+          onManageProviderModels={() => {
+            window.dispatchEvent(
+              new CustomEvent(surface === 'main' ? 'skarn:open-settings' : 'skarn:open-connect'),
+            );
+            setActiveMenu(null);
+          }}
+          returnFocusRef={modelTriggerRef}
+        />
       )}
 
       {/* Dynamic Reasoning Effort / Budget / Passthrough Dropdown */}

@@ -448,6 +448,13 @@ function reduceEvent(event: EventEnvelope): void {
       // same-workspace rebootstrap keeps its still-live banners.
       const previousWorkspaceId = state.bootstrap?.workspace.id;
       const nextWorkspaceId = payload.payload.workspace.id;
+      if (
+        state.bootstrap &&
+        payload.payload.core_instance_id === state.bootstrap.core_instance_id &&
+        payload.payload.snapshot_sequence < state.bootstrap.snapshot_sequence
+      ) {
+        return;
+      }
       state = {
         ...state,
         bootstrap: payload.payload,
@@ -562,8 +569,8 @@ case 'plan_state_changed':
           connectionError:
             payload.payload.status === 'connected' ? null : (payload.payload.error ?? null),
         };
-        if (payload.payload.active_model_id) {
-          if (!isNativeFrontend()) agentStore.setSelectedModel(payload.payload.active_model_id);
+        if (payload.payload.active_model_id && !isNativeFrontend()) {
+          agentStore.syncBackendActiveModel(payload.payload.active_model_id);
         }
         notify();
       }
@@ -573,11 +580,10 @@ case 'plan_state_changed':
         state.bootstrap = {
           ...state.bootstrap,
           models: payload.payload.models,
+          discovered_models:
+            payload.payload.discovered_models ?? state.bootstrap.discovered_models,
           active_model_id: payload.payload.active_model_id ?? state.bootstrap.active_model_id,
         };
-        if (payload.payload.active_model_id) {
-          if (!isNativeFrontend()) agentStore.setSelectedModel(payload.payload.active_model_id);
-        }
         agentStore.setAvailableModels(
           payload.payload.models,
           payload.payload.active_model_id,
