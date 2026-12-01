@@ -17,9 +17,10 @@ use crate::reasoning::{
     parse_ollama_show_response, put_cached_ollama_show, resolve_effort_for_capability,
     ProviderKind, ReasoningKind,
 };
+use crate::model_catalog::{apply_catalog_resolution, classify_model_category};
 use crate::types::{
     extract_explicit_tool_capability, scrub_image_data_urls, ChatEvent, ChatMessage, ChatReceipt,
-    ChatRequest, Model, SkarnStatus, ToolCapability,
+    ChatRequest, Model, ModelCategory, SkarnStatus, ToolCapability, ToolSupportStatus,
 };
 
 /// 15s to establish the connection (ARCHITECTURE.md §6.1). A host that
@@ -536,22 +537,13 @@ pub fn safe_provider_label(base_url: &str) -> String {
     "gateway".to_owned()
 }
 
-/// Apply narrow, evidence-based capability/availability policy when explicit
-/// provider metadata is absent. Unverified models remain [`ToolCapability::Unknown`].
+/// Apply 3-tier model capability & category resolution (honoring explicit
+/// live metadata first, then bundled offline catalog rules). Unverified chat
+/// models remain [`ToolCapability::Unknown`] / [`ToolSupportStatus::Unverified`].
 pub fn apply_model_policy(base_url: &str, model: &mut Model) {
-    let id_lower = model.id.trim().to_ascii_lowercase();
-    if id_lower == "mistralai/mistral-large-4-1t-a52b" {
-        if model.tool_capability == ToolCapability::Unknown {
-            model.tool_capability = ToolCapability::Supported;
-        }
-    } else if id_lower == "meta/muse-glimmer-30b" {
-        model.available = false;
-        if model.tool_capability == ToolCapability::Unknown {
-            model.tool_capability = ToolCapability::Unsupported;
-        }
-    }
+    apply_catalog_resolution(base_url, model);
     apply_provider_reasoning_policy(base_url, &model.id, &mut model.reasoning_capability);
-    if !model.supports_vision {
+    if !model.supports_vision && model.model_category == ModelCategory::Chat {
         model.supports_vision = infer_vision_support(&model.id);
     }
 }
@@ -851,9 +843,15 @@ impl SkarnClient {
                 if let Some(vision) = show.supports_vision {
                     model.supports_vision = vision;
                 }
-                if model.tool_capability == ToolCapability::Unknown {
-                    if let Some(true) = show.supports_tools {
-                        model.tool_capability = ToolCapability::Supported;
+                if show.is_embedding {
+                    model.model_category = ModelCategory::Embedding;
+                    model.tool_capability = ToolCapability::Unsupported;
+                    model.tool_support_status = ToolSupportStatus::Unsupported;
+                } else if model.tool_capability == ToolCapability::Unknown {
+                    if let Some(supported) = show.supports_tools {
+                        model.tool_capability = ToolCapability::from_bool(supported);
+                        model.tool_support_status =
+                            ToolSupportStatus::from_tool_capability(model.tool_capability);
                     }
                 }
             }
@@ -1726,7 +1724,8 @@ pub fn parse_models_from_json(text: &str) -> Vec<Model> {
                         .or_else(|| item.get("context_length"))
                         .or_else(|| item.get("max_context_length"))
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(128_000) as u32;
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0);
 
                     let family = if id_str.contains("claude") {
                         "claude".to_string()
@@ -1745,8 +1744,14 @@ pub fn parse_models_from_json(text: &str) -> Vec<Model> {
                         "default".to_string()
                     };
 
-                    let tool_capability =
+                    let model_category = classify_model_category(id_str, Some(item));
+                    let mut tool_capability =
                         extract_explicit_tool_capability(item).unwrap_or(ToolCapability::Unknown);
+                    if model_category != ModelCategory::Chat {
+                        tool_capability = ToolCapability::Unsupported;
+                    }
+                    let tool_support_status =
+                        ToolSupportStatus::from_tool_capability(tool_capability);
                     let reasoning_capability = extract_explicit_reasoning_capability(item)
                         .unwrap_or_else(|| infer_reasoning_capability(id_str));
                     let supports_vision = extract_explicit_vision_support(item)
@@ -1768,6 +1773,8 @@ pub fn parse_models_from_json(text: &str) -> Vec<Model> {
                         price_per_1k_output: 0.0,
                         supports_streaming: true,
                         tool_capability,
+                        tool_support_status,
+                        model_category,
                         reasoning_capability,
                         supports_vision,
                         available,
@@ -3179,6 +3186,18 @@ mod tests {
                         "object": "model",
                         "created": 1700000000,
                         "owned_by": "qwen"
+                    },
+                    {
+                        "id": "nvidia/nv-embedqa-e5-v5",
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "nvidia"
+                    },
+                    {
+                        "id": "acme/custom-unlisted-chat",
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "acme"
                     }
                 ]
             })))
@@ -3188,13 +3207,14 @@ mod tests {
 
         let client = SkarnClient::new(&format!("{}/v1", server.uri()), "nvapi-secret-key-9999");
         let models = client.list_models().await.expect("list_models succeeds");
-        assert_eq!(models.len(), 3);
+        assert_eq!(models.len(), 5);
 
         let mistral = models
             .iter()
             .find(|m| m.id == "mistralai/mistral-large-4-1t-a52b")
             .unwrap();
         assert_eq!(mistral.tool_capability, ToolCapability::Supported);
+        assert_eq!(mistral.tool_support_status, ToolSupportStatus::Verified);
         assert!(mistral.is_available());
 
         let muse = models
@@ -3202,14 +3222,37 @@ mod tests {
             .find(|m| m.id == "meta/muse-glimmer-30b")
             .unwrap();
         assert_eq!(muse.tool_capability, ToolCapability::Unsupported);
+        assert_eq!(muse.tool_support_status, ToolSupportStatus::Unsupported);
         assert!(!muse.is_available());
 
-        // Other NVIDIA models without explicit metadata must stay Unknown, never guessed Supported.
-        let unverified = models
+        // Known tool-capable coding family resolves via bundled Tier 2 catalog.
+        let qwen3 = models
             .iter()
             .find(|m| m.id == "qwen/qwen3-coder-480b")
             .unwrap();
+        assert_eq!(qwen3.tool_capability, ToolCapability::Supported);
+        assert_eq!(qwen3.tool_support_status, ToolSupportStatus::Verified);
+        assert_eq!(qwen3.model_category, ModelCategory::Chat);
+        assert!(qwen3.supports_tools());
+        assert!(qwen3.is_available());
+
+        // Non-chat embedding model is classified non-chat and marked Unsupported.
+        let embed = models
+            .iter()
+            .find(|m| m.id == "nvidia/nv-embedqa-e5-v5")
+            .unwrap();
+        assert_eq!(embed.model_category, ModelCategory::Embedding);
+        assert_eq!(embed.tool_support_status, ToolSupportStatus::Unsupported);
+        assert_eq!(embed.tool_capability, ToolCapability::Unsupported);
+
+        // Unlisted custom chat models without explicit metadata stay Unknown / Unverified.
+        let unverified = models
+            .iter()
+            .find(|m| m.id == "acme/custom-unlisted-chat")
+            .unwrap();
         assert_eq!(unverified.tool_capability, ToolCapability::Unknown);
+        assert_eq!(unverified.tool_support_status, ToolSupportStatus::Unverified);
+        assert_eq!(unverified.model_category, ModelCategory::Chat);
         assert!(!unverified.supports_tools());
         assert!(unverified.is_available());
     }

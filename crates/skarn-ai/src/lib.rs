@@ -18,6 +18,7 @@ mod agent;
 mod chat_types;
 mod client;
 pub mod decision_providers;
+pub mod model_catalog;
 pub mod reasoning;
 mod sse;
 mod types;
@@ -60,10 +61,16 @@ pub use reasoning::{
     ReasoningKind,
 };
 pub use sse::{parse_sse_event, SseEvent, MAX_DATA_FIELD_BYTES};
+pub use model_catalog::{
+    apply_catalog_resolution, classify_model_category, infer_provider_id,
+    is_known_tool_capable_family, known_context_window, resolve_catalog_capability,
+    CatalogResolution,
+};
 pub use types::{
     compute_cost_usd, scrub_image_data_urls, validate_image_attachment, ChatEvent, ChatMessage,
-    ChatReceipt, ChatRequest, ImageAttachment, Model, ModelId, Role, SkarnStatus, ToolCapability,
-    ALLOWED_IMAGE_MIMES, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
+    ChatReceipt, ChatRequest, ImageAttachment, Model, ModelCategory, ModelId, Role, SkarnStatus,
+    ToolCapability, ToolSupportStatus, ALLOWED_IMAGE_MIMES, MAX_IMAGES_PER_MESSAGE,
+    MAX_IMAGE_BYTES,
 };
 pub use updates::{check_latest_release, ReleaseInfo};
 pub use decision_providers::{

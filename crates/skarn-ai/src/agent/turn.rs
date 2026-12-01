@@ -569,7 +569,7 @@ impl TurnInput {
     /// A turn over `conversation` on `model`, with §17.3's default caps
     /// and the fixed manifest.
     pub fn new(model: Model, conversation: Vec<ChatMessage>) -> Self {
-        let caps = TurnCaps::spec_defaults(model.context_window);
+        let caps = TurnCaps::spec_defaults(model.context_window.unwrap_or(0));
         Self {
             conversation,
             model,
@@ -1727,11 +1727,13 @@ mod tests {
         Model {
             id: TEST_MODEL.into(),
             display_name: "Test Model".into(),
-            context_window: 200_000,
+            context_window: Some(200_000),
             price_per_1k_input: 0.010,
             price_per_1k_output: 0.030,
             supports_streaming: true,
             tool_capability: ToolCapability::Supported,
+            tool_support_status: crate::types::ToolSupportStatus::Verified,
+            model_category: crate::types::ModelCategory::Chat,
             reasoning_capability: crate::reasoning::ReasoningCapability::default(),
             supports_vision: false,
             available: true,

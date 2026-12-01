@@ -780,7 +780,7 @@ pub fn spawn_agent(
         max_tool_iterations: request.agent.max_iterations,
         max_turn_secs: request.agent.max_turn_secs,
         max_cost_usd: request.agent.max_cost_usd,
-        ..skarn_ai::TurnCaps::spec_defaults(request.model.context_window)
+        ..skarn_ai::TurnCaps::spec_defaults(request.model.context_window.unwrap_or(0))
     };
     let input =
         skarn_ai::TurnInput::new(request.model.clone(), request.conversation).with_caps(caps);
@@ -1881,11 +1881,13 @@ mod tests {
         skarn_ai::Model {
             id: "test-model".into(),
             display_name: "Test Model".into(),
-            context_window: 128_000,
+            context_window: Some(128_000),
             price_per_1k_input: 0.0,
             price_per_1k_output: 0.0,
             supports_streaming: true,
             tool_capability: skarn_ai::ToolCapability::Supported,
+            tool_support_status: skarn_ai::ToolSupportStatus::Verified,
+            model_category: skarn_ai::ModelCategory::Chat,
             reasoning_capability: skarn_ai::ReasoningCapability::default(),
             supports_vision: false,
             available: true,

@@ -5,16 +5,17 @@ use skarn_protocol::{
     DecisionProviderStatusDto, DecisionProviderTestResultDto, DecisionTelemetryEntryDto,
     EventEnvelope, FileTreeDto, FrontendCommand, FrontendEvent, GeminiTierModeDto,
     GitCommandReplyDto, LayaHardwareProbeDto, LayaLifecycleStateDto, LayaProfileDto,
-    LayaSelfTestReportDto, LayaStatusDto, LayoutConstraintsDto, LayoutDto, ProtocolErrorDto,
-    RegionId, RequestEnvelope, RequestId, SessionId, SettingsPatchDto, SettingsViewDto, SurfaceId,
-    ToastDto, ToastSeverity, WorkflowApprovalNeededDto, WorkflowArtifactDto,
-    WorkflowArtifactEventDto, WorkflowFinishedDto, WorkflowPhaseDto, WorkflowPhaseEventDto,
-    WorkflowReportDto, WorkflowReportEventDto, WorkflowSpecDto, WorkflowStartedDto,
-    WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto, WorkspaceId, PROTOCOL_VERSION,
+    LayaSelfTestReportDto, LayaStatusDto, LayoutConstraintsDto, LayoutDto, ModelsDto,
+    ProtocolErrorDto, ProviderHarnessConfigDto, RegionId, RequestEnvelope, RequestId, SessionId,
+    SettingsPatchDto, SettingsViewDto, SurfaceId, ToastDto, ToastSeverity, WorkflowApprovalNeededDto,
+    WorkflowArtifactDto, WorkflowArtifactEventDto, WorkflowFinishedDto, WorkflowPhaseDto,
+    WorkflowPhaseEventDto, WorkflowReportDto, WorkflowReportEventDto, WorkflowSpecDto,
+    WorkflowStartedDto, WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto, WorkspaceId,
+    PROTOCOL_VERSION,
 };
 use skarn_settings::LayoutSettings;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1186,7 +1187,66 @@ fn settings_view_with_decisions(
         gemini_key_configured,
         custom_decision_key_configured,
         decision_providers,
+        provider_models: provider_models_to_dto(&settings.skarn.provider_models),
     }
+}
+
+fn provider_models_to_dto(
+    map: &BTreeMap<String, skarn_settings::ProviderHarnessConfig>,
+) -> BTreeMap<String, ProviderHarnessConfigDto> {
+    map.iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                ProviderHarnessConfigDto {
+                    enabled_models: v.enabled_models.clone(),
+                    custom_models: v.custom_models.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn normalize_provider_harness_id(raw: &str) -> Result<String, ProtocolErrorDto> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > skarn_protocol::MAX_ID_LENGTH
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ProtocolErrorDto {
+            code: "invalid_provider_id".into(),
+            message: "Provider id must be a non-empty identifier without whitespace or control characters.".into(),
+            retryable: false,
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_harness_model_id(raw: &str) -> Result<String, ProtocolErrorDto> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err(ProtocolErrorDto {
+            code: "invalid_model".into(),
+            message: "Model id must be non-empty, <= 512 characters, and contain no control characters.".into(),
+            retryable: false,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+fn is_ollama_base_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("11434") || lower.contains("ollama")
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -2599,6 +2659,7 @@ impl DesktopState {
             key_source,
         }));
         sessions.set_decision_settings(settings.decision_providers.clone());
+        sessions.set_provider_models(settings.skarn.provider_models.clone());
         let laya_root = if is_test_override {
             hot_exit_dir.join("laya")
         } else {
@@ -4104,6 +4165,8 @@ impl DesktopState {
             active_buffer_id,
             file_tree,
             models: self.sessions.models_dto(),
+            discovered_models: self.sessions.discovered_models_dto(),
+            active_provider_id: Some(self.sessions.active_provider_id()),
             active_model_id: self.sessions.active_model_id(),
             connection: self.sessions.connection(),
             chat: self.sessions.chat_state(),
@@ -5710,10 +5773,231 @@ impl DesktopState {
                     DecisionCommandReplyDto::EvalReport(dto),
                 ))
             }
+            FrontendCommand::SetProviderEnabledModels {
+                provider_id,
+                model_ids,
+            } => {
+                let provider_id = normalize_provider_harness_id(&provider_id)?;
+                let mut cleaned: Vec<String> = Vec::with_capacity(model_ids.len());
+                for raw in &model_ids {
+                    let id = validate_harness_model_id(raw)?;
+                    if !cleaned.iter().any(|seen| seen.eq_ignore_ascii_case(&id)) {
+                        cleaned.push(id);
+                    }
+                }
+                let mut settings = self.layout_store.load_settings().map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_load_failed".into(),
+                        message: format!("Failed to load settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                let entry = settings
+                    .skarn
+                    .provider_models
+                    .entry(provider_id)
+                    .or_default();
+                entry.enabled_models = cleaned;
+                if entry.enabled_models.is_empty() && entry.custom_models.is_empty() {
+                    settings
+                        .skarn
+                        .provider_models
+                        .retain(|_, cfg| !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty());
+                }
+                self.layout_store.save_settings(&settings).map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_save_failed".into(),
+                        message: format!("Failed to save settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                self.sessions
+                    .set_provider_models(settings.skarn.provider_models.clone());
+                self.sync_decision_settings_view(&settings);
+                self.publish_models_and_bootstrap(app, Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::AddCustomProviderModel {
+                provider_id,
+                model_id,
+            } => {
+                let provider_id = normalize_provider_harness_id(&provider_id)?;
+                let model_id = validate_harness_model_id(&model_id)?;
+                let mut settings = self.layout_store.load_settings().map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_load_failed".into(),
+                        message: format!("Failed to load settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                let entry = settings
+                    .skarn
+                    .provider_models
+                    .entry(provider_id)
+                    .or_default();
+                if !entry
+                    .custom_models
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&model_id))
+                {
+                    entry.custom_models.push(model_id.clone());
+                }
+                if !entry.enabled_models.is_empty()
+                    && !entry
+                        .enabled_models
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&model_id))
+                {
+                    entry.enabled_models.push(model_id);
+                }
+                self.layout_store.save_settings(&settings).map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_save_failed".into(),
+                        message: format!("Failed to save settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                self.sessions
+                    .set_provider_models(settings.skarn.provider_models.clone());
+                self.sync_decision_settings_view(&settings);
+                self.publish_models_and_bootstrap(app, Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::RemoveCustomProviderModel {
+                provider_id,
+                model_id,
+            } => {
+                let provider_id = normalize_provider_harness_id(&provider_id)?;
+                let model_id = validate_harness_model_id(&model_id)?;
+                let mut settings = self.layout_store.load_settings().map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_load_failed".into(),
+                        message: format!("Failed to load settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                if let Some(entry) = settings.skarn.provider_models.get_mut(&provider_id) {
+                    entry
+                        .custom_models
+                        .retain(|existing| !existing.eq_ignore_ascii_case(&model_id));
+                    entry
+                        .enabled_models
+                        .retain(|existing| !existing.eq_ignore_ascii_case(&model_id));
+                }
+                settings
+                    .skarn
+                    .provider_models
+                    .retain(|_, cfg| !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty());
+                self.layout_store.save_settings(&settings).map_err(|error| {
+                    ProtocolErrorDto {
+                        code: "settings_save_failed".into(),
+                        message: format!("Failed to save settings: {error}"),
+                        retryable: true,
+                    }
+                })?;
+                self.sessions
+                    .set_provider_models(settings.skarn.provider_models.clone());
+                self.sync_decision_settings_view(&settings);
+                self.publish_models_and_bootstrap(app, Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::ProbeModelToolSupport {
+                provider_id,
+                model_id,
+            } => {
+                let provider_id = normalize_provider_harness_id(&provider_id)?;
+                let model_id = validate_harness_model_id(&model_id)?;
+                let base_url = self.sessions.base_url();
+                if self.trust.effective_local_only() && !is_loopback_base_url(&base_url) {
+                    return Err(ProtocolErrorDto {
+                        code: "local_only_blocked".into(),
+                        message: "Live tool probing of remote provider endpoints is blocked by local_only privacy mode; disable local_only to probe cloud endpoints.".into(),
+                        retryable: false,
+                    });
+                }
+                let api_key = match self.sessions.fetch_api_key() {
+                    Ok(key) => key,
+                    Err(err)
+                        if err.code == "not_connected"
+                            && (provider_id == "ollama" || is_ollama_base_url(&base_url)) =>
+                    {
+                        String::new()
+                    }
+                    Err(err) => return Err(err),
+                };
+                let client = skarn_ai::SkarnClient::new(&base_url, &api_key);
+                let probe_model_id = model_id.clone();
+                let outcome = run_blocking_async(async move {
+                    client.probe_tool_capability(&probe_model_id).await
+                })
+                .map_err(|err| crate::sessions::to_protocol_error(&err, &api_key))?;
+
+                match outcome {
+                    skarn_ai::ToolProbeOutcome::Supported => {
+                        self.sessions.tool_capability_cache().record_provider_probe(
+                            &provider_id,
+                            &base_url,
+                            &model_id,
+                            crate::sessions::CachedCapabilityEntry::Supported,
+                        );
+                        self.sessions.update_catalog_tool_capability(
+                            &model_id,
+                            skarn_ai::ToolCapability::Supported,
+                        );
+                        self.publish_models_and_bootstrap(app, Some(request_id));
+                        Ok(CommandResultDto::Ack(self.command_ack()))
+                    }
+                    skarn_ai::ToolProbeOutcome::Unsupported(reason) => {
+                        let msg = format!(
+                            "Model '{}' does not support tool calling: {}",
+                            model_id, reason
+                        );
+                        self.sessions.tool_capability_cache().record_provider_probe(
+                            &provider_id,
+                            &base_url,
+                            &model_id,
+                            crate::sessions::CachedCapabilityEntry::Unsupported(msg),
+                        );
+                        self.sessions.update_catalog_tool_capability(
+                            &model_id,
+                            skarn_ai::ToolCapability::Unsupported,
+                        );
+                        self.publish_models_and_bootstrap(app, Some(request_id));
+                        Ok(CommandResultDto::Ack(self.command_ack()))
+                    }
+                    skarn_ai::ToolProbeOutcome::Inconclusive(reason) => Err(ProtocolErrorDto {
+                        code: "model_capability_unknown".into(),
+                        message: reason,
+                        retryable: true,
+                    }),
+                }
+            }
             // Everything outside Z4 keeps the typed unsupported_phase_slice
             // error (the contract's "Explicit non-goals" list; adapter.rs).
             other => Err(crate::adapter::unsupported(&other)),
         }
+    }
+
+    fn publish_models_and_bootstrap<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        request_id: Option<RequestId>,
+    ) {
+        self.record_event(
+            app,
+            FrontendEvent::ModelsChanged(ModelsDto {
+                models: self.sessions.models_dto(),
+                discovered_models: self.sessions.discovered_models_dto(),
+                active_model_id: self.sessions.active_model_id(),
+            }),
+            request_id.clone(),
+        );
+        let snapshot = self.bootstrap();
+        self.record_event(
+            app,
+            FrontendEvent::BootstrapState(Box::new(snapshot)),
+            request_id,
+        );
     }
 
     /// The pre-Phase-9 dispatch signature: run the command and materialize a
@@ -5861,7 +6145,8 @@ impl DesktopState {
         let caps = self.sessions.workflow_turn_caps(
             model_metadata
                 .as_ref()
-                .map_or(0, |model| model.context_window),
+                .and_then(|model| model.context_window)
+                .unwrap_or(0),
         );
         let workspace_trusted = self
             .settings
@@ -6715,11 +7000,13 @@ mod tests {
             vec![skarn_ai::Model {
                 id: "provider/new-model".into(),
                 display_name: "New Model".into(),
-                context_window: 32_000,
+                context_window: Some(32_000),
                 price_per_1k_input: 0.0,
                 price_per_1k_output: 0.0,
                 supports_streaming: true,
                 tool_capability: skarn_ai::ToolCapability::Supported,
+                tool_support_status: skarn_ai::ToolSupportStatus::Verified,
+                model_category: skarn_ai::ModelCategory::Chat,
                 reasoning_capability: skarn_ai::ReasoningCapability::default(),
                 supports_vision: false,
                 available: true,
@@ -12821,5 +13108,353 @@ mod tests {
             panic!("expected Telemetry reply");
         };
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn card_m1_non_chat_filtering_enabled_allowlist_and_custom_models_persist() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("settings.json");
+
+        let mut initial = skarn_settings::Settings::default();
+        initial.skarn.base_url = "https://integrate.api.nvidia.com/v1".into();
+        initial.save_to(&settings_path).expect("seed settings");
+
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("nvapi-test".into())))),
+        );
+
+        let raw_catalog = vec![
+            "z-ai/glm-5.3-flash",
+            "nvidia/nemotron-3.5-super",
+            "anthropic/claude-sonnet-4-5",
+            "openai/gpt-4o",
+            "snowflake/arctic-embed-l",
+            "nvidia/nvclip",
+            "nvidia/nemoguard-content-safety",
+            "nvidia/riva-translate-4b-instruct",
+            "d-wave/ising-calibration",
+        ]
+        .into_iter()
+        .map(|id| {
+            let mut m = skarn_ai::Model {
+                id: id.into(),
+                display_name: id.into(),
+                context_window: None,
+                price_per_1k_input: 0.0,
+                price_per_1k_output: 0.0,
+                supports_streaming: true,
+                tool_capability: skarn_ai::ToolCapability::Unknown,
+                tool_support_status: skarn_ai::ToolSupportStatus::Unverified,
+                model_category: skarn_ai::ModelCategory::Chat,
+                reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                supports_vision: false,
+                available: true,
+                family: String::new(),
+            };
+            skarn_ai::apply_model_policy("https://integrate.api.nvidia.com/v1", &mut m);
+            m
+        })
+        .collect::<Vec<_>>();
+
+        state.sessions().set_models_and_connection(
+            raw_catalog,
+            skarn_protocol::ConnectionStatus::Connected,
+            Some("z-ai/glm-5.3-flash".into()),
+        );
+
+        // Default (empty enabled_models): non-chat models are filtered out of BootstrapState.models,
+        // while BootstrapState.discovered_models preserves the full catalog with categories.
+        let boot = state.bootstrap();
+        assert_eq!(boot.active_provider_id.as_deref(), Some("custom"));
+        assert_eq!(boot.discovered_models.len(), 9);
+        assert_eq!(boot.models.len(), 4);
+        assert!(boot
+            .models
+            .iter()
+            .all(|m| m.model_category == skarn_protocol::ModelCategoryDto::Chat));
+        assert!(boot
+            .models
+            .iter()
+            .all(|m| m.tool_support_status == skarn_protocol::ToolSupportStatusDto::Verified));
+
+        // Add custom model ID -> appears in models & persists.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::AddCustomProviderModel {
+                        provider_id: "custom".into(),
+                        model_id: "acme/custom-agent-v1".into(),
+                    },
+                ),
+            )
+            .expect("add custom model");
+        let after_custom = state.bootstrap();
+        assert!(after_custom
+            .models
+            .iter()
+            .any(|m| m.id == "acme/custom-agent-v1"
+                && m.tool_support_status == skarn_protocol::ToolSupportStatusDto::Unverified));
+
+        // Curate enabled_models allowlist -> only selected models show in BootstrapState.models.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetProviderEnabledModels {
+                        provider_id: "custom".into(),
+                        model_ids: vec![
+                            "z-ai/glm-5.3-flash".into(),
+                            "acme/custom-agent-v1".into(),
+                        ],
+                    },
+                ),
+            )
+            .expect("set enabled models");
+        let after_curate = state.bootstrap();
+        let ids: Vec<&str> = after_curate.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["z-ai/glm-5.3-flash", "acme/custom-agent-v1"]);
+
+        // Simulate restart and verify persistence of enabled_models and custom_models.
+        let restarted = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("nvapi-test".into())))),
+        );
+        let restarted_boot = restarted.bootstrap();
+        let cfg = restarted_boot
+            .settings
+            .provider_models
+            .get("custom")
+            .expect("custom provider config persisted");
+        assert_eq!(
+            cfg.enabled_models,
+            vec!["z-ai/glm-5.3-flash", "acme/custom-agent-v1"]
+        );
+        assert_eq!(cfg.custom_models, vec!["acme/custom-agent-v1"]);
+
+        // Remove custom model -> removes from both custom_models and enabled_models.
+        restarted
+            .dispatch(
+                &app,
+                envelope(
+                    &restarted,
+                    FrontendCommand::RemoveCustomProviderModel {
+                        provider_id: "custom".into(),
+                        model_id: "acme/custom-agent-v1".into(),
+                    },
+                ),
+            )
+            .expect("remove custom model");
+        let after_remove = restarted.bootstrap();
+        let cfg_after = after_remove
+            .settings
+            .provider_models
+            .get("custom")
+            .expect("custom config remains with enabled_models");
+        assert!(cfg_after.custom_models.is_empty());
+        assert_eq!(cfg_after.enabled_models, vec!["z-ai/glm-5.3-flash"]);
+    }
+
+    #[test]
+    fn card_m1_probe_model_tool_support_wiremock_caches_across_restarts_and_honors_local_only() {
+        use wiremock::{
+            matchers::{body_partial_json, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "acme/probe-ok", "object": "model" },
+                        { "id": "acme/probe-no-tools", "object": "model" }
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_partial_json(serde_json::json!({ "model": "acme/probe-ok" })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_probe_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "skarn_probe_echo",
+                                    "arguments": "{\"text\":\"ok\"}"
+                                }
+                            }]
+                        }
+                    }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_partial_json(serde_json::json!({ "model": "acme/probe-no-tools" })))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_string("This model does not support tool calling"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("settings.json");
+
+        let mut initial = skarn_settings::Settings::default();
+        initial.skarn.base_url = format!("{}/v1", server.uri());
+        initial.save_to(&settings_path).expect("save settings");
+
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("sk-probe-secret".into())))),
+        );
+        tauri::async_runtime::block_on(async {
+            state
+                .sessions()
+                .connect_probe(state.event_log(), app.clone())
+                .await;
+        });
+
+        // Both models start Unverified.
+        let boot_before = state.bootstrap();
+        assert_eq!(boot_before.models.len(), 2);
+        assert!(boot_before
+            .models
+            .iter()
+            .all(|m| m.tool_support_status == skarn_protocol::ToolSupportStatusDto::Unverified));
+
+        // 1. Probe acme/probe-ok -> Verified.
+        let boot_ok = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::ProbeModelToolSupport {
+                        provider_id: "custom".into(),
+                        model_id: "acme/probe-ok".into(),
+                    },
+                ),
+            )
+            .expect("probe ok succeeds");
+        let ok_model = boot_ok
+            .models
+            .iter()
+            .find(|m| m.id == "acme/probe-ok")
+            .unwrap();
+        assert_eq!(
+            ok_model.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Verified
+        );
+        assert_eq!(
+            ok_model.tool_capability,
+            skarn_protocol::ToolCapabilityDto::Supported
+        );
+
+        // 2. Probe acme/probe-no-tools -> Unsupported.
+        let boot_unsup = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::ProbeModelToolSupport {
+                        provider_id: "custom".into(),
+                        model_id: "acme/probe-no-tools".into(),
+                    },
+                ),
+            )
+            .expect("probe unsupported returns refreshed state");
+        let unsup_model = boot_unsup
+            .models
+            .iter()
+            .find(|m| m.id == "acme/probe-no-tools")
+            .unwrap();
+        assert_eq!(
+            unsup_model.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Unsupported
+        );
+        assert_eq!(
+            unsup_model.tool_capability,
+            skarn_protocol::ToolCapabilityDto::Unsupported
+        );
+
+        // 3. Restart DesktopState from same app-data dir and re-discover catalog:
+        // cached probe results must apply automatically without hitting POST /chat/completions.
+        let restarted = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("sk-probe-secret".into())))),
+        );
+        tauri::async_runtime::block_on(async {
+            restarted
+                .sessions()
+                .connect_probe(restarted.event_log(), app.clone())
+                .await;
+        });
+        let restarted_boot = restarted.bootstrap();
+        let ok_after = restarted_boot
+            .models
+            .iter()
+            .find(|m| m.id == "acme/probe-ok")
+            .unwrap();
+        let unsup_after = restarted_boot
+            .models
+            .iter()
+            .find(|m| m.id == "acme/probe-no-tools")
+            .unwrap();
+        assert_eq!(
+            ok_after.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Verified
+        );
+        assert_eq!(
+            unsup_after.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Unsupported
+        );
+
+        // 4. local_only blocks probing remote cloud endpoints.
+        restarted.sessions().set_base_url("https://api.openai.com/v1".into());
+        restarted
+            .dispatch(
+                &app,
+                envelope(
+                    &restarted,
+                    FrontendCommand::SettingsUpdate {
+                        patch: SettingsPatchDto {
+                            local_only: Some(true),
+                            ..Default::default()
+                        },
+                    },
+                ),
+            )
+            .expect("enable local_only");
+        let blocked = restarted
+            .dispatch_result(
+                &app,
+                envelope(
+                    &restarted,
+                    FrontendCommand::ProbeModelToolSupport {
+                        provider_id: "openai".into(),
+                        model_id: "acme/cloud-model".into(),
+                    },
+                ),
+            )
+            .expect_err("local_only must block remote probe");
+        assert_eq!(blocked.code, "local_only_blocked");
     }
 }

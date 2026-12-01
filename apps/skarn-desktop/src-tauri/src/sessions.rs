@@ -47,8 +47,9 @@ use std::sync::{
 use skarn_ai::{
     AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSummary, AgentTurnState,
     ApprovalCard, ChatEvent, ChatMessage, ChatReceipt, ChatRequest, CompactionConfig,
-    CompactionError, Model, ParkedCard, RouterToolRunner, ToolCapability, ToolContext,
-    ToolProbeOutcome, ToolRunner, ToolSpec, TranscriptEntry, TurnCaps, TurnInput,
+    CompactionError, Model, ModelCategory, ParkedCard, RouterToolRunner, ToolCapability,
+    ToolContext, ToolProbeOutcome, ToolRunner, ToolSpec, ToolSupportStatus, TranscriptEntry,
+    TurnCaps, TurnInput,
 };
 use skarn_core::SkarnError;
 use skarn_decision::{
@@ -72,8 +73,9 @@ use skarn_protocol::{
     ScopedGrantsChangedDto, SessionDto, SessionId, SkarnStatusDto, SubagentActivityDto,
     SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
     SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
-    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, TurnCheckpointFileDto,
-    TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto,
+    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    ModelCategoryDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -385,16 +387,42 @@ impl DecisionKeyStore {
 }
 
 /// Process-wide cache of runtime tool-capability probe outcomes, keyed by
-/// `(normalized_base_url, lowercase_model_id)`.
+/// `(normalized_base_url, lowercase_model_id)` in memory and persisted across
+/// restarts by `(normalized_provider_id, lowercase_model_id)` under
+/// `<app_data_dir>/tool-capability-cache.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CachedCapabilityEntry {
     Supported,
     Unsupported(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedProbeStatus {
+    Verified,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedProbeRecord {
+    provider_id: String,
+    model_id: String,
+    status: PersistedProbeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PersistedToolProbeCacheFile {
+    #[serde(default)]
+    entries: Vec<PersistedProbeRecord>,
+}
+
 #[derive(Default)]
 pub(crate) struct ToolCapabilityCache {
     entries: Mutex<HashMap<(String, String), CachedCapabilityEntry>>,
+    provider_entries: Mutex<HashMap<(String, String), CachedCapabilityEntry>>,
+    cache_path: Mutex<Option<PathBuf>>,
 }
 
 impl ToolCapabilityCache {
@@ -405,6 +433,49 @@ impl ToolCapabilityCache {
         )
     }
 
+    fn provider_key(provider_id: &str, model_id: &str) -> (String, String) {
+        (
+            provider_id.trim().to_ascii_lowercase(),
+            model_id.trim().to_ascii_lowercase(),
+        )
+    }
+
+    pub(crate) fn configure_cache_path(&self, path: Option<PathBuf>) {
+        *self
+            .cache_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = path.clone();
+        let Some(path) = path else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_slice::<PersistedToolProbeCacheFile>(&bytes) else {
+            return;
+        };
+        let mut map = self
+            .provider_entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for record in parsed.entries {
+            let pid = record.provider_id.trim().to_ascii_lowercase();
+            let mid = record.model_id.trim().to_ascii_lowercase();
+            if pid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let entry = match record.status {
+                PersistedProbeStatus::Verified => CachedCapabilityEntry::Supported,
+                PersistedProbeStatus::Unsupported => CachedCapabilityEntry::Unsupported(
+                    record.detail.unwrap_or_else(|| {
+                        format!("Model '{}' does not support tool calling.", record.model_id)
+                    }),
+                ),
+            };
+            map.insert((pid, mid), entry);
+        }
+    }
+
     pub(crate) fn get(&self, base_url: &str, model_id: &str) -> Option<CachedCapabilityEntry> {
         self.entries
             .lock()
@@ -413,11 +484,106 @@ impl ToolCapabilityCache {
             .cloned()
     }
 
+    pub(crate) fn get_for_provider(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<CachedCapabilityEntry> {
+        self.provider_entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&Self::provider_key(provider_id, model_id))
+            .cloned()
+    }
+
+    pub(crate) fn get_any(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        model_id: &str,
+    ) -> Option<CachedCapabilityEntry> {
+        self.get_for_provider(provider_id, model_id)
+            .or_else(|| self.get(base_url, model_id))
+    }
+
     pub(crate) fn insert(&self, base_url: &str, model_id: &str, entry: CachedCapabilityEntry) {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(Self::key(base_url, model_id), entry);
+    }
+
+    pub(crate) fn record_provider_probe(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        model_id: &str,
+        entry: CachedCapabilityEntry,
+    ) {
+        self.insert(base_url, model_id, entry.clone());
+        self.provider_entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(Self::provider_key(provider_id, model_id), entry);
+        let path_opt = self
+            .cache_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(path) = path_opt {
+            let mut records: Vec<PersistedProbeRecord> = {
+                let guard = self
+                    .provider_entries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard
+                    .iter()
+                    .map(|((pid, mid), cached)| match cached {
+                        CachedCapabilityEntry::Supported => PersistedProbeRecord {
+                            provider_id: pid.clone(),
+                            model_id: mid.clone(),
+                            status: PersistedProbeStatus::Verified,
+                            detail: None,
+                        },
+                        CachedCapabilityEntry::Unsupported(reason) => PersistedProbeRecord {
+                            provider_id: pid.clone(),
+                            model_id: mid.clone(),
+                            status: PersistedProbeStatus::Unsupported,
+                            detail: Some(reason.clone()),
+                        },
+                    })
+                    .collect()
+            };
+            records.sort_by(|a, b| {
+                a.provider_id
+                    .cmp(&b.provider_id)
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            });
+            let file = PersistedToolProbeCacheFile { entries: records };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
+                let _ = skarn_settings::write_atomic(&path, &bytes);
+            }
+        }
+    }
+
+    pub(crate) fn apply_to_model(&self, provider_id: &str, base_url: &str, model: &mut Model) {
+        if model.model_category != ModelCategory::Chat {
+            model.tool_capability = ToolCapability::Unsupported;
+            model.tool_support_status = ToolSupportStatus::Unsupported;
+            return;
+        }
+        if let Some(cached) = self.get_any(provider_id, base_url, &model.id) {
+            match cached {
+                CachedCapabilityEntry::Supported => {
+                    model.tool_capability = ToolCapability::Supported;
+                    model.tool_support_status = ToolSupportStatus::Verified;
+                }
+                CachedCapabilityEntry::Unsupported(_) => {
+                    model.tool_capability = ToolCapability::Unsupported;
+                    model.tool_support_status = ToolSupportStatus::Unsupported;
+                }
+            }
+        }
     }
 
     pub(crate) fn clear_base_url(&self, base_url: &str) {
@@ -621,6 +787,7 @@ struct EngineInner {
     sessions: BTreeMap<SessionId, ChatSession>,
     active: BTreeMap<RequestId, ActiveRequest>,
     models: Vec<Model>,
+    provider_models: BTreeMap<String, skarn_settings::ProviderHarnessConfig>,
     connection: ConnectionStatus,
     last_connection_error: Option<String>,
     activity_counter: u64,
@@ -720,6 +887,12 @@ impl SessionEngine {
             .unwrap_or_else(|| PathBuf::from("."));
         let checkpoint_store = Arc::new(TurnCheckpointStore::new(app_data_dir.join("checkpoints")));
 
+        let tool_capability_cache = Arc::new(ToolCapabilityCache::default());
+        if !config.key_source.is_test_override() {
+            tool_capability_cache
+                .configure_cache_path(Some(app_data_dir.join("tool-capability-cache.json")));
+        }
+
         let runtime = skarn_ai::SubagentRuntime::new();
         let (tx, rx) = mpsc::channel(256);
         runtime.set_event_sink(tx);
@@ -737,13 +910,14 @@ impl SessionEngine {
                 sessions: BTreeMap::new(),
                 active: BTreeMap::new(),
                 models: initial_models,
+                provider_models: BTreeMap::new(),
                 connection: initial_connection,
                 last_connection_error: None,
                 activity_counter: 0,
                 active_session: None,
             }),
             config,
-            tool_capability_cache: Arc::new(ToolCapabilityCache::default()),
+            tool_capability_cache,
             workspace_root: Mutex::new(None),
             trust,
             workspace: Mutex::new(None),
@@ -810,6 +984,8 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Arc::new(TurnCheckpointStore::new(app_data_dir.join("checkpoints")));
+        self.tool_capability_cache
+            .configure_cache_path(Some(app_data_dir.join("tool-capability-cache.json")));
         let telemetry_path = app_data_dir.join("telemetry").join("decisions.jsonl");
         let sink = if self.config.key_source.is_test_override() {
             Arc::new(DecisionTelemetrySink::with_jsonl_path(256, telemetry_path))
@@ -1097,6 +1273,8 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Arc::new(TurnCheckpointStore::new(dir.join("checkpoints")));
+        self.tool_capability_cache
+            .configure_cache_path(Some(dir.join("tool-capability-cache.json")));
         let sink = Arc::new(DecisionTelemetrySink::with_jsonl_path(
             256,
             dir.join("telemetry").join("decisions.jsonl"),
@@ -2328,6 +2506,59 @@ impl SessionEngine {
         self.tool_capability_cache.clear_base_url(base_url);
     }
 
+    pub(crate) fn set_provider_models(
+        &self,
+        provider_models: BTreeMap<String, skarn_settings::ProviderHarnessConfig>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .provider_models = provider_models;
+    }
+
+    pub(crate) fn active_provider_id(&self) -> String {
+        let base_url = self.base_url();
+        skarn_ai::infer_provider_id(&base_url).to_owned()
+    }
+
+    fn build_discovered_catalog(&self, inner: &EngineInner) -> Vec<Model> {
+        let provider_id = skarn_ai::infer_provider_id(&inner.base_url);
+        let mut catalog: Vec<Model> = inner.models.clone();
+        for model in &mut catalog {
+            self.tool_capability_cache
+                .apply_to_model(provider_id, &inner.base_url, model);
+        }
+        if let Some(harness) = inner.provider_models.get(provider_id) {
+            for custom_id in &harness.custom_models {
+                let trimmed = custom_id.trim();
+                if trimmed.is_empty()
+                    || catalog
+                        .iter()
+                        .any(|m| m.id.eq_ignore_ascii_case(trimmed))
+                {
+                    continue;
+                }
+                let mut custom = bare_model_with_policy(
+                    trimmed.to_owned(),
+                    &inner.base_url,
+                    &self.tool_capability_cache,
+                );
+                custom.display_name = trimmed.to_owned();
+                catalog.push(custom);
+            }
+        }
+        catalog
+    }
+
+    pub(crate) fn apply_cached_capabilities_to_models(&self, models: &mut [Model]) {
+        let base_url = self.base_url();
+        let provider_id = skarn_ai::infer_provider_id(&base_url);
+        for model in models {
+            self.tool_capability_cache
+                .apply_to_model(provider_id, &base_url, model);
+        }
+    }
+
     pub(crate) fn update_catalog_tool_capability(
         &self,
         model_id: &str,
@@ -2340,13 +2571,14 @@ impl SessionEngine {
         for model in &mut inner.models {
             if model.id == model_id || model.id.eq_ignore_ascii_case(model_id) {
                 model.tool_capability = capability;
+                model.tool_support_status = ToolSupportStatus::from_tool_capability(capability);
             }
         }
     }
 
     pub(crate) fn set_models_and_connection(
         &self,
-        models: Vec<Model>,
+        mut models: Vec<Model>,
         connection: ConnectionStatus,
         active_model: Option<String>,
     ) {
@@ -2354,6 +2586,11 @@ impl SessionEngine {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let provider_id = skarn_ai::infer_provider_id(&inner.base_url);
+        for model in &mut models {
+            self.tool_capability_cache
+                .apply_to_model(provider_id, &inner.base_url, model);
+        }
         inner.models = models;
         inner.connection = connection;
         if connection == ConnectionStatus::Connected {
@@ -2373,12 +2610,42 @@ impl SessionEngine {
             .connection
     }
 
-    pub(crate) fn models_dto(&self) -> Vec<ModelDto> {
-        self.inner
+    pub(crate) fn discovered_models_dto(&self) -> Vec<ModelDto> {
+        let inner = self
+            .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .models
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.build_discovered_catalog(&inner)
             .iter()
+            .map(model_dto)
+            .collect()
+    }
+
+    pub(crate) fn models_dto(&self) -> Vec<ModelDto> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let provider_id = skarn_ai::infer_provider_id(&inner.base_url);
+        let catalog = self.build_discovered_catalog(&inner);
+        let harness = inner.provider_models.get(provider_id);
+        let enabled_list = harness.map(|h| h.enabled_models.as_slice()).unwrap_or(&[]);
+        let custom_list = harness.map(|h| h.custom_models.as_slice()).unwrap_or(&[]);
+
+        catalog
+            .iter()
+            .filter(|model| {
+                if !enabled_list.is_empty() {
+                    enabled_list
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&model.id))
+                } else {
+                    model.model_category == ModelCategory::Chat
+                        || custom_list
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(&model.id))
+                }
+            })
             .map(model_dto)
             .collect()
     }
@@ -3391,7 +3658,7 @@ impl SessionEngine {
             max_tool_iterations: self.config.agent.max_iterations,
             max_turn_secs: self.config.agent.max_turn_secs,
             max_cost_usd: self.config.agent.max_cost_usd,
-            ..TurnCaps::spec_defaults(model.context_window)
+            ..TurnCaps::spec_defaults(model.context_window.unwrap_or(0))
         };
         let cancel_token = DecisionCancelToken::new();
         let mut input = TurnInput::new(model.clone(), conversation)
@@ -4207,6 +4474,8 @@ impl SessionEngine {
                 return;
             }
         };
+        let mut models = models;
+        self.apply_cached_capabilities_to_models(&mut models);
         self.clear_capability_cache_for(&base_url);
         let active_model = {
             let mut inner = self
@@ -4214,7 +4483,7 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let active_model = reconcile_catalog_active_model(inner.active_model.clone(), &models);
-            inner.models = models.clone();
+            inner.models = models;
             inner.connection = ConnectionStatus::Connected;
             inner.last_connection_error = None;
             inner.active_model = active_model.clone();
@@ -4223,7 +4492,8 @@ impl SessionEngine {
         log.record(
             &app,
             FrontendEvent::ModelsChanged(ModelsDto {
-                models: models.iter().map(model_dto).collect(),
+                models: self.models_dto(),
+                discovered_models: self.discovered_models_dto(),
                 active_model_id: active_model.clone(),
             }),
             None,
@@ -4383,28 +4653,19 @@ impl SessionEngine {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(found) = inner.models.iter().find(|model| {
+        let catalog = self.build_discovered_catalog(&inner);
+        if let Some(found) = catalog.iter().find(|model| {
             model.id == id
                 || model.id.eq_ignore_ascii_case(&id)
                 || model.display_name.eq_ignore_ascii_case(&id)
         }) {
             return Ok(found.clone());
         }
-        let mut bare = Model {
-            display_name: id.clone(),
+        Ok(bare_model_with_policy(
             id,
-            context_window: 0,
-            price_per_1k_input: 0.0,
-            price_per_1k_output: 0.0,
-            supports_streaming: true,
-            tool_capability: ToolCapability::Unknown,
-            reasoning_capability: skarn_ai::ReasoningCapability::default(),
-            supports_vision: false,
-            available: true,
-            family: String::new(),
-        };
-        skarn_ai::apply_model_policy(&inner.base_url, &mut bare);
-        Ok(bare)
+            &inner.base_url,
+            &self.tool_capability_cache,
+        ))
     }
 
     /// Resolve a model for live dispatch (plain chat, agent turn, or workflow ask).
@@ -4431,35 +4692,23 @@ impl SessionEngine {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(found) = inner.models.iter().find(|model| {
+        let catalog = self.build_discovered_catalog(&inner);
+        if let Some(found) = catalog.iter().find(|model| {
             model.id == id
                 || model.id.eq_ignore_ascii_case(&id)
                 || model.display_name.eq_ignore_ascii_case(&id)
         }) {
             if !found.is_available() {
-                return Err(model_unavailable_error(&found.id, &inner.models, true));
+                return Err(model_unavailable_error(&found.id, &catalog, true));
             }
             return Ok(found.clone());
         }
-        if explicit.is_none() && !inner.models.is_empty() {
-            return Err(model_unavailable_error(&id, &inner.models, false));
+        if explicit.is_none() && !catalog.is_empty() {
+            return Err(model_unavailable_error(&id, &catalog, false));
         }
-        let mut bare = Model {
-            display_name: id.clone(),
-            id,
-            context_window: 0,
-            price_per_1k_input: 0.0,
-            price_per_1k_output: 0.0,
-            supports_streaming: true,
-            tool_capability: ToolCapability::Unknown,
-            reasoning_capability: skarn_ai::ReasoningCapability::default(),
-            supports_vision: false,
-            available: true,
-            family: String::new(),
-        };
-        skarn_ai::apply_model_policy(&inner.base_url, &mut bare);
+        let bare = bare_model_with_policy(id, &inner.base_url, &self.tool_capability_cache);
         if !bare.is_available() {
-            return Err(model_unavailable_error(&bare.id, &inner.models, true));
+            return Err(model_unavailable_error(&bare.id, &catalog, true));
         }
         Ok(bare)
     }
@@ -6286,6 +6535,32 @@ fn fresh_message_id() -> MessageId {
     MessageId::new(Uuid::new_v4().to_string()).expect("uuid is valid")
 }
 
+pub(crate) fn bare_model_with_policy(
+    id: String,
+    base_url: &str,
+    cache: &ToolCapabilityCache,
+) -> Model {
+    let mut bare = Model {
+        display_name: id.clone(),
+        id,
+        context_window: None,
+        price_per_1k_input: 0.0,
+        price_per_1k_output: 0.0,
+        supports_streaming: true,
+        tool_capability: ToolCapability::Unknown,
+        tool_support_status: ToolSupportStatus::Unverified,
+        model_category: ModelCategory::Chat,
+        reasoning_capability: skarn_ai::ReasoningCapability::default(),
+        supports_vision: false,
+        available: true,
+        family: String::new(),
+    };
+    skarn_ai::apply_model_policy(base_url, &mut bare);
+    let provider_id = skarn_ai::infer_provider_id(base_url);
+    cache.apply_to_model(provider_id, base_url, &mut bare);
+    bare
+}
+
 pub(crate) fn model_dto(model: &Model) -> ModelDto {
     ModelDto {
         id: model.id.clone(),
@@ -6300,6 +6575,20 @@ pub(crate) fn model_dto(model: &Model) -> ModelDto {
             ToolCapability::Unsupported => ToolCapabilityDto::Unsupported,
             ToolCapability::Unknown => ToolCapabilityDto::Unknown,
         },
+        tool_support_status: match model.tool_support_status {
+            ToolSupportStatus::Verified => ToolSupportStatusDto::Verified,
+            ToolSupportStatus::Unsupported => ToolSupportStatusDto::Unsupported,
+            ToolSupportStatus::Unverified => ToolSupportStatusDto::Unverified,
+        },
+        model_category: match model.model_category {
+            ModelCategory::Chat => ModelCategoryDto::Chat,
+            ModelCategory::Embedding => ModelCategoryDto::Embedding,
+            ModelCategory::Safety => ModelCategoryDto::Safety,
+            ModelCategory::Translation => ModelCategoryDto::Translation,
+            ModelCategory::Media => ModelCategoryDto::Media,
+            ModelCategory::Other => ModelCategoryDto::Other,
+        },
+        context_window: model.context_window,
         reasoning_capability: ReasoningCapabilityDto {
             kind: match model.reasoning_capability.kind {
                 skarn_ai::ReasoningKind::None => ReasoningKindDto::None,
@@ -6318,7 +6607,8 @@ pub(crate) fn model_dto(model: &Model) -> ModelDto {
 
 /// Preserve an existing explicit model selection across catalog refreshes and
 /// reconnects (canonicalizing casing if matched). Only pick an initial default
-/// when there is genuinely no prior selection, skipping unavailable/retired models.
+/// when there is genuinely no prior selection, preferring chat-capable,
+/// tool-verified, available models.
 pub(crate) fn reconcile_catalog_active_model(
     current: Option<String>,
     models: &[Model],
@@ -6338,11 +6628,22 @@ pub(crate) fn reconcile_catalog_active_model(
     }
     models
         .iter()
-        .find(|model| model.is_available() && model.tool_capability == ToolCapability::Supported)
+        .find(|model| {
+            model.model_category == ModelCategory::Chat
+                && model.is_available()
+                && model.tool_capability == ToolCapability::Supported
+        })
+        .or_else(|| {
+            models.iter().find(|model| {
+                model.model_category == ModelCategory::Chat
+                    && model.is_available()
+                    && model.tool_capability != ToolCapability::Unsupported
+            })
+        })
         .or_else(|| {
             models
                 .iter()
-                .find(|model| model.is_available() && model.tool_capability != ToolCapability::Unsupported)
+                .find(|model| model.model_category == ModelCategory::Chat && model.is_available())
         })
         .or_else(|| models.iter().find(|model| model.is_available()))
         .map(|model| model.id.clone())
@@ -6438,13 +6739,17 @@ pub(crate) fn ensure_tool_capability_ready(
             })
         }
         ToolCapability::Unknown => {
-            if let Some(cached) = cache.get(base_url, &model.id) {
+            let provider_id = skarn_ai::infer_provider_id(base_url);
+            if let Some(cached) = cache.get_any(provider_id, base_url, &model.id) {
                 match cached {
                     CachedCapabilityEntry::Supported => {
                         model.tool_capability = ToolCapability::Supported;
+                        model.tool_support_status = ToolSupportStatus::Verified;
                         return Ok(());
                     }
                     CachedCapabilityEntry::Unsupported(reason) => {
+                        model.tool_capability = ToolCapability::Unsupported;
+                        model.tool_support_status = ToolSupportStatus::Unsupported;
                         return Err(ProtocolErrorDto {
                             code: "model_capability_unsupported".into(),
                             message: reason,
@@ -6468,8 +6773,14 @@ pub(crate) fn ensure_tool_capability_ready(
 
             match probe {
                 Ok(ToolProbeOutcome::Supported) => {
-                    cache.insert(base_url, &model.id, CachedCapabilityEntry::Supported);
+                    cache.record_provider_probe(
+                        provider_id,
+                        base_url,
+                        &model.id,
+                        CachedCapabilityEntry::Supported,
+                    );
                     model.tool_capability = ToolCapability::Supported;
+                    model.tool_support_status = ToolSupportStatus::Verified;
                     Ok(())
                 }
                 Ok(ToolProbeOutcome::Unsupported(reason)) => {
@@ -6478,12 +6789,14 @@ pub(crate) fn ensure_tool_capability_ready(
                         model.id,
                         compatible_model_hint(catalog_models)
                     );
-                    cache.insert(
+                    cache.record_provider_probe(
+                        provider_id,
                         base_url,
                         &model.id,
                         CachedCapabilityEntry::Unsupported(message.clone()),
                     );
                     model.tool_capability = ToolCapability::Unsupported;
+                    model.tool_support_status = ToolSupportStatus::Unsupported;
                     Err(ProtocolErrorDto {
                         code: "model_capability_unsupported".into(),
                         message,
@@ -7120,7 +7433,7 @@ pub(crate) fn status_changed_with_error(
 /// A Skarn error into the protocol's typed error, with the key redacted
 /// from the message (the client scrubs its own error bodies; this is the
 /// second seam, for anything that slipped through).
-fn to_protocol_error(error: &SkarnError, api_key: &str) -> ProtocolErrorDto {
+pub(crate) fn to_protocol_error(error: &SkarnError, api_key: &str) -> ProtocolErrorDto {
     // The failure class comes from the client's typed view (timeout, auth,
     // network, gateway down, rejected, unparseable). Codes stay stable for
     // the frontend; the message is actionable copy, never a raw transport
@@ -7338,11 +7651,13 @@ mod tests {
             vec![Model {
                 id: "test-model".into(),
                 display_name: "Test Model".into(),
-                context_window: 128_000,
+                context_window: Some(128_000),
                 price_per_1k_input: 0.0,
                 price_per_1k_output: 0.0,
                 supports_streaming: true,
                 tool_capability: ToolCapability::Supported,
+                tool_support_status: ToolSupportStatus::Verified,
+                model_category: ModelCategory::Chat,
                 reasoning_capability: skarn_ai::ReasoningCapability::default(),
                 supports_vision: false,
                 available: true,
@@ -8927,7 +9242,7 @@ mod tests {
                 .resolve_model_for_test(Some("glm-5.3"))
                 .expect("catalog model resolves")
                 .context_window,
-            200_000
+            Some(200_000)
         );
     }
 
@@ -11132,11 +11447,13 @@ mod tests {
                 Model {
                     id: "chat/only".into(),
                     display_name: "Chat Only".into(),
-                    context_window: 32_000,
+                    context_window: Some(32_000),
                     price_per_1k_input: 0.0,
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unsupported,
+                    tool_support_status: ToolSupportStatus::Unsupported,
+                    model_category: ModelCategory::Chat,
                     reasoning_capability: skarn_ai::ReasoningCapability::default(),
                     supports_vision: false,
                     available: true,
@@ -11145,11 +11462,13 @@ mod tests {
                 Model {
                     id: "unknown/probed-ok".into(),
                     display_name: "Unknown Ok".into(),
-                    context_window: 32_000,
+                    context_window: Some(32_000),
                     price_per_1k_input: 0.0,
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unknown,
+                    tool_support_status: ToolSupportStatus::Unverified,
+                    model_category: ModelCategory::Chat,
                     reasoning_capability: skarn_ai::ReasoningCapability::default(),
                     supports_vision: false,
                     available: true,
@@ -11158,11 +11477,13 @@ mod tests {
                 Model {
                     id: "meta/muse-glimmer-30b".into(),
                     display_name: "Muse Glimmer 30B".into(),
-                    context_window: 32_000,
+                    context_window: Some(32_000),
                     price_per_1k_input: 0.0,
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unsupported,
+                    tool_support_status: ToolSupportStatus::Unsupported,
+                    model_category: ModelCategory::Chat,
                     reasoning_capability: skarn_ai::ReasoningCapability::default(),
                     supports_vision: false,
                     available: false,

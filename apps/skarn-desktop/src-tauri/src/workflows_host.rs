@@ -505,11 +505,12 @@ impl WorkflowHost {
                 config
                     .model_metadata
                     .as_ref()
-                    .map_or(0, |m| m.context_window),
+                    .and_then(|m| m.context_window)
+                    .unwrap_or(0),
             )
         });
         if let Some(model) = &config.model_metadata {
-            caps.context_window = model.context_window;
+            caps.context_window = model.context_window.unwrap_or(0);
         }
         let tool_effects = config
             .tool_effect_ledger

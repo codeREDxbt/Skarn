@@ -51,16 +51,50 @@ impl ToolCapability {
     }
 }
 
-fn deserialize_lenient_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+/// 3-tier tool support resolution status (Card M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSupportStatus {
+    Verified,
+    Unsupported,
+    #[default]
+    Unverified,
+}
+
+impl ToolSupportStatus {
+    pub fn from_tool_capability(cap: ToolCapability) -> Self {
+        match cap {
+            ToolCapability::Supported => Self::Verified,
+            ToolCapability::Unsupported => Self::Unsupported,
+            ToolCapability::Unknown => Self::Unverified,
+        }
+    }
+}
+
+/// Coarse model category/modality for filtering non-chat models out of agent/chat pickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCategory {
+    #[default]
+    Chat,
+    Embedding,
+    Safety,
+    Translation,
+    Media,
+    Other,
+}
+
+fn deserialize_lenient_opt_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match opt {
-        Some(serde_json::Value::Number(n)) => Ok(n.as_u64().unwrap_or(128_000) as u32),
-        Some(serde_json::Value::String(s)) => Ok(s.parse::<u32>().unwrap_or(128_000)),
-        _ => Ok(128_000),
-    }
+    let parsed = match opt {
+        Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    };
+    Ok(parsed.filter(|&v| v > 0))
 }
 
 fn deserialize_lenient_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
@@ -81,8 +115,9 @@ pub struct Model {
     pub id: ModelId,
     /// Human-facing name. Falls back to `id` when the gateway omits it.
     pub display_name: String,
-    /// Maximum context length in tokens.
-    pub context_window: u32,
+    /// Maximum context length in tokens, if reported by the provider or catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     /// USD per 1k input tokens.
     pub price_per_1k_input: f64,
     /// USD per 1k output tokens.
@@ -90,6 +125,12 @@ pub struct Model {
     pub supports_streaming: bool,
     /// Authoritative tri-state tool-calling capability (`Unknown` when absent).
     pub tool_capability: ToolCapability,
+    /// 3-tier tool support status (`Verified`, `Unsupported`, `Unverified`).
+    #[serde(default)]
+    pub tool_support_status: ToolSupportStatus,
+    /// Coarse model modality/category (`Chat`, `Embedding`, `Safety`, `Translation`, `Media`, `Other`).
+    #[serde(default)]
+    pub model_category: ModelCategory,
     /// Structured native thinking/reasoning capability.
     #[serde(default)]
     pub reasoning_capability: ReasoningCapability,
@@ -131,9 +172,9 @@ struct RawModel {
         alias = "context_length",
         alias = "contextWindow",
         alias = "max_context_length",
-        deserialize_with = "deserialize_lenient_u32"
+        deserialize_with = "deserialize_lenient_opt_u32"
     )]
-    context_window: u32,
+    context_window: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_lenient_f64")]
     price_per_1k_input: f64,
     #[serde(default, deserialize_with = "deserialize_lenient_f64")]
@@ -142,6 +183,10 @@ struct RawModel {
     supports_streaming: bool,
     #[serde(default)]
     tool_capability: Option<ToolCapability>,
+    #[serde(default)]
+    tool_support_status: Option<ToolSupportStatus>,
+    #[serde(default)]
+    model_category: Option<ModelCategory>,
     #[serde(default)]
     supports_tools: Option<bool>,
     #[serde(default)]
@@ -223,6 +268,19 @@ impl<'de> Deserialize<'de> for Model {
             tool_capability = extract_explicit_tool_capability(&full_value);
         }
 
+        let resolved_category = raw.model_category.unwrap_or_else(|| {
+            crate::model_catalog::classify_model_category(&raw.id, Some(&full_value))
+        });
+
+        let mut resolved_tool_cap = tool_capability.unwrap_or(ToolCapability::Unknown);
+        let mut resolved_status = raw
+            .tool_support_status
+            .unwrap_or_else(|| ToolSupportStatus::from_tool_capability(resolved_tool_cap));
+        if resolved_category != ModelCategory::Chat {
+            resolved_tool_cap = ToolCapability::Unsupported;
+            resolved_status = ToolSupportStatus::Unsupported;
+        }
+
         let resolved_reasoning = extract_explicit_reasoning_capability(&full_value)
             .unwrap_or_else(|| infer_reasoning_capability(&raw.id));
         let resolved_vision = raw
@@ -237,7 +295,9 @@ impl<'de> Deserialize<'de> for Model {
             price_per_1k_input: raw.price_per_1k_input,
             price_per_1k_output: raw.price_per_1k_output,
             supports_streaming: raw.supports_streaming,
-            tool_capability: tool_capability.unwrap_or(ToolCapability::Unknown),
+            tool_capability: resolved_tool_cap,
+            tool_support_status: resolved_status,
+            model_category: resolved_category,
             reasoning_capability: resolved_reasoning,
             supports_vision: resolved_vision,
             available: raw.available,
@@ -814,7 +874,7 @@ mod tests {
         });
         let model: Model = serde_json::from_value(json).unwrap();
         assert_eq!(model.display_name, "Model Two");
-        assert_eq!(model.context_window, 128000);
+        assert_eq!(model.context_window, Some(128000));
         assert_eq!(model.tool_capability, ToolCapability::Unknown);
     }
 
@@ -897,11 +957,13 @@ mod tests {
         let model = Model {
             id: "m".into(),
             display_name: "m".into(),
-            context_window: 0,
+            context_window: None,
             price_per_1k_input: 0.5,
             price_per_1k_output: 1.5,
             supports_streaming: true,
             tool_capability: ToolCapability::Unsupported,
+            tool_support_status: ToolSupportStatus::Unsupported,
+            model_category: ModelCategory::Chat,
             reasoning_capability: ReasoningCapability::none(),
             supports_vision: false,
             available: true,

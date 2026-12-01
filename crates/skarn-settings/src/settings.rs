@@ -6,6 +6,7 @@
 //! [`SkarnError::Config`] it can toast. Every field carries a serde default
 //! so old or partial files load with the documented defaults filled in.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -389,6 +390,15 @@ impl Default for LspSettings {
     }
 }
 
+/// Card M1: per-provider curated enabled-model allowlist and custom model IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderHarnessConfig {
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
+    #[serde(default)]
+    pub custom_models: Vec<String>,
+}
+
 /// `skarn.*` (ARCHITECTURE.md §8.1). The API key is NOT here — it lives in
 /// the OS keyring (Phase 4) and never in a file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +415,11 @@ pub struct SkarnSettings {
     /// stored key, the active model, or makes a network call.
     #[serde(default)]
     pub disabled_providers: Vec<String>,
+
+    /// Card M1: per-provider model allowlist (`enabled_models`) and manual
+    /// custom model IDs (`custom_models`), keyed by normalized provider id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_models: BTreeMap<String, ProviderHarnessConfig>,
 }
 
 /// `keybinds.*` (ARCHITECTURE.md §8.1) — string values like
@@ -707,6 +722,7 @@ impl Default for SkarnSettings {
             base_url: default_base_url(),
             active_model: None,
             disabled_providers: Vec::new(),
+            provider_models: BTreeMap::new(),
         }
     }
 }
@@ -1947,6 +1963,42 @@ pub(crate) mod tests {
             loaded.agent.scoped_grants[1].decision,
             skarn_decision::GrantDecision::DenyProject
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_models_default_empty_and_round_trip() {
+        let dir = temp_settings_dir("provider-models-round-trip");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            &path,
+            br#"{"_v":1,"skarn":{"base_url":"https://openrouter.ai/api/v1"}}"#,
+        )
+        .expect("write");
+
+        let mut loaded = Settings::load_from(&path).expect("load legacy file");
+        assert!(loaded.skarn.provider_models.is_empty());
+
+        loaded.skarn.provider_models.insert(
+            "openrouter".to_owned(),
+            ProviderHarnessConfig {
+                enabled_models: vec!["z-ai/glm-5.3-flash".into(), "custom/model-a".into()],
+                custom_models: vec!["custom/model-a".into()],
+            },
+        );
+        loaded.skarn.provider_models.insert(
+            "custom".to_owned(),
+            ProviderHarnessConfig {
+                enabled_models: Vec::new(),
+                custom_models: vec!["nvidia/nemotron-3.5-super".into()],
+            },
+        );
+        loaded.save_to(&path).expect("save");
+
+        let reloaded = Settings::load_from(&path).expect("reload");
+        assert_eq!(reloaded.skarn.provider_models, loaded.skarn.provider_models);
 
         let _ = std::fs::remove_dir_all(dir);
     }

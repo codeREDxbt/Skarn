@@ -923,6 +923,23 @@ pub enum FrontendCommand {
         session_id: SessionId,
         op: TaskMutationOp,
     },
+    // Card M1 — per-provider model allowlist, custom models, and live tool probe.
+    SetProviderEnabledModels {
+        provider_id: String,
+        model_ids: Vec<String>,
+    },
+    AddCustomProviderModel {
+        provider_id: String,
+        model_id: String,
+    },
+    RemoveCustomProviderModel {
+        provider_id: String,
+        model_id: String,
+    },
+    ProbeModelToolSupport {
+        provider_id: String,
+        model_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1122,6 +1139,27 @@ pub enum ToolCapabilityDto {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ToolSupportStatusDto {
+    Verified,
+    Unsupported,
+    #[default]
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCategoryDto {
+    #[default]
+    Chat,
+    Embedding,
+    Safety,
+    Translation,
+    Media,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningKindDto {
     #[default]
     None,
@@ -1157,6 +1195,15 @@ pub struct ModelDto {
     /// backwards compatibility with older payloads.
     #[serde(default)]
     pub tool_capability: ToolCapabilityDto,
+    /// Card M1: 3-tier tool support status (`verified`, `unsupported`, `unverified`).
+    #[serde(default)]
+    pub tool_support_status: ToolSupportStatusDto,
+    /// Card M1: coarse model category (`chat`, `embedding`, `safety`, `translation`, `media`, `other`).
+    #[serde(default)]
+    pub model_category: ModelCategoryDto,
+    /// Card M1: known context window in tokens, when reported or cataloged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     /// Structured per-model reasoning/thinking capability.
     #[serde(default)]
     pub reasoning_capability: ReasoningCapabilityDto,
@@ -1378,6 +1425,15 @@ fn default_check_for_updates() -> bool {
     true
 }
 
+/// Card M1: per-provider enabled-model allowlist and custom model IDs.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderHarnessConfigDto {
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
+    #[serde(default)]
+    pub custom_models: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SettingsViewDto {
     pub reduced_motion: bool,
@@ -1433,6 +1489,9 @@ pub struct SettingsViewDto {
     /// Stage 4: secret-free decision provider status & configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_providers: Option<DecisionProviderStatusDto>,
+    /// Card M1: per-provider harness model allowlists and custom model IDs.
+    #[serde(default)]
+    pub provider_models: BTreeMap<String, ProviderHarnessConfigDto>,
 }
 /// Phase Z2 serde defaults (§5.1 / §4.2): every field is defaulted so a
 /// partial or pre-Z2 `LayoutDto` JSON deserializes — the values are §1.1's
@@ -1741,6 +1800,12 @@ pub struct BootstrapState {
     pub active_buffer_id: Option<BufferId>,
     pub file_tree: FileTreeDto,
     pub models: Vec<ModelDto>,
+    /// Card M1: full uncurated discovered catalog (plus custom models) for provider harness curation.
+    #[serde(default)]
+    pub discovered_models: Vec<ModelDto>,
+    /// Card M1: canonical provider id inferred for the active gateway endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider_id: Option<String>,
     pub active_model_id: Option<String>,
     pub connection: ConnectionStatus,
     pub chat: ChatStateDto,
@@ -2912,6 +2977,8 @@ pub enum GitCommandReplyDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelsDto {
     pub models: Vec<ModelDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_models: Vec<ModelDto>,
     pub active_model_id: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3272,6 +3339,8 @@ mod tests {
             active_buffer_id: Some(bid("buffer-1")),
             file_tree: FileTreeDto { root: None },
             models: vec![],
+            discovered_models: vec![],
+            active_provider_id: None,
             active_model_id: None,
             connection: ConnectionStatus::Disconnected,
             chat: ChatStateDto {
@@ -3318,6 +3387,7 @@ mod tests {
                 gemini_key_configured: false,
                 custom_decision_key_configured: false,
                 decision_providers: None,
+                provider_models: BTreeMap::new(),
             },
             // §1.1: the Z1 stub values (280/220, agent dock open) were
             // diagnostic placeholders — Z2's fixture carries the table's
@@ -5505,5 +5575,61 @@ mod tests {
         let debug = format!("{image_att:?}");
         assert!(!debug.contains("iVBORw0KGgo="));
         assert!(debug.contains("[image: image/png,"));
+    }
+
+    #[test]
+    fn card_m1_model_metadata_and_harness_command_wire_contracts() {
+        let legacy: ModelDto = serde_json::from_str(
+            r#"{"id":"legacy","display_name":"Legacy","available":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tool_support_status, ToolSupportStatusDto::Unverified);
+        assert_eq!(legacy.model_category, ModelCategoryDto::Chat);
+        assert_eq!(legacy.context_window, None);
+
+        let modern: ModelDto = serde_json::from_str(
+            r#"{
+                "id": "nvidia/nv-embedqa-e5-v5",
+                "display_name": "NV EmbedQA",
+                "available": true,
+                "tool_capability": "unsupported",
+                "tool_support_status": "unsupported",
+                "model_category": "embedding",
+                "context_window": 512
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(modern.tool_support_status, ToolSupportStatusDto::Unsupported);
+        assert_eq!(modern.model_category, ModelCategoryDto::Embedding);
+        assert_eq!(modern.context_window, Some(512));
+
+        assert_command_wire(
+            FrontendCommand::SetProviderEnabledModels {
+                provider_id: "openrouter".into(),
+                model_ids: vec!["z-ai/glm-5.3-flash".into()],
+            },
+            r#"{"type":"set_provider_enabled_models","payload":{"provider_id":"openrouter","model_ids":["z-ai/glm-5.3-flash"]}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::AddCustomProviderModel {
+                provider_id: "custom".into(),
+                model_id: "nvidia/nemotron-3.5-super".into(),
+            },
+            r#"{"type":"add_custom_provider_model","payload":{"provider_id":"custom","model_id":"nvidia/nemotron-3.5-super"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::RemoveCustomProviderModel {
+                provider_id: "custom".into(),
+                model_id: "nvidia/nemotron-3.5-super".into(),
+            },
+            r#"{"type":"remove_custom_provider_model","payload":{"provider_id":"custom","model_id":"nvidia/nemotron-3.5-super"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::ProbeModelToolSupport {
+                provider_id: "custom".into(),
+                model_id: "acme/custom-chat".into(),
+            },
+            r#"{"type":"probe_model_tool_support","payload":{"provider_id":"custom","model_id":"acme/custom-chat"}}"#,
+        );
     }
 }

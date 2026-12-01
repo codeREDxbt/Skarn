@@ -233,6 +233,14 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
         engine.key_source().set(&candidate_key)?;
     }
 
+    let mut models = models;
+    let target_provider_id = skarn_ai::infer_provider_id(&target_base_url);
+    for model in &mut models {
+        engine
+            .tool_capability_cache()
+            .apply_to_model(target_provider_id, &target_base_url, model);
+    }
+
     let active_model = crate::sessions::reconcile_catalog_active_model(
         engine.active_model_id(),
         &models,
@@ -269,12 +277,14 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
     state.sync_discovered_active_model(app, active_model.as_deref());
 
     let log = state.event_log();
-    let model_dtos: Vec<ModelDto> = models.iter().map(crate::sessions::model_dto).collect();
+    let model_dtos = engine.models_dto();
+    let discovered_dtos = engine.discovered_models_dto();
 
     log.record(
         app,
         FrontendEvent::ModelsChanged(ModelsDto {
             models: model_dtos,
+            discovered_models: discovered_dtos,
             active_model_id: active_model.clone(),
         }),
         None,
@@ -403,6 +413,9 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
         }
     };
 
+    let mut models = models;
+    engine.apply_cached_capabilities_to_models(&mut models);
+
     let active_model = crate::sessions::reconcile_catalog_active_model(
         engine.active_model_id(),
         &models,
@@ -412,18 +425,20 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
     engine.clear_capability_cache_for(&base_url);
     engine.set_last_connection_error(None);
     engine.set_models_and_connection(
-        models.clone(),
+        models,
         ConnectionStatus::Connected,
         active_model.clone(),
     );
     state.sync_discovered_active_model(app, active_model.as_deref());
 
-    let model_dtos: Vec<ModelDto> = models.iter().map(crate::sessions::model_dto).collect();
+    let model_dtos = engine.models_dto();
+    let discovered_dtos = engine.discovered_models_dto();
 
     log.record(
         app,
         FrontendEvent::ModelsChanged(ModelsDto {
             models: model_dtos.clone(),
+            discovered_models: discovered_dtos,
             active_model_id: active_model.clone(),
         }),
         None,
@@ -485,6 +500,7 @@ fn disconnect_api_key_now<R: tauri::Runtime>(
         app,
         FrontendEvent::ModelsChanged(ModelsDto {
             models: Vec::new(),
+            discovered_models: Vec::new(),
             active_model_id: None,
         }),
         None,

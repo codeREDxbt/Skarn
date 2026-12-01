@@ -768,6 +768,7 @@ pub struct CachedOllamaShow {
     pub reasoning: Option<ReasoningCapability>,
     pub supports_vision: Option<bool>,
     pub supports_tools: Option<bool>,
+    pub is_embedding: bool,
 }
 
 const MAX_OLLAMA_SHOW_CACHE: usize = 512;
@@ -807,6 +808,7 @@ pub fn parse_ollama_show_response(model_id: &str, value: &Value) -> CachedOllama
     let mut supports_vision = None;
     let mut supports_tools = None;
     let mut has_thinking_cap = false;
+    let mut is_embedding = false;
 
     if let Some(caps) = value.get("capabilities").and_then(Value::as_array) {
         let cap_strs: Vec<String> = caps
@@ -820,6 +822,16 @@ pub fn parse_ollama_show_response(model_id: &str, value: &Value) -> CachedOllama
         }
         if cap_strs.iter().any(|c| c == "tools") {
             supports_tools = Some(true);
+        } else if !cap_strs.is_empty() {
+            supports_tools = Some(false);
+        }
+        if cap_strs.iter().any(|c| c == "embedding" || c == "embeddings")
+            && !cap_strs
+                .iter()
+                .any(|c| c == "completion" || c == "chat" || c == "tools")
+        {
+            is_embedding = true;
+            supports_tools = Some(false);
         }
     }
 
@@ -880,6 +892,7 @@ pub fn parse_ollama_show_response(model_id: &str, value: &Value) -> CachedOllama
         reasoning,
         supports_vision,
         supports_tools,
+        is_embedding,
     }
 }
 
