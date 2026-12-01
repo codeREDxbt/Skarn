@@ -1348,7 +1348,8 @@ impl SkarnApp {
                         price_per_1k_output: 0.0,
                         supports_streaming: true,
                         tool_capability: skarn_ai::ToolCapability::Supported,
-                        reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                        reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                        supports_vision: false,
                         available: true,
                         family: String::new(),
                     });
@@ -2986,7 +2987,8 @@ mod tests {
             price_per_1k_output: 0.0,
             supports_streaming: true,
             tool_capability: skarn_ai::ToolCapability::Supported,
-            reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: "test".into(),
         }

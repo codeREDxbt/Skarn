@@ -244,7 +244,8 @@ mod tests {
             price_per_1k_output: price_out,
             supports_streaming: true,
             tool_capability: skarn_ai::ToolCapability::Unsupported,
-            reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: String::new(),
         }

@@ -18,6 +18,7 @@ mod agent;
 mod chat_types;
 mod client;
 pub mod decision_providers;
+pub mod reasoning;
 mod sse;
 mod types;
 pub mod updates;
@@ -53,11 +54,16 @@ pub use client::{
     safe_provider_label, user_message, GatewayFailure, SkarnClient, ToolProbeOutcome,
     TIMEOUT_MARKER,
 };
+pub use reasoning::{
+    apply_provider_reasoning_policy, infer_reasoning_capability, infer_vision_support,
+    normalize_reasoning_effort, resolve_effort_for_capability, ProviderKind, ReasoningCapability,
+    ReasoningKind,
+};
 pub use sse::{parse_sse_event, SseEvent, MAX_DATA_FIELD_BYTES};
 pub use types::{
-    compute_cost_usd, infer_reasoning_capability, normalize_reasoning_effort, ChatEvent,
-    ChatMessage, ChatReceipt, ChatRequest, Model, ModelId, ReasoningCapability, Role,
-    SkarnStatus, ToolCapability,
+    compute_cost_usd, scrub_image_data_urls, validate_image_attachment, ChatEvent, ChatMessage,
+    ChatReceipt, ChatRequest, ImageAttachment, Model, ModelId, Role, SkarnStatus, ToolCapability,
+    ALLOWED_IMAGE_MIMES, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
 };
 pub use updates::{check_latest_release, ReleaseInfo};
 pub use decision_providers::{

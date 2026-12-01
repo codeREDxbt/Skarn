@@ -655,8 +655,8 @@ pub fn tool_manifest() -> Vec<ToolSpec> {
         ToolSpec::new(
             "todo_write",
             "Replace the session's todo list with a validated list (≤64 items). \
-             Each item is { title, status? } with status one of `pending`, \
-             `in_progress`, `completed` (default `pending`). Returns the stored \
+             Each item is { title, status?, active_form? } with status one of `pending`, \
+             `in_progress`, `completed`, `blocked` (default `pending`). Returns the stored \
              list; nothing is reported unless it was stored. Use this to keep \
              live progress while executing.",
             serde_json::json!({
@@ -668,9 +668,10 @@ pub fn tool_manifest() -> Vec<ToolSpec> {
                             "type": "object",
                             "properties": {
                                 "title": { "type": "string" },
+                                "active_form": { "type": "string" },
                                 "status": {
                                     "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"]
+                                    "enum": ["pending", "in_progress", "completed", "blocked"]
                                 }
                             },
                             "required": ["title"]

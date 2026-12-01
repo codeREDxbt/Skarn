@@ -10,9 +10,16 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::chat_types::{ToolCall, ToolSpec};
+use crate::reasoning::{
+    anthropic_thinking_budget, apply_provider_reasoning_policy, extract_explicit_reasoning_capability,
+    extract_explicit_vision_support, gemini_thinking_budget, get_cached_ollama_show,
+    infer_reasoning_capability, infer_vision_support, normalize_reasoning_effort, ollama_root_url,
+    parse_ollama_show_response, put_cached_ollama_show, resolve_effort_for_capability,
+    ProviderKind, ReasoningKind,
+};
 use crate::types::{
-    extract_explicit_tool_capability, ChatEvent, ChatMessage, ChatReceipt, ChatRequest, Model,
-    SkarnStatus, ToolCapability,
+    extract_explicit_tool_capability, scrub_image_data_urls, ChatEvent, ChatMessage, ChatReceipt,
+    ChatRequest, Model, SkarnStatus, ToolCapability,
 };
 
 /// 15s to establish the connection (ARCHITECTURE.md §6.1). A host that
@@ -94,9 +101,16 @@ pub enum ToolProbeOutcome {
 
 #[derive(Debug, Clone)]
 struct PayloadAdaptation {
+    provider: ProviderKind,
+    is_ollama_native_chat: bool,
+    resolved_effort: Option<String>,
     include_reasoning_effort: bool,
     include_openrouter_reasoning: bool,
     include_thinking_toggle: bool,
+    include_anthropic_budget: bool,
+    include_gemini_thinking_budget: Option<i32>,
+    include_gemini_thinking_level: Option<String>,
+    include_ollama_think: Option<serde_json::Value>,
     omit_temperature: bool,
     use_max_completion_tokens: bool,
     drop_max_tokens: bool,
@@ -107,49 +121,108 @@ struct PayloadAdaptation {
 impl PayloadAdaptation {
     fn for_request(base_url: &str, req: &ChatRequest) -> Self {
         let base_lower = base_url.trim().to_ascii_lowercase();
-        let model_lower = req.model.trim().to_ascii_lowercase();
-        let leaf = model_lower.rsplit('/').next().unwrap_or(model_lower.as_str());
+        let leaf = crate::reasoning::model_leaf(&req.model);
+        let provider = ProviderKind::detect(base_url, &req.model);
+        let is_ollama_native_chat =
+            provider == ProviderKind::Ollama && base_lower.trim_end_matches('/').ends_with("/api/chat");
 
-        let is_openrouter = base_lower.contains("openrouter.ai");
-        let is_anthropic = base_lower.contains("api.anthropic.com");
-        let is_deepseek = base_lower.contains("api.deepseek.com")
-            || leaf.starts_with("deepseek-reasoner")
-            || leaf.starts_with("deepseek-r1");
-        let is_glm = base_lower.contains("bigmodel.cn")
-            || base_lower.contains("z.ai")
-            || leaf.starts_with("glm-4.5")
-            || leaf.starts_with("glm-4.6")
-            || leaf.starts_with("glm-5")
-            || leaf.starts_with("glm-z1");
+        let mut cap = if provider == ProviderKind::Ollama {
+            get_cached_ollama_show(base_url, &req.model)
+                .and_then(|cached| cached.reasoning)
+                .unwrap_or_else(|| infer_reasoning_capability(&req.model))
+        } else {
+            infer_reasoning_capability(&req.model)
+        };
+        apply_provider_reasoning_policy(base_url, &req.model, &mut cap);
+
+        // OpenRouter models may be discovered dynamically with arbitrary ids; if family
+        // inference returned None, still forward normalized effort in OpenRouter's
+        // `reasoning` object and let HTTP 400 retry safety net drop it if unsupported.
+        let resolved_effort = if provider == ProviderKind::OpenRouter && cap.is_none() {
+            req.reasoning_effort
+                .as_deref()
+                .and_then(normalize_reasoning_effort)
+        } else if provider == ProviderKind::Ollama && cap.is_none() {
+            req.reasoning_effort
+                .as_deref()
+                .and_then(normalize_reasoning_effort)
+                .filter(|eff| eff != "none")
+        } else {
+            resolve_effort_for_capability(req.reasoning_effort.as_deref(), &cap)
+        };
+
+        let is_deepseek = provider == ProviderKind::DeepSeek;
+        let is_glm = provider == ProviderKind::Glm;
         let is_kimi_thinking =
             leaf.starts_with("kimi-k2-thinking") || leaf.starts_with("kimi-k2.5");
-        let is_openai_reasoning = !is_openrouter
-            && !leaf.starts_with("gpt-5-chat")
-            && (leaf.starts_with("o1")
-                || leaf.starts_with("o3")
-                || leaf.starts_with("o4")
-                || leaf.starts_with("gpt-5"));
+        let is_openai_reasoning = provider == ProviderKind::OpenAi
+            && cap.kind == ReasoningKind::Levels;
 
-        let has_effort = req.reasoning_effort.is_some();
-        let active_effort = req
-            .reasoning_effort
+        let active_effort = resolved_effort
             .as_deref()
-            .is_some_and(|effort| effort != "none");
+            .is_some_and(|effort| effort != "none" && effort != "disabled");
 
-        let include_openrouter_reasoning = has_effort && is_openrouter;
-        let include_thinking_toggle = has_effort && !is_openrouter && (is_deepseek || is_glm);
-        let suppress_none_effort = !active_effort
-            && (is_anthropic
-                || (is_openai_reasoning
-                    && (leaf.starts_with("o1") || leaf.starts_with("o3") || leaf.starts_with("o4"))));
-        let include_reasoning_effort =
-            has_effort && !include_openrouter_reasoning && !include_thinking_toggle && !suppress_none_effort;
+        let include_openrouter_reasoning =
+            resolved_effort.is_some() && provider == ProviderKind::OpenRouter;
+        let include_thinking_toggle =
+            resolved_effort.is_some() && (is_deepseek || is_glm);
+        let include_anthropic_budget = provider == ProviderKind::Anthropic
+            && cap.kind == ReasoningKind::Budget
+            && active_effort;
+
+        let include_gemini_thinking_budget = if provider == ProviderKind::GeminiNative
+            && cap.kind == ReasoningKind::Budget
+        {
+            resolved_effort
+                .as_deref()
+                .map(gemini_thinking_budget)
+        } else {
+            None
+        };
+        let include_gemini_thinking_level = if provider == ProviderKind::GeminiNative
+            && cap.kind == ReasoningKind::Levels
+        {
+            resolved_effort.clone().filter(|e| e != "none")
+        } else {
+            None
+        };
+
+        let include_ollama_think = if is_ollama_native_chat {
+            resolved_effort.as_deref().map(|eff| {
+                if eff == "none" || eff == "disabled" {
+                    serde_json::Value::Bool(false)
+                } else if eff == "enabled" {
+                    serde_json::Value::Bool(true)
+                } else {
+                    serde_json::Value::String(eff.to_owned())
+                }
+            })
+        } else {
+            None
+        };
+
+        let include_reasoning_effort = resolved_effort.is_some()
+            && !include_openrouter_reasoning
+            && !include_thinking_toggle
+            && !include_anthropic_budget
+            && include_gemini_thinking_budget.is_none()
+            && include_gemini_thinking_level.is_none()
+            && include_ollama_think.is_none()
+            && provider != ProviderKind::GeminiNative;
 
         Self {
+            provider,
+            is_ollama_native_chat,
+            resolved_effort,
             include_reasoning_effort,
             include_openrouter_reasoning,
             include_thinking_toggle,
-            omit_temperature: is_openai_reasoning || (is_anthropic && active_effort),
+            include_anthropic_budget,
+            include_gemini_thinking_budget,
+            include_gemini_thinking_level,
+            include_ollama_think,
+            omit_temperature: is_openai_reasoning
+                || (provider == ProviderKind::Anthropic && active_effort),
             use_max_completion_tokens: is_openai_reasoning && req.max_tokens.is_some(),
             drop_max_tokens: false,
             inject_reasoning_content: is_deepseek || is_glm || is_kimi_thinking,
@@ -158,9 +231,26 @@ impl PayloadAdaptation {
     }
 
     fn is_passthrough(&self, req: &ChatRequest) -> bool {
-        self.include_reasoning_effort == req.reasoning_effort.is_some()
+        let needs_image_transform = matches!(
+            self.provider,
+            ProviderKind::Anthropic | ProviderKind::GeminiNative
+        ) || self.is_ollama_native_chat;
+        let has_images = req.messages.iter().any(|m| !m.images.is_empty());
+        if needs_image_transform && has_images {
+            return false;
+        }
+        let effort_matches = match (&req.reasoning_effort, &self.resolved_effort) {
+            (None, None) => !self.include_reasoning_effort,
+            (Some(raw), Some(res)) => self.include_reasoning_effort && raw == res,
+            _ => false,
+        };
+        effort_matches
             && !self.include_openrouter_reasoning
             && !self.include_thinking_toggle
+            && !self.include_anthropic_budget
+            && self.include_gemini_thinking_budget.is_none()
+            && self.include_gemini_thinking_level.is_none()
+            && self.include_ollama_think.is_none()
             && !self.omit_temperature
             && !self.use_max_completion_tokens
             && !self.drop_max_tokens
@@ -191,8 +281,11 @@ impl PayloadAdaptation {
             self.include_openrouter_reasoning = false;
             return true;
         }
-        if self.include_thinking_toggle && lower.contains("thinking") {
+        if (self.include_thinking_toggle || self.include_anthropic_budget)
+            && lower.contains("thinking")
+        {
             self.include_thinking_toggle = false;
+            self.include_anthropic_budget = false;
             return true;
         }
         if !self.drop_max_tokens
@@ -256,11 +349,20 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
                 }
             }
         }
-        if !adapt.include_reasoning_effort {
+        if adapt.include_reasoning_effort {
+            if let Some(ref eff) = adapt.resolved_effort {
+                obj.insert(
+                    "reasoning_effort".into(),
+                    serde_json::Value::String(eff.clone()),
+                );
+            } else {
+                obj.remove("reasoning_effort");
+            }
+        } else {
             obj.remove("reasoning_effort");
         }
         if adapt.include_openrouter_reasoning {
-            if let Some(eff) = req.reasoning_effort.as_deref() {
+            if let Some(eff) = adapt.resolved_effort.as_deref() {
                 let reasoning_val = if eff == "none" {
                     serde_json::json!({ "enabled": false })
                 } else {
@@ -270,10 +372,37 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
             }
         }
         if adapt.include_thinking_toggle {
-            if let Some(eff) = req.reasoning_effort.as_deref() {
-                let mode = if eff == "none" { "disabled" } else { "enabled" };
+            if let Some(eff) = adapt.resolved_effort.as_deref() {
+                let mode = if eff == "none" || eff == "disabled" {
+                    "disabled"
+                } else {
+                    "enabled"
+                };
                 obj.insert("thinking".into(), serde_json::json!({ "type": mode }));
             }
+        }
+        if adapt.include_anthropic_budget {
+            if let Some(eff) = adapt.resolved_effort.as_deref() {
+                let budget_tokens = anthropic_thinking_budget(eff);
+                obj.insert(
+                    "thinking".into(),
+                    serde_json::json!({ "type": "enabled", "budget_tokens": budget_tokens }),
+                );
+            }
+        }
+        if let Some(budget) = adapt.include_gemini_thinking_budget {
+            obj.insert(
+                "generationConfig".into(),
+                serde_json::json!({ "thinkingConfig": { "thinkingBudget": budget } }),
+            );
+        } else if let Some(ref level) = adapt.include_gemini_thinking_level {
+            obj.insert(
+                "generationConfig".into(),
+                serde_json::json!({ "thinkingConfig": { "thinkingLevel": level } }),
+            );
+        }
+        if let Some(ref think_val) = adapt.include_ollama_think {
+            obj.insert("think".into(), think_val.clone());
         }
         if adapt.omit_temperature {
             obj.remove("temperature");
@@ -285,12 +414,66 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
                 obj.insert("max_completion_tokens".into(), max_tok);
             }
         }
-        if adapt.inject_reasoning_content {
-            if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                for msg in messages {
-                    let Some(msg_obj) = msg.as_object_mut() else {
-                        continue;
-                    };
+        if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+            for (idx, msg_val) in messages.iter_mut().enumerate() {
+                let Some(msg_obj) = msg_val.as_object_mut() else {
+                    continue;
+                };
+                if let Some(src_msg) = req.messages.get(idx) {
+                    if !src_msg.images.is_empty() {
+                        match adapt.provider {
+                            ProviderKind::Anthropic => {
+                                let mut parts = Vec::with_capacity(src_msg.images.len() + 1);
+                                if !src_msg.content.is_empty() {
+                                    parts.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": src_msg.content,
+                                    }));
+                                }
+                                for img in &src_msg.images {
+                                    parts.push(serde_json::json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": img.mime_type,
+                                            "data": img.data_base64,
+                                        }
+                                    }));
+                                }
+                                msg_obj.insert("content".into(), serde_json::Value::Array(parts));
+                            }
+                            ProviderKind::GeminiNative => {
+                                let mut parts = Vec::with_capacity(src_msg.images.len() + 1);
+                                if !src_msg.content.is_empty() {
+                                    parts.push(serde_json::json!({ "text": src_msg.content }));
+                                }
+                                for img in &src_msg.images {
+                                    parts.push(serde_json::json!({
+                                        "inline_data": {
+                                            "mime_type": img.mime_type,
+                                            "data": img.data_base64,
+                                        }
+                                    }));
+                                }
+                                msg_obj.insert("content".into(), serde_json::Value::Array(parts));
+                            }
+                            ProviderKind::Ollama if adapt.is_ollama_native_chat => {
+                                let raw_images: Vec<serde_json::Value> = src_msg
+                                    .images
+                                    .iter()
+                                    .map(|img| serde_json::Value::String(img.data_base64.clone()))
+                                    .collect();
+                                msg_obj.insert(
+                                    "content".into(),
+                                    serde_json::Value::String(src_msg.content.clone()),
+                                );
+                                msg_obj.insert("images".into(), serde_json::Value::Array(raw_images));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if adapt.inject_reasoning_content {
                     let is_assistant =
                         msg_obj.get("role").and_then(|r| r.as_str()) == Some("assistant");
                     let has_tool_calls = msg_obj
@@ -355,7 +538,7 @@ pub fn safe_provider_label(base_url: &str) -> String {
 
 /// Apply narrow, evidence-based capability/availability policy when explicit
 /// provider metadata is absent. Unverified models remain [`ToolCapability::Unknown`].
-pub fn apply_model_policy(_base_url: &str, model: &mut Model) {
+pub fn apply_model_policy(base_url: &str, model: &mut Model) {
     let id_lower = model.id.trim().to_ascii_lowercase();
     if id_lower == "mistralai/mistral-large-4-1t-a52b" {
         if model.tool_capability == ToolCapability::Unknown {
@@ -367,8 +550,9 @@ pub fn apply_model_policy(_base_url: &str, model: &mut Model) {
             model.tool_capability = ToolCapability::Unsupported;
         }
     }
-    if model.reasoning_capability == crate::types::ReasoningCapability::Unknown {
-        model.reasoning_capability = crate::types::infer_reasoning_capability(&model.id);
+    apply_provider_reasoning_policy(base_url, &model.id, &mut model.reasoning_capability);
+    if !model.supports_vision {
+        model.supports_vision = infer_vision_support(&model.id);
     }
 }
 
@@ -597,6 +781,10 @@ impl SkarnClient {
     }
 
     fn chat_completions_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/api/chat") {
+            return base.to_owned();
+        }
         self.resolved_endpoint_url("/chat/completions")
     }
 
@@ -620,6 +808,71 @@ impl SkarnClient {
             .header("User-Agent", concat!("Skarn/", env!("CARGO_PKG_VERSION")))
     }
 
+    fn is_ollama_endpoint(&self) -> bool {
+        let lower = self.base_url.trim().to_ascii_lowercase();
+        lower.contains("11434") || lower.contains("ollama")
+    }
+
+    async fn enrich_ollama_models(&self, models: &mut [Model]) {
+        if !self.is_ollama_endpoint() {
+            return;
+        }
+        let root = ollama_root_url(&self.base_url);
+        let show_url = format!("{root}/api/show");
+
+        for model in models.iter_mut() {
+            let cached = if let Some(entry) = get_cached_ollama_show(&self.base_url, &model.id) {
+                Some(entry)
+            } else {
+                let req_fut = self
+                    .http
+                    .post(&show_url)
+                    .json(&serde_json::json!({ "model": model.id }))
+                    .send();
+                match tokio::time::timeout(STATUS_TIMEOUT, req_fut).await {
+                    Ok(Ok(resp)) if resp.status().is_success() => {
+                        match self.read_json::<serde_json::Value>(resp, "ollama show").await {
+                            Ok(val) => {
+                                let parsed = parse_ollama_show_response(&model.id, &val);
+                                put_cached_ollama_show(&self.base_url, &model.id, parsed.clone());
+                                Some(parsed)
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(show) = cached {
+                if let Some(reasoning) = show.reasoning {
+                    model.reasoning_capability = reasoning;
+                }
+                if let Some(vision) = show.supports_vision {
+                    model.supports_vision = vision;
+                }
+                if model.tool_capability == ToolCapability::Unknown {
+                    if let Some(true) = show.supports_tools {
+                        model.tool_capability = ToolCapability::Supported;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finalize_catalog_models(&self, models: &mut [Model]) {
+        for model in models.iter_mut() {
+            if model.id.is_empty() && !model.display_name.is_empty() {
+                model.id = model.display_name.clone();
+            }
+            if model.display_name.is_empty() {
+                model.display_name = model.id.clone();
+            }
+        }
+        self.enrich_ollama_models(models).await;
+        apply_catalog_policy(&self.base_url, models);
+    }
+
     /// `GET {base_url}/v1/models` — the model catalog, bearer-authenticated.
     pub async fn list_models(&self) -> Result<Vec<Model>, SkarnError> {
         let url = self.models_url();
@@ -635,15 +888,14 @@ impl SkarnClient {
             Ok(resp) => self.read_text(resp, "model catalog").await?,
             Err(err) => {
                 // If standard /v1/models failed, check if this is an Ollama host and try /api/tags
-                let base = self.base_url.trim_end_matches('/');
-                if base.contains("11434") || base.contains("ollama") {
-                    let tags_url = format!("{base}/api/tags");
+                if self.is_ollama_endpoint() {
+                    let tags_url = format!("{}/api/tags", ollama_root_url(&self.base_url));
                     if let Ok(resp) = self.bounded_get(&tags_url).await {
                         if resp.status().is_success() {
                             if let Ok(tags_text) = self.read_text(resp, "model catalog").await {
                                 let mut models = parse_models_from_json(&tags_text);
                                 if !models.is_empty() {
-                                    apply_catalog_policy(&self.base_url, &mut models);
+                                    self.finalize_catalog_models(&mut models).await;
                                     return Ok(models);
                                 }
                             }
@@ -662,29 +914,18 @@ impl SkarnClient {
 
         let mut models = parse_models_from_json(&text);
         // Fallback check for Ollama /api/tags if /v1/models gave an empty list
-        if models.is_empty() {
-            let base = self.base_url.trim_end_matches('/');
-            if base.contains("11434") || base.contains("ollama") {
-                let tags_url = format!("{base}/api/tags");
-                if let Ok(resp) = self.bounded_get(&tags_url).await {
-                    if resp.status().is_success() {
-                        if let Ok(tags_text) = self.read_text(resp, "model catalog").await {
-                            models = parse_models_from_json(&tags_text);
-                        }
+        if models.is_empty() && self.is_ollama_endpoint() {
+            let tags_url = format!("{}/api/tags", ollama_root_url(&self.base_url));
+            if let Ok(resp) = self.bounded_get(&tags_url).await {
+                if resp.status().is_success() {
+                    if let Ok(tags_text) = self.read_text(resp, "model catalog").await {
+                        models = parse_models_from_json(&tags_text);
                     }
                 }
             }
         }
 
-        for model in &mut models {
-            if model.id.is_empty() && !model.display_name.is_empty() {
-                model.id = model.display_name.clone();
-            }
-            if model.display_name.is_empty() {
-                model.display_name = model.id.clone();
-            }
-        }
-        apply_catalog_policy(&self.base_url, &mut models);
+        self.finalize_catalog_models(&mut models).await;
         Ok(models)
     }
 
@@ -710,7 +951,7 @@ impl SkarnClient {
         body.reasoning_effort = body
             .reasoning_effort
             .as_deref()
-            .and_then(crate::types::normalize_reasoning_effort);
+            .and_then(normalize_reasoning_effort);
         let mut adapt = PayloadAdaptation::for_request(&self.base_url, &body);
 
         let mut stream_retries = 0;
@@ -1016,7 +1257,7 @@ impl SkarnClient {
         body.reasoning_effort = body
             .reasoning_effort
             .as_deref()
-            .and_then(crate::types::normalize_reasoning_effort);
+            .and_then(normalize_reasoning_effort);
         let mut adapt = PayloadAdaptation::for_request(&self.base_url, &body);
         let mut param_retries = 0;
 
@@ -1357,12 +1598,14 @@ impl SkarnClient {
         format!(": {}", self.redact(&truncated))
     }
 
-    /// Replace any occurrence of the API key in `text` with `[REDACTED]`.
+    /// Replace any occurrence of the API key in `text` with `[REDACTED]` and
+    /// strip raw base64 image payloads.
     fn redact(&self, text: &str) -> String {
+        let scrubbed_images = scrub_image_data_urls(text);
         if self.api_key.is_empty() {
-            text.to_owned()
+            scrubbed_images
         } else {
-            text.replace(&self.api_key, "[REDACTED]")
+            scrubbed_images.replace(&self.api_key, "[REDACTED]")
         }
     }
 }
@@ -1504,9 +1747,10 @@ pub fn parse_models_from_json(text: &str) -> Vec<Model> {
 
                     let tool_capability =
                         extract_explicit_tool_capability(item).unwrap_or(ToolCapability::Unknown);
-                    let reasoning_capability =
-                        crate::types::extract_explicit_reasoning_capability(item)
-                            .unwrap_or_else(|| crate::types::infer_reasoning_capability(id_str));
+                    let reasoning_capability = extract_explicit_reasoning_capability(item)
+                        .unwrap_or_else(|| infer_reasoning_capability(id_str));
+                    let supports_vision = extract_explicit_vision_support(item)
+                        .unwrap_or_else(|| infer_vision_support(id_str));
                     let available = item
                         .get("available")
                         .and_then(serde_json::Value::as_bool)
@@ -1525,6 +1769,7 @@ pub fn parse_models_from_json(text: &str) -> Vec<Model> {
                         supports_streaming: true,
                         tool_capability,
                         reasoning_capability,
+                        supports_vision,
                         available,
                         family,
                     });
@@ -3378,5 +3623,325 @@ mod tests {
         let off_wire: serde_json::Value = serde_json::from_slice(&recs[1].body).unwrap();
         assert!(off_wire.get("reasoning_effort").is_none());
         assert_eq!(off_wire["temperature"], 0.7);
+    }
+
+    #[tokio::test]
+    async fn w1_openrouter_discovery_and_ollama_show_caching_and_fallback() {
+        // 1. OpenRouter metadata discovery (supported_efforts, default_effort, mandatory, vision)
+        let or_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/openrouter.ai/api/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{
+                    "id": "anthropic/claude-opus-4-6",
+                    "name": "Claude Opus 4.6",
+                    "context_length": 200000,
+                    "supported_parameters": ["tools", "reasoning", "max_tokens"],
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                    "default_effort": "medium",
+                    "mandatory": false,
+                    "supports_max_tokens": true,
+                    "architecture": { "input_modalities": ["text", "image"] }
+                }]
+            })))
+            .expect(1)
+            .mount(&or_server)
+            .await;
+
+        let or_client = SkarnClient::new(&format!("{}/openrouter.ai/api/v1", or_server.uri()), "or-key");
+        let or_models = or_client.list_models().await.expect("openrouter models");
+        assert_eq!(or_models[0].reasoning_capability.kind, ReasoningKind::Levels);
+        assert_eq!(
+            or_models[0].reasoning_capability.supported_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            or_models[0].reasoning_capability.default_level.as_deref(),
+            Some("medium")
+        );
+        assert!(!or_models[0].reasoning_capability.mandatory);
+        assert!(or_models[0].supports_vision);
+
+        // 2. Ollama /api/tags + /api/show caching (second list_models reuses cache) + 404 fallback
+        let ol_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ollama/v1/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&ol_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ollama/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    { "name": "gpt-oss:20b" },
+                    { "name": "qwen3:8b" }
+                ]
+            })))
+            .expect(2)
+            .mount(&ol_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ollama/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "gpt-oss:20b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools", "thinking", "vision"],
+                "thinking": {
+                    "values": ["low", "medium", "high"],
+                    "default": "medium"
+                }
+            })))
+            .expect(1) // Proves second call hits cache!
+            .mount(&ol_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ollama/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "qwen3:8b" })))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2) // Uncached 404 gracefully falls back to qwen3 family inference
+            .mount(&ol_server)
+            .await;
+
+        let ol_client = SkarnClient::new(&format!("{}/ollama/v1", ol_server.uri()), "");
+        let first = ol_client.list_models().await.expect("ollama first");
+        let gpt_oss = first.iter().find(|m| m.id == "gpt-oss:20b").unwrap();
+        assert_eq!(gpt_oss.reasoning_capability.kind, ReasoningKind::Levels);
+        assert_eq!(gpt_oss.reasoning_capability.supported_levels, vec!["low", "medium", "high"]);
+        assert!(gpt_oss.supports_vision);
+        assert_eq!(gpt_oss.tool_capability, ToolCapability::Supported);
+
+        let qwen3 = first.iter().find(|m| m.id == "qwen3:8b").unwrap();
+        assert_eq!(qwen3.reasoning_capability.kind, ReasoningKind::Toggle);
+
+        let second = ol_client.list_models().await.expect("ollama second");
+        assert_eq!(second.len(), 2);
+        ol_server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn w1_provider_effort_wire_precision_and_omissions() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+            })))
+            .mount(&server)
+            .await;
+
+        // OpenAI: gpt-5.2 sends xhigh; gpt-4o omits reasoning_effort completely
+        let openai = SkarnClient::new(&format!("{}/api.openai.com/v1", server.uri()), "sk-test");
+        openai
+            .complete_chat(
+                ChatRequest::new("gpt-5.2", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("xhigh".into())),
+            )
+            .await
+            .unwrap();
+        openai
+            .complete_chat(
+                ChatRequest::new("gpt-4o", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("high".into())),
+            )
+            .await
+            .unwrap();
+
+        // Anthropic: opus-4-6 sends xhigh, omits minimal/none; 3.7 sends thinking budget when on and omits when none
+        let anthropic = SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
+        anthropic
+            .complete_chat(
+                ChatRequest::new("claude-opus-4-6", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("xhigh".into())),
+            )
+            .await
+            .unwrap();
+        anthropic
+            .complete_chat(
+                ChatRequest::new("claude-opus-4-6", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("minimal".into())),
+            )
+            .await
+            .unwrap();
+        anthropic
+            .complete_chat(
+                ChatRequest::new("claude-3-7-sonnet", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("high".into())),
+            )
+            .await
+            .unwrap();
+
+        // Gemini native /v1beta: 2.5-pro uses thinkingBudget; 4-pro uses thinkingLevel and omits minimal
+        let gemini = SkarnClient::new(
+            &format!("{}/generativelanguage.googleapis.com/v1beta", server.uri()),
+            "goog-key",
+        );
+        gemini
+            .complete_chat(
+                ChatRequest::new("gemini-2.5-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("high".into())),
+            )
+            .await
+            .unwrap();
+        gemini
+            .complete_chat(
+                ChatRequest::new("gemini-4-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("xhigh".into())),
+            )
+            .await
+            .unwrap();
+        gemini
+            .complete_chat(
+                ChatRequest::new("gemini-4-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("minimal".into())),
+            )
+            .await
+            .unwrap();
+
+        // DeepSeek / GLM + Custom endpoint passthrough & default omission
+        let glm = SkarnClient::new(&format!("{}/z.ai/api/v1", server.uri()), "glm-key");
+        glm.complete_chat(
+            ChatRequest::new("glm-4.6", vec![ChatMessage::user("hi")])
+                .with_reasoning_effort(Some("none".into())),
+        )
+        .await
+        .unwrap();
+
+        let custom = SkarnClient::new(&format!("{}/custom-proxy/v1", server.uri()), "cust-key");
+        custom
+            .complete_chat(
+                ChatRequest::new("my-custom-model", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("xhigh".into())),
+            )
+            .await
+            .unwrap();
+        custom
+            .complete_chat(
+                ChatRequest::new("my-custom-model", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("default".into())),
+            )
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<serde_json::Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+
+        assert_eq!(bodies[0]["reasoning_effort"], "xhigh");
+        assert!(bodies[1].get("reasoning_effort").is_none()); // gpt-4o omitted
+
+        assert_eq!(bodies[2]["reasoning_effort"], "xhigh");
+        assert!(bodies[3].get("reasoning_effort").is_none()); // opus-4-6 omits minimal
+        assert!(bodies[3].get("thinking").is_none());
+        assert_eq!(bodies[4]["thinking"]["type"], "enabled");
+        assert_eq!(bodies[4]["thinking"]["budget_tokens"], 16384);
+        assert!(bodies[4].get("reasoning_effort").is_none());
+
+        assert_eq!(
+            bodies[5]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24576
+        );
+        assert!(bodies[5].get("reasoning_effort").is_none());
+        assert_eq!(
+            bodies[6]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh"
+        );
+        assert!(bodies[7].get("generationConfig").is_none()); // gemini-4 omits minimal
+        assert!(bodies[7].get("reasoning_effort").is_none());
+
+        assert_eq!(bodies[8]["thinking"]["type"], "disabled");
+        assert_eq!(bodies[9]["reasoning_effort"], "xhigh");
+        assert!(bodies[10].get("reasoning_effort").is_none()); // custom omits default
+    }
+
+    #[tokio::test]
+    async fn w1_multimodal_images_serialize_natively_per_provider_and_scrub_from_errors() {
+        let img = crate::types::validate_image_attachment(
+            "image/png",
+            "iVBORw0KGgo=",
+            Some("clip.png".into()),
+            Some(1),
+            Some(1),
+        )
+        .unwrap();
+        let msg = ChatMessage::user_with_images("describe", vec![img]);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "seen" } }]
+            })))
+            .mount(&server)
+            .await;
+
+        // OpenAI / OpenRouter
+        let openai = SkarnClient::new(&format!("{}/api.openai.com/v1", server.uri()), "sk-test");
+        openai
+            .complete_chat(ChatRequest::new("gpt-4o", vec![msg.clone()]))
+            .await
+            .unwrap();
+
+        // Anthropic
+        let anthropic = SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
+        anthropic
+            .complete_chat(ChatRequest::new("claude-sonnet-4", vec![msg.clone()]))
+            .await
+            .unwrap();
+
+        // Gemini native
+        let gemini = SkarnClient::new(
+            &format!("{}/generativelanguage.googleapis.com/v1beta", server.uri()),
+            "goog-key",
+        );
+        gemini
+            .complete_chat(ChatRequest::new("gemini-2.5-pro", vec![msg.clone()]))
+            .await
+            .unwrap();
+
+        // Ollama native /api/chat
+        let ollama = SkarnClient::new(&format!("{}/ollama/api/chat", server.uri()), "");
+        ollama
+            .complete_chat(ChatRequest::new("llava:latest", vec![msg]))
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let bodies: Vec<serde_json::Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+
+        assert_eq!(bodies[0]["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(bodies[0]["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            bodies[0]["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        assert_eq!(bodies[1]["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            bodies[1]["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(
+            bodies[1]["messages"][0]["content"][1]["source"]["data"],
+            "iVBORw0KGgo="
+        );
+
+        assert_eq!(
+            bodies[2]["messages"][0]["content"][1]["inline_data"]["mime_type"],
+            "image/png"
+        );
+        assert_eq!(
+            bodies[2]["messages"][0]["content"][1]["inline_data"]["data"],
+            "iVBORw0KGgo="
+        );
+
+        assert_eq!(bodies[3]["messages"][0]["content"], "describe");
+        assert_eq!(bodies[3]["messages"][0]["images"][0], "iVBORw0KGgo=");
+
+        // Redaction check on echoed base64 data URLs
+        let scrubbed = openai.redact("echoed data:image/png;base64,iVBORw0KGgo= end");
+        assert!(!scrubbed.contains("iVBORw0KGgo="));
+        assert!(scrubbed.contains("[image: image/png,"));
     }
 }

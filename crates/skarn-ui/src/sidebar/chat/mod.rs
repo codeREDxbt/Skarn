@@ -948,6 +948,7 @@ impl ChatPanel {
                 // re-derived from the transcript.
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             })
             .collect()
     }
@@ -3469,7 +3470,8 @@ mod tests {
             price_per_1k_output: 0.0,
             supports_streaming: true,
             tool_capability: skarn_ai::ToolCapability::Unsupported,
-            reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: "glm".to_owned(),
         }

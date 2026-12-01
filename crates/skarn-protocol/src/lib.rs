@@ -226,17 +226,56 @@ pub enum AttachmentKindDto {
     File,
     Selection,
     Symbol,
+    Image,
 }
-/// Stage 3: structured attachment reference sent alongside `AgentRequestDto`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Strict image MIME allowlist and bounds mirrored from `skarn-ai`.
+pub const ALLOWED_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
+
+/// Stage 3 / W1: structured attachment reference sent alongside `AgentRequestDto`.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDto {
-    pub path: WorkspacePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<WorkspacePath>,
     #[serde(default)]
     pub kind: AttachmentKindDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl fmt::Debug for AttachmentDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("AttachmentDto");
+        s.field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("selection", &self.selection)
+            .field("label", &self.label)
+            .field("mime_type", &self.mime_type)
+            .field("name", &self.name)
+            .field("width", &self.width)
+            .field("height", &self.height);
+        if let Some(ref b64) = self.data_base64 {
+            let mime = self.mime_type.as_deref().unwrap_or("image/*");
+            let approx_bytes = (b64.len() * 3) / 4;
+            s.field("data_base64", &format!("[image: {mime}, {approx_bytes}B]"));
+        } else {
+            s.field("data_base64", &Option::<String>::None);
+        }
+        s.finish()
+    }
 }
 /// Where the user is, at the moment the turn was sent. Never the file
 /// contents: the agent reads those with `read_file`, so the prompt stays
@@ -865,6 +904,25 @@ pub enum FrontendCommand {
         #[serde(default)]
         include_live_cloud: bool,
     },
+    // Card W1 — per-session reasoning effort, session pin, and live task list mutations.
+    SetSessionReasoningEffort {
+        session_id: SessionId,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    SetSessionPinned {
+        session_id: SessionId,
+        pinned: bool,
+    },
+    ToggleSessionTask {
+        session_id: SessionId,
+        task_id: String,
+        status: TodoStatusDto,
+    },
+    MutateSessionTasks {
+        session_id: SessionId,
+        op: TaskMutationOp,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -930,6 +988,18 @@ pub struct SessionDto {
     /// Phase 9b: the session's stored todos.
     #[serde(default)]
     pub todos: Vec<TodoDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -964,6 +1034,10 @@ pub struct TodoDto {
     pub title: String,
     #[serde(default)]
     pub status: TodoStatusDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -973,6 +1047,19 @@ pub enum TodoStatusDto {
     Pending,
     InProgress,
     Completed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskMutationOp {
+    Add {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_form: Option<String>,
+    },
+    ClearCompleted,
+    ClearAll,
 }
 
 /// `PlanStateChanged` — the session's phase or proposed/approved plan moved.
@@ -1035,11 +1122,30 @@ pub enum ToolCapabilityDto {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReasoningCapabilityDto {
-    Native,
-    Unsupported,
+pub enum ReasoningKindDto {
     #[default]
-    Unknown,
+    None,
+    Toggle,
+    Levels,
+    Budget,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningCapabilityDto {
+    #[serde(default)]
+    pub kind: ReasoningKindDto,
+    /// Exact native wire values (e.g. `["low","medium","high","xhigh"]`).
+    #[serde(default)]
+    pub supported_levels: Vec<String>,
+    /// Native default level (or `"enabled"`/`"disabled"` for toggle), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_level: Option<String>,
+    /// When true, thinking cannot be disabled (hide `"none"` / off option).
+    #[serde(default)]
+    pub mandatory: bool,
+    /// True for Custom OpenAI-compatible endpoints allowing unverified passthrough.
+    #[serde(default)]
+    pub supports_custom_passthrough: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1051,12 +1157,12 @@ pub struct ModelDto {
     /// backwards compatibility with older payloads.
     #[serde(default)]
     pub tool_capability: ToolCapabilityDto,
-    /// Additive tri-state native thinking/reasoning capability.
+    /// Structured per-model reasoning/thinking capability.
     #[serde(default)]
     pub reasoning_capability: ReasoningCapabilityDto,
-    /// Native effort/toggle modes supported by this model (`none`, `quick`, `standard`, `max`).
+    /// Whether this model supports multimodal image inputs.
     #[serde(default)]
-    pub reasoning_modes: Vec<String>,
+    pub supports_vision: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChatStateDto {
@@ -1107,6 +1213,12 @@ pub struct AgentSessionLiveDto {
     pub todos: Vec<TodoDto>,
     pub queue: Vec<AgentQueueItemDto>,
     pub subagents: Vec<SubagentSnapshotDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1202,6 +1314,14 @@ pub struct AgentSessionSummaryDto {
     pub compacted: bool,
     #[serde(default)]
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3164,6 +3284,12 @@ mod tests {
                     plan_phase: PlanPhaseDto::Executing,
                     plan: None,
                     todos: vec![],
+                    created_at: None,
+                    updated_at: None,
+                    model_id: None,
+                    branch_name: None,
+                    pinned: false,
+                    reasoning_effort: None,
                 }],
                 messages: vec![],
                 active_session_id: None,
@@ -3354,6 +3480,10 @@ mod tests {
             }),
             compacted: true,
             message_count: 12,
+            created_at: None,
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
@@ -4088,6 +4218,8 @@ mod tests {
                 id: "t1".into(),
                 title: "build".into(),
                 status: TodoStatusDto::InProgress,
+                active_form: None,
+                updated_at: 0,
             }],
             ..chat.clone()
         };
@@ -4930,6 +5062,8 @@ mod tests {
                 id: "todo-1".into(),
                 title: "Inspect".into(),
                 status: TodoStatusDto::InProgress,
+                active_form: None,
+                updated_at: 0,
             }],
         });
         assert_eq!(
@@ -5296,5 +5430,80 @@ mod tests {
             },
             r#"{"type":"set_decision_provider_key","payload":{"provider":"gemini","api_key":"key-redacted"}}"#,
         );
+    }
+
+    #[test]
+    fn card_w1_reasoning_task_session_and_image_wire_contracts() {
+        let model: ModelDto = serde_json::from_str(
+            r#"{
+                "id": "claude-opus-4-6",
+                "display_name": "Claude Opus 4.6",
+                "available": true,
+                "tool_capability": "supported",
+                "reasoning_capability": {
+                    "kind": "levels",
+                    "supported_levels": ["low", "medium", "high", "xhigh", "max"],
+                    "default_level": "medium",
+                    "mandatory": false,
+                    "supports_custom_passthrough": false
+                },
+                "supports_vision": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(model.reasoning_capability.kind, ReasoningKindDto::Levels);
+        assert_eq!(
+            model.reasoning_capability.supported_levels,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(model.supports_vision);
+
+        assert_command_wire(
+            FrontendCommand::SetSessionReasoningEffort {
+                session_id: sid("session-1"),
+                effort: Some("xhigh".into()),
+            },
+            r#"{"type":"set_session_reasoning_effort","payload":{"session_id":"session-1","effort":"xhigh"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::SetSessionPinned {
+                session_id: sid("session-1"),
+                pinned: true,
+            },
+            r#"{"type":"set_session_pinned","payload":{"session_id":"session-1","pinned":true}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::ToggleSessionTask {
+                session_id: sid("session-1"),
+                task_id: "todo-1".into(),
+                status: TodoStatusDto::Blocked,
+            },
+            r#"{"type":"toggle_session_task","payload":{"session_id":"session-1","task_id":"todo-1","status":"blocked"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::MutateSessionTasks {
+                session_id: sid("session-1"),
+                op: TaskMutationOp::Add {
+                    title: "Verify build".into(),
+                    active_form: Some("Verifying build".into()),
+                },
+            },
+            r#"{"type":"mutate_session_tasks","payload":{"session_id":"session-1","op":{"kind":"add","title":"Verify build","active_form":"Verifying build"}}}"#,
+        );
+
+        let image_att = AttachmentDto {
+            path: None,
+            kind: AttachmentKindDto::Image,
+            selection: None,
+            label: None,
+            mime_type: Some("image/png".into()),
+            data_base64: Some("iVBORw0KGgo=".into()),
+            name: Some("screenshot.png".into()),
+            width: Some(128),
+            height: Some(64),
+        };
+        let debug = format!("{image_att:?}");
+        assert!(!debug.contains("iVBORw0KGgo="));
+        assert!(debug.contains("[image: image/png,"));
     }
 }

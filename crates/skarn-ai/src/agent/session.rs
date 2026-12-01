@@ -122,6 +122,7 @@ impl TodoStatus {
             Self::Pending => "pending",
             Self::InProgress => "in progress",
             Self::Completed => "completed",
+            Self::Blocked => "blocked",
         }
     }
 }
@@ -257,6 +258,12 @@ pub struct AgentSessionState {
     pub parks: Vec<ParkedCard>,
     #[serde(default)]
     pub compaction: CompactionCursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -284,6 +291,8 @@ impl CompactionCursor {
 pub struct AgentSessionSummary {
     pub session_id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -292,6 +301,12 @@ pub struct AgentSessionSummary {
     pub pending: Option<ParkSummary>,
     pub compacted: bool,
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +458,9 @@ impl AgentSessionStore {
             plan: PlanState::default(),
             parks: Vec::new(),
             compaction: CompactionCursor::default(),
+            reasoning_effort: None,
+            pinned: false,
+            branch_name: None,
         };
         self.save_state(&state)?;
         self.save_todos(session_id, &[])?;
@@ -616,6 +634,7 @@ impl AgentSessionStore {
             summaries.push(AgentSessionSummary {
                 session_id,
                 title: state.title,
+                created_at: (state.created_at != 0).then_some(state.created_at),
                 updated_at: state.updated_at,
                 model: state.model,
                 mode: state.mode,
@@ -625,11 +644,15 @@ impl AgentSessionStore {
                 }),
                 compacted: state.compaction.is_compacted(),
                 message_count: transcript.entries.len(),
+                branch_name: state.branch_name,
+                pinned: state.pinned,
+                reasoning_effort: state.reasoning_effort,
             });
         }
         summaries.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         Ok(summaries)
@@ -662,21 +685,37 @@ impl AgentSessionStore {
     fn scrub(&self, text: &str) -> String {
         let mut keys = self.redaction_keys.clone();
         keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        keys.iter()
-            .fold(text.to_owned(), |text, key| text.replace(key, "[REDACTED]"))
+        let redacted = keys
+            .iter()
+            .fold(text.to_owned(), |text, key| text.replace(key, "[REDACTED]"));
+        crate::types::scrub_image_data_urls(&redacted)
     }
 
     fn scrub_value(&self, mut value: Value) -> Value {
         fn embedded(value: Value, key: &str) -> Value {
             match value {
-                Value::String(text) => Value::String(text.replace(key, "[REDACTED]")),
+                Value::String(text) => {
+                    let replaced = if key.is_empty() {
+                        text
+                    } else {
+                        text.replace(key, "[REDACTED]")
+                    };
+                    Value::String(crate::types::scrub_image_data_urls(&replaced))
+                }
                 Value::Array(items) => {
                     Value::Array(items.into_iter().map(|item| embedded(item, key)).collect())
                 }
                 Value::Object(items) => Value::Object(
                     items
                         .into_iter()
-                        .map(|(name, item)| (name.replace(key, "[REDACTED]"), embedded(item, key)))
+                        .map(|(name, item)| {
+                            let new_name = if key.is_empty() {
+                                name
+                            } else {
+                                name.replace(key, "[REDACTED]")
+                            };
+                            (new_name, embedded(item, key))
+                        })
                         .collect(),
                 ),
                 other => other,
@@ -684,7 +723,14 @@ impl AgentSessionStore {
         }
         fn walk(value: &mut Value, key: &str) {
             match value {
-                Value::String(text) => *text = text.replace(key, "[REDACTED]"),
+                Value::String(text) => {
+                    let replaced = if key.is_empty() {
+                        text.clone()
+                    } else {
+                        text.replace(key, "[REDACTED]")
+                    };
+                    *text = crate::types::scrub_image_data_urls(&replaced);
+                }
                 Value::Array(items) => {
                     for item in items {
                         walk(item, key);
@@ -709,8 +755,12 @@ impl AgentSessionStore {
         }
         let mut keys = self.redaction_keys.clone();
         keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        for key in &keys {
-            walk(&mut value, key);
+        if keys.is_empty() {
+            walk(&mut value, "");
+        } else {
+            for key in &keys {
+                walk(&mut value, key);
+            }
         }
         value
     }
@@ -1301,6 +1351,8 @@ mod tests {
                     id: "t1".into(),
                     title: "write tests".into(),
                     status: TodoStatus::InProgress,
+                    active_form: None,
+                    updated_at: 0,
                 }],
             )
             .expect("todos");
@@ -1490,6 +1542,8 @@ mod tests {
             id: "t1".into(),
             title: "finish compaction".into(),
             status: TodoStatus::Pending,
+            active_form: None,
+            updated_at: 0,
         }];
         let mut chat = ScriptedChat::ok(&["summary part one. ", "summary part two."]);
 
@@ -1589,6 +1643,50 @@ mod tests {
         assert_eq!(after.entries, before.entries, "history preserved");
         let loaded = store.load("s1").expect("load").expect("session");
         assert!(loaded.state.compaction.is_compacted());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_session_state_and_string_chat_message_deserialize_and_base64_scrubs() {
+        let legacy_state: AgentSessionState = serde_json::from_str(
+            r#"{
+                "schema": 1,
+                "session_id": "s-legacy",
+                "title": "Legacy",
+                "created_at": 1,
+                "updated_at": 2,
+                "model": "gpt-4o",
+                "mode": "execute"
+            }"#,
+        )
+        .expect("legacy state loads");
+        assert_eq!(legacy_state.reasoning_effort, None);
+        assert!(!legacy_state.pinned);
+        assert_eq!(legacy_state.branch_name, None);
+
+        let legacy_msg: ChatMessage = serde_json::from_str(
+            r#"{"role":"user","content":"hello plain world"}"#,
+        )
+        .expect("legacy string ChatMessage loads");
+        assert_eq!(legacy_msg.content, "hello plain world");
+        assert!(legacy_msg.images.is_empty());
+
+        let root = temp_root();
+        let store = AgentSessionStore::new(&root);
+        let _ = store.create("s-img", "img", None, AgentSessionMode::Execute).unwrap();
+        store
+            .append(
+                "s-img",
+                &TranscriptEntry::User {
+                    id: "m1".into(),
+                    timestamp: 1,
+                    content: "see data:image/png;base64,iVBORw0KGgo=".into(),
+                },
+            )
+            .unwrap();
+        let raw = fs::read_to_string(store.session_dir("s-img").unwrap().join(TRANSCRIPT_FILE)).unwrap();
+        assert!(!raw.contains("iVBORw0KGgo="));
+        assert!(raw.contains("[image: image/png,"));
         let _ = fs::remove_dir_all(root);
     }
 }

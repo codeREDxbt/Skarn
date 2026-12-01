@@ -47,6 +47,12 @@ pub struct TodoItem {
     /// status hydrates as `Pending` instead of failing the load.
     #[serde(default)]
     pub status: TodoStatus,
+    /// Present-continuous label shown while the item is `in_progress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    /// Wall-clock milliseconds when the item was last updated.
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +62,7 @@ pub enum TodoStatus {
     Pending,
     InProgress,
     Completed,
+    Blocked,
 }
 
 /// A proposed plan. `summary` is optional; `steps` is never empty once
@@ -212,9 +219,37 @@ pub fn parse_todo_value(raw: &serde_json::Value) -> Result<Vec<TodoItem>, String
             None | Some(serde_json::Value::Null) => TodoStatus::Pending,
             Some(value) => parse_status(value).ok_or_else(|| {
                 format!(
-                    "`todos[{index}].status` must be one of `pending`, `in_progress`, `completed`"
+                    "`todos[{index}].status` must be one of `pending`, `in_progress`, `completed`, `blocked`"
                 )
             })?,
+        };
+        let active_form = match object
+            .get("active_form")
+            .or_else(|| object.get("activeForm"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| format!("`todos[{index}].active_form` must be a string"))?
+                    .trim();
+                if raw.is_empty() {
+                    None
+                } else {
+                    if raw.len() > MAX_TODO_TITLE_BYTES {
+                        return Err(format!(
+                            "`todos[{index}].active_form` is {} bytes — the cap is {MAX_TODO_TITLE_BYTES}",
+                            raw.len()
+                        ));
+                    }
+                    if raw.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+                        return Err(format!(
+                            "`todos[{index}].active_form` must be a single line (no newlines or NUL)"
+                        ));
+                    }
+                    Some(raw.to_owned())
+                }
+            }
         };
         let id = match object.get("id") {
             Some(value) => value
@@ -229,10 +264,13 @@ pub fn parse_todo_value(raw: &serde_json::Value) -> Result<Vec<TodoItem>, String
         if todos.iter().any(|todo: &TodoItem| todo.id == id) {
             return Err(format!("`todos[{index}].id` duplicates {id}"));
         }
+        let updated_at = super::session::now_millis();
         todos.push(TodoItem {
             id,
             title: title.to_owned(),
             status,
+            active_form,
+            updated_at,
         });
     }
     Ok(todos)
@@ -243,6 +281,7 @@ fn parse_status(value: &serde_json::Value) -> Option<TodoStatus> {
         "pending" => Some(TodoStatus::Pending),
         "in_progress" => Some(TodoStatus::InProgress),
         "completed" => Some(TodoStatus::Completed),
+        "blocked" => Some(TodoStatus::Blocked),
         _ => None,
     }
 }
@@ -325,6 +364,7 @@ pub fn render_todos(todos: &[TodoItem]) -> String {
             TodoStatus::Pending => "pending",
             TodoStatus::InProgress => "in_progress",
             TodoStatus::Completed => "completed",
+            TodoStatus::Blocked => "blocked",
         };
         out.push_str(&format!(
             "{}. [{}] {} (id: {})\n",
@@ -343,6 +383,7 @@ pub fn seed_todos_from_plan(session: &mut PlanSession, plan: &PlanDraft) {
     if !session.todos.is_empty() {
         return;
     }
+    let now = super::session::now_millis();
     session.todos = plan
         .steps
         .iter()
@@ -351,6 +392,8 @@ pub fn seed_todos_from_plan(session: &mut PlanSession, plan: &PlanDraft) {
             id: format!("todo-{}", index + 1),
             title: step.clone(),
             status: TodoStatus::Pending,
+            active_form: None,
+            updated_at: now,
         })
         .collect();
 }
@@ -455,6 +498,8 @@ mod tests {
                 id: "todo-1".into(),
                 title: "keep me".into(),
                 status: TodoStatus::Completed,
+                active_form: None,
+                updated_at: 0,
             }],
             ..PlanSession::default()
         };
@@ -492,5 +537,28 @@ mod tests {
         ] {
             assert!(!is_side_effecting_tool(tool), "{tool} must stay usable");
         }
+    }
+
+    #[test]
+    fn todos_support_active_form_blocked_status_and_legacy_deserialization() {
+        let todos = parse_todos(&args(json!({
+            "todos": [
+                { "title": "Inspect schema", "status": "in_progress", "active_form": "Inspecting schema" },
+                { "title": "Wait on dependency", "status": "blocked" }
+            ]
+        })))
+        .expect("valid todos with active_form and blocked");
+        assert_eq!(todos[0].active_form.as_deref(), Some("Inspecting schema"));
+        assert!(todos[0].updated_at > 0);
+        assert_eq!(todos[1].status, TodoStatus::Blocked);
+        assert!(render_todos(&todos).contains("[blocked] Wait on dependency"));
+
+        // Legacy persisted TodoItem without active_form / updated_at loads cleanly.
+        let legacy: Vec<TodoItem> = serde_json::from_str(
+            r#"[{"id":"todo-1","title":"Old item","status":"pending"}]"#,
+        )
+        .expect("legacy todo deserializes");
+        assert_eq!(legacy[0].active_form, None);
+        assert_eq!(legacy[0].updated_at, 0);
     }
 }

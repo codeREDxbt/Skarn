@@ -22,7 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use url::Url;
 use uuid::Uuid;
 
@@ -4174,6 +4174,10 @@ impl DesktopState {
                 | FrontendCommand::ReapplyAgentTurn { .. }
                 | FrontendCommand::RevokeScopedGrant { .. }
                 | FrontendCommand::SetQuestionCountdown { .. }
+                | FrontendCommand::SetSessionReasoningEffort { .. }
+                | FrontendCommand::SetSessionPinned { .. }
+                | FrontendCommand::ToggleSessionTask { .. }
+                | FrontendCommand::MutateSessionTasks { .. }
         );
         if !action {
             return self.dispatch_result_once(app, envelope);
@@ -4249,6 +4253,10 @@ impl DesktopState {
                 | FrontendCommand::ReorderAgentQueue { .. }
                 | FrontendCommand::ClearAgentQueue { .. }
                 | FrontendCommand::ResumeAgentQueue { .. }
+                | FrontendCommand::SetSessionReasoningEffort { .. }
+                | FrontendCommand::SetSessionPinned { .. }
+                | FrontendCommand::ToggleSessionTask { .. }
+                | FrontendCommand::MutateSessionTasks { .. }
         );
         // Ã‚Â§2.3: a command may name the workspace it was composed against Ã¢â‚¬â€
         // "no-workspace" before one is open, or the live id after. An
@@ -4282,7 +4290,11 @@ impl DesktopState {
             | FrontendCommand::RemoveQueuedAgent { session_id, .. }
             | FrontendCommand::ReorderAgentQueue { session_id, .. }
             | FrontendCommand::ClearAgentQueue { session_id }
-            | FrontendCommand::ResumeAgentQueue { session_id } => Some(session_id),
+            | FrontendCommand::ResumeAgentQueue { session_id }
+            | FrontendCommand::SetSessionReasoningEffort { session_id, .. }
+            | FrontendCommand::SetSessionPinned { session_id, .. }
+            | FrontendCommand::ToggleSessionTask { session_id, .. }
+            | FrontendCommand::MutateSessionTasks { session_id, .. } => Some(session_id),
             _ => None,
         };
         if target.is_some_and(|target| {
@@ -4359,11 +4371,51 @@ impl DesktopState {
             // accepted transition publishes the same full bootstrap snapshot
             // the boot path hydrates from, then answers the small ack.
             FrontendCommand::NewSession => {
-                let session_id = self.sessions.new_session()?;
+                let default_effort = app
+                    .try_state::<crate::agents_preferences::AgentPreferencesState>()
+                    .and_then(|prefs| prefs.default_reasoning_effort());
+                let session_id = self.sessions.new_session_with_effort(default_effort)?;
                 self.publish_chat_bootstrap(app, Some(request_id));
                 Ok(CommandResultDto::NewSession(
                     skarn_protocol::NewSessionResultDto { session_id },
                 ))
+            }
+            FrontendCommand::SetSessionReasoningEffort { session_id, effort } => {
+                self.sessions
+                    .set_session_reasoning_effort(&session_id, effort)?;
+                self.publish_chat_bootstrap(app, Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::SetSessionPinned { session_id, pinned } => {
+                self.sessions.set_session_pinned(&session_id, pinned)?;
+                self.publish_chat_bootstrap(app, Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::ToggleSessionTask {
+                session_id,
+                task_id,
+                status,
+            } => {
+                let todos_dto = self
+                    .sessions
+                    .toggle_session_task(&session_id, &task_id, status)?;
+                self.log.record_session(
+                    app,
+                    FrontendEvent::TodosChanged(todos_dto),
+                    Some(request_id),
+                    session_id,
+                );
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::MutateSessionTasks { session_id, op } => {
+                let todos_dto = self.sessions.mutate_session_tasks(&session_id, op)?;
+                self.log.record_session(
+                    app,
+                    FrontendEvent::TodosChanged(todos_dto),
+                    Some(request_id),
+                    session_id,
+                );
+                Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::RenameSession { session_id, title } => {
                 let renamed = self.sessions.rename_session(&session_id, title)?;
@@ -6668,7 +6720,8 @@ mod tests {
                 price_per_1k_output: 0.0,
                 supports_streaming: true,
                 tool_capability: skarn_ai::ToolCapability::Supported,
-                reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                supports_vision: false,
                 available: true,
                 family: String::new(),
             }],

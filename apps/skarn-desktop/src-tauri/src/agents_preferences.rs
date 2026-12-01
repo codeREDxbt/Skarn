@@ -43,6 +43,15 @@ pub struct AgentPreferencesPatch {
 #[derive(Default)]
 pub struct AgentPreferencesState(Mutex<Option<AgentPreferences>>);
 
+impl AgentPreferencesState {
+    pub(crate) fn default_reasoning_effort(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|p| p.reasoning_effort.clone()))
+    }
+}
+
 fn authorize(window: &tauri::WebviewWindow) -> Result<(), String> {
     match window.label() {
         "main" | "agents" => Ok(()),
@@ -227,10 +236,25 @@ fn patched(
         next.selected_model = value.trim().to_owned();
     }
     if let Some(value) = patch.reasoning_effort {
-        if !matches!(value.as_str(), "none" | "quick" | "standard" | "max") {
+        let trimmed = value.trim().to_ascii_lowercase();
+        if !matches!(
+            trimmed.as_str(),
+            "default"
+                | "none"
+                | "quick"
+                | "standard"
+                | "max"
+                | "minimal"
+                | "low"
+                | "medium"
+                | "high"
+                | "xhigh"
+                | "enabled"
+                | "disabled"
+        ) {
             return Err("Unknown reasoning effort".into());
         }
-        next.reasoning_effort = value;
+        next.reasoning_effort = trimmed;
     }
     next.revision = current
         .revision

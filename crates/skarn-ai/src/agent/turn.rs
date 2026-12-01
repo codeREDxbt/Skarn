@@ -1732,7 +1732,8 @@ mod tests {
             price_per_1k_output: 0.030,
             supports_streaming: true,
             tool_capability: ToolCapability::Supported,
-            reasoning_capability: crate::types::ReasoningCapability::Unknown,
+            reasoning_capability: crate::reasoning::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: "test".into(),
         }
@@ -3554,6 +3555,8 @@ mod tests {
                 id: "t1".into(),
                 title: "keep this todo".into(),
                 status: crate::agent::session::TodoStatus::InProgress,
+                active_form: None,
+                updated_at: 0,
             }]);
         let (report, mut rx) = run_turn(chat, runner, input).await;
 
@@ -3951,7 +3954,7 @@ mod tests {
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let (_dtx1, drx1) = mpsc::unbounded_channel::<TurnDecision>();
         let mut plain_model = model();
-        plain_model.reasoning_capability = crate::types::ReasoningCapability::Unsupported;
+        plain_model.reasoning_capability = crate::reasoning::ReasoningCapability::none();
         let input1 = TurnInput::new(plain_model, conversation())
             .with_manifest(manifest())
             .with_reasoning_effort("max");
@@ -3963,7 +3966,13 @@ mod tests {
         let (tx2, _rx2) = mpsc::unbounded_channel();
         let (_dtx2, drx2) = mpsc::unbounded_channel::<TurnDecision>();
         let mut thinking_model = model();
-        thinking_model.reasoning_capability = crate::types::ReasoningCapability::Native;
+        thinking_model.reasoning_capability = crate::reasoning::ReasoningCapability {
+            kind: crate::reasoning::ReasoningKind::Levels,
+            supported_levels: vec!["none".into(), "low".into(), "medium".into(), "high".into()],
+            default_level: Some("medium".into()),
+            mandatory: false,
+            supports_custom_passthrough: false,
+        };
         let input2 = TurnInput::new(thinking_model, conversation())
             .with_manifest(manifest())
             .with_reasoning_effort("none");

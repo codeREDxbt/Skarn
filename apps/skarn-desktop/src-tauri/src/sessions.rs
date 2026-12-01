@@ -67,12 +67,13 @@ use skarn_protocol::{
     DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
     FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageRole, ModelDto, ModelsDto,
     PlanApprovalDto, PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
-    QuestionPromptOptionDto, QuestionTimeoutDto, RequestId, RiskLevelDto, RuleScopeDto,
-    RuleSourceDto, RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto, SessionDto, SessionId,
-    SkarnStatusDto, SubagentActivityDto, SubagentArtifactDto, SubagentCancelledDto,
-    SubagentCompletedDto, SubagentPolicyDto, SubagentRunState, ToastDto, ToastSeverity, TodoDto,
-    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
-    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    QuestionPromptOptionDto, QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto,
+    RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto,
+    ScopedGrantsChangedDto, SessionDto, SessionId, SkarnStatusDto, SubagentActivityDto,
+    SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
+    SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
+    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, TurnCheckpointFileDto,
+    TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -569,6 +570,9 @@ struct ChatSession {
     compaction: skarn_ai::CompactionCursor,
     queue: Vec<AgentQueueItemDto>,
     queue_paused: bool,
+    branch_name: Option<String>,
+    pinned: bool,
+    reasoning_effort: Option<String>,
 }
 
 impl ChatSession {
@@ -593,6 +597,9 @@ impl ChatSession {
             compaction: skarn_ai::CompactionCursor::default(),
             queue: Vec::new(),
             queue_paused: false,
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
         }
     }
 }
@@ -1562,6 +1569,10 @@ impl SessionEngine {
                     }),
                     compacted: summary.compacted,
                     message_count: summary.message_count,
+                    created_at: summary.created_at,
+                    branch_name: summary.branch_name,
+                    pinned: summary.pinned,
+                    reasoning_effort: summary.reasoning_effort,
                 })
             })
             .collect()
@@ -1700,26 +1711,57 @@ impl SessionEngine {
         Ok(())
     }
 
+    fn current_workspace_branch(&self) -> Option<String> {
+        let root = self
+            .workspace_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        skarn_git::open_repo(&root)
+            .ok()
+            .and_then(|repo| repo.current_branch())
+    }
+
     /// Create a fresh session and make it active. Its auto-approve flag is
     /// off by construction.
+    #[cfg(test)]
     pub(crate) fn new_session(&self) -> Result<SessionId, ProtocolErrorDto> {
+        self.new_session_with_effort(None)
+    }
+
+    pub(crate) fn new_session_with_effort(
+        &self,
+        default_effort: Option<String>,
+    ) -> Result<SessionId, ProtocolErrorDto> {
         let store = self.store().ok_or_else(no_workspace)?;
         let session_id =
             SessionId::new(format!("sess-{}", Uuid::new_v4())).expect("uuid session id is valid");
         let title = "New Agent Session".to_owned();
         let now = skarn_ai::now_millis();
-        let state = store
+        let active_model = self.active_model_id();
+        let branch_name = self.current_workspace_branch();
+        let validated_effort = self.validate_initial_effort(active_model.as_deref(), default_effort.as_deref());
+        let mut state = store
             .create(
                 session_id.as_str(),
                 &title,
-                self.active_model_id().as_deref(),
+                active_model.as_deref(),
                 skarn_ai::AgentSessionMode::Execute,
             )
             .map_err(|error| session_persistence_error(&error))?;
+        state.branch_name = branch_name.clone();
+        state.reasoning_effort = validated_effort.clone();
+        if state.branch_name.is_some() || state.reasoning_effort.is_some() {
+            store
+                .save_state(&state)
+                .map_err(|error| session_persistence_error(&error))?;
+        }
         let mut session = ChatSession::new(title, now);
         session.mode = AgentModeDto::AskBeforeChanges;
         session.model = state.model;
         session.durable = true;
+        session.branch_name = branch_name;
+        session.reasoning_effort = validated_effort;
         let mut inner = self
             .inner
             .lock()
@@ -1732,6 +1774,286 @@ impl SessionEngine {
         inner.sessions.insert(session_id.clone(), session);
         inner.active_session = Some(session_id.clone());
         Ok(session_id)
+    }
+
+    fn validate_initial_effort(
+        &self,
+        model_id: Option<&str>,
+        raw_effort: Option<&str>,
+    ) -> Option<String> {
+        let raw = raw_effort?;
+        let model = model_id.and_then(|id| {
+            self.inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .models
+                .iter()
+                .find(|m| m.id == id || m.id.eq_ignore_ascii_case(id))
+                .cloned()
+        });
+        match model {
+            Some(m) => skarn_ai::resolve_effort_for_capability(Some(raw), &m.reasoning_capability),
+            None => skarn_ai::normalize_reasoning_effort(raw),
+        }
+    }
+
+    pub(crate) fn set_session_reasoning_effort(
+        &self,
+        session_id: &SessionId,
+        effort: Option<String>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let normalized = effort
+            .as_deref()
+            .and_then(skarn_ai::normalize_reasoning_effort);
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let durable = inner
+            .sessions
+            .get(session_id)
+            .is_none_or(|session| session.durable);
+        if durable {
+            let store = store.ok_or_else(no_workspace)?;
+            let mut state = if let Some(session) = inner.sessions.get(session_id) {
+                session_state(session_id, session)
+            } else {
+                store
+                    .load_state(session_id.as_str())
+                    .map_err(|e| session_persistence_error(&e))?
+                    .ok_or_else(|| unknown_session(session_id))?
+            };
+            state.reasoning_effort = normalized.clone();
+            store
+                .save_state(&state)
+                .map_err(|e| session_persistence_error(&e))?;
+        } else if !inner.sessions.contains_key(session_id) {
+            return Err(unknown_session(session_id));
+        }
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.reasoning_effort = normalized;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_session_pinned(
+        &self,
+        session_id: &SessionId,
+        pinned: bool,
+    ) -> Result<(), ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let durable = inner
+            .sessions
+            .get(session_id)
+            .is_none_or(|session| session.durable);
+        if durable {
+            let store = store.ok_or_else(no_workspace)?;
+            let mut state = if let Some(session) = inner.sessions.get(session_id) {
+                session_state(session_id, session)
+            } else {
+                store
+                    .load_state(session_id.as_str())
+                    .map_err(|e| session_persistence_error(&e))?
+                    .ok_or_else(|| unknown_session(session_id))?
+            };
+            state.pinned = pinned;
+            store
+                .save_state(&state)
+                .map_err(|e| session_persistence_error(&e))?;
+        } else if !inner.sessions.contains_key(session_id) {
+            return Err(unknown_session(session_id));
+        }
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.pinned = pinned;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn toggle_session_task(
+        &self,
+        session_id: &SessionId,
+        task_id: &str,
+        status: TodoStatusDto,
+    ) -> Result<TodosDto, ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(ProtocolErrorDto {
+                code: "invalid_task".into(),
+                message: "Task id cannot be empty.".into(),
+                retryable: false,
+            });
+        }
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.sessions.contains_key(session_id) {
+            let loaded = self.load_session_from_disk(session_id)?;
+            inner.sessions.insert(session_id.clone(), loaded);
+        }
+        let session = inner
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| unknown_session(session_id))?;
+        let now = skarn_ai::now_millis();
+        let next_status = todo_status_from_dto(status);
+        let updated_todos = {
+            let mut plan = skarn_ai::plan::lock(&session.plan_store);
+            let Some(item) = plan.todos.iter_mut().find(|item| item.id == task_id) else {
+                return Err(ProtocolErrorDto {
+                    code: "task_not_found".into(),
+                    message: format!("Task '{task_id}' was not found in this session."),
+                    retryable: false,
+                });
+            };
+            item.status = next_status;
+            item.updated_at = now;
+            plan.todos.clone()
+        };
+        session.updated_at = now;
+        let durable = session.durable;
+        let state = durable.then(|| session_state(session_id, session));
+        drop(inner);
+
+        if let (true, Some(store), Some(state)) = (durable, store, state) {
+            store
+                .save_todos(session_id.as_str(), &updated_todos)
+                .map_err(|e| session_persistence_error(&e))?;
+            store
+                .save_state(&state)
+                .map_err(|e| session_persistence_error(&e))?;
+        }
+        let keys = self
+            .subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Ok(TodosDto {
+            session_id: session_id.clone(),
+            todos: updated_todos
+                .iter()
+                .map(|t| scrub_serializable(todo_dto(t), &keys))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn mutate_session_tasks(
+        &self,
+        session_id: &SessionId,
+        op: TaskMutationOp,
+    ) -> Result<TodosDto, ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.sessions.contains_key(session_id) {
+            let loaded = self.load_session_from_disk(session_id)?;
+            inner.sessions.insert(session_id.clone(), loaded);
+        }
+        let session = inner
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| unknown_session(session_id))?;
+        let now = skarn_ai::now_millis();
+        let updated_todos = {
+            let mut plan = skarn_ai::plan::lock(&session.plan_store);
+            match op {
+                TaskMutationOp::Add { title, active_form } => {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 500
+                        || trimmed.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
+                    {
+                        return Err(ProtocolErrorDto {
+                            code: "invalid_task".into(),
+                            message: "Task title must be a single non-empty line under 500 bytes.".into(),
+                            retryable: false,
+                        });
+                    }
+                    if plan.todos.len() >= 64 {
+                        return Err(ProtocolErrorDto {
+                            code: "task_limit_reached".into(),
+                            message: "Session task list is capped at 64 items.".into(),
+                            retryable: false,
+                        });
+                    }
+                    let clean_active = active_form
+                        .map(|af| af.trim().to_owned())
+                        .filter(|af| {
+                            !af.is_empty()
+                                && af.len() <= 500
+                                && !af.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
+                        });
+                    let mut next_num = plan.todos.len() + 1;
+                    let id = loop {
+                        let candidate = format!("todo-{next_num}");
+                        if !plan.todos.iter().any(|t| t.id == candidate) {
+                            break candidate;
+                        }
+                        next_num += 1;
+                    };
+                    plan.todos.push(skarn_ai::TodoItem {
+                        id,
+                        title: trimmed.to_owned(),
+                        status: skarn_ai::TodoStatus::Pending,
+                        active_form: clean_active,
+                        updated_at: now,
+                    });
+                }
+                TaskMutationOp::ClearCompleted => {
+                    plan.todos
+                        .retain(|item| item.status != skarn_ai::TodoStatus::Completed);
+                }
+                TaskMutationOp::ClearAll => {
+                    plan.todos.clear();
+                }
+            }
+            plan.todos.clone()
+        };
+        session.updated_at = now;
+        let durable = session.durable;
+        let state = durable.then(|| session_state(session_id, session));
+        drop(inner);
+
+        if let (true, Some(store), Some(state)) = (durable, store, state) {
+            store
+                .save_todos(session_id.as_str(), &updated_todos)
+                .map_err(|e| session_persistence_error(&e))?;
+            store
+                .save_state(&state)
+                .map_err(|e| session_persistence_error(&e))?;
+        }
+        let keys = self
+            .subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Ok(TodosDto {
+            session_id: session_id.clone(),
+            todos: updated_todos
+                .iter()
+                .map(|t| scrub_serializable(todo_dto(t), &keys))
+                .collect(),
+        })
     }
 
     /// Delete a session. Durable agent sessions also lose their on-disk store,
@@ -1861,6 +2183,9 @@ impl SessionEngine {
         session.durable = true;
         session.model = loaded.state.model.clone();
         session.mode = mode_from_disk(loaded.state.mode);
+        session.branch_name = loaded.state.branch_name.clone();
+        session.pinned = loaded.state.pinned;
+        session.reasoning_effort = loaded.state.reasoning_effort.clone();
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -2150,6 +2475,23 @@ impl SessionEngine {
                 } else {
                     Vec::new()
                 },
+                created_at: (session.created_at != 0).then_some(session.created_at),
+                updated_at: (session.updated_at != 0).then_some(session.updated_at),
+                model_id: if key_available {
+                    session.model.as_deref().map(|m| redact_with_keys(m, &keys))
+                } else {
+                    None
+                },
+                branch_name: if key_available {
+                    session
+                        .branch_name
+                        .as_deref()
+                        .map(|b| redact_with_keys(b, &keys))
+                } else {
+                    None
+                },
+                pinned: session.pinned,
+                reasoning_effort: session.reasoning_effort.clone(),
             });
             for message in &session.messages {
                 messages.push(MessageDto {
@@ -2316,6 +2658,9 @@ impl SessionEngine {
                     todos: plan.todos.iter().map(todo_dto).collect(),
                     queue: session.queue.clone(),
                     subagents: Vec::new(),
+                    branch_name: session.branch_name.clone(),
+                    pinned: session.pinned,
+                    reasoning_effort: session.reasoning_effort.clone(),
                 }
             })
             .collect()
@@ -2706,9 +3051,10 @@ impl SessionEngine {
             {
                 return Err(stale_session());
             }
-            if request.prompt.trim().is_empty() {
+            if request.prompt.trim().is_empty() && !has_image_attachments(&request.attachments) {
                 return Err(invalid_queue("A queued prompt cannot be empty."));
             }
+            validate_attachments(&request.attachments)?;
             let identity = serde_json::json!({ "kind": "agent", "request": &request });
             if self.send_duplicate(&request_id, &identity)? {
                 return Ok(());
@@ -2751,11 +3097,15 @@ impl SessionEngine {
         match mutation {
             QueueMutation::Update(id, request) => {
                 let request = *request;
-                if &request.session_id != session_id || request.prompt.trim().is_empty() {
+                if &request.session_id != session_id
+                    || (request.prompt.trim().is_empty()
+                        && !has_image_attachments(&request.attachments))
+                {
                     return Err(invalid_queue(
                         "The queued prompt must target its existing session and contain text.",
                     ));
                 }
+                validate_attachments(&request.attachments)?;
                 let item = session
                     .queue
                     .iter_mut()
@@ -2921,6 +3271,7 @@ impl SessionEngine {
         if envelope_session.is_some_and(|session| session != payload.session_id) {
             return Err(stale_session());
         }
+        let validated_images = validate_attachments(&payload.attachments)?;
         let api_key = self.fetch_api_key()?;
         let mut model = self.resolve_model_for_dispatch(payload.model_id.as_deref())?;
         let root = self
@@ -2929,6 +3280,9 @@ impl SessionEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or_else(no_workspace)?;
+        let branch_name = skarn_git::open_repo(&root)
+            .ok()
+            .and_then(|repo| repo.current_branch());
         let base_url = self.base_url();
         let catalog_snapshot = self.catalog_models();
         let previous_cap = model.tool_capability;
@@ -2973,6 +3327,17 @@ impl SessionEngine {
         session.auto_approve = matches!(payload.mode, AgentModeDto::FullAccess);
         session.durable = true;
         session.updated_at = skarn_ai::now_millis();
+        if session.branch_name.is_none() {
+            session.branch_name = branch_name;
+        }
+        if let Some(ref raw_effort) = payload.reasoning_effort {
+            session.reasoning_effort = skarn_ai::normalize_reasoning_effort(raw_effort);
+        }
+        let effective_effort = payload
+            .reasoning_effort
+            .as_deref()
+            .and_then(skarn_ai::normalize_reasoning_effort)
+            .or_else(|| session.reasoning_effort.clone());
         if session.restored_park {
             // A new turn supersedes a restored park: it can never execute.
             session.pending_approval = None;
@@ -2981,7 +3346,14 @@ impl SessionEngine {
             session.restored_park = false;
         }
         let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
-        let tail = conversation_tail(session);
+        let mut tail = conversation_tail(session);
+        if !validated_images.is_empty() {
+            if let Some(last) = tail.last_mut() {
+                if last.role == skarn_ai::Role::User {
+                    last.images = validated_images;
+                }
+            }
+        }
         let plan_store = session.plan_store.clone();
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
@@ -3033,7 +3405,7 @@ impl SessionEngine {
         if let Some(temp) = payload.temperature {
             input = input.with_temperature(temp);
         }
-        if let Some(ref effort) = payload.reasoning_effort {
+        if let Some(ref effort) = effective_effort {
             input = input.with_reasoning_effort(effort.clone());
         }
         let mut tool_settings = agent_tool_settings(&self.config.agent, self.brave_key());
@@ -4026,7 +4398,8 @@ impl SessionEngine {
             price_per_1k_output: 0.0,
             supports_streaming: true,
             tool_capability: ToolCapability::Unknown,
-            reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: String::new(),
         };
@@ -4079,7 +4452,8 @@ impl SessionEngine {
             price_per_1k_output: 0.0,
             supports_streaming: true,
             tool_capability: ToolCapability::Unknown,
-            reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
             available: true,
             family: String::new(),
         };
@@ -5006,7 +5380,7 @@ fn redact_with_keys(text: &str, keys: &[String]) -> String {
         keys: keys.iter().filter(|key| !key.is_empty()).cloned().collect(),
         ..Default::default()
     };
-    buffer.push(text, "", true)
+    skarn_ai::scrub_image_data_urls(&buffer.push(text, "", true))
 }
 
 fn emit_subagent_delta<R: tauri::Runtime>(
@@ -5329,6 +5703,60 @@ impl skarn_ai::SubagentBackend for DesktopSubagentBackend {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+fn has_image_attachments(attachments: &[skarn_protocol::AttachmentDto]) -> bool {
+    attachments
+        .iter()
+        .any(|att| att.kind == AttachmentKindDto::Image)
+}
+
+fn validate_attachments(
+    attachments: &[skarn_protocol::AttachmentDto],
+) -> Result<Vec<skarn_ai::ImageAttachment>, ProtocolErrorDto> {
+    let mut images = Vec::new();
+    for att in attachments {
+        match att.kind {
+            AttachmentKindDto::File | AttachmentKindDto::Selection | AttachmentKindDto::Symbol => {
+                if att.path.is_none() {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_attachment".into(),
+                        message: "File, selection, and symbol attachments require a workspace path."
+                            .into(),
+                        retryable: false,
+                    });
+                }
+            }
+            AttachmentKindDto::Image => {
+                if images.len() >= skarn_ai::MAX_IMAGES_PER_MESSAGE {
+                    return Err(ProtocolErrorDto {
+                        code: "invalid_attachment".into(),
+                        message: format!(
+                            "Too many image attachments (max {} per message).",
+                            skarn_ai::MAX_IMAGES_PER_MESSAGE
+                        ),
+                        retryable: false,
+                    });
+                }
+                let mime = att.mime_type.as_deref().unwrap_or("");
+                let data = att.data_base64.as_deref().unwrap_or("");
+                let validated = skarn_ai::validate_image_attachment(
+                    mime,
+                    data,
+                    att.name.clone(),
+                    att.width,
+                    att.height,
+                )
+                .map_err(|msg| ProtocolErrorDto {
+                    code: "invalid_attachment".into(),
+                    message: msg,
+                    retryable: false,
+                })?;
+                images.push(validated);
+            }
+        }
+    }
+    Ok(images)
+}
+
 /// The agent turn's system prompt: the mode-correct approval note, the
 /// reasoning-depth line, the user's extra instructions, and the editor
 /// reference (path/language/selection/dirty — never the file text; the
@@ -5339,10 +5767,18 @@ fn system_prompt(
     rules_instructions: &str,
 ) -> String {
     let depth_instructions = match payload.reasoning_effort.as_deref() {
-        Some("none") => "\nReasoning depth: Off. Provide direct answers without extended thinking preamble.",
-        Some("max") => "\nReasoning depth: Maximum. Provide deep, rigorous chain of thought. Analyze all edge cases, potential failure modes, and architectural implications before executing actions.",
-        Some("quick") => "\nReasoning depth: Quick. Be concise and direct. Focus on immediate solution without excessive explanation.",
-        _ => "\nReasoning depth: Standard. Balanced reasoning with clear explanations and thorough verification.",
+        Some("none" | "disabled") => {
+            "\nReasoning depth: Off. Provide direct answers without extended thinking preamble."
+        }
+        Some("max" | "xhigh" | "high") => {
+            "\nReasoning depth: Maximum. Provide deep, rigorous chain of thought. Analyze all edge cases, potential failure modes, and architectural implications before executing actions."
+        }
+        Some("quick" | "low" | "minimal") => {
+            "\nReasoning depth: Quick. Be concise and direct. Focus on immediate solution without excessive explanation."
+        }
+        _ => {
+            "\nReasoning depth: Standard. Balanced reasoning with clear explanations and thorough verification."
+        }
     };
 
     let custom_sys = match payload.system_instructions.as_deref() {
@@ -5375,12 +5811,39 @@ fn system_prompt(
     } else {
         let mut section = String::from("\n\nAttached context references:");
         for attachment in &payload.attachments {
+            if attachment.kind == AttachmentKindDto::Image {
+                let name = attachment
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("pasted-image");
+                let mime = attachment.mime_type.as_deref().unwrap_or("image/png");
+                let approx_bytes = attachment
+                    .data_base64
+                    .as_deref()
+                    .and_then(|d| {
+                        let b64 = d.split_once(',').map(|(_, b)| b).unwrap_or(d);
+                        skarn_ai::validate_image_attachment(mime, b64, None, None, None)
+                            .ok()
+                            .map(|img| img.decoded_bytes)
+                    })
+                    .unwrap_or(0);
+                section.push_str(&format!("\n- [image] {name} ({mime}, {approx_bytes}B)"));
+                continue;
+            }
             let kind_label = match attachment.kind {
                 AttachmentKindDto::File => "file",
                 AttachmentKindDto::Selection => "selection",
                 AttachmentKindDto::Symbol => "symbol",
+                AttachmentKindDto::Image => "image",
             };
-            section.push_str(&format!("\n- [{}] {}", kind_label, attachment.path.as_str()));
+            let path_str = attachment
+                .path
+                .as_ref()
+                .map(|p| p.as_str())
+                .unwrap_or("<unknown>");
+            section.push_str(&format!("\n- [{kind_label}] {path_str}"));
             if let Some(label) = attachment.label.as_deref().filter(|l| !l.trim().is_empty()) {
                 section.push_str(&format!(" ({})", label.trim()));
             }
@@ -5621,7 +6084,12 @@ fn conversation_tail(session: &ChatSession) -> Vec<ChatMessage> {
 }
 
 fn title_from(text: &str) -> String {
-    text.lines()
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "Image prompt".to_owned();
+    }
+    trimmed
+        .lines()
         .next()
         .unwrap_or_default()
         .chars()
@@ -5761,6 +6229,9 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
         plan: plan_state_from_live(&skarn_ai::plan::snapshot(&session.plan_store)),
         parks,
         compaction: session.compaction,
+        reasoning_effort: session.reasoning_effort.clone(),
+        pinned: session.pinned,
+        branch_name: session.branch_name.clone(),
     }
 }
 
@@ -5829,20 +6300,19 @@ pub(crate) fn model_dto(model: &Model) -> ModelDto {
             ToolCapability::Unsupported => ToolCapabilityDto::Unsupported,
             ToolCapability::Unknown => ToolCapabilityDto::Unknown,
         },
-        reasoning_capability: match model.reasoning_capability {
-            skarn_ai::ReasoningCapability::Native => skarn_protocol::ReasoningCapabilityDto::Native,
-            skarn_ai::ReasoningCapability::Unsupported => {
-                skarn_protocol::ReasoningCapabilityDto::Unsupported
-            }
-            skarn_ai::ReasoningCapability::Unknown => {
-                skarn_protocol::ReasoningCapabilityDto::Unknown
-            }
+        reasoning_capability: ReasoningCapabilityDto {
+            kind: match model.reasoning_capability.kind {
+                skarn_ai::ReasoningKind::None => ReasoningKindDto::None,
+                skarn_ai::ReasoningKind::Toggle => ReasoningKindDto::Toggle,
+                skarn_ai::ReasoningKind::Levels => ReasoningKindDto::Levels,
+                skarn_ai::ReasoningKind::Budget => ReasoningKindDto::Budget,
+            },
+            supported_levels: model.reasoning_capability.supported_levels.clone(),
+            default_level: model.reasoning_capability.default_level.clone(),
+            mandatory: model.reasoning_capability.mandatory,
+            supports_custom_passthrough: model.reasoning_capability.supports_custom_passthrough,
         },
-        reasoning_modes: model
-            .reasoning_modes()
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        supports_vision: model.supports_vision,
     }
 }
 
@@ -6243,6 +6713,15 @@ fn plan_approval_dto(plan: &skarn_ai::PlanDraft, api_key: &str) -> PlanApprovalD
     }
 }
 
+fn todo_status_from_dto(status: TodoStatusDto) -> skarn_ai::TodoStatus {
+    match status {
+        TodoStatusDto::Pending => skarn_ai::TodoStatus::Pending,
+        TodoStatusDto::InProgress => skarn_ai::TodoStatus::InProgress,
+        TodoStatusDto::Completed => skarn_ai::TodoStatus::Completed,
+        TodoStatusDto::Blocked => skarn_ai::TodoStatus::Blocked,
+    }
+}
+
 fn todo_dto(todo: &skarn_ai::TodoItem) -> TodoDto {
     TodoDto {
         id: todo.id.clone(),
@@ -6251,7 +6730,10 @@ fn todo_dto(todo: &skarn_ai::TodoItem) -> TodoDto {
             skarn_ai::TodoStatus::Pending => TodoStatusDto::Pending,
             skarn_ai::TodoStatus::InProgress => TodoStatusDto::InProgress,
             skarn_ai::TodoStatus::Completed => TodoStatusDto::Completed,
+            skarn_ai::TodoStatus::Blocked => TodoStatusDto::Blocked,
         },
+        active_form: todo.active_form.clone(),
+        updated_at: todo.updated_at,
     }
 }
 
@@ -6861,7 +7343,8 @@ mod tests {
                 price_per_1k_output: 0.0,
                 supports_streaming: true,
                 tool_capability: ToolCapability::Supported,
-                reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                supports_vision: false,
                 available: true,
                 family: "test".into(),
             }],
@@ -9304,6 +9787,8 @@ mod tests {
                     id: "t1".into(),
                     title: "restore me".into(),
                     status: skarn_ai::TodoStatus::InProgress,
+                    active_form: None,
+                    updated_at: 0,
                 }],
             )
             .expect("save todos");
@@ -9397,6 +9882,8 @@ mod tests {
                     id: "t1".into(),
                     title: "Read the router".into(),
                     status: skarn_ai::TodoStatus::Completed,
+                    active_form: None,
+                    updated_at: 0,
                 }],
             )
             .expect("save todos");
@@ -10650,7 +11137,8 @@ mod tests {
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unsupported,
-                    reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                    reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                    supports_vision: false,
                     available: true,
                     family: String::new(),
                 },
@@ -10662,7 +11150,8 @@ mod tests {
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unknown,
-                    reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                    reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                    supports_vision: false,
                     available: true,
                     family: String::new(),
                 },
@@ -10674,7 +11163,8 @@ mod tests {
                     price_per_1k_output: 0.0,
                     supports_streaming: true,
                     tool_capability: ToolCapability::Unsupported,
-                    reasoning_capability: skarn_ai::ReasoningCapability::Unknown,
+                    reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                    supports_vision: false,
                     available: false,
                     family: String::new(),
                 },
@@ -11359,10 +11849,15 @@ mod tests {
         let mut cmd = send_agent("req-rules-1", "sess-rules", "rules check");
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd {
             request.attachments.push(skarn_protocol::AttachmentDto {
-                path: skarn_protocol::WorkspacePath::new("NOTES.md").unwrap(),
+                path: Some(skarn_protocol::WorkspacePath::new("NOTES.md").unwrap()),
                 kind: skarn_protocol::AttachmentKindDto::File,
                 selection: None,
                 label: Some("Primary note".into()),
+                mime_type: None,
+                data_base64: None,
+                name: None,
+                width: None,
+                height: None,
             });
         }
         state.dispatch(&app, envelope(&state, cmd)).expect("send_agent");
@@ -11572,5 +12067,212 @@ mod tests {
         assert!(root.join("NOTES.md").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w1_session_effort_isolation_pin_persistence_task_commands_and_image_bounds() {
+        let app = mock_app_handle();
+        let root = temp_workspace("w1-desktop");
+        let app_data_dir = temp_workspace("w1-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+        let server = mock_gateway(vec![("describe image", answer_round_sse("seen", 0.001))], true);
+        let settings = gateway_settings(server.uri());
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::OpenFolderAt {
+                        root: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .expect("open folder");
+
+        // 1. Create two sessions; setting effort in A does not mutate B.
+        let sess_a = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new session A")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let sess_b = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new session B")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetSessionReasoningEffort {
+                        session_id: sess_a.clone(),
+                        effort: Some("xhigh".into()),
+                    },
+                ),
+            )
+            .expect("set effort on A");
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetSessionPinned {
+                        session_id: sess_a.clone(),
+                        pinned: true,
+                    },
+                ),
+            )
+            .expect("pin A");
+
+        let boot = state.bootstrap();
+        let dto_a = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_a)
+            .unwrap();
+        let dto_b = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_b)
+            .unwrap();
+        assert_eq!(dto_a.reasoning_effort.as_deref(), Some("xhigh"));
+        assert!(dto_a.pinned);
+        assert!(dto_a.created_at.is_some());
+        assert!(dto_a.updated_at.is_some());
+        assert_ne!(dto_b.reasoning_effort.as_deref(), Some("xhigh"));
+        assert!(!dto_b.pinned);
+
+        // Reload from disk preserves pinned + reasoning_effort
+        let store = skarn_ai::AgentSessionStore::new(&root);
+        let reloaded = store.load_state(sess_a.as_str()).unwrap().unwrap();
+        assert!(reloaded.pinned);
+        assert_eq!(reloaded.reasoning_effort.as_deref(), Some("xhigh"));
+
+        // 2. Task mutations write to PlanStore + todos.json and emit TodosChanged
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::MutateSessionTasks {
+                        session_id: sess_a.clone(),
+                        op: skarn_protocol::TaskMutationOp::Add {
+                            title: "Run tests".into(),
+                            active_form: Some("Running tests".into()),
+                        },
+                    },
+                ),
+            )
+            .expect("add task");
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::ToggleSessionTask {
+                        session_id: sess_a.clone(),
+                        task_id: "todo-1".into(),
+                        status: TodoStatusDto::Completed,
+                    },
+                ),
+            )
+            .expect("toggle task");
+        let saved_todos = store.load_todos(sess_a.as_str()).unwrap();
+        assert_eq!(saved_todos.len(), 1);
+        assert_eq!(saved_todos[0].status, skarn_ai::TodoStatus::Completed);
+        assert_eq!(saved_todos[0].active_form.as_deref(), Some("Running tests"));
+
+        // 3. Multimodal image attachment validation (rejects bad MIME / >4 images; accepts valid PNG)
+        let mut bad_mime = send_agent("req-bad-mime", sess_a.as_str(), "describe image");
+        if let FrontendCommand::SendAgent { request, .. } = &mut bad_mime {
+            request.attachments.push(skarn_protocol::AttachmentDto {
+                path: None,
+                kind: skarn_protocol::AttachmentKindDto::Image,
+                selection: None,
+                label: None,
+                mime_type: Some("image/svg+xml".into()),
+                data_base64: Some("PHN2Zz4=".into()),
+                name: Some("bad.svg".into()),
+                width: None,
+                height: None,
+            });
+        }
+        let err = state
+            .dispatch_result(&app, envelope(&state, bad_mime))
+            .expect_err("svg mime rejected");
+        assert_eq!(err.code, "invalid_attachment");
+
+        let mut too_many = send_agent("req-too-many", sess_a.as_str(), "describe image");
+        if let FrontendCommand::SendAgent { request, .. } = &mut too_many {
+            for idx in 0..5 {
+                request.attachments.push(skarn_protocol::AttachmentDto {
+                    path: None,
+                    kind: skarn_protocol::AttachmentKindDto::Image,
+                    selection: None,
+                    label: None,
+                    mime_type: Some("image/png".into()),
+                    data_base64: Some("iVBORw0KGgo=".into()),
+                    name: Some(format!("img-{idx}.png")),
+                    width: None,
+                    height: None,
+                });
+            }
+        }
+        let err = state
+            .dispatch_result(&app, envelope(&state, too_many))
+            .expect_err(">4 images rejected");
+        assert_eq!(err.code, "invalid_attachment");
+
+        let mut valid_img = send_agent("req-good-img", sess_a.as_str(), "describe image");
+        if let FrontendCommand::SendAgent { request, .. } = &mut valid_img {
+            request.attachments.push(skarn_protocol::AttachmentDto {
+                path: None,
+                kind: skarn_protocol::AttachmentKindDto::Image,
+                selection: None,
+                label: None,
+                mime_type: Some("image/png".into()),
+                data_base64: Some("iVBORw0KGgo=".into()),
+                name: Some("clip.png".into()),
+                width: Some(1),
+                height: Some(1),
+            });
+        }
+        state
+            .dispatch(&app, envelope(&state, valid_img))
+            .expect("valid image dispatches");
+        wait_for(&state, |event| {
+            matches!(event.payload, FrontendEvent::AgentTurnDone(_))
+        });
+
+        let reqs = tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let wire_body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(wire_body.contains("data:image/png;base64,iVBORw0KGgo="));
+
+        // Zero raw base64 in transcript, telemetry, or events
+        let transcript = std::fs::read_to_string(
+            store
+                .session_dir(sess_a.as_str())
+                .unwrap()
+                .join(skarn_ai::TRANSCRIPT_FILE),
+        )
+        .unwrap();
+        assert!(!transcript.contains("iVBORw0KGgo="));
+        for rec in state.sessions().telemetry_snapshot() {
+            let s = serde_json::to_string(&rec).unwrap();
+            assert!(!s.contains("iVBORw0KGgo="));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
     }
 }

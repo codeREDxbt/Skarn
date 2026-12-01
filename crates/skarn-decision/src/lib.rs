@@ -106,8 +106,37 @@ pub fn scrub_secrets_with_keys(input: &str, registered_keys: &[&str]) -> String 
     working = redact_header_or_kv(&working, "x-goog-api-key");
     working = redact_header_or_kv(&working, "api_key");
     working = redact_header_or_kv(&working, "apikey");
+    working = scrub_image_data_urls(&working);
 
     working
+}
+
+fn scrub_image_data_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("data:image/") {
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + "data:".len()..];
+        if let Some(semi_idx) = after_prefix.find(";base64,") {
+            let mime = &after_prefix[..semi_idx];
+            if mime.len() <= 32 && !mime.chars().any(char::is_whitespace) {
+                let b64_start = semi_idx + ";base64,".len();
+                let b64_tail = &after_prefix[b64_start..];
+                let b64_len = b64_tail
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                    .count();
+                let approx_bytes = (b64_len * 3) / 4;
+                out.push_str(&format!("[image: {mime}, {approx_bytes}B]"));
+                rest = &b64_tail[b64_len..];
+                continue;
+            }
+        }
+        out.push_str("data:image/");
+        rest = &rest[idx + "data:image/".len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_token_char(b: u8) -> bool {
