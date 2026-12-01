@@ -38,6 +38,7 @@ fn reveal_failed(cause: std::io::Error) -> ProtocolErrorDto {
         code: "reveal_failed".into(),
         message: format!("Could not open the file manager: {cause}"),
         retryable: true,
+        ..Default::default()
     }
 }
 
@@ -1072,6 +1073,7 @@ fn validate_decision_endpoint_url(raw: &str, label: &str) -> Result<String, Prot
         code: "invalid_decision_provider_url".into(),
         message: format!("{label} endpoint URL `{trimmed}` is invalid: {err}"),
         retryable: false,
+        ..Default::default()
     })?;
     let host = parsed.host_str().unwrap_or_default();
     let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
@@ -1084,6 +1086,7 @@ fn validate_decision_endpoint_url(raw: &str, label: &str) -> Result<String, Prot
                 "{label} endpoint URL `{trimmed}` must use https:// (http:// is allowed only for loopback addresses)."
             ),
             retryable: false,
+            ..Default::default()
         }),
     }
 }
@@ -1099,6 +1102,7 @@ fn normalize_provider_order(ids: &[String]) -> Result<Vec<String>, ProtocolError
                     "Unknown decision provider `{id}`. Allowed: laya, jev, gemini, custom."
                 ),
                 retryable: false,
+                ..Default::default()
             });
         }
         if !out.contains(&id) {
@@ -1110,6 +1114,7 @@ fn normalize_provider_order(ids: &[String]) -> Result<Vec<String>, ProtocolError
             code: "invalid_decision_provider_order".into(),
             message: "Decision provider order cannot be empty.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(out)
@@ -1217,6 +1222,7 @@ fn normalize_provider_harness_id(raw: &str) -> Result<String, ProtocolErrorDto> 
             code: "invalid_provider_id".into(),
             message: "Provider id must be a non-empty identifier without whitespace or control characters.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(trimmed)
@@ -1229,6 +1235,7 @@ fn validate_harness_model_id(raw: &str) -> Result<String, ProtocolErrorDto> {
             code: "invalid_model".into(),
             message: "Model id must be non-empty, <= 512 characters, and contain no control characters.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(trimmed.to_owned())
@@ -1348,6 +1355,7 @@ fn validate_keybind_patch(
                 "The {label} keybind must be one chord such as Ctrl+S (got \"{trimmed}\")."
             ),
             retryable: false,
+            ..Default::default()
         }),
     }
 }
@@ -1408,6 +1416,7 @@ impl ExternalUrlRejection {
             code: "external_url_rejected".into(),
             message: format!("Blocked external link: {}", self.message()),
             retryable: false,
+            ..Default::default()
         }
     }
 }
@@ -2230,6 +2239,7 @@ fn workflow_run_not_found() -> ProtocolErrorDto {
         code: "workflow_run_not_found".into(),
         message: "No workflow run is active for that request.".into(),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -2245,6 +2255,7 @@ fn workflow_spec_error(error: skarn_workflow::WorkflowError) -> ProtocolErrorDto
         code: code.into(),
         message: error.to_string(),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -2253,6 +2264,7 @@ fn workflow_persistence_error(error: skarn_workflow::WorkflowError) -> ProtocolE
         code: "workflow_resume_rejected".into(),
         message: error.to_string(),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -2271,6 +2283,7 @@ fn workflow_budget_exhausted_error(max_cost_usd: f64, spent_usd: f64) -> Protoco
             "This run reached its ${max_cost_usd:.2} cost cap{spend}. A resume cannot raise the confirmed budget: start a new run and confirm a new budget to continue."
         ),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -2360,6 +2373,7 @@ fn build_workflow_spec(
                     "The workflow script runs `{command}`, which is not in the confirmed command set."
                 ),
                 retryable: false,
+                ..Default::default()
             });
         }
     }
@@ -3294,6 +3308,7 @@ impl DesktopState {
             code: error.code.into(),
             message: error.message,
             retryable: error.code == "stale_buffer_version" || error.code == "io_error",
+            ..Default::default()
         }
     }
 
@@ -3303,6 +3318,7 @@ impl DesktopState {
             code: "no_workspace".into(),
             message: "Open a folder first.".into(),
             retryable: false,
+            ..Default::default()
         }
     }
 
@@ -3570,6 +3586,7 @@ impl DesktopState {
                 code: "no_workspace".into(),
                 message: "Open a folder first.".into(),
                 retryable: false,
+                ..Default::default()
             }),
         }
     }
@@ -3619,6 +3636,7 @@ impl DesktopState {
                         code: "invalid_model".into(),
                         message: "The active model id cannot be empty.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 if trimmed.len() > 512 {
@@ -3626,6 +3644,7 @@ impl DesktopState {
                         code: "invalid_model".into(),
                         message: "The active model id is too long.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 Some(trimmed)
@@ -3646,6 +3665,7 @@ impl DesktopState {
                 code: "model_selection_failed".into(),
                 message: format!("Could not load settings while selecting the model: {error}"),
                 retryable: true,
+                ..Default::default()
             }
         })?;
         settings.skarn.active_model = canonical.clone();
@@ -3654,12 +3674,16 @@ impl DesktopState {
                 code: "model_selection_failed".into(),
                 message: format!("Could not save the selected model: {error}"),
                 retryable: true,
+                ..Default::default()
             }
         })?;
 
-        // Persistence succeeded: update the live fallback before publishing the
-        // authoritative bootstrap to either window.
+        // Persistence succeeded: update the live fallback and active session
+        // before publishing the authoritative bootstrap to either window.
         self.sessions.set_active_model_id(canonical.clone());
+        if let Some(ref model_id) = canonical {
+            self.sessions.set_active_session_model(model_id);
+        }
         let snapshot = self.bootstrap();
         self.record_event(
             app,
@@ -3680,6 +3704,7 @@ impl DesktopState {
                 code: "invalid_model".into(),
                 message: "The active model id cannot be empty.".into(),
                 retryable: false,
+                ..Default::default()
             })
     }
 
@@ -3766,6 +3791,7 @@ impl DesktopState {
                 code: "invalid_settings_patch".into(),
                 message: "Settings update must change at least one field.".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
 
@@ -3783,6 +3809,7 @@ impl DesktopState {
                             "Theme must be one of: skarn-dark, galaxy, dark, space-black, light, system."
                                 .into(),
                         retryable: false,
+                        ..Default::default()
                     }),
                 }
             }
@@ -3801,6 +3828,7 @@ impl DesktopState {
                         skarn_settings::EDITOR_FONT_SIZE_MAX
                     ),
                     retryable: false,
+                    ..Default::default()
                 });
             }
         }
@@ -3816,6 +3844,7 @@ impl DesktopState {
                         skarn_settings::EDITOR_TAB_SIZE_MAX
                     ),
                     retryable: false,
+                    ..Default::default()
                 });
             }
         }
@@ -3842,6 +3871,7 @@ impl DesktopState {
                                 skarn_settings::KNOWN_PROVIDER_IDS.join(", ")
                             ),
                             retryable: false,
+                            ..Default::default()
                         });
                     }
                     if !kept.iter().any(|seen| seen == id) {
@@ -3860,6 +3890,7 @@ impl DesktopState {
                 code: "settings_load_failed".into(),
                 message: format!("Failed to load settings: {error}"),
                 retryable: true,
+                ..Default::default()
             })?;
         if let Some(reduced_motion) = patch.reduced_motion {
             settings.ui.reduce_motion = reduced_motion;
@@ -3945,6 +3976,7 @@ impl DesktopState {
                         code: "invalid_decision_provider_model".into(),
                         message: "Jev model id cannot be empty.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 settings.decision_providers.jev_model = trimmed.to_owned();
@@ -3959,6 +3991,7 @@ impl DesktopState {
                         code: "invalid_decision_provider_model".into(),
                         message: "Gemini model id cannot be empty.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 settings.decision_providers.gemini_model = trimmed.to_owned();
@@ -4032,6 +4065,7 @@ impl DesktopState {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save workspace override: {error}"),
                         retryable: true,
+                        ..Default::default()
                     })?;
             }
         }
@@ -4044,6 +4078,7 @@ impl DesktopState {
                 code: "settings_save_failed".into(),
                 message: format!("Failed to save settings: {error}"),
                 retryable: true,
+                ..Default::default()
             })?;
 
         self.sessions
@@ -4284,6 +4319,7 @@ impl DesktopState {
                 code: "protocol_version_mismatch".into(),
                 message: "Unsupported protocol version.".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
         if envelope.core_instance_id.as_ref() != Some(&self.log.core_instance_id()) {
@@ -4291,6 +4327,7 @@ impl DesktopState {
                 code: "stale_core_instance".into(),
                 message: "Request a fresh bootstrap snapshot.".into(),
                 retryable: true,
+                ..Default::default()
             });
         }
         // The Z3 session commands carry their session in the payload; the
@@ -4341,6 +4378,7 @@ impl DesktopState {
                 code: "stale_workspace_or_session".into(),
                 message: "Request a fresh bootstrap snapshot.".into(),
                 retryable: true,
+                ..Default::default()
             });
         }
         let request_id = envelope.request_id.clone();
@@ -4370,6 +4408,7 @@ impl DesktopState {
                 code: "stale_session".into(),
                 message: "The command and envelope must target the same session.".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
         match envelope.payload {
@@ -4706,6 +4745,7 @@ impl DesktopState {
                     code: "invalid_region_size".into(),
                     message: "Region size must be a finite number.".into(),
                     retryable: false,
+                    ..Default::default()
                 })?;
                 if let Some(layout) = self.apply_resize(region, clamped) {
                     self.record_event(
@@ -4724,6 +4764,7 @@ impl DesktopState {
                     code: "layout_save_failed".into(),
                     message: format!("Failed to save the layout: {error}"),
                     retryable: true,
+                    ..Default::default()
                 })?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
@@ -4741,6 +4782,7 @@ impl DesktopState {
                     code: "no_workspace".into(),
                     message: "Open a folder first.".into(),
                     retryable: false,
+                    ..Default::default()
                 })?;
                 let log = Arc::clone(&self.log);
                 let handle = app.clone();
@@ -4777,6 +4819,7 @@ impl DesktopState {
                         code: "external_open_failed".into(),
                         message: format!("Could not open the link: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
@@ -4790,6 +4833,7 @@ impl DesktopState {
                     code: "logs_unavailable".into(),
                     message: format!("Could not open the log directory: {error}"),
                     retryable: true,
+                    ..Default::default()
                 })?;
                 reveal_in_file_explorer(&dir)?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
@@ -4807,6 +4851,7 @@ impl DesktopState {
                         code: "use_folder_picker".into(),
                         message: "Choose a folder with the native picker.".into(),
                         retryable: false,
+                        ..Default::default()
                     })?;
                 self.attach_workspace(root).map_err(Self::workspace_error)?;
                 self.publish_hot_exit_restore(app, Some(request_id.clone()));
@@ -4852,6 +4897,7 @@ impl DesktopState {
                     code: "no_workspace".into(),
                     message: "Open a folder first.".into(),
                     retryable: false,
+                    ..Default::default()
                 })?;
                 reveal_in_file_explorer(&root.join(path.as_str()))?;
                 Ok(CommandResultDto::Snapshot(Box::new(self.bootstrap())))
@@ -5278,6 +5324,7 @@ impl DesktopState {
                     code: "no_workspace".into(),
                     message: "Open the workflow's workspace before resuming it.".into(),
                     retryable: false,
+                    ..Default::default()
                 })?;
                 let run_id = skarn_workflow::RunId::from(run_id);
                 let spec = skarn_workflow::load_workflow_spec(&root, &run_id)
@@ -5287,6 +5334,7 @@ impl DesktopState {
                         code: "workflow_resume_rejected".into(),
                         message: error.to_string(),
                         retryable: false,
+                        ..Default::default()
                     })?;
                 // Synchronous preflight: a cap that already fired is a terminal
                 // state. Refuse before any host, worker, or event exists, and
@@ -5304,6 +5352,7 @@ impl DesktopState {
                         code: "workflow_already_completed".into(),
                         message: "A completed workflow cannot be resumed or charged again.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 // Durable ledger evidence: an unfinished tool effect, or an
@@ -5319,6 +5368,7 @@ impl DesktopState {
                                 "The tool-effect ledger cannot be verified, so resume is refused: {message}"
                             ),
                             retryable: false,
+                            ..Default::default()
                         });
                     }
                     Err(error) => return Err(workflow_persistence_error(error)),
@@ -5328,6 +5378,7 @@ impl DesktopState {
                         code: "workflow_partial_effects".into(),
                         message: workflow_partial_effects_message(partial),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 // Fail closed before a worker or event exists: a resume that
@@ -5347,6 +5398,7 @@ impl DesktopState {
                         code: "workflow_incomplete_asks".into(),
                         message: workflow_incomplete_asks_message(&pending),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 self.launch_workflow(
@@ -5520,6 +5572,7 @@ impl DesktopState {
                             code: "laya_install_failed".into(),
                             message: skarn_decision::scrub_secrets(&err.to_string()),
                             retryable: true,
+                            ..Default::default()
                         })?;
                 }
                 if let Ok(mut settings) = self.layout_store.load_settings() {
@@ -5565,6 +5618,7 @@ impl DesktopState {
                             code: "laya_not_installed".into(),
                             message: "Install Laya before running the runtime self-test.".into(),
                             retryable: false,
+                            ..Default::default()
                         });
                     }
                 };
@@ -5579,6 +5633,7 @@ impl DesktopState {
                     code: "laya_self_test_failed".into(),
                     message: skarn_decision::scrub_secrets(&err.to_string()),
                     retryable: true,
+                    ..Default::default()
                 })?;
                 let dto = LayaSelfTestReportDto {
                     passed: report.passed,
@@ -5610,6 +5665,7 @@ impl DesktopState {
                     code: "laya_rollback_failed".into(),
                     message: skarn_decision::scrub_secrets(&err.to_string()),
                     retryable: false,
+                    ..Default::default()
                 })?;
                 let provider_status = self.refresh_decision_view_in_memory();
                 let laya_status = provider_status.laya.clone();
@@ -5632,6 +5688,7 @@ impl DesktopState {
                     code: "laya_uninstall_failed".into(),
                     message: skarn_decision::scrub_secrets(&err.to_string()),
                     retryable: true,
+                    ..Default::default()
                 })?;
                 *self
                     .laya_last_self_test
@@ -5692,6 +5749,7 @@ impl DesktopState {
                         code: "decision_eval_failed".into(),
                         message: format!("Could not load golden traces fixture: {err}"),
                         retryable: false,
+                        ..Default::default()
                     })?;
                 let mut providers = skarn_decision::build_default_ab_providers();
                 if include_live_cloud && !self.trust.effective_local_only() {
@@ -5726,6 +5784,7 @@ impl DesktopState {
                     code: "decision_eval_failed".into(),
                     message: format!("Could not create isolated eval workspace: {err}"),
                     retryable: true,
+                    ..Default::default()
                 })?;
                 let eval_root_run = eval_root.clone();
                 let report = run_blocking_async(async move {
@@ -5790,6 +5849,7 @@ impl DesktopState {
                         code: "settings_load_failed".into(),
                         message: format!("Failed to load settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 let entry = settings
@@ -5809,6 +5869,7 @@ impl DesktopState {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 self.sessions
@@ -5828,6 +5889,7 @@ impl DesktopState {
                         code: "settings_load_failed".into(),
                         message: format!("Failed to load settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 let entry = settings
@@ -5855,6 +5917,7 @@ impl DesktopState {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 self.sessions
@@ -5874,6 +5937,7 @@ impl DesktopState {
                         code: "settings_load_failed".into(),
                         message: format!("Failed to load settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 if let Some(entry) = settings.skarn.provider_models.get_mut(&provider_id) {
@@ -5893,6 +5957,7 @@ impl DesktopState {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
+                        ..Default::default()
                     }
                 })?;
                 self.sessions
@@ -5913,6 +5978,7 @@ impl DesktopState {
                         code: "local_only_blocked".into(),
                         message: "Live tool probing of remote provider endpoints is blocked by local_only privacy mode; disable local_only to probe cloud endpoints.".into(),
                         retryable: false,
+                        ..Default::default()
                     });
                 }
                 let api_key = match self.sessions.fetch_api_key() {
@@ -5965,11 +6031,33 @@ impl DesktopState {
                         self.publish_models_and_bootstrap(app, Some(request_id));
                         Ok(CommandResultDto::Ack(self.command_ack()))
                     }
-                    skarn_ai::ToolProbeOutcome::Inconclusive(reason) => Err(ProtocolErrorDto {
-                        code: "model_capability_unknown".into(),
-                        message: reason,
-                        retryable: true,
-                    }),
+                    skarn_ai::ToolProbeOutcome::Inconclusive(reason) => {
+                        if reason.contains("HTTP 404") {
+                            let msg = format!(
+                                "Model '{}' does not support chat/tool completions at this endpoint (HTTP 404).",
+                                model_id
+                            );
+                            self.sessions.tool_capability_cache().record_provider_probe(
+                                &provider_id,
+                                &base_url,
+                                &model_id,
+                                crate::sessions::CachedCapabilityEntry::Unsupported(msg),
+                            );
+                            self.sessions.update_catalog_tool_capability(
+                                &model_id,
+                                skarn_ai::ToolCapability::Unsupported,
+                            );
+                            self.publish_models_and_bootstrap(app, Some(request_id));
+                            Ok(CommandResultDto::Ack(self.command_ack()))
+                        } else {
+                            Err(ProtocolErrorDto {
+                                code: "model_capability_unknown".into(),
+                                message: reason,
+                                retryable: true,
+                                ..Default::default()
+                            })
+                        }
+                    }
                 }
             }
             // Everything outside Z4 keeps the typed unsupported_phase_slice
@@ -6073,6 +6161,7 @@ impl DesktopState {
             code: "no_workspace".into(),
             message: "A workflow needs a workspace root Ã¢â‚¬â€ open a folder first.".into(),
             retryable: false,
+            ..Default::default()
         })?;
         self.launch_workflow(
             app,
@@ -6180,6 +6269,7 @@ impl DesktopState {
                     code: "workflow_run_already_active".into(),
                     message: "That request already owns a live workflow run.".into(),
                     retryable: false,
+                    ..Default::default()
                 });
             }
             if runs.values().any(|run| {
@@ -6189,6 +6279,7 @@ impl DesktopState {
                     code: "workflow_run_already_active".into(),
                     message: "That persisted workflow already has a live worker.".into(),
                     retryable: false,
+                    ..Default::default()
                 });
             }
             runs.insert(
@@ -6318,17 +6409,20 @@ impl DesktopState {
                 code: "workflow_workspace_changed".into(),
                 message: "Return to the workflow's workspace before deciding its approval.".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
         let decide = decide.ok_or_else(|| ProtocolErrorDto {
             code: "workflow_approval_unavailable".into(),
             message: "This workflow host has no approval channel.".into(),
             retryable: false,
+            ..Default::default()
         })?;
         let id = Uuid::parse_str(approval_id.as_str()).map_err(|_| ProtocolErrorDto {
             code: "workflow_approval_not_found".into(),
             message: "No pending workflow approval matches that id.".into(),
             retryable: false,
+            ..Default::default()
         })?;
         let decision =
             match decision {
@@ -6338,6 +6432,7 @@ impl DesktopState {
                         "Workflow effects require an explicit approval or denial, not an answer."
                             .into(),
                     retryable: false,
+                    ..Default::default()
                 }),
                 DecisionDto::Approve => skarn_ai::AgentDecision::Approve,
                 DecisionDto::Deny => skarn_ai::AgentDecision::Deny,
@@ -6346,6 +6441,7 @@ impl DesktopState {
                         code: "workflow_blanket_approval_rejected".into(),
                         message: "Approve each workflow side effect separately.".into(),
                         retryable: false,
+                        ..Default::default()
                     })
                 }
                 DecisionDto::Stop => unreachable!("handled before approval lookup"),
@@ -6354,6 +6450,7 @@ impl DesktopState {
                         code: "workflow_approval_not_revisable".into(),
                         message: "Workflow approvals cannot be revised.".into(),
                         retryable: false,
+                        ..Default::default()
                     })
                 }
             };
@@ -6361,6 +6458,7 @@ impl DesktopState {
             code: "workflow_approval_not_found".into(),
             message: error.to_string(),
             retryable: false,
+            ..Default::default()
         })
     }
 
@@ -13456,5 +13554,111 @@ mod tests {
             )
             .expect_err("local_only must block remote probe");
         assert_eq!(blocked.code, "local_only_blocked");
+    }
+
+    #[test]
+    fn p1_probe_model_tool_support_http_404_caches_unsupported_cleanly() {
+        use wiremock::{
+            matchers::{body_partial_json, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "acme/chat-404", "object": "model" }
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_partial_json(serde_json::json!({ "model": "acme/chat-404" })))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_string(r#"{"status":404,"title":"Not Found","detail":"404 page not found"}"#),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("settings.json");
+
+        let mut initial = skarn_settings::Settings::default();
+        initial.skarn.base_url = format!("{}/v1", server.uri());
+        initial.save_to(&settings_path).expect("save settings");
+
+        let state = DesktopState::from_settings_path_with_mutable_key(
+            settings_path.clone(),
+            Arc::new(Mutex::new(Ok(Some("sk-probe-secret".into())))),
+        );
+        tauri::async_runtime::block_on(async {
+            state
+                .sessions()
+                .connect_probe(state.event_log(), app.clone())
+                .await;
+        });
+
+        // Probe hitting HTTP 404 returns cleanly (Ack/Bootstrap, no error paragraph) and caches Unsupported.
+        let boot_after = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::ProbeModelToolSupport {
+                        provider_id: "custom".into(),
+                        model_id: "acme/chat-404".into(),
+                    },
+                ),
+            )
+            .expect("HTTP 404 probe must not bubble raw gateway failure");
+        let model_after = boot_after
+            .models
+            .iter()
+            .find(|m| m.id == "acme/chat-404")
+            .unwrap();
+        assert_eq!(
+            model_after.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Unsupported
+        );
+        assert_eq!(
+            model_after.tool_capability,
+            skarn_protocol::ToolCapabilityDto::Unsupported
+        );
+
+        let cache_path = temp.path().join("tool-capability-cache.json");
+        let cache_raw = std::fs::read_to_string(&cache_path).expect("tool-capability-cache.json exists");
+        assert!(cache_raw.contains("acme/chat-404"));
+        assert!(cache_raw.to_ascii_lowercase().contains("unsupported"));
+
+        // Restarting applies cached Unsupported without firing another POST /chat/completions (Mock::expect(1)).
+        let restarted = DesktopState::from_settings_path_with_mutable_key(
+            settings_path,
+            Arc::new(Mutex::new(Ok(Some("sk-probe-secret".into())))),
+        );
+        tauri::async_runtime::block_on(async {
+            restarted
+                .sessions()
+                .connect_probe(restarted.event_log(), app.clone())
+                .await;
+        });
+        let restarted_model = restarted
+            .bootstrap()
+            .models
+            .into_iter()
+            .find(|m| m.id == "acme/chat-404")
+            .unwrap();
+        assert_eq!(
+            restarted_model.tool_support_status,
+            skarn_protocol::ToolSupportStatusDto::Unsupported
+        );
     }
 }

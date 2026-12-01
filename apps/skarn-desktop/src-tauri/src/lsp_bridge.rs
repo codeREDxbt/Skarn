@@ -222,6 +222,7 @@ impl LspBridge {
             code: "lsp_unknown_language".into(),
             message: format!("Unknown language server `{language}`."),
             retryable: false,
+            ..Default::default()
         })?;
         if !self.enabled {
             let state = server_state(
@@ -234,6 +235,7 @@ impl LspBridge {
                 code: "lsp_disabled".into(),
                 message: "Language servers are disabled in settings (lsp.enabled = false).".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
         if self.registry.resolve(language).is_none() {
@@ -247,6 +249,7 @@ impl LspBridge {
                 code: "lsp_server_not_found".into(),
                 message,
                 retryable: true,
+                ..Default::default()
             });
         }
         let state = server_state(language, LspServerHealth::Starting, None);

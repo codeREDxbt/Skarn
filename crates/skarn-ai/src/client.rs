@@ -13,9 +13,9 @@ use crate::chat_types::{ToolCall, ToolSpec};
 use crate::reasoning::{
     anthropic_thinking_budget, apply_provider_reasoning_policy, extract_explicit_reasoning_capability,
     extract_explicit_vision_support, gemini_thinking_budget, get_cached_ollama_show,
-    infer_reasoning_capability, infer_vision_support, normalize_reasoning_effort, ollama_root_url,
-    parse_ollama_show_response, put_cached_ollama_show, resolve_effort_for_capability,
-    ProviderKind, ReasoningKind,
+    infer_reasoning_capability, infer_vision_support, is_valid_openai_reasoning_effort,
+    normalize_reasoning_effort, ollama_root_url, parse_ollama_show_response, put_cached_ollama_show,
+    resolve_effort_for_capability, ProviderKind, ReasoningKind,
 };
 use crate::model_catalog::{apply_catalog_resolution, classify_model_category};
 use crate::types::{
@@ -202,7 +202,10 @@ impl PayloadAdaptation {
             None
         };
 
-        let include_reasoning_effort = resolved_effort.is_some()
+        let include_reasoning_effort = resolved_effort
+            .as_deref()
+            .is_some_and(is_valid_openai_reasoning_effort)
+            && cap.kind != ReasoningKind::Toggle
             && !include_openrouter_reasoning
             && !include_thinking_toggle
             && !include_anthropic_budget
@@ -242,7 +245,11 @@ impl PayloadAdaptation {
         }
         let effort_matches = match (&req.reasoning_effort, &self.resolved_effort) {
             (None, None) => !self.include_reasoning_effort,
-            (Some(raw), Some(res)) => self.include_reasoning_effort && raw == res,
+            (Some(raw), Some(res)) => {
+                self.include_reasoning_effort
+                    && raw == res
+                    && is_valid_openai_reasoning_effort(res)
+            }
             _ => false,
         };
         effort_matches
@@ -352,10 +359,14 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
         }
         if adapt.include_reasoning_effort {
             if let Some(ref eff) = adapt.resolved_effort {
-                obj.insert(
-                    "reasoning_effort".into(),
-                    serde_json::Value::String(eff.clone()),
-                );
+                if is_valid_openai_reasoning_effort(eff) {
+                    obj.insert(
+                        "reasoning_effort".into(),
+                        serde_json::Value::String(eff.clone()),
+                    );
+                } else {
+                    obj.remove("reasoning_effort");
+                }
             } else {
                 obj.remove("reasoning_effort");
             }
@@ -364,8 +375,10 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
         }
         if adapt.include_openrouter_reasoning {
             if let Some(eff) = adapt.resolved_effort.as_deref() {
-                let reasoning_val = if eff == "none" {
+                let reasoning_val = if eff == "none" || eff == "disabled" {
                     serde_json::json!({ "enabled": false })
+                } else if eff == "enabled" {
+                    serde_json::json!({ "enabled": true })
                 } else {
                     serde_json::json!({ "effort": eff })
                 };
@@ -505,7 +518,22 @@ fn extract_stream_error_message(val: &serde_json::Value) -> Option<&str> {
         .or_else(|| val.get("detail").and_then(|d| d.as_str()))
 }
 
-fn classify_probe_error(err: SkarnError, _base_url: &str) -> Result<ToolProbeOutcome, SkarnError> {
+fn classify_probe_error(
+    err: SkarnError,
+    base_url: &str,
+    model: &str,
+) -> Result<ToolProbeOutcome, SkarnError> {
+    if extract_http_status(&err) == Some(404) {
+        let model_label = if model.trim().is_empty() {
+            "selected model"
+        } else {
+            model.trim()
+        };
+        return Ok(ToolProbeOutcome::Inconclusive(format!(
+            "Model '{model_label}' is not available for chat/tool completion at {} (HTTP 404).",
+            safe_provider_label(base_url)
+        )));
+    }
     match classify_failure(&err) {
         GatewayFailure::ToolUnsupported => Ok(ToolProbeOutcome::Unsupported(user_message(&err))),
         GatewayFailure::ModelUnavailable | GatewayFailure::Rejected => {
@@ -599,6 +627,32 @@ pub fn classify_failure(error: &SkarnError) -> GatewayFailure {
         }
         _ => GatewayFailure::InvalidResponse,
     }
+}
+
+/// Extract an HTTP status code (e.g. `400`, `401`, `403`, `404`) from a
+/// formatted client error, when present.
+pub fn extract_http_status(error: &SkarnError) -> Option<u16> {
+    let msg = error.to_string();
+    let mut rest = msg.as_str();
+    while let Some(pos) = rest.find("(HTTP ") {
+        let after = &rest[pos + "(HTTP ".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            if let Ok(code) = digits.parse::<u16>() {
+                if (100..=599).contains(&code) {
+                    return Some(code);
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// True ONLY for genuine authentication/authorization failures (HTTP 401/403).
+/// Parameter errors such as HTTP 400 or 422 are never classified as auth failures.
+pub fn is_auth_failure(error: &SkarnError) -> bool {
+    classify_failure(error) == GatewayFailure::Auth
 }
 
 /// True when `error` is the bounded-deadline timeout this client produces.
@@ -1364,7 +1418,7 @@ impl SkarnClient {
                                 return Ok(ToolProbeOutcome::Supported);
                             }
                             Ok(_) => {}
-                            Err(err) => return classify_probe_error(err, &self.base_url),
+                            Err(err) => return classify_probe_error(err, &self.base_url, model),
                         }
                     }
                     Ok(ToolProbeOutcome::Inconclusive(format!(
@@ -1377,7 +1431,7 @@ impl SkarnClient {
                 "Provider {} returned no choices when verifying tool capability for model '{model}'.",
                 safe_provider_label(&self.base_url)
             ))),
-            Err(err) => return classify_probe_error(err, &self.base_url),
+            Err(err) => return classify_probe_error(err, &self.base_url, model),
         };
         outcome
     }
@@ -3986,5 +4040,61 @@ mod tests {
         let scrubbed = openai.redact("echoed data:image/png;base64,iVBORw0KGgo= end");
         assert!(!scrubbed.contains("iVBORw0KGgo="));
         assert!(scrubbed.contains("[image: image/png,"));
+    }
+
+    #[tokio::test]
+    async fn nemotron_and_toggle_reasoning_never_serialize_enabled_on_openai_compatible_wire() {
+        let cap = crate::reasoning::infer_reasoning_capability("nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert_eq!(cap.kind, crate::reasoning::ReasoningKind::Levels);
+        assert_eq!(cap.supported_levels, vec!["none", "low", "high"]);
+        assert_eq!(cap.default_level.as_deref(), Some("high"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+            })))
+            .mount(&server)
+            .await;
+
+        let nim_client = SkarnClient::new(&format!("{}/v1", server.uri()), "nv-key");
+        for effort in [None, Some("none"), Some("low"), Some("high"), Some("enabled")] {
+            let mut req = ChatRequest::new(
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                vec![ChatMessage::user("hi")],
+            );
+            if let Some(e) = effort {
+                req = req.with_reasoning_effort(Some(e.to_string()));
+            }
+            nim_client.complete_chat(req).await.unwrap();
+        }
+
+        // Toggle model on an OpenAI-compatible endpoint must omit reasoning_effort when enabled.
+        let toggle_req = ChatRequest::new("qwen/qwen3-32b", vec![ChatMessage::user("hi")])
+            .with_reasoning_effort(Some("enabled".into()));
+        nim_client.complete_chat(toggle_req).await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 6);
+        let bodies: Vec<serde_json::Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+
+        for body in &bodies[..5] {
+            if let Some(val) = body.get("reasoning_effort") {
+                let s = val.as_str().expect("reasoning_effort must be a string");
+                assert!(
+                    matches!(s, "none" | "low" | "high"),
+                    "nemotron-3.5 emitted unexpected reasoning_effort: {s}"
+                );
+                assert_ne!(s, "enabled");
+            }
+        }
+        assert!(
+            bodies[5].get("reasoning_effort").is_none(),
+            "Toggle model on OpenAI-compatible endpoint should omit reasoning_effort, got {:?}",
+            bodies[5].get("reasoning_effort")
+        );
     }
 }

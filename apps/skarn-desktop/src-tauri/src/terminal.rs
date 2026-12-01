@@ -343,6 +343,7 @@ fn invalid_size() -> ProtocolErrorDto {
              and {MIN_TERMINAL_ROWS} and {MAX_TERMINAL_ROWS} rows."
         ),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -360,6 +361,7 @@ fn not_found(terminal_id: &str) -> ProtocolErrorDto {
         code: "terminal_not_found".into(),
         message: format!("Terminal {terminal_id} is not open."),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -368,6 +370,7 @@ fn limit_reached(max: usize) -> ProtocolErrorDto {
         code: "terminal_limit".into(),
         message: format!("At most {max} terminals can be open at once. Close one and try again."),
         retryable: false,
+        ..Default::default()
     }
 }
 
@@ -381,12 +384,14 @@ pub(crate) fn workspace_cwd(root: &Path) -> Result<std::path::PathBuf, ProtocolE
         code: "terminal_cwd_unavailable".into(),
         message: format!("The workspace folder is not available for a terminal: {error}"),
         retryable: false,
+        ..Default::default()
     })?;
     if !canonical.is_dir() {
         return Err(ProtocolErrorDto {
             code: "terminal_cwd_unavailable".into(),
             message: "The workspace root is not a directory.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(canonical)
@@ -654,6 +659,7 @@ mod platform {
                     code: "terminal_input_too_large".into(),
                     message: format!("Terminal input is limited to {MAX_INPUT_BYTES} bytes."),
                     retryable: false,
+                    ..Default::default()
                 });
             }
             let session = self.session(terminal_id)?;
@@ -768,6 +774,7 @@ mod platform {
             code: "terminal_spawn_failed".into(),
             message: format!("Could not start a terminal: {message}"),
             retryable: true,
+            ..Default::default()
         }
     }
 
@@ -776,6 +783,7 @@ mod platform {
             code: "terminal_io".into(),
             message: format!("Terminal input/output failed: {error}"),
             retryable: true,
+            ..Default::default()
         }
     }
 
@@ -784,6 +792,7 @@ mod platform {
             code: "terminal_io".into(),
             message: format!("Terminal input/output failed: {error}"),
             retryable: true,
+            ..Default::default()
         }
     }
 
@@ -923,6 +932,7 @@ mod platform {
             code: "terminal_unsupported".into(),
             message: "The embedded terminal requires Windows ConPTY.".into(),
             retryable: false,
+            ..Default::default()
         }
     }
 }

@@ -28,6 +28,7 @@ where
             code: "command_task_failed".into(),
             message: format!("The command task could not be joined: {cause}"),
             retryable: true,
+            ..Default::default()
         })?
 }
 
@@ -42,6 +43,7 @@ fn bootstrap_snapshot(
             code: "protocol_version_mismatch".into(),
             message: "Unsupported protocol version.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(state.bootstrap())
@@ -70,6 +72,7 @@ pub async fn get_agents_snapshot(
                 code: "protocol_version_mismatch".into(),
                 message: "Unsupported protocol version.".into(),
                 retryable: false,
+                ..Default::default()
             });
         }
         Ok(state.agents_snapshot())
@@ -93,6 +96,7 @@ pub async fn pick_folder() -> Result<Option<String>, ProtocolErrorDto> {
         code: "picker_failed".into(),
         message: format!("Folder picker failed: {cause}"),
         retryable: true,
+        ..Default::default()
     })?;
     Ok(picked.map(|path| path.to_string_lossy().to_string()))
 }
@@ -157,18 +161,21 @@ pub(crate) fn validate_provider_base_url(raw: &str) -> Result<String, ProtocolEr
             code: "invalid_base_url".into(),
             message: "Provider Gateway URL must start with http:// or https://".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     let parsed = url::Url::parse(trimmed).map_err(|err| ProtocolErrorDto {
         code: "invalid_base_url".into(),
         message: format!("Invalid Provider Gateway URL: {err}"),
         retryable: false,
+        ..Default::default()
     })?;
     if parsed.host_str().is_none() {
         return Err(ProtocolErrorDto {
             code: "invalid_base_url".into(),
             message: "Provider Gateway URL must include a valid host.".into(),
             retryable: false,
+            ..Default::default()
         });
     }
     Ok(trimmed.to_string())
@@ -192,6 +199,7 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
             code: "invalid_api_key".into(),
             message: "API key cannot be empty.".into(),
             retryable: false,
+            ..Default::default()
         });
     };
 
@@ -263,6 +271,7 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
                 "Provider model discovery succeeded, but connection settings could not be saved: {err}"
             ),
             retryable: true,
+            ..Default::default()
         });
     }
 
@@ -924,6 +933,7 @@ mod tests {
             code: "keyring_unavailable".into(),
             message: "The OS keyring could not be read: simulated vault failure".into(),
             retryable: true,
+            ..Default::default()
         })));
         let state = DesktopState::from_settings_path_with_mutable_key(
             settings_path,

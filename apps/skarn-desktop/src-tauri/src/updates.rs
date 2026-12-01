@@ -49,6 +49,7 @@ fn update_error(message: impl Into<String>, retryable: bool) -> ProtocolErrorDto
         code: "update_failed".into(),
         message: message.into(),
         retryable,
+        ..Default::default()
     }
 }
 
@@ -58,6 +59,7 @@ fn updates_disabled_error() -> ProtocolErrorDto {
         message: "In-app updates are disabled in this build (release channel not configured yet)."
             .into(),
         retryable: false,
+        ..Default::default()
     }
 }
 

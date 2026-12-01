@@ -202,6 +202,8 @@ pub enum TranscriptEntry {
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<ToolCall>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
     },
     /// The model's tool-call batch for one round (ordered before its results).
     ToolCalls {
@@ -238,6 +240,17 @@ impl TranscriptEntry {
     }
 }
 
+/// Structured transient error metadata persisted for a session's last failed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionErrorInfo {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub is_auth_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
 /// The persisted session metadata (never trust: no auto-approve field).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSessionState {
@@ -264,6 +277,8 @@ pub struct AgentSessionState {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<SessionErrorInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -461,6 +476,7 @@ impl AgentSessionStore {
             reasoning_effort: None,
             pinned: false,
             branch_name: None,
+            last_error: None,
         };
         self.save_state(&state)?;
         self.save_todos(session_id, &[])?;
@@ -1230,6 +1246,7 @@ mod tests {
                 timestamp: 2,
                 content: "reading".into(),
                 tool_calls: None,
+                model_id: None,
             },
             TranscriptEntry::ToolCalls {
                 id: "m3".into(),

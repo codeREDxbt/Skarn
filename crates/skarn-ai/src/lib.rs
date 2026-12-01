@@ -35,15 +35,15 @@ pub use agent::{
     ChildState, ClientChatStream, CompactionConfig, CompactionCursor, CompactionError,
     CompactionOutcome, CompletionDisposition, LoadedAgentSession, ParkSummary, ParkedCard,
     PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanState, PlanStatus, PlanStore,
-    QuestionCard, QuestionOption, RouterToolRunner, SpawnError, SpawnRequest, SubagentActivity,
-    SubagentActivityKind, SubagentBackend, SubagentCard, SubagentCompletion, SubagentControlError,
-    SubagentEvent, SubagentHandle, SubagentPolicy, SubagentRunState, SubagentRuntime,
-    SubagentSession, TodoItem, TodoStatus, ToolContext, ToolDecisionTrace, ToolOutcome, ToolRunner,
-    TranscriptEntry, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput, WaitError,
-    WaitOutcome, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
-    DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE, MAX_SUMMARY_CHARS,
-    MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
-    TRANSCRIPT_FILE, WAIT_TOOL_NAME,
+    QuestionCard, QuestionOption, RouterToolRunner, SessionErrorInfo, SpawnError, SpawnRequest,
+    SubagentActivity, SubagentActivityKind, SubagentBackend, SubagentCard, SubagentCompletion,
+    SubagentControlError, SubagentEvent, SubagentHandle, SubagentPolicy, SubagentRunState,
+    SubagentRuntime, SubagentSession, TodoItem, TodoStatus, ToolContext, ToolDecisionTrace,
+    ToolOutcome, ToolRunner, TranscriptEntry, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd,
+    TurnInput, WaitError, WaitOutcome, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
+    COMPACTION_THRESHOLD, DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE,
+    MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA,
+    STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE, WAIT_TOOL_NAME,
 };
 pub use agent::{
     format_subagent_completion, question_answer_result, run_subagent_turn,
@@ -51,14 +51,14 @@ pub use agent::{
 };
 pub use chat_types::{ToolCall, ToolCallAccumulator, ToolCallId, ToolResult, ToolSpec};
 pub use client::{
-    apply_catalog_policy, apply_model_policy, classify_failure, is_timeout,
-    safe_provider_label, user_message, GatewayFailure, SkarnClient, ToolProbeOutcome,
-    TIMEOUT_MARKER,
+    apply_catalog_policy, apply_model_policy, classify_failure, extract_http_status,
+    is_auth_failure, is_timeout, safe_provider_label, user_message, GatewayFailure, SkarnClient,
+    ToolProbeOutcome, TIMEOUT_MARKER,
 };
 pub use reasoning::{
     apply_provider_reasoning_policy, infer_reasoning_capability, infer_vision_support,
-    normalize_reasoning_effort, resolve_effort_for_capability, ProviderKind, ReasoningCapability,
-    ReasoningKind,
+    is_valid_openai_reasoning_effort, normalize_reasoning_effort, resolve_effort_for_capability,
+    ProviderKind, ReasoningCapability, ReasoningKind,
 };
 pub use sse::{parse_sse_event, SseEvent, MAX_DATA_FIELD_BYTES};
 pub use model_catalog::{

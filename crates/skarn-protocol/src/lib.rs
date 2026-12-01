@@ -1017,6 +1017,8 @@ pub struct SessionDto {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ProtocolErrorDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1104,8 @@ pub struct MessageDto {
     pub session_id: SessionId,
     pub role: MessageRole,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1266,6 +1270,8 @@ pub struct AgentSessionLiveDto {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ProtocolErrorDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1969,6 +1975,8 @@ pub struct ChatCompletedDto {
     pub total_tokens: u64,
     #[serde(default = "default_cost_usd")]
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChatFailedDto {
@@ -2530,6 +2538,10 @@ pub struct AgentTurnDoneDto {
     pub denied: u32,
     pub completed: bool,
     pub end_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolErrorDto>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentEventDto {
@@ -3002,11 +3014,27 @@ pub enum ToastSeverity {
     Warning,
     Error,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolErrorDto {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_auth_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl ProtocolErrorDto {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+            is_auth_error: false,
+            http_status: None,
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConnectResultDto {
@@ -3359,6 +3387,7 @@ mod tests {
                     branch_name: None,
                     pinned: false,
                     reasoning_effort: None,
+                    last_error: None,
                 }],
                 messages: vec![],
                 active_session_id: None,
@@ -3974,6 +4003,7 @@ mod tests {
                 code: "x".into(),
                 message: "x".into(),
                 retryable: false,
+                ..Default::default()
             }),
         };
         assert!(validate_event_order(&event, PROTOCOL_VERSION, &cid("core-1"), Some(3)).is_ok());
@@ -4189,6 +4219,8 @@ mod tests {
                 denied: 1,
                 completed: true,
                 end_message: "agent turn complete".into(),
+                model_id: None,
+                error: None,
             }))
             .unwrap(),
             r#"{"type":"agent_turn_done","payload":{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","total_tokens":12400,"cost_usd":0.041,"num_tools":6,"approved":3,"denied":1,"completed":true,"end_message":"agent turn complete"}}"#

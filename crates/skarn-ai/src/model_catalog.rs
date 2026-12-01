@@ -140,12 +140,20 @@ pub fn classify_model_category(model_id: &str, raw_meta: Option<&Value>) -> Mode
         return ModelCategory::Media;
     }
 
-    // 5. Calibration / classifiers / detectors / specialized non-chat utility models
+    // 5. Calibration / classifiers / detectors / base completion / NER / PII non-chat utility models
     if lower.contains("calibration")
         || lower.contains("-detector")
         || has_token(&base, "detector")
         || has_token(&base, "classifier")
         || has_token(&base, "reward")
+        || lower.contains("starcoder")
+        || lower.contains("santacoder")
+        || lower.contains("gliner")
+        || lower.contains("-pii")
+        || has_token(&base, "pii")
+        || lower.contains("-ner")
+        || has_token(&base, "ner")
+        || (base.starts_with("codellama-") && has_token(&base, "base"))
     {
         return ModelCategory::Other;
     }
@@ -482,6 +490,11 @@ mod tests {
             ("nvidia/ai-synthetic-video-detector", ModelCategory::Media),
             ("acme/toxicity-classifier", ModelCategory::Other),
             ("acme/pii-detector", ModelCategory::Other),
+            ("bigcode/starcoder2-15b", ModelCategory::Other),
+            ("fastino/gliner2-pii", ModelCategory::Other),
+            ("dslim/bert-base-ner", ModelCategory::Other),
+            ("bigcode/santacoder", ModelCategory::Other),
+            ("meta/codellama-7b-base", ModelCategory::Other),
         ];
 
         for (id, expected_category) in cases {

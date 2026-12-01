@@ -65,6 +65,7 @@ fn error(code: &str, message: impl Into<String>) -> ProtocolErrorDto {
         code: code.into(),
         message: message.into(),
         retryable: true,
+        ..Default::default()
     }
 }
 

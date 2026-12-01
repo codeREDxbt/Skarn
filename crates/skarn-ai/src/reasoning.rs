@@ -155,6 +155,15 @@ fn levels(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// True when `val` is a valid OpenAI / NVIDIA NIM / OpenAI-compatible
+/// `reasoning_effort` wire value (never `"enabled"` or `"disabled"`).
+pub fn is_valid_openai_reasoning_effort(val: &str) -> bool {
+    matches!(
+        val,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+}
+
 /// Normalize legacy UI labels (`quick`, `standard`, `max`, `off`) and wire values.
 /// Returns `None` when unset or `"default"`.
 pub fn normalize_reasoning_effort(raw: &str) -> Option<String> {
@@ -182,7 +191,12 @@ pub fn resolve_effort_for_capability(
 
     if cap.kind == ReasoningKind::None {
         if cap.supports_custom_passthrough {
-            return (normalized != "none").then_some(normalized);
+            return match normalized.as_str() {
+                "none" | "disabled" => None,
+                "enabled" => Some("medium".to_owned()),
+                other if is_valid_openai_reasoning_effort(other) => Some(other.to_owned()),
+                _ => None,
+            };
         }
         return None;
     }
@@ -428,6 +442,17 @@ pub fn infer_reasoning_capability(model_id: &str) -> ReasoningCapability {
         };
     }
 
+    // NVIDIA Nemotron 3.5+
+    if leaf.starts_with("nemotron-3.5") || leaf.starts_with("nvidia-nemotron-3.5") {
+        return ReasoningCapability {
+            kind: ReasoningKind::Levels,
+            supported_levels: levels(&["none", "low", "high"]),
+            default_level: Some("high".to_owned()),
+            mandatory: false,
+            supports_custom_passthrough: false,
+        };
+    }
+
     // Open-weight & Ollama families
     if leaf.starts_with("gpt-oss") {
         return ReasoningCapability {
@@ -609,6 +634,22 @@ pub fn extract_explicit_reasoning_capability(value: &Value) -> Option<ReasoningC
             if let Some(flag) = caps.get(key).and_then(Value::as_bool) {
                 if !flag {
                     return Some(ReasoningCapability::none());
+                }
+                let id = value
+                    .get("id")
+                    .or_else(|| value.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let inferred = infer_reasoning_capability(id);
+                if inferred.is_native() {
+                    let mut cap = inferred;
+                    if let Some(def) = default_effort {
+                        cap.default_level = Some(def);
+                    }
+                    if let Some(mand) = mandatory {
+                        cap.mandatory = mand;
+                    }
+                    return Some(cap);
                 }
                 return Some(ReasoningCapability {
                     kind: ReasoningKind::Levels,

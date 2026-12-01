@@ -40,9 +40,10 @@ pub use session::{
     bound_summary, compact_conversation, compacted_conversation, now_millis, should_compact,
     summary_request, transcript_conversation, AgentSessionMode, AgentSessionState,
     AgentSessionStore, AgentSessionSummary, CompactionCursor, CompactionError, CompactionOutcome,
-    LoadedAgentSession, ParkSummary, ParkedCard, PlanState, PlanStatus, TranscriptEntry,
-    TranscriptLoad, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
-    MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
+    LoadedAgentSession, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
+    TranscriptEntry, TranscriptLoad, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
+    COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
+    TRANSCRIPT_FILE,
 };
 #[allow(unused_imports)]
 pub use subagent::{

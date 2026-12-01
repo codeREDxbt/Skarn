@@ -282,6 +282,14 @@ pub struct AgentTurnReport {
     /// tool-result messages appended — what the shell persists as the
     /// transcript.
     pub conversation: Vec<ChatMessage>,
+    /// Actual wire model id used for this turn.
+    pub model_id: Option<String>,
+    /// Structured error classification when the turn failed.
+    pub error_code: Option<String>,
+    /// True only when the turn failed due to 401/403 authentication/authorization.
+    pub is_auth_error: bool,
+    /// HTTP status code when the turn failed on an HTTP error response.
+    pub http_status: Option<u16>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,16 +1101,25 @@ where
     let mut plan_state = tools.plan_snapshot();
     let end: Option<TurnEnd>;
     let mut ui_gone = false;
+    let mut error_code: Option<String> = None;
+    let mut is_auth_error = false;
+    let mut http_status: Option<u16> = None;
 
     if !input.manifest.is_empty() && model.tool_capability != ToolCapability::Supported {
-        let reason = match model.tool_capability {
-            ToolCapability::Unsupported => format!(
-                "Model '{}' does not support tool calling and cannot run agent turns. Choose a tool-capable model.",
-                model.id
+        let (code, reason) = match model.tool_capability {
+            ToolCapability::Unsupported => (
+                "model_capability_unsupported",
+                format!(
+                    "Model '{}' does not support tool calling and cannot run agent turns. Choose a tool-capable model.",
+                    model.id
+                ),
             ),
-            ToolCapability::Unknown => format!(
-                "Tool calling capability for model '{}' is unknown and could not be verified. Choose a verified tool-capable model or verify capability first.",
-                model.id
+            ToolCapability::Unknown => (
+                "model_capability_unknown",
+                format!(
+                    "Tool calling capability for model '{}' is unknown and could not be verified. Choose a verified tool-capable model or verify capability first.",
+                    model.id
+                ),
             ),
             ToolCapability::Supported => unreachable!(),
         };
@@ -1119,6 +1136,10 @@ where
                 completed: false,
             },
             end: TurnEnd::Failed(reason),
+            model_id: Some(model.id.clone()),
+            error_code: Some(code.to_owned()),
+            is_auth_error: false,
+            http_status: None,
         };
         let _ = emit(&events, AgentEvent::TurnDone(report.clone()));
         return report;
@@ -1230,6 +1251,26 @@ where
                 if !round.text.is_empty() {
                     final_message = round.text.clone();
                 }
+                is_auth_error = crate::is_auth_failure(&error);
+                http_status = crate::extract_http_status(&error);
+                error_code = Some(
+                    match crate::classify_failure(&error) {
+                        crate::GatewayFailure::Timeout => "timeout",
+                        crate::GatewayFailure::Auth => "auth_failed",
+                        crate::GatewayFailure::Network => "network_error",
+                        crate::GatewayFailure::Unavailable => "gateway_unavailable",
+                        crate::GatewayFailure::ModelUnavailable => "model_unavailable",
+                        crate::GatewayFailure::ToolUnsupported => "model_capability_unsupported",
+                        crate::GatewayFailure::Rejected => "gateway_error",
+                        crate::GatewayFailure::InvalidResponse => match &error {
+                            SkarnError::Auth(_) => "auth_failed",
+                            SkarnError::Net(_) => "network_error",
+                            SkarnError::Ai(_) => "gateway_error",
+                            _ => "chat_failed",
+                        },
+                    }
+                    .to_owned(),
+                );
                 end = Some(TurnEnd::Failed(error.to_string()));
                 break 'turn;
             }
@@ -1672,11 +1713,18 @@ where
         cost_usd: turn.cost_usd,
         completed: end.is_completed(),
     };
+    if error_code.is_none() && !end.is_completed() && !matches!(end, TurnEnd::StoppedByUser) {
+        error_code = Some("agent_turn_failed".to_owned());
+    }
     let report = AgentTurnReport {
         summary,
         end: end.clone(),
         final_message,
         conversation,
+        model_id: Some(model.id),
+        error_code,
+        is_auth_error,
+        http_status,
     };
     let _ = emit(&events, AgentEvent::TurnDone(report.clone()));
     report
