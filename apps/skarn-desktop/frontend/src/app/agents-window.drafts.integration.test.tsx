@@ -4,6 +4,7 @@ import { makeBootstrap } from '../testing/fixtures';
 import { agentStore } from '../features/agent/agent-store';
 import { clearAgentDraft, readAgentDraft, writeAgentDraft } from '../features/agent/draft-store';
 import { AgentComposer } from '../features/agent/components/AgentComposer';
+import { agentsWorkspaceStore } from '../features/agents-workspace/agents-workspace-store';
 
 let workspaceId: string;
 let fixtureNumber = 0;
@@ -101,5 +102,21 @@ describe('composer draft integration across surfaces', () => {
     expect(clearAgentDraft(workspaceId, 'first', 'main', submittedRevision)).toBe(false);
     expect(readAgentDraft(workspaceId, 'first', 'main').text).toBe('Newer typing');
     expect(readAgentDraft(workspaceId, 'first', 'main').attachments).toEqual(['src/new.ts']);
+  });
+
+  it('preserves Agents composer drafts across transcript density cycling and terminal drawer toggles', () => {
+    agentsWorkspaceStore.setWorkspace(workspaceId);
+    render(<AgentComposer {...props} surface="agents" />);
+    const input = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: 'Draft survives density & terminal toggle' } });
+
+    act(() => {
+      agentsWorkspaceStore.cycleTranscriptDensity();
+      agentsWorkspaceStore.toggleTerminal();
+      agentsWorkspaceStore.cycleTranscriptDensity();
+    });
+
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Draft survives density & terminal toggle');
+    expect(readAgentDraft(workspaceId, 'first', 'agents').text).toBe('Draft survives density & terminal toggle');
   });
 });

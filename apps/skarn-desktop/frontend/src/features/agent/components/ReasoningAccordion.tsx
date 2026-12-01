@@ -28,6 +28,7 @@ export type ReasoningAccordionProps = {
   durationSeconds?: number;
   isStreaming?: boolean;
   defaultExpanded?: boolean;
+  forceExpanded?: boolean;
   className?: string;
   onToggle?: (expanded: boolean) => void;
 };
@@ -119,15 +120,21 @@ export const ReasoningAccordion: React.FC<ReasoningAccordionProps> = ({
   durationSeconds,
   isStreaming = false,
   defaultExpanded = false,
+  forceExpanded,
   className = '',
   onToggle,
 }) => {
-  const [isExpanded, setIsExpanded] = useState<boolean>(defaultExpanded);
+  const [isExpanded, setIsExpanded] = useState<boolean>(forceExpanded ?? defaultExpanded);
   const [copied, setCopied] = useState<boolean>(false);
   const [elapsed, setElapsed] = useState<number>(durationSeconds ?? 0);
   const [viewMode, setViewMode] = useState<'steps' | 'raw'>('steps');
   const startTimeRef = useRef<number>(Date.now());
   const drawerId = React.useId();
+
+  useEffect(() => {
+    if (forceExpanded === true) setIsExpanded(true);
+    else if (forceExpanded === false) setIsExpanded(defaultExpanded);
+  }, [forceExpanded, defaultExpanded]);
 
   // Live stopwatch counter when streaming
   useEffect(() => {

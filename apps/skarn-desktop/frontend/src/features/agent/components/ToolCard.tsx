@@ -36,6 +36,8 @@ import { DecisionTraceDrawer } from './DecisionTraceDrawer';
 export type ToolCardProps = {
   /** A workflow card carries the §18.1 confirmation payload on the call. */
   tool: WorkflowToolCall;
+  /** Transcript density mode (`verbose` expands every card & decision trace). */
+  density?: 'normal' | 'verbose' | 'summary';
 };
 
 type DiffLine = {
@@ -189,9 +191,11 @@ function extractTargetInfo(tool: AgentToolCall): { path: string; isCommand: bool
   return { path: summary, isCommand: false };
 }
 
-export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
+export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) => {
   const storeSnapshot = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
-  const [expanded, setExpanded] = useState(tool.status === 'needs_approval');
+  const [expanded, setExpanded] = useState(
+    density === 'verbose' || tool.status === 'needs_approval' || Boolean(tool.decisionPrompt),
+  );
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
   const [pathCopied, setPathCopied] = useState(false);
   const [runningElapsed, setRunningElapsed] = useState<number>(0);
@@ -250,8 +254,12 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
   // already on screen while `running` (the `run_workflow` grant is upgraded in
   // place) has to open when it becomes `needs_approval`.
   useEffect(() => {
-    if (tool.status === 'needs_approval' || tool.decisionPrompt) setExpanded(true);
-  }, [tool.status, tool.decisionPrompt]);
+    if (density === 'verbose' || tool.status === 'needs_approval' || tool.decisionPrompt) {
+      setExpanded(true);
+    } else {
+      setExpanded(false);
+    }
+  }, [density, tool.status, tool.decisionPrompt]);
 
   // Keyboard decisions are handled on the card itself (see handleCardKeyDown),
   // never through a global listener: only keystrokes routed to this card — and
@@ -807,7 +815,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool }) => {
           )}
 
           {/* Collapsible Decision Trace Drawer */}
-          {trace && <DecisionTraceDrawer trace={trace} />}
+          {trace && <DecisionTraceDrawer trace={trace} defaultOpen={density === 'verbose'} />}
         </div>
       )}
     </div>

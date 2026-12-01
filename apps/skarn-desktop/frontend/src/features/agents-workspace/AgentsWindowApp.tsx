@@ -13,20 +13,35 @@ import { isNativeFrontend } from '../../app/surface';
 import { AgentsWorkspaceHeader } from './AgentsWorkspaceHeader';
 import { AgentsWorkspaceShell } from './AgentsWorkspaceShell';
 import { AgentsNavigationRail } from './AgentsNavigationRail';
-import { AGENTS_LAYOUT_BOUNDS, agentsWorkspaceStore, type AgentsWorkspacePage, type AgentsWorkspaceVisit } from './agents-workspace-store';
+import {
+  AGENTS_LAYOUT_BOUNDS,
+  agentsWorkspaceStore,
+  type AgentsContextTab,
+  type AgentsWorkspacePage,
+  type AgentsWorkspaceVisit,
+} from './agents-workspace-store';
+import {
+  cycleNavigationSession,
+  mergeNavigationSessions,
+  sessionAttention,
+} from './session-navigation';
 
 const AgentConversationSurface = lazy(() => import('../agent/components/AgentConversationSurface').then((module) => ({ default: module.AgentConversationSurface })));
 const AgentsContextPane = lazy(async () => {
   const { AgentsContextPane: Pane } = await import('./AgentsContextPane');
   return { default: function ContextSlot({ bootstrap, requestedTab }: {
     bootstrap: NonNullable<ReturnType<typeof getAppSnapshot>['bootstrap']>;
-    requestedTab: { tab: 'files' | 'changes' } | null;
+    requestedTab: { tab: AgentsContextTab } | null;
   }) {
     useEffect(() => {
       if (requestedTab) window.dispatchEvent(new CustomEvent('skarn:agents-context-tab', { detail: requestedTab }));
     }, [requestedTab]);
     return <Pane bootstrap={bootstrap} />;
   } };
+});
+const TerminalPanel = lazy(async () => {
+  const module = await import('../dock/TerminalPanel');
+  return { default: module.TerminalPanel };
 });
 const AgentsAutomationsView = lazy(() => import('./AgentsAutomationsView').then((module) => ({ default: module.AgentsAutomationsView })));
 const AgentsCustomizationsView = lazy(() => import('./AgentsCustomizationsView').then((module) => ({ default: module.AgentsCustomizationsView })));
@@ -54,7 +69,7 @@ function AgentsWindowInner() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
-  const [requestedTab, setRequestedTab] = useState<{ tab: 'files' | 'changes' } | null>(null);
+  const [requestedTab, setRequestedTab] = useState<{ tab: AgentsContextTab } | null>(null);
   const historyLock = useRef(false);
   const [navigationTarget, setNavigationTarget] = useState<AgentsNavigationTarget | null>(null);
   const navigationVersion = useRef(0);
@@ -155,6 +170,22 @@ function AgentsWindowInner() {
   const returnEditor = useCallback(() => {
     void focusEditorWindow().catch((error) => reportError('Could not focus editor window', error));
   }, []);
+  const cycleSession = useCallback((delta: 1 | -1) => {
+    const snapshot = agentStore.getSnapshot();
+    const attention = sessionAttention(snapshot.transcripts);
+    const ordered = mergeNavigationSessions(
+      snapshot.sessions,
+      snapshot.resumableSessions,
+      snapshot.pinnedSessionIds,
+      [...attention.keys()],
+    );
+    const targetId = cycleNavigationSession(ordered, snapshot.activeSessionId, delta);
+    if (!targetId) return;
+    void agentStore.requestSwitchSession(targetId).then((switched) => {
+      if (switched) navigate('conversation', targetId);
+    });
+  }, [navigate]);
+
   const agentsCommand = useCallback((command: AgentsCommand) => {
     switch (command) {
       case 'toggle-navigation': agentsWorkspaceStore.toggleNavigation(); return;
@@ -164,8 +195,13 @@ function AgentsWindowInner() {
       case 'return-editor': returnEditor(); return;
       case 'new-session':
         void agentStore.requestNewSession().then((created) => { if (created) navigate('conversation'); });
+        return;
+      case 'next-session': cycleSession(1); return;
+      case 'prev-session': cycleSession(-1); return;
+      case 'cycle-density': agentsWorkspaceStore.cycleTranscriptDensity(); return;
+      case 'toggle-terminal': agentsWorkspaceStore.toggleTerminal(); return;
     }
-  }, [navigate, returnEditor]);
+  }, [cycleSession, navigate, returnEditor]);
   const onCommand = useCallback((id: CommandId) => {
     runCommandAction(id, {
       layout: () => null, toggle: () => undefined, saveLayout: () => undefined,
@@ -197,8 +233,13 @@ function AgentsWindowInner() {
         canGoBack={ui.historyIndex > 0} canGoForward={ui.historyIndex < ui.history.length - 1} historyBusy={historyBusy}
         navigationOpen={ui.viewportWidth < AGENTS_LAYOUT_BOUNDS.navigationBreakpoint ? ui.compactPanel === 'navigation' : ui.navigationOpen}
         contextOpen={ui.viewportWidth < AGENTS_LAYOUT_BOUNDS.contextBreakpoint ? ui.compactPanel === 'context' : ui.contextOpen}
+        transcriptDensity={ui.transcriptDensity}
+        terminalOpen={ui.terminalOpen}
         onBack={() => void goHistory(-1)} onForward={() => void goHistory(1)}
         onToggleNavigation={() => agentsWorkspaceStore.toggleNavigation()} onToggleContext={() => agentsWorkspaceStore.toggleContext()}
+        onSetDensity={(density) => agentsWorkspaceStore.setTranscriptDensity(density)}
+        onCycleDensity={() => agentsWorkspaceStore.cycleTranscriptDensity()}
+        onToggleTerminal={() => agentsWorkspaceStore.toggleTerminal()}
         onOpenPalette={() => setPaletteOpen(true)} onOpenFolder={() => void openFolder()} onReturnEditor={returnEditor} />}
       navigation={<AgentsNavigationRail page={ui.page} onNavigate={navigate} onSelectSession={(id) => navigate('conversation', id)} />}
       conversation={<Suspense fallback={<p className="agents-workspace__empty">Loading…</p>}>
@@ -207,6 +248,7 @@ function AgentsWindowInner() {
           : <AgentsCustomizationsView bootstrap={bootstrap} onOpenConnect={() => setConnectOpen(true)} />}
       </Suspense>}
       context={<Suspense fallback={null}><AgentsContextPane bootstrap={bootstrap} requestedTab={requestedTab} /></Suspense>}
+      terminal={<Suspense fallback={<p className="agents-workspace__empty">Loading terminal…</p>}><TerminalPanel /></Suspense>}
     />
     <CommandPalette open={paletteOpen} commands={commands} onRun={onCommand} onClose={closePalette} />
     {connectOpen && <Suspense fallback={null}><ConnectModal open onClose={() => setConnectOpen(false)} bootstrap={bootstrap} /></Suspense>}

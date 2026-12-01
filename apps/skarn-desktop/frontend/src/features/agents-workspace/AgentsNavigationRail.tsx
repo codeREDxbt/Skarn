@@ -7,9 +7,11 @@ import {
   Add,
   AgentSparkGlyph,
   CloseIcon,
+  FolderOpen,
   GitBranch,
   Messages1,
   More,
+  PinGlyph,
   Search,
   Setting2,
   WorkflowsGlyph,
@@ -81,15 +83,20 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
   const runningCount = rows.filter((r) => r.isRunning).length;
   const attentionCount = rows.filter((r) => r.needsAttention).length;
   const pinnedCount = rows.filter((r) => r.pinned).length;
+  const activeRow = rows.find((r) => r.id === state.activeSessionId);
+  const workspaceDisplay = state.workspace?.root ? state.workspace.displayName : null;
 
   return (
     <aside className="agents-navigation-rail" aria-label="Agents navigation">
       <nav aria-label="Agents pages">
-        <button className="agents-nav-new-btn" type="button" disabled={busy} onClick={() => void perform(async () => {
-          if (await agentStore.requestNewSession()) onNavigate('conversation');
-        })}>
+        <button className="agents-nav-new-btn" type="button" disabled={busy} aria-label="New Session"
+          title="New Session (Ctrl+N)"
+          onClick={() => void perform(async () => {
+            if (await agentStore.requestNewSession()) onNavigate('conversation');
+          })}>
           <Add size={14} aria-hidden="true" />
           <span>New Session</span>
+          <kbd className="agents-nav-kbd" aria-hidden="true">Ctrl+N</kbd>
         </button>
         {(['conversation', 'automations', 'customizations'] as const).map((item) => (
           <button key={item} className="agents-nav-page-btn" type="button" aria-current={page === item ? 'page' : undefined}
@@ -100,12 +107,37 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
           </button>
         ))}
       </nav>
-      <h2 className="agents-navigation-heading">Sessions</h2>
+      <div className="agents-navigation-heading-row">
+        <h2 className="agents-navigation-heading">Sessions</h2>
+        {workspaceDisplay && (
+          <span className="agents-nav-workspace-context" title={state.workspace?.root ?? workspaceDisplay}>
+            <FolderOpen size={11} aria-hidden="true" />
+            <span>{workspaceDisplay}</span>
+            {activeRow?.branchName && (
+              <span className="agents-nav-workspace-branch">
+                <GitBranch size={10} aria-hidden="true" />
+                <span>{activeRow.branchName}</span>
+              </span>
+            )}
+          </span>
+        )}
+      </div>
       <label className="agents-navigation-search">
         <span className="sr-only">Search sessions</span>
         <div className="agents-nav-search-wrap">
           <Search size={14} className="agents-nav-search-icon" aria-hidden="true" />
-          <input type="search" value={query} placeholder="Search sessions…" onChange={(event) => setQuery(event.target.value)} />
+          <input
+            type="search"
+            value={query}
+            placeholder="Search sessions…"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && query) {
+                event.preventDefault();
+                setQuery('');
+              }
+            }}
+          />
           {query.length > 0 && (
             <button type="button" className="agents-nav-search-clear" aria-label="Clear search" onClick={() => setQuery('')}>
               <CloseIcon size={12} aria-hidden="true" />
@@ -166,7 +198,7 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
           <section key={group.label} aria-label={group.label}>
             <h3>
               <span>{group.label}</span>
-              <span className="agents-nav-group-count">{group.sessions.length}</span>
+              <span className="agents-nav-group-count tabular-nums">{group.sessions.length}</span>
             </h3>
             {group.sessions.map((row) => (
               <div className={`agents-navigation-session${page === 'conversation' && state.activeSessionId === row.id ? ' is-active' : ''}`} key={row.id}>
@@ -190,16 +222,32 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
                     <span className="agents-nav-session-title">{row.title}</span>
                     {row.isRunning && (
                       <small className="agents-nav-badge agents-nav-badge--running">
-                        <span className="agents-nav-dot-pulse" aria-hidden="true" />
+                        <svg
+                          className="agents-nav-running-arc"
+                          width="12"
+                          height="12"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          aria-hidden="true"
+                        >
+                          <circle cx="8" cy="8" r="5.5" stroke="var(--grid-major)" strokeWidth="1.5" />
+                          <path d="M 8 2.5 A 5.5 5.5 0 1 1 2.5 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                        </svg>
                         Running
                       </small>
                     )}
                     {attention.get(row.id) === 'error' ? (
                       <small className="agents-nav-badge agents-nav-badge--error">Failed</small>
                     ) : attention.get(row.id) === 'approval' || row.pending?.kind === 'approval' ? (
-                      <small className="agents-nav-badge agents-nav-badge--approval">Needs approval</small>
+                      <small className="agents-nav-badge agents-nav-badge--approval">
+                        <span className="agents-nav-emitter-pip" aria-hidden="true" />
+                        Needs approval
+                      </small>
                     ) : row.pending ? (
-                      <small className="agents-nav-badge agents-nav-badge--approval">Needs attention · {row.pending.kind}</small>
+                      <small className="agents-nav-badge agents-nav-badge--approval">
+                        <span className="agents-nav-emitter-pip" aria-hidden="true" />
+                        Needs attention · {row.pending.kind}
+                      </small>
                     ) : null}
                   </div>
                   <div className="agents-nav-session-meta">
@@ -215,20 +263,33 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
                       </span>
                     )}
                     {row.messageCount !== undefined && row.messageCount > 0 && (
-                      <span className="agents-nav-meta-item agents-nav-meta-count">
+                      <span className="agents-nav-meta-item agents-nav-meta-count tabular-nums">
                         <Messages1 size={10} aria-hidden="true" />
                         <span>{row.messageCount} msg{row.messageCount === 1 ? '' : 's'}</span>
                       </span>
                     )}
                   </div>
                 </button>
-                <button type="button" className="agents-nav-action-btn" disabled={busy} aria-label={`Actions for ${row.title}`}
-                  onClick={(event) => {
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    openMenu(row, rect.left, rect.bottom);
-                  }}>
-                  <More size={14} aria-hidden="true" />
-                </button>
+                <div className="agents-nav-row-actions">
+                  <button
+                    type="button"
+                    className={`agents-nav-pin-btn${row.pinned ? ' is-pinned' : ''}`}
+                    disabled={busy}
+                    aria-label={row.pinned ? `Unpin ${row.title}` : `Pin ${row.title}`}
+                    aria-pressed={row.pinned}
+                    title={row.pinned ? 'Unpin session' : 'Pin session'}
+                    onClick={() => agentStore.toggleSessionPinned(row.id)}
+                  >
+                    <PinGlyph size={11} aria-hidden="true" />
+                  </button>
+                  <button type="button" className="agents-nav-action-btn" disabled={busy} aria-label={`Actions for ${row.title}`}
+                    onClick={(event) => {
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      openMenu(row, rect.left, rect.bottom);
+                    }}>
+                    <More size={14} aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             ))}
           </section>

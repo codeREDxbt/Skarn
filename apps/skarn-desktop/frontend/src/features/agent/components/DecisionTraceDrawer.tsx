@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -77,6 +77,9 @@ export const DecisionTraceDrawer: React.FC<DecisionTraceDrawerProps> = ({
   defaultOpen = false,
 }) => {
   const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => {
+    setOpen(defaultOpen);
+  }, [defaultOpen]);
   const items = evidence && evidence.length > 0 ? evidence : deriveEvidenceTags(trace);
   const snapshotStatus = snapshotStatusLabel(trace.fsm_path, trace.phase);
 

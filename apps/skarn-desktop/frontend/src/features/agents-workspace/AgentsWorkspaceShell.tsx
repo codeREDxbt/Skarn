@@ -1,5 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
-import { AGENTS_LAYOUT_BOUNDS, agentsWorkspaceStore, clampAgentsWidth, type AgentsWorkspacePanel } from './agents-workspace-store';
+import { CloseIcon, TerminalPromptGlyph } from '../../components/icons';
+import {
+  AGENTS_LAYOUT_BOUNDS,
+  agentsWorkspaceStore,
+  clampAgentsWidth,
+  clampTerminalHeight,
+  type AgentsWorkspacePanel,
+} from './agents-workspace-store';
 import './agents-workspace.css';
 
 export type AgentsWorkspaceShellProps = {
@@ -7,6 +14,9 @@ export type AgentsWorkspaceShellProps = {
   navigation: ReactNode;
   conversation: ReactNode;
   context: ReactNode;
+  terminal?: ReactNode;
+  terminalOpen?: boolean;
+  onCloseTerminal?: () => void;
 };
 
 function WorkspaceResizeHandle({ panel, displayedWidth, maxWidth }: {
@@ -62,11 +72,79 @@ function WorkspaceResizeHandle({ panel, displayedWidth, maxWidth }: {
   />;
 }
 
-export function AgentsWorkspaceShell({ header, navigation, conversation, context }: AgentsWorkspaceShellProps) {
+function TerminalResizeHandle({ height }: { height: number }) {
+  const drag = useRef<{ id: number; y: number; size: number } | null>(null);
+  const bounds = AGENTS_LAYOUT_BOUNDS.terminal;
+  const finish = (event: React.PointerEvent<HTMLDivElement>, cancel = false) => {
+    const start = drag.current;
+    if (!start || start.id !== event.pointerId) return;
+    const panel = event.currentTarget.nextElementSibling as HTMLElement | null;
+    const nextSize = cancel ? start.size : clampTerminalHeight(start.size - (event.clientY - start.y));
+    drag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (panel) panel.style.height = `${nextSize}px`;
+    agentsWorkspaceStore.resizeTerminal(nextSize);
+  };
+  return (
+    <div
+      className="agents-workspace__terminal-resize"
+      role="separator"
+      tabIndex={0}
+      aria-orientation="horizontal"
+      aria-label="Resize terminal"
+      aria-valuemin={bounds.min}
+      aria-valuemax={bounds.max}
+      aria-valuenow={Math.round(height)}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        drag.current = { id: event.pointerId, y: event.clientY, size: height };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        const start = drag.current;
+        if (!start || start.id !== event.pointerId) return;
+        const panel = event.currentTarget.nextElementSibling as HTMLElement | null;
+        if (panel) {
+          panel.style.height = `${clampTerminalHeight(start.size - (event.clientY - start.y))}px`;
+        }
+      }}
+      onPointerUp={(event) => finish(event)}
+      onPointerCancel={(event) => finish(event, true)}
+      onLostPointerCapture={(event) => finish(event, true)}
+      onDoubleClick={() => agentsWorkspaceStore.resizeTerminal(bounds.default)}
+      onKeyDown={(event) => {
+        let next: number;
+        if (event.key === 'Home') next = bounds.min;
+        else if (event.key === 'End') next = bounds.max;
+        else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+          next = height + (event.key === 'ArrowUp' ? 1 : -1) * (event.shiftKey ? 16 : 4);
+        } else return;
+        event.preventDefault();
+        agentsWorkspaceStore.resizeTerminal(next);
+      }}
+    />
+  );
+}
+
+export function AgentsWorkspaceShell({
+  header,
+  navigation,
+  conversation,
+  context,
+  terminal,
+  terminalOpen,
+  onCloseTerminal,
+}: AgentsWorkspaceShellProps) {
   const state = useSyncExternalStore(agentsWorkspaceStore.subscribe, agentsWorkspaceStore.getSnapshot);
   const root = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const drawer = useRef<HTMLElement>(null);
+  const isTerminalOpen = terminalOpen ?? state.terminalOpen;
+  const [terminalMounted, setTerminalMounted] = useState(isTerminalOpen);
+  useEffect(() => {
+    if (isTerminalOpen) setTerminalMounted(true);
+  }, [isTerminalOpen]);
   useEffect(() => {
     if (!state.compactPanel) return;
     const previousFocus = document.activeElement;
@@ -106,7 +184,42 @@ export function AgentsWorkspaceShell({ header, navigation, conversation, context
     {header}
     <div className="agents-workspace__grid" style={style}>
       {navigationVisible && <><aside id="agents-workspace-navigation" className="agents-workspace__navigation" aria-label="Agents navigation">{navigation}</aside><WorkspaceResizeHandle panel="navigation" displayedWidth={navigationWidth} maxWidth={room - (contextVisible ? contextWidth : 0)} /></>}
-      <main className="agents-workspace__conversation" id="agents-workspace-content">{conversation}</main>
+      <main className="agents-workspace__conversation" id="agents-workspace-content">
+        <div className="agents-workspace__conversation-main">{conversation}</div>
+        {terminalMounted && (
+          <>
+            {isTerminalOpen && <TerminalResizeHandle height={state.terminalHeight} />}
+            <section
+              id="agents-quick-terminal"
+              className="agents-workspace__terminal"
+              role="region"
+              aria-label="Quick terminal"
+              hidden={!isTerminalOpen}
+              style={{ height: `${state.terminalHeight}px` }}
+            >
+              <div className="agents-workspace__terminal-header">
+                <div className="agents-workspace__terminal-title">
+                  <TerminalPromptGlyph size={12} aria-hidden="true" />
+                  <span>Quick Terminal</span>
+                  <kbd className="agents-workspace__header-kbd" aria-hidden="true">Ctrl+J</kbd>
+                </div>
+                <button
+                  type="button"
+                  className="agents-workspace__terminal-close"
+                  aria-label="Close quick terminal"
+                  title="Close quick terminal (Ctrl+J)"
+                  onClick={() => (onCloseTerminal ? onCloseTerminal() : agentsWorkspaceStore.setTerminalOpen(false))}
+                >
+                  <CloseIcon size={12} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="agents-workspace__terminal-body">
+                {terminal ?? <p className="agents-workspace__empty">Terminal ready.</p>}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
       {contextVisible && <><WorkspaceResizeHandle panel="context" displayedWidth={contextWidth} maxWidth={room - (navigationVisible ? navigationWidth : 0)} /><aside id="agents-workspace-context" className="agents-workspace__context" aria-label="Workspace context">{context}</aside></>}
     </div>
     {state.compactPanel && <>

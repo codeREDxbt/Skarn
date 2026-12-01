@@ -10,18 +10,16 @@
 // nothing locally.
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import {
-  AgentSparkGlyph,
   AgentsWindowGlyph,
   AskShieldGlyph,
   AutoEditBoltGlyph,
   Code2,
   Columns,
-  GitBranch,
   HistoryGlyph,
   StopSquareGlyph,
-  VerifiedCheckGlyph,
 } from '../../../components/icons';
 import { agentStore, getComposerGate } from '../agent-store';
+import { agentsWorkspaceStore } from '../../agents-workspace/agents-workspace-store';
 import { AgentSessionTabs } from './AgentSessionTabs';
 import { AgentSessionContextMenu } from './AgentSessionContextMenu';
 import { AgentExecutionFeed } from './AgentExecutionFeed';
@@ -60,6 +58,10 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
   const editor = useSyncExternalStore(
     editorStore.subscribe,
     editorStore.getSnapshot
+  );
+  const workspaceUi = useSyncExternalStore(
+    agentsWorkspaceStore.subscribe,
+    agentsWorkspaceStore.getSnapshot,
   );
 
   const [activeTab, setActiveTab] = useState<'feed' | 'plan'>('feed');
@@ -350,68 +352,19 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
         <div className="agent-parent-layer" aria-hidden={activeChild ? true : undefined}>
           <div className="agent-feed-column">
             {activeTab === 'feed' ? (
-              <>
-                {presentation === 'agents' && state.todos.length > 0 && (
-                  <section className="agents-plan-summary-card" aria-label="Active session plan">
-                    <div className="agents-plan-summary-header">
-                      <div className="agents-plan-summary-title">
-                        <AgentSparkGlyph size={12} className="agents-plan-summary-spark" aria-hidden="true" />
-                        <span>Plan{activeSession?.title ? ` · ${activeSession.title}` : ''}</span>
-                      </div>
-                      <div className="agents-plan-summary-meta">
-                        <span className="agents-plan-step-counter tabular-nums">
-                          {state.todos.filter((t) => t.status === 'completed').length} / {state.todos.length} steps
-                        </span>
-                        {bootstrap?.git && ((bootstrap.git.changed_paths?.length ?? 0) > 0 || bootstrap.git.branch) && (
-                          <span className="agents-plan-git-pill tabular-nums">
-                            {(bootstrap.git.changed_paths?.length ?? 0) > 0 && (
-                              <span className="agents-plan-git-files">+{bootstrap.git.changed_paths.length} files</span>
-                            )}
-                            {bootstrap.git.branch && (
-                              <span className="agents-plan-git-branch">
-                                <GitBranch size={10} aria-hidden="true" />
-                                <span>{bootstrap.git.branch}</span>
-                              </span>
-                            )}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <ul className="agents-plan-summary-list">
-                      {state.todos.map((todo) => (
-                        <li key={todo.id} className={`agents-plan-summary-row is-${todo.status}`}>
-                          <span className="agents-plan-row-icon" aria-hidden="true">
-                            {todo.status === 'completed' ? (
-                              <VerifiedCheckGlyph size={12} />
-                            ) : (
-                              <span className={`agents-plan-row-dot is-${todo.status}`} />
-                            )}
-                          </span>
-                          <span className="agents-plan-row-text">{todo.text}</span>
-                          <span className="agents-plan-row-status">
-                            {todo.status === 'completed'
-                              ? 'Completed'
-                              : todo.status === 'in_progress'
-                              ? 'In Progress'
-                              : 'Pending'}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </section>
-                )}
-                <div className="agent-chat-content">
-                  {hasMessages ? (
-                    <AgentExecutionFeed
-                      scrollKey={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${presentation}`}
-                      surface={presentation === 'agents' ? 'agents' : 'main'}
-                      messages={state.messages}
-                      inFlight={state.inFlight}
-                      thinkingState={state.thinkingState}
-                      metrics={state.metrics}
-                      promptQueue={state.promptQueue}
-                    />
-                  ) : (
+              <div className="agent-chat-content">
+                {hasMessages ? (
+                  <AgentExecutionFeed
+                    scrollKey={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${presentation}`}
+                    surface={presentation === 'agents' ? 'agents' : 'main'}
+                    density={presentation === 'agents' ? workspaceUi.transcriptDensity : 'normal'}
+                    messages={state.messages}
+                    inFlight={state.inFlight}
+                    thinkingState={state.thinkingState}
+                    metrics={state.metrics}
+                    promptQueue={state.promptQueue}
+                  />
+                ) : (
                     <div className="agent-body">
                       <div className="agent-welcome">
                         <div className="agent-welcome-brand" aria-hidden="true">
@@ -450,7 +403,6 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
                     </div>
                   )}
                 </div>
-              </>
             ) : (
               <div className="agent-plan-scroll">
                 <AgentPlanSpine

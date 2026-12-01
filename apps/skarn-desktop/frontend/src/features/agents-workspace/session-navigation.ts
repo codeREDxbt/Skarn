@@ -58,10 +58,11 @@ export function mergeNavigationSessions(
       title: session.title || session.id,
       isRunning: false,
       isLive: false,
-      pinned: pinned.has(session.id),
+      pinned: pinned.has(session.id) || Boolean(session.pinned),
       needsAttention: attention.has(session.id) || Boolean(session.pending),
       updatedAt: validDate(session.updatedAt),
       model: session.model,
+      branchName: session.branchName ?? undefined,
       messageCount: session.messageCount,
       pending: session.pending,
     });
@@ -75,12 +76,12 @@ export function mergeNavigationSessions(
       title: session.title || rows.get(session.id)?.title || session.id,
       isRunning: Boolean(session.isRunning),
       isLive: true,
-      pinned: pinned.has(session.id),
+      pinned: pinned.has(session.id) || Boolean(session.pinned),
       needsAttention: attention.has(session.id) || Boolean(previous?.pending),
       updatedAt: (authoritative ? validDate(session.updatedAt) ?? validDate(session.createdAt) : undefined)
         ?? previous?.updatedAt,
       model: session.modelId ?? previous?.model,
-      branchName: previous?.branchName,
+      branchName: session.branchName ?? previous?.branchName,
       messageCount: previous?.messageCount,
     });
   }
@@ -95,9 +96,22 @@ export function filterNavigationSessions(rows: NavigationSession[], query: strin
     (filter !== 'running' || row.isRunning) &&
     (filter !== 'pinned' || row.pinned) &&
     (filter !== 'attention' || row.needsAttention) &&
-    (!needle || [row.title, row.id, row.model ?? ''].some((value) =>
+    (!needle || [row.title, row.id, row.model ?? '', row.branchName ?? ''].some((value) =>
       value.toLocaleLowerCase().includes(needle))),
   );
+}
+
+export function cycleNavigationSession(
+  rows: readonly NavigationSession[],
+  activeSessionId: string,
+  delta: 1 | -1,
+): string | null {
+  if (rows.length === 0) return null;
+  const index = rows.findIndex((row) => row.id === activeSessionId);
+  if (index < 0) return rows[delta > 0 ? 0 : rows.length - 1]!.id;
+  if (rows.length === 1) return null;
+  const nextIndex = (index + delta + rows.length) % rows.length;
+  return rows[nextIndex]?.id ?? null;
 }
 
 export function groupNavigationSessions(rows: NavigationSession[], now = new Date()) {

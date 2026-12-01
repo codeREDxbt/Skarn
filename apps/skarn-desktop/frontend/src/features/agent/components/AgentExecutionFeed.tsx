@@ -8,6 +8,8 @@
 import React, { useRef, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import {
   ProblemsDiagGlyph,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Check,
   Edit,
@@ -16,15 +18,19 @@ import {
   DirectSend,
   X,
   FileText,
+  FileEdit,
+  FilePlus,
   FileTsGlyph,
   FileRsGlyph,
   FileCssGlyph,
   FileJsonGlyph,
   FileMdGlyph,
+  Search,
   VerifiedCheckGlyph,
 } from '../../../components/icons';
-import type { ChatMessage, ThinkingState, AgentMetrics, QueuedPrompt } from '../types';
-import type { TurnCheckpointSummaryDto } from '../../../bridge/bridge';
+import type { AgentToolCall, ChatMessage, ThinkingState, AgentMetrics, QueuedPrompt } from '../types';
+import type { DecisionTraceDto, TurnCheckpointSummaryDto } from '../../../bridge/bridge';
+import type { TranscriptDensity } from '../../agents-workspace/agents-workspace-store';
 import { ToolCard } from './ToolCard';
 import { ReasoningAccordion } from './ReasoningAccordion';
 import { MarkdownMessage } from './MarkdownMessage';
@@ -41,6 +47,257 @@ export type AgentExecutionFeedProps = {
   promptQueue?: QueuedPrompt[];
   scrollKey?: string;
   surface?: 'main' | 'agents';
+  density?: TranscriptDensity;
+};
+
+export const ROUTINE_READ_SEARCH_TOOLS = new Set([
+  'read_file',
+  'view_file',
+  'list_dir',
+  'glob',
+  'grep',
+  'fuzzy_find',
+  'search_files',
+  'find_by_name',
+  'grep_search',
+  'web_search',
+  'web_fetch',
+]);
+
+const MODIFIED_FILE_TOOLS = new Set(['edit_file', 'write_file', 'apply_patch']);
+
+/**
+ * Hard Safety Invariant: pending approvals, High/Critical risk ceilings,
+ * policy-blocked cards, and active question/plan prompts MUST NEVER be
+ * collapsed or hidden in any transcript density mode.
+ */
+export function isSafetyPinnedToolCall(
+  tool: AgentToolCall,
+  decisionTracesByCallId?: Record<string, DecisionTraceDto>,
+): boolean {
+  if (tool.status === 'needs_approval' || String(tool.status) === 'awaiting_approval') {
+    return true;
+  }
+  const trace = tool.decisionTrace ?? decisionTracesByCallId?.[tool.id];
+  const effectiveRisk = tool.risk ?? trace?.risk;
+  if (effectiveRisk === 'high' || effectiveRisk === 'critical') {
+    return true;
+  }
+  if (tool.policyBlocked) {
+    return true;
+  }
+  if (tool.decisionPrompt && !tool.resolution) {
+    return true;
+  }
+  return false;
+}
+
+export function isRoutineReadSearchToolCall(
+  tool: AgentToolCall,
+  decisionTracesByCallId?: Record<string, DecisionTraceDto>,
+): boolean {
+  if (isSafetyPinnedToolCall(tool, decisionTracesByCallId)) return false;
+  if (!ROUTINE_READ_SEARCH_TOOLS.has(tool.toolName)) return false;
+  if (tool.status === 'error' || tool.status === 'denied') return false;
+  if (tool.diff) return false;
+  return true;
+}
+
+export type NormalFeedSegment =
+  | { kind: 'tool'; tool: AgentToolCall }
+  | { kind: 'routine-group'; id: string; tools: AgentToolCall[] };
+
+export function groupToolCallsForNormalDensity(
+  toolCalls: AgentToolCall[],
+  decisionTracesByCallId?: Record<string, DecisionTraceDto>,
+): NormalFeedSegment[] {
+  const segments: NormalFeedSegment[] = [];
+  let run: AgentToolCall[] = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    if (run.length === 1) {
+      segments.push({ kind: 'tool', tool: run[0]! });
+    } else {
+      segments.push({
+        kind: 'routine-group',
+        id: run.map((item) => item.id).join(':'),
+        tools: run,
+      });
+    }
+    run = [];
+  };
+
+  for (const tool of toolCalls) {
+    if (isRoutineReadSearchToolCall(tool, decisionTracesByCallId)) {
+      run.push(tool);
+    } else {
+      flushRun();
+      segments.push({ kind: 'tool', tool });
+    }
+  }
+  flushRun();
+  return segments;
+}
+
+function summarizeToolCounts(tools: AgentToolCall[]): string {
+  const counts = new Map<string, number>();
+  for (const tool of tools) {
+    counts.set(tool.toolName, (counts.get(tool.toolName) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
+    .join(' · ');
+}
+
+function extractToolTargetPath(tool: AgentToolCall): string {
+  const rawPath = tool.argsRaw?.path ?? tool.argsRaw?.filePath ?? tool.argsRaw?.query;
+  if (typeof rawPath === 'string' && rawPath.trim()) return rawPath.trim();
+  return tool.argsSummary?.trim() || tool.toolName;
+}
+
+const RoutineToolGroup: React.FC<{ tools: AgentToolCall[] }> = ({ tools }) => {
+  const [open, setOpen] = useState(false);
+  const summary = summarizeToolCounts(tools);
+
+  return (
+    <div className={`routine-tool-group${open ? ' is-expanded' : ''}`} data-testid="routine-tool-group">
+      <button
+        type="button"
+        className="routine-tool-group-trigger"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="routine-tool-group-chevron" aria-hidden="true">
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+        <Search size={12} className="routine-tool-group-icon" aria-hidden="true" />
+        <span className="routine-tool-group-count tabular-nums">
+          {tools.length} read/search calls
+        </span>
+        <span className="routine-tool-group-summary" title={summary}>
+          {summary}
+        </span>
+      </button>
+      {open && (
+        <div className="routine-tool-group-list">
+          {tools.map((tool) => (
+            <ToolCard key={tool.id} tool={tool} density="normal" />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const SummaryToolCallsBlock: React.FC<{
+  toolCalls: AgentToolCall[];
+  decisionTracesByCallId: Record<string, DecisionTraceDto>;
+}> = ({ toolCalls, decisionTracesByCallId }) => {
+  const [showCondensed, setShowCondensed] = useState(false);
+  const [expandedFileIds, setExpandedFileIds] = useState<Set<string>>(() => new Set());
+
+  const safetyPinned: AgentToolCall[] = [];
+  const errors: AgentToolCall[] = [];
+  const modifiedFiles: AgentToolCall[] = [];
+  const condensed: AgentToolCall[] = [];
+
+  for (const tool of toolCalls) {
+    if (isSafetyPinnedToolCall(tool, decisionTracesByCallId)) {
+      safetyPinned.push(tool);
+    } else if (tool.status === 'error' || tool.status === 'denied') {
+      errors.push(tool);
+    } else if (tool.diff || MODIFIED_FILE_TOOLS.has(tool.toolName)) {
+      modifiedFiles.push(tool);
+    } else {
+      condensed.push(tool);
+    }
+  }
+
+  const toggleModifiedCard = (id: string) => {
+    setExpandedFileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  return (
+    <div className="message-tool-calls-stack is-summary">
+      {safetyPinned.map((tool) => (
+        <ToolCard key={tool.id} tool={tool} density="summary" />
+      ))}
+
+      {errors.map((tool) => (
+        <ToolCard key={tool.id} tool={tool} density="summary" />
+      ))}
+
+      {modifiedFiles.length > 0 && (
+        <div className="summary-modified-files-strip" data-testid="summary-modified-files">
+          <div className="summary-modified-files-chips">
+            {modifiedFiles.map((tool) => {
+              const target = extractToolTargetPath(tool);
+              const isOpen = expandedFileIds.has(tool.id);
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  className={`summary-modified-file-chip${isOpen ? ' is-open' : ''}`}
+                  data-testid="summary-modified-file"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleModifiedCard(tool.id)}
+                  title={`${tool.toolName}: ${target}`}
+                >
+                  {tool.toolName === 'write_file' ? (
+                    <FilePlus size={11} aria-hidden="true" />
+                  ) : (
+                    <FileEdit size={11} aria-hidden="true" />
+                  )}
+                  <span className="summary-modified-file-path">{target}</span>
+                  {tool.diff && (
+                    <span className="summary-modified-file-diff tabular-nums">
+                      <span className="diff-add">+{tool.diff.added}</span>
+                      <span className="diff-remove">-{tool.diff.removed}</span>
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          {modifiedFiles
+            .filter((tool) => expandedFileIds.has(tool.id))
+            .map((tool) => (
+              <ToolCard key={tool.id} tool={tool} density="summary" />
+            ))}
+        </div>
+      )}
+
+      {condensed.length > 0 && (
+        <div className="summary-condensed-wrap">
+          <button
+            type="button"
+            className="summary-condensed-pill tabular-nums"
+            data-testid="summary-condensed-pill"
+            aria-expanded={showCondensed}
+            onClick={() => setShowCondensed((prev) => !prev)}
+          >
+            {showCondensed ? <ChevronDown size={11} aria-hidden="true" /> : <ChevronRight size={11} aria-hidden="true" />}
+            <span>
+              {condensed.length} {condensed.length === 1 ? 'tool call' : 'tool calls'} condensed
+            </span>
+          </button>
+          {showCondensed && (
+            <div className="summary-condensed-list">
+              {condensed.map((tool) => (
+                <ToolCard key={tool.id} tool={tool} density="summary" />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 };
 
 const SUGGESTIONS = [
@@ -73,6 +330,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   promptQueue,
   scrollKey,
   surface = 'main',
+  density = 'normal',
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -203,6 +461,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   return (
     <div
       className="agent-execution-feed"
+      data-density={density}
       role="log"
       aria-live="polite"
       aria-relevant="additions text"
@@ -387,24 +646,45 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                   </div>
 
                   {/* 1. Reasoning Accordion (Cursor/Windsurf parity) */}
-                  {thoughtToShow && (
+                  {thoughtToShow && density !== 'summary' && (
                     <div className="message-thought-block">
                       <ReasoningAccordion
                         thought={thoughtToShow}
                         durationSeconds={msg.thoughtDurationSeconds}
                         isStreaming={msg.status === 'streaming'}
                         defaultExpanded={!contentToShow && !!thoughtToShow}
+                        forceExpanded={density === 'verbose' ? true : undefined}
                       />
                     </div>
                   )}
 
                   {/* 2. Tool Execution Cards */}
                   {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="message-tool-calls-stack">
-                      {msg.toolCalls.map((tool) => (
-                        <ToolCard key={tool.id} tool={tool} />
-                      ))}
-                    </div>
+                    density === 'summary' ? (
+                      <SummaryToolCallsBlock
+                        toolCalls={msg.toolCalls}
+                        decisionTracesByCallId={storeState.decisionTracesByCallId}
+                      />
+                    ) : density === 'verbose' ? (
+                      <div className="message-tool-calls-stack">
+                        {msg.toolCalls.map((tool) => (
+                          <ToolCard key={tool.id} tool={tool} density="verbose" />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="message-tool-calls-stack">
+                        {groupToolCallsForNormalDensity(
+                          msg.toolCalls,
+                          storeState.decisionTracesByCallId,
+                        ).map((segment) =>
+                          segment.kind === 'routine-group' ? (
+                            <RoutineToolGroup key={segment.id} tools={segment.tools} />
+                          ) : (
+                            <ToolCard key={segment.tool.id} tool={segment.tool} density="normal" />
+                          ),
+                        )}
+                      </div>
+                    )
                   )}
 
                   {/* 3. Message Text Content or Streaming Indicator */}

@@ -5597,3 +5597,166 @@
   outline: var(--border-focus);
   outline-offset: 1px;
 }
+
+/* --- Transcript Density Groups & Summary Strip (Card W3) --- */
+
+.routine-tool-group {
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-2);
+  background: var(--ink-low);
+  overflow: hidden;
+}
+
+.routine-tool-group-trigger {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 28px;
+  padding: 4px var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
+}
+
+.routine-tool-group-trigger:hover {
+  background: var(--surface-hover);
+  color: var(--fg-default);
+}
+
+.routine-tool-group-trigger:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: -1px;
+}
+
+.routine-tool-group-chevron,
+.routine-tool-group-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--fg-faint);
+}
+
+.routine-tool-group-count {
+  font-weight: var(--weight-medium);
+  color: var(--fg-default);
+  flex-shrink: 0;
+}
+
+.routine-tool-group-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-faint);
+}
+
+.routine-tool-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-top: 1px solid var(--grid-minor);
+  background: var(--ink-well);
+}
+
+.summary-modified-files-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.summary-modified-files-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.summary-modified-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-1);
+  background: var(--ink-mid);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.summary-modified-file-chip:hover,
+.summary-modified-file-chip.is-open {
+  background: var(--surface-hover);
+  border-color: var(--grid-intersect);
+  color: var(--fg-bright);
+}
+
+.summary-modified-file-chip:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.summary-modified-file-path {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.summary-modified-file-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.summary-condensed-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.summary-condensed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  align-self: flex-start;
+  height: 22px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-1);
+  background: var(--ink-low);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--type-xs);
+  cursor: pointer;
+  transition: color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.summary-condensed-pill:hover {
+  color: var(--fg-default);
+  border-color: var(--grid-major);
+}
+
+.summary-condensed-pill:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
+}
+
+.summary-condensed-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}

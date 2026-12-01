@@ -30,4 +30,32 @@ describe('Agents shortcuts', () => {
     fireEvent.keyDown(getByRole('textbox'), { key: 'n', ctrlKey: true });
     expect(onCommand).not.toHaveBeenCalled();
   });
+
+  it('routes Ctrl+O, Ctrl+J, Ctrl+Tab, and Ctrl+Shift+Tab in agents scope without colliding with editor scope', () => {
+    const onCommand = vi.fn();
+    const { getByRole, rerender } = render(<Harness scope="agents" onCommand={onCommand} />);
+    const textbox = getByRole('textbox');
+
+    fireEvent.keyDown(textbox, { key: 'o', ctrlKey: true });
+    expect(onCommand).toHaveBeenCalledWith('skarn.agentsCycleDensity');
+
+    onCommand.mockClear();
+    fireEvent.keyDown(textbox, { key: 'j', ctrlKey: true });
+    expect(onCommand).toHaveBeenCalledWith('skarn.agentsToggleTerminal');
+
+    onCommand.mockClear();
+    fireEvent.keyDown(textbox, { key: 'Tab', ctrlKey: true });
+    expect(onCommand).toHaveBeenCalledWith('skarn.agentsNextSession');
+
+    onCommand.mockClear();
+    fireEvent.keyDown(textbox, { key: 'Tab', ctrlKey: true, shiftKey: true });
+    expect(onCommand).toHaveBeenCalledWith('skarn.agentsPrevSession');
+
+    onCommand.mockClear();
+    rerender(<Harness scope="editor" onCommand={onCommand} />);
+    fireEvent.keyDown(textbox, { key: 'o', ctrlKey: true });
+    fireEvent.keyDown(textbox, { key: 'j', ctrlKey: true });
+    fireEvent.keyDown(textbox, { key: 'Tab', ctrlKey: true });
+    expect(onCommand).not.toHaveBeenCalled();
+  });
 });

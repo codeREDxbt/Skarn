@@ -5,12 +5,39 @@ import type { BootstrapState } from '../../bridge/bridge';
 const mocked = vi.hoisted(() => ({
   read: vi.fn(), diff: vi.fn(), open: vi.fn(async () => undefined), focus: vi.fn(async () => undefined),
   refresh: vi.fn(async () => undefined), reveal: vi.fn(async () => undefined), pending: false,
+  toggleTask: vi.fn(async () => true), addTask: vi.fn(async () => true),
+  clearDone: vi.fn(async () => true), clearAll: vi.fn(async () => true),
+  todos: [
+    { id: 't1', text: 'Inspect API boundary', status: 'completed' as const },
+    { id: 't2', text: 'Wire Tasks tab', activeForm: 'Wiring Tasks tab', status: 'in_progress' as const },
+    { id: 't3', text: 'Gate verification', status: 'blocked' as const },
+  ],
+  messages: [
+    {
+      id: 'm1', role: 'assistant' as const, content: 'Edited', status: 'complete' as const, timestamp: 1000,
+      toolCalls: [{
+        id: 'tc1', toolName: 'edit_file', argsSummary: 'a.ts', argsRaw: { path: 'a.ts' },
+        status: 'completed' as const, startedAt: 1000, diff: { added: 5, removed: 2, hunks: ['+new line'] },
+      }],
+    },
+  ],
 }));
 vi.mock('../../bridge/bridge', () => ({
   agentsReadFilePreview: mocked.read, agentsReadGitDiff: mocked.diff, openFile: mocked.open,
   focusEditorWindow: mocked.focus, refreshTree: mocked.refresh, revealInExplorer: mocked.reveal,
 }));
-vi.mock('../agent/agent-store', () => ({ agentStore: { getSnapshot: () => ({ activeSessionId: 'session' }) } }));
+vi.mock('../agent/agent-store', () => ({ agentStore: {
+  subscribe: () => () => {},
+  getSnapshot: () => ({
+    activeSessionId: 'session',
+    todos: mocked.todos,
+    messages: mocked.messages,
+  }),
+  toggleSessionTask: mocked.toggleTask,
+  addSessionTask: mocked.addTask,
+  clearCompletedSessionTasks: mocked.clearDone,
+  clearAllSessionTasks: mocked.clearAll,
+} }));
 vi.mock('../editor/pending-edits', () => ({ hasPendingBufferEdits: () => mocked.pending }));
 vi.mock('../sidebar/FileTreeView', () => ({ FileTypeIcon: () => null }));
 import { AgentsContextPane } from './AgentsContextPane';
@@ -149,5 +176,43 @@ describe('Agents workspace context', () => {
     await screen.findByText('diff working_tree');
     await act(async () => resolveFirst({ workspace_id: 'workspace', path: 'a.ts', baseline: 'index', unified_diff: 'stale diff', truncated: false }));
     expect(screen.queryByText('stale diff')).toBeNull();
+  });
+
+  it('switches across Changes, Tasks, Files, and Rules tabs and dispatches Tasks mutations', async () => {
+    render(<AgentsContextPane bootstrap={bootstrap()} />);
+
+    const tabs = screen.getAllByRole('tab').map((el) => el.textContent);
+    expect(tabs.some((t) => t?.includes('Changes'))).toBe(true);
+    expect(tabs.some((t) => t?.includes('Tasks'))).toBe(true);
+    expect(tabs.some((t) => t?.includes('Files'))).toBe(true);
+    expect(tabs.some((t) => t?.includes('Rules'))).toBe(true);
+
+    // Changes tab shows session-touched +N/-M counts and 1-click Open in Editor
+    fireEvent.click(screen.getByRole('tab', { name: /Changes/ }));
+    expect(screen.getByRole('region', { name: 'Session touched files' }).textContent).toContain('+5');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Open a.ts in Editor' })[0]!);
+    await waitFor(() => expect(mocked.open).toHaveBeenCalledWith('a.ts', expect.objectContaining({ workspace_id: 'workspace' })));
+
+    // Tasks tab shows full interactive board & dispatches toggle/add/clear_completed/clear_all
+    fireEvent.click(screen.getByRole('tab', { name: /Tasks/ }));
+    expect(screen.getByTestId('agents-tasks-view')).toBeTruthy();
+    expect(screen.getByText('1 / 3')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Mark "Wire Tasks tab" completed' }));
+    expect(mocked.toggleTask).toHaveBeenCalledWith('t2', 'completed');
+
+    fireEvent.change(screen.getByLabelText('New task title'), { target: { value: 'Ship W3 card' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add task' }));
+    expect(mocked.addTask).toHaveBeenCalledWith('Ship W3 card');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear completed' }));
+    expect(mocked.clearDone).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    expect(mocked.clearAll).toHaveBeenCalledOnce();
+
+    // Rules tab renders trust boundary
+    fireEvent.click(screen.getByRole('tab', { name: /Rules/ }));
+    expect(screen.getByTestId('agents-rules-view')).toBeTruthy();
   });
 });

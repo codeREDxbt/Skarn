@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentSession, ChatMessage, ResumableAgentSession } from '../agent/types';
-import { filterNavigationSessions, groupNavigationSessions, mergeNavigationSessions, sessionAttention } from './session-navigation';
+import {
+  cycleNavigationSession,
+  filterNavigationSessions,
+  groupNavigationSessions,
+  mergeNavigationSessions,
+  sessionAttention,
+} from './session-navigation';
 
 const live = (id: string, extra: Partial<AgentSession> = {}): AgentSession => ({
   id, title: id, createdAt: Date.now(), updatedAt: Date.now(), tokenCount: 0, costUsd: 0, ...extra,
@@ -79,5 +85,18 @@ describe('session navigation projection', () => {
     ], ['pin']);
     expect(groupNavigationSessions(rows, now).map((group) => group.label))
       .toEqual(['Pinned', 'Today', 'Yesterday', 'Earlier', 'Undated']);
+  });
+
+  it('preserves and searches git branch_name across live and durable sessions and cycles deterministically', () => {
+    const rows = mergeNavigationSessions(
+      [live('live-1', { title: 'Feature work', branchName: 'feat/w3-upgrade', updatedAt: 3000, durable: false })],
+      [durable('dur-2', { title: 'Bug fix', branchName: 'fix/auth-loop', updatedAt: 2000 })],
+      [],
+    );
+    expect(rows.map((r) => r.branchName)).toEqual(['feat/w3-upgrade', 'fix/auth-loop']);
+    expect(filterNavigationSessions(rows, 'w3-upgrade', 'all').map((r) => r.id)).toEqual(['live-1']);
+    expect(cycleNavigationSession(rows, 'live-1', 1)).toBe('dur-2');
+    expect(cycleNavigationSession(rows, 'dur-2', 1)).toBe('live-1');
+    expect(cycleNavigationSession(rows, 'live-1', -1)).toBe('dur-2');
   });
 });

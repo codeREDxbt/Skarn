@@ -11,13 +11,25 @@ import type { EditorCommand } from '../editor/editor-commands';
 import { toastStore } from '../toasts/toast-store';
 
 export type CommandScope = 'editor' | 'agents';
-export type AgentsCommand = 'toggle-navigation' | 'toggle-context' | 'show-files' | 'show-changes' | 'return-editor' | 'new-session';
+export type AgentsCommand =
+  | 'toggle-navigation'
+  | 'toggle-context'
+  | 'show-files'
+  | 'show-changes'
+  | 'return-editor'
+  | 'new-session'
+  | 'next-session'
+  | 'prev-session'
+  | 'cycle-density'
+  | 'toggle-terminal';
 
 export type CommandId =
   | 'skarn.openAgentsWindow'
   | 'skarn.agentsToggleNavigation' | 'skarn.agentsToggleContext'
   | 'skarn.agentsShowFiles' | 'skarn.agentsShowChanges'
   | 'skarn.agentsReturnEditor' | 'skarn.agentsNewSession'
+  | 'skarn.agentsNextSession' | 'skarn.agentsPrevSession'
+  | 'skarn.agentsCycleDensity' | 'skarn.agentsToggleTerminal'
   | 'skarn.togglePrimarySidebar'
   | 'skarn.toggleAgentDock'
   | 'skarn.toggleAgentThreadHistory'
@@ -117,6 +129,10 @@ const COMMANDS: CommandEntry[] = [
   { id: 'skarn.agentsShowChanges', title: 'Agents: Show Changes', action: { kind: 'agents-command', command: 'show-changes' }, fixedBinding: null, rebindable: null, scope: 'agents' },
   { id: 'skarn.agentsReturnEditor', title: 'Return to Editor', action: { kind: 'agents-command', command: 'return-editor' }, fixedBinding: null, rebindable: null, scope: 'agents' },
   { id: 'skarn.agentsNewSession', title: 'Agents: New Session', action: { kind: 'agents-command', command: 'new-session' }, fixedBinding: 'Ctrl+N', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsNextSession', title: 'Agents: Next Session', action: { kind: 'agents-command', command: 'next-session' }, fixedBinding: 'Ctrl+Tab', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsPrevSession', title: 'Agents: Previous Session', action: { kind: 'agents-command', command: 'prev-session' }, fixedBinding: 'Ctrl+Shift+Tab', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsCycleDensity', title: 'Agents: Cycle Transcript Density', action: { kind: 'agents-command', command: 'cycle-density' }, fixedBinding: 'Ctrl+O', rebindable: null, scope: 'agents' },
+  { id: 'skarn.agentsToggleTerminal', title: 'Agents: Toggle Quick Terminal', action: { kind: 'agents-command', command: 'toggle-terminal' }, fixedBinding: 'Ctrl+J', rebindable: null, scope: 'agents' },
   { id: 'skarn.togglePrimarySidebar', title: 'Toggle Primary Sidebar', action: { kind: 'toggle-activity-view' }, fixedBinding: 'Ctrl+B', rebindable: null },
   { id: 'skarn.toggleAgentDock', title: 'Toggle Agent Dock', action: { kind: 'toggle-surface', surface: 'agent' }, fixedBinding: null, rebindable: 'toggle_chat' },
   { id: 'skarn.toggleAgentThreadHistory', title: 'Agent: Toggle Thread History', action: { kind: 'toggle-agent-thread-history' }, fixedBinding: 'Ctrl+Shift+H', rebindable: null },
@@ -195,6 +211,10 @@ const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
   'skarn.agentsShowChanges': 'Agent Tools',
   'skarn.agentsReturnEditor': 'View & Layout',
   'skarn.agentsNewSession': 'Agent Tools',
+  'skarn.agentsNextSession': 'Agent Tools',
+  'skarn.agentsPrevSession': 'Agent Tools',
+  'skarn.agentsCycleDensity': 'View & Layout',
+  'skarn.agentsToggleTerminal': 'View & Layout',
   'skarn.togglePrimarySidebar': 'View & Layout',
   'skarn.toggleAgentDock': 'Agent Tools',
   'skarn.toggleAgentThreadHistory': 'Agent Tools',
@@ -307,10 +327,9 @@ export function buildCommandList(settings: SettingsView | null, scope: CommandSc
   }));
 }
 
-/** Fuzzy-filter the palette list (UI_SPEC §5: fuzzy, no regex). */
-export function validateKeymapConflicts(settings: SettingsView | null): KeymapConflict[] {
+function collectScopeConflicts(settings: SettingsView | null, scope: CommandScope): KeymapConflict[] {
   const grouped = new Map<string, Array<{ id: CommandId; title: string }>>();
-  for (const command of buildCommandList(settings)) {
+  for (const command of buildCommandList(settings, scope)) {
     if (!command.shortcut) continue;
     const entries = grouped.get(command.shortcut) ?? [];
     entries.push({ id: command.id, title: command.title });
@@ -319,6 +338,27 @@ export function validateKeymapConflicts(settings: SettingsView | null): KeymapCo
   return [...grouped.entries()]
     .filter(([, entries]) => entries.length > 1)
     .map(([shortcut, entries]) => ({ shortcut, commands: entries }));
+}
+
+/** Validate shortcut conflicts per-scope so editor and agents scopes never cross-collide. */
+export function validateKeymapConflicts(
+  settings: SettingsView | null,
+  scope?: CommandScope | 'all',
+): KeymapConflict[] {
+  if (scope === 'editor' || scope === 'agents') {
+    return collectScopeConflicts(settings, scope);
+  }
+  const seen = new Set<string>();
+  const conflicts: KeymapConflict[] = [];
+  for (const targetScope of ['editor', 'agents'] as const) {
+    for (const conflict of collectScopeConflicts(settings, targetScope)) {
+      const signature = `${conflict.shortcut}::${conflict.commands.map((c) => c.id).join(',')}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      conflicts.push(conflict);
+    }
+  }
+  return conflicts;
 }
 
 export function filterCommands(commands: CommandSpec[], query: string): CommandSpec[] {

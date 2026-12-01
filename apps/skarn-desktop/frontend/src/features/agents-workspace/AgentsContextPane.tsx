@@ -1,30 +1,190 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { refreshTree, revealInExplorer, type BootstrapState, type FileTreeNode } from '../../bridge/bridge';
 import {
+  BlockedShieldGlyph,
   ChevronRight,
   Copy,
   FolderOpen,
   Paperclip,
+  Plus,
   ProblemsDiagGlyph,
   RefreshCw,
+  TaskChecklistGlyph,
   VerifiedCheckGlyph,
 } from '../../components/icons';
 import { agentStore } from '../agent/agent-store';
+import type { AgentTodo, ChatMessage, TodoStatus } from '../agent/types';
 import { FileTypeIcon } from '../sidebar/FileTreeView';
 import { AgentsFilePreview, attachAgentFile } from './AgentsFilePreview';
 import { AgentsChangesView } from './AgentsChangesView';
 import './agents-context.css';
 
-type Tab = 'files' | 'changes' | 'rules';
+type Tab = 'changes' | 'tasks' | 'files' | 'rules';
 const TAB_KEY = 'skarn:agents-last-context-tab';
 function initialTab(): Tab {
   try {
     const saved = localStorage.getItem(TAB_KEY);
-    if (saved === 'changes' || saved === 'rules') return saved;
+    if (saved === 'changes' || saved === 'tasks' || saved === 'files' || saved === 'rules') {
+      return saved;
+    }
     return 'files';
   } catch {
     return 'files';
   }
+}
+
+function AgentsTasksTabView({ todos }: { todos: AgentTodo[] }) {
+  const [newTitle, setNewTitle] = useState('');
+  const completedCount = todos.filter((todo) => todo.status === 'completed').length;
+  const inProgressCount = todos.filter((todo) => todo.status === 'in_progress').length;
+  const blockedCount = todos.filter((todo) => todo.status === 'blocked').length;
+
+  const handleToggle = (todo: AgentTodo) => {
+    const nextStatus: TodoStatus = todo.status === 'completed' ? 'pending' : 'completed';
+    if (typeof agentStore.toggleSessionTask === 'function') {
+      void agentStore.toggleSessionTask(todo.id, nextStatus);
+    }
+  };
+
+  const handleAdd = (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = newTitle.trim();
+    if (!trimmed) return;
+    setNewTitle('');
+    if (typeof agentStore.addSessionTask === 'function') {
+      void agentStore.addSessionTask(trimmed);
+    }
+  };
+
+  return (
+    <div className="agents-tasks-view" data-testid="agents-tasks-view">
+      <div className="agents-tasks-summary">
+        <div className="agents-tasks-summary-head">
+          <span className="agents-tasks-summary-title">
+            <TaskChecklistGlyph size={13} aria-hidden="true" />
+            <span>Session Tasks</span>
+          </span>
+          <span className="agents-tasks-summary-count tabular-nums">
+            {completedCount} / {todos.length}
+          </span>
+        </div>
+        <div className="agents-tasks-summary-meta tabular-nums">
+          <span>{inProgressCount} active</span>
+          <span>·</span>
+          <span>{blockedCount} blocked</span>
+          <span>·</span>
+          <span>{todos.length - completedCount} remaining</span>
+        </div>
+        <div className="agents-tasks-bulk-actions">
+          <button
+            type="button"
+            className="agents-tasks-bulk-btn"
+            disabled={completedCount === 0}
+            onClick={() => {
+              if (typeof agentStore.clearCompletedSessionTasks === 'function') {
+                void agentStore.clearCompletedSessionTasks();
+              }
+            }}
+          >
+            Clear completed
+          </button>
+          <button
+            type="button"
+            className="agents-tasks-bulk-btn is-danger"
+            disabled={todos.length === 0}
+            onClick={() => {
+              if (typeof agentStore.clearAllSessionTasks === 'function') {
+                void agentStore.clearAllSessionTasks();
+              }
+            }}
+          >
+            Clear all
+          </button>
+        </div>
+      </div>
+
+      <form className="agents-tasks-add-form" onSubmit={handleAdd}>
+        <input
+          type="text"
+          className="agents-tasks-add-input"
+          value={newTitle}
+          onChange={(event) => setNewTitle(event.target.value)}
+          placeholder="+ Add task…"
+          aria-label="New task title"
+        />
+        <button
+          type="submit"
+          className="agents-tasks-add-btn"
+          disabled={!newTitle.trim()}
+          aria-label="Add task"
+        >
+          <Plus size={11} aria-hidden="true" />
+          <span>Add</span>
+        </button>
+      </form>
+
+      {todos.length === 0 ? (
+        <p className="agents-context-muted">No tasks in this session yet.</p>
+      ) : (
+        <ul className="agents-tasks-list" role="list">
+          {todos.map((todo) => {
+            const isDone = todo.status === 'completed';
+            return (
+              <li
+                key={todo.id}
+                className={`agents-tasks-row is-${todo.status}`}
+                data-status={todo.status}
+              >
+                <button
+                  type="button"
+                  className="agents-tasks-toggle"
+                  aria-label={isDone ? `Mark "${todo.text}" pending` : `Mark "${todo.text}" completed`}
+                  aria-pressed={isDone}
+                  onClick={() => handleToggle(todo)}
+                >
+                  {todo.status === 'completed' ? (
+                    <VerifiedCheckGlyph size={12} className="agent-task-icon-completed" />
+                  ) : todo.status === 'blocked' ? (
+                    <BlockedShieldGlyph size={12} className="agent-task-icon-blocked" />
+                  ) : todo.status === 'in_progress' ? (
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 14 14"
+                      className="agent-task-icon-active"
+                      aria-hidden="true"
+                    >
+                      <circle cx="7" cy="7" r="4.5" className="agent-task-ring-track" />
+                      <path d="M 7 2.5 A 4.5 4.5 0 0 1 11.5 7" className="agent-task-active-arc" />
+                    </svg>
+                  ) : (
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 14 14"
+                      className="agent-task-icon-pending"
+                      aria-hidden="true"
+                    >
+                      <circle cx="7" cy="7" r="4.5" />
+                    </svg>
+                  )}
+                </button>
+                <div className="agents-tasks-row-body">
+                  <span className="agents-tasks-row-title">{todo.text}</span>
+                  {todo.status === 'in_progress' && todo.activeForm && todo.activeForm !== todo.text && (
+                    <span className="agents-tasks-row-active">{todo.activeForm}</span>
+                  )}
+                </div>
+                {todo.status === 'blocked' && (
+                  <span className="agents-tasks-blocked-badge">Blocked</span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) {
@@ -32,11 +192,18 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([bootstrap.file_tree.root?.path ?? '']));
   const [selected, setSelected] = useState<{ workspaceId: string; path: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [rulesSnapshot, setRulesSnapshot] = useState(() => {
+  const [rulesSnapshot, setRulesSnapshot] = useState<{
+    rulesInEffect: BootstrapState['rules_in_effect'];
+    workspaceTrusted: boolean;
+    todos: AgentTodo[];
+    messages: ChatMessage[];
+  }>(() => {
     const snap = typeof agentStore.getSnapshot === 'function' ? agentStore.getSnapshot() : undefined;
     return {
       rulesInEffect: snap?.rulesInEffect ?? bootstrap.rules_in_effect ?? [],
       workspaceTrusted: snap?.workspaceTrusted ?? Boolean(bootstrap.settings?.workspace_trusted),
+      todos: snap?.todos ?? [],
+      messages: snap?.messages ?? [],
     };
   });
   const treeRef = useRef<HTMLDivElement>(null);
@@ -51,6 +218,8 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
       setRulesSnapshot({
         rulesInEffect: snap.rulesInEffect ?? bootstrap.rules_in_effect ?? [],
         workspaceTrusted: snap.workspaceTrusted ?? Boolean(bootstrap.settings?.workspace_trusted),
+        todos: snap.todos ?? [],
+        messages: snap.messages ?? [],
       });
     };
     sync();
@@ -60,7 +229,9 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
   useEffect(() => {
     const listener = (event: Event) => {
       const requested = (event as CustomEvent<{ tab?: unknown }>).detail?.tab;
-      if (requested === 'files' || requested === 'changes' || requested === 'rules') setTab(requested);
+      if (requested === 'changes' || requested === 'tasks' || requested === 'files' || requested === 'rules') {
+        setTab(requested);
+      }
     };
     window.addEventListener('skarn:agents-context-tab', listener);
     return () => window.removeEventListener('skarn:agents-context-tab', listener);
@@ -153,8 +324,10 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
   };
 
   const totalChanges = (bootstrap.git.files?.length ?? 0) || (bootstrap.git.changed_paths.length + bootstrap.git.staged_paths.length);
-  const rules = rulesSnapshot.rulesInEffect;
+  const rules = rulesSnapshot.rulesInEffect ?? [];
   const activeRulesCount = rules.filter((rule) => rule.active).length;
+  const todos = rulesSnapshot.todos;
+  const completedTodos = todos.filter((todo) => todo.status === 'completed').length;
   const contextFiles = Array.from(
     new Map(
       [
@@ -172,11 +345,19 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
 
   return <aside className="agents-context-pane" aria-label="Agent workspace context">
     <div className="agents-context-tabs" role="tablist" aria-label="Workspace context">
-      <button id="agents-files-tab" role="tab" aria-selected={tab === 'files'} aria-controls="agents-context-content" onClick={() => setTab('files')}>Files</button>
       <button id="agents-changes-tab" role="tab" aria-selected={tab === 'changes'} aria-controls="agents-context-content" onClick={() => setTab('changes')}>
         <span>Changes</span>
         {totalChanges > 0 && <span className="agents-context-tab-counter tabular-nums" aria-hidden="true">{totalChanges}</span>}
       </button>
+      <button id="agents-tasks-tab" role="tab" aria-selected={tab === 'tasks'} aria-controls="agents-context-content" onClick={() => setTab('tasks')}>
+        <span>Tasks</span>
+        {todos.length > 0 && (
+          <span className="agents-context-tab-counter tabular-nums" aria-hidden="true">
+            {completedTodos}/{todos.length}
+          </span>
+        )}
+      </button>
+      <button id="agents-files-tab" role="tab" aria-selected={tab === 'files'} aria-controls="agents-context-content" onClick={() => setTab('files')}>Files</button>
       <button id="agents-rules-tab" role="tab" aria-selected={tab === 'rules'} aria-controls="agents-context-content" onClick={() => setTab('rules')}>
         <span>Rules</span>
         {rules.length > 0 && (
@@ -192,9 +373,19 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
     <div
       id="agents-context-content"
       role="tabpanel"
-      aria-labelledby={tab === 'files' ? 'agents-files-tab' : tab === 'changes' ? 'agents-changes-tab' : 'agents-rules-tab'}
+      aria-labelledby={
+        tab === 'changes'
+          ? 'agents-changes-tab'
+          : tab === 'tasks'
+          ? 'agents-tasks-tab'
+          : tab === 'files'
+          ? 'agents-files-tab'
+          : 'agents-rules-tab'
+      }
     >
-      {tab === 'rules' ? (
+      {tab === 'tasks' ? (
+        <AgentsTasksTabView todos={todos} />
+      ) : tab === 'rules' ? (
         <div className="agents-rules-view" data-testid="agents-rules-view">
           <div className={`agents-rules-boundary ${rulesSnapshot.workspaceTrusted ? 'is-trusted' : 'is-untrusted'}`}>
             <div className="agents-rules-boundary-title">
@@ -281,7 +472,7 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
           )}
         </div>
       ) : !bootstrap.workspace.root ? <div className="agents-context-empty">Open a workspace in the Editor window.</div>
-        : tab === 'changes' ? <AgentsChangesView key={workspaceId} bootstrap={bootstrap} />
+        : tab === 'changes' ? <AgentsChangesView key={workspaceId} bootstrap={bootstrap} sessionMessages={rulesSnapshot.messages} />
         : <>
           <div ref={treeRef} className="agents-context-tree" role="tree" aria-label="Workspace files">
             {bootstrap.file_tree.root ? renderNode(bootstrap.file_tree.root, 0) : <p>No file tree available. Refresh to retry.</p>}

@@ -61,12 +61,20 @@ export function useShortcuts({ settings, enabled, paletteOpen, onCommand, onClos
         onCommand('skarn.openAgentsWindow');
         return;
       }
-      // Agents session creation remains available from its composer.
-      const newSessionBinding = keymap.get('skarn.agentsNewSession');
-      if (newSessionBinding && keybindMatches(newSessionBinding, event)) {
-        event.preventDefault();
-        onCommand('skarn.agentsNewSession');
-        return;
+      // Agents window workstation chords remain live inside composer/terminal.
+      for (const agentsId of [
+        'skarn.agentsNewSession',
+        'skarn.agentsNextSession',
+        'skarn.agentsPrevSession',
+        'skarn.agentsCycleDensity',
+        'skarn.agentsToggleTerminal',
+      ] as const) {
+        const binding = keymap.get(agentsId);
+        if (binding && keybindMatches(binding, event)) {
+          event.preventDefault();
+          onCommand(agentsId);
+          return;
+        }
       }
       // Code Editor thread history drawer toggles even while typing in editor/composer.
       const threadHistoryBinding = keymap.get('skarn.toggleAgentThreadHistory');

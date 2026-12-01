@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { agentsReadGitDiff, revealInExplorer, type BootstrapState } from '../../bridge/bridge';
+import type { ChatMessage } from '../agent/types';
 import { attachAgentFile, openAgentFileInEditor } from './AgentsFilePreview';
 import { Copy, ExternalLink, FolderOpen, Paperclip, RefreshCw } from '../../components/icons';
 
@@ -7,6 +8,44 @@ type Baseline = 'index' | 'working_tree';
 type Diff = Awaited<ReturnType<typeof agentsReadGitDiff>>;
 type Selection = { path: string; baseline: Baseline };
 const normalize = (path: string) => path.replace(/\\/g, '/');
+
+type SessionFileChange = {
+  path: string;
+  added: number;
+  removed: number;
+  hunks?: string[];
+};
+
+function countUnifiedDiffLines(unifiedDiff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of unifiedDiff.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) removed += 1;
+  }
+  return { added, removed };
+}
+
+function collectSessionTouchedFiles(messages: ChatMessage[] = []): Map<string, SessionFileChange> {
+  const map = new Map<string, SessionFileChange>();
+  for (const msg of messages) {
+    for (const tool of msg.toolCalls ?? []) {
+      const isEdit = tool.toolName === 'edit_file' || tool.toolName === 'write_file' || tool.toolName === 'apply_patch';
+      if (!isEdit && !tool.diff) continue;
+      const rawPath = tool.argsRaw?.path ?? tool.argsRaw?.filePath;
+      const path = typeof rawPath === 'string' && rawPath.trim() ? normalize(rawPath.trim()) : null;
+      if (!path) continue;
+      const prev = map.get(path);
+      map.set(path, {
+        path,
+        added: (prev?.added ?? 0) + (tool.diff?.added ?? 0),
+        removed: (prev?.removed ?? 0) + (tool.diff?.removed ?? 0),
+        hunks: tool.diff?.hunks ?? prev?.hunks,
+      });
+    }
+  }
+  return map;
+}
 
 function renderDiffLines(diffText: string) {
   if (!diffText.includes('\n')) return diffText;
@@ -21,7 +60,13 @@ function renderDiffLines(diffText: string) {
   });
 }
 
-export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) {
+export function AgentsChangesView({
+  bootstrap,
+  sessionMessages = [],
+}: {
+  bootstrap: BootstrapState;
+  sessionMessages?: ChatMessage[];
+}) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [result, setResult] = useState<{ key: string; diff?: Diff; error?: string } | null>(null);
   const [revision, setRevision] = useState(0);
@@ -35,6 +80,7 @@ export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) 
   const working = files.filter((file) => file.worktree);
   const dirty = bootstrap.buffers.filter((buffer) => buffer.dirty);
   const conflicts = bootstrap.git.conflicts ?? [];
+  const sessionTouched = collectSessionTouchedFiles(sessionMessages);
 
   useEffect(() => { setSelection(null); setResult(null); setActionError(null); }, [workspaceId]);
   useEffect(() => {
@@ -49,33 +95,95 @@ export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) 
   }, [workspaceId, selection, key, bootstrap.git]);
 
   const group = (title: string, entries: { path: string }[], baseline: Baseline) => <section aria-label={title}>
-    <h3>{title} <span>{entries.length}</span></h3>
+    <h3>{title} <span className="tabular-nums">{entries.length}</span></h3>
     {entries.length === 0 ? <p className="agents-context-muted">No files</p> : entries.map(({ path }) => {
       const fileName = path.split('/').pop() ?? path;
       const dirName = path.includes('/') ? path.split('/').slice(0, -1).join('/') : '';
+      const touched = sessionTouched.get(normalize(path));
       return (
-        <button className="agents-change-row" type="button" key={path} title={path}
-          aria-label={path}
-          aria-pressed={selection?.path === path && selection.baseline === baseline}
-          onClick={() => setSelection({ path, baseline })}>
-          <span className={`agents-change-status-badge ${baseline === 'index' ? 'is-added' : 'is-modified'}`}>
-            {baseline === 'index' ? 'A' : 'M'}
-          </span>
-          <span className="agents-change-filename">{fileName}</span>
-          {dirName && <span className="agents-change-dir">{dirName}</span>}
-        </button>
+        <div className="agents-change-row-wrap" key={path}>
+          <button className="agents-change-row" type="button" title={path}
+            aria-label={path}
+            aria-pressed={selection?.path === path && selection.baseline === baseline}
+            onClick={() => setSelection({ path, baseline })}>
+            <span className={`agents-change-status-badge ${baseline === 'index' ? 'is-added' : 'is-modified'}`}>
+              {baseline === 'index' ? 'A' : 'M'}
+            </span>
+            <span className="agents-change-filename">{fileName}</span>
+            {dirName && <span className="agents-change-dir">{dirName}</span>}
+            {touched && (touched.added > 0 || touched.removed > 0) && (
+              <span className="agents-change-diff-counts tabular-nums">
+                <span className="diff-add">+{touched.added}</span>
+                <span className="diff-remove">-{touched.removed}</span>
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            className="agents-change-open-btn"
+            aria-label={`Open ${path} in Editor`}
+            title="Open in Editor"
+            onClick={() => {
+              setActionError(null);
+              void openAgentFileInEditor(path, bootstrap).catch((error: unknown) => setActionError(String(error)));
+            }}
+          >
+            <ExternalLink size={12} aria-hidden="true" />
+          </button>
+        </div>
       );
     })}
   </section>;
   const reply = result?.key === key ? result : null;
   const selectedDirty = dirty.some((buffer) => normalize(buffer.path) === normalize(selection?.path ?? ''));
+  const selectedSessionDiff = selection ? sessionTouched.get(normalize(selection.path)) : undefined;
+  const loadedCounts = reply?.diff?.unified_diff ? countUnifiedDiffLines(reply.diff.unified_diff) : null;
 
   return <div className="agents-changes-view">
     <p className="agents-context-muted">{bootstrap.git.branch ? `Branch: ${bootstrap.git.branch}` : 'No branch reported'}</p>
+    {sessionTouched.size > 0 && (
+      <section aria-label="Session touched files">
+        <h3>Session touched <span className="tabular-nums">{sessionTouched.size}</span></h3>
+        {[...sessionTouched.values()].map((entry) => {
+          const fileName = entry.path.split('/').pop() ?? entry.path;
+          return (
+            <div className="agents-change-row-wrap" key={`session-${entry.path}`}>
+              <button
+                type="button"
+                className="agents-change-row"
+                title={entry.path}
+                aria-label={`Session change ${entry.path}`}
+                aria-pressed={selection?.path === entry.path && selection.baseline === 'working_tree'}
+                onClick={() => setSelection({ path: entry.path, baseline: 'working_tree' })}
+              >
+                <span className="agents-change-status-badge is-modified">M</span>
+                <span className="agents-change-filename">{fileName}</span>
+                <span className="agents-change-diff-counts tabular-nums">
+                  <span className="diff-add">+{entry.added}</span>
+                  <span className="diff-remove">-{entry.removed}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="agents-change-open-btn"
+                aria-label={`Open ${entry.path} in Editor`}
+                title="Open in Editor"
+                onClick={() => {
+                  setActionError(null);
+                  void openAgentFileInEditor(entry.path, bootstrap).catch((error: unknown) => setActionError(String(error)));
+                }}
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })}
+      </section>
+    )}
     {group('Staged · HEAD to index', staged, 'index')}
     {group('Working tree · index to disk', working, 'working_tree')}
     <section aria-label="Conflicts">
-      <h3>Conflicts <span>{conflicts.length}</span></h3>
+      <h3>Conflicts <span className="tabular-nums">{conflicts.length}</span></h3>
       {conflicts.length === 0 ? <p className="agents-context-muted">No conflicts</p> : conflicts.map((path) => (
         <button type="button" className="agents-change-row" key={path} aria-label={path} onClick={() => setSelection({ path, baseline: 'working_tree' })}>
           <span className="agents-change-status-badge is-conflict">!</span>
@@ -84,7 +192,7 @@ export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) 
       ))}
     </section>
     <section aria-label="Unsaved buffers">
-      <h3>Unsaved buffers <span>{dirty.length}</span></h3>
+      <h3>Unsaved buffers <span className="tabular-nums">{dirty.length}</span></h3>
       <p className="agents-context-muted">Unsaved text is not included in disk Git diffs. Use Files to preview buffer text.</p>
       {dirty.map((buffer) => <div key={buffer.buffer_id} className="agents-context-unsaved">{buffer.path}</div>)}
     </section>
@@ -94,6 +202,12 @@ export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) 
         <span className={`agents-preview-baseline-badge agents-preview-baseline-badge--${selection.baseline === 'index' ? 'index' : 'worktree'}`}>
           {selection.baseline === 'index' ? 'STAGED · HEAD → Index' : 'WORKING TREE · Index → Disk'}
         </span>
+        {(loadedCounts || selectedSessionDiff) && (
+          <span className="agents-change-diff-counts tabular-nums">
+            <span className="diff-add">+{(loadedCounts ?? selectedSessionDiff)!.added}</span>
+            <span className="diff-remove">-{(loadedCounts ?? selectedSessionDiff)!.removed}</span>
+          </span>
+        )}
       </header>
       <p>{selection.baseline === 'index' ? 'Staged: HEAD to index' : 'Working tree: index to disk'}</p>
       {selectedDirty && <p className="agents-context-dirty">Unsaved editor edits are not included in this diff.</p>}
@@ -135,7 +249,7 @@ export function AgentsChangesView({ bootstrap }: { bootstrap: BootstrapState }) 
       </div>
       {actionError && <p role="alert">{actionError}</p>}
       {reply?.error ? <p role="alert">{reply.error}</p> : !reply?.diff ? <p role="status">Loading diff…</p>
-        : <><pre tabIndex={0} className="agents-diff-pre">{reply.diff.unified_diff ? renderDiffLines(reply.diff.unified_diff) : 'No text diff available for this baseline.'}</pre>
+        : <><pre tabIndex={0} className="agents-diff-pre">{reply.diff.unified_diff ? renderDiffLines(reply.diff.unified_diff) : selectedSessionDiff?.hunks?.length ? renderDiffLines(selectedSessionDiff.hunks.join('\n')) : 'No text diff available for this baseline.'}</pre>
           {reply.diff.truncated && <p role="status">Diff is partial: binary, oversized, or truncated at 256 KiB.</p>}</>}
     </section>}
   </div>;

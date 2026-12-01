@@ -7,12 +7,13 @@ import type { ChatMessage } from '../agent/types';
 
 const mocks = vi.hoisted(() => ({
   state: {
-    sessions: [{ id: 'live', title: 'Live session', isRunning: true }],
+    sessions: [{ id: 'live', title: 'Live session', isRunning: true, branchName: 'feat/w3' }],
     resumableSessions: [
       { id: 'live', title: 'Durable duplicate', updatedAt: 1000 },
-      { id: 'saved', title: 'Saved session', updatedAt: 1000 },
+      { id: 'saved', title: 'Saved session', updatedAt: 1000, branchName: 'main' },
     ],
     pinnedSessionIds: ['saved'], activeSessionId: 'live', sessionBusy: false, sessionError: null,
+    workspace: { id: 'workspace', root: 'C:/repo', displayName: 'repo' },
     transcripts: {} as Record<string, ChatMessage[]>,
   },
   switchSession: vi.fn(), newSession: vi.fn(), deleteSession: vi.fn(), pin: vi.fn(), refresh: vi.fn(),
@@ -215,5 +216,30 @@ describe('main-window session context menu', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Agents window' }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Window unavailable'));
     expect(close).not.toHaveBeenCalled();
+  });
+
+  it('renders branch_name context, filter pill counts, concentric running arc, amber approval pip, and inline pin toggle', async () => {
+    mocks.state.transcripts = {
+      saved: [{
+        id: 'msg-approval', role: 'assistant', content: '', status: 'complete', timestamp: 0,
+        toolCalls: [{ id: 't-appr', toolName: 'bash', argsSummary: 'ls', status: 'needs_approval', startedAt: 0 }],
+      }],
+    };
+    const { container } = render(
+      <AgentsNavigationRail page="conversation" onNavigate={vi.fn()} onSelectSession={vi.fn()} />,
+    );
+
+    expect(container.querySelector('.agents-nav-running-arc')).toBeTruthy();
+    expect(container.querySelector('.agents-nav-emitter-pip')).toBeTruthy();
+    expect(screen.getAllByText('feat/w3').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('main')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pin Live session' }));
+    expect(mocks.pin).toHaveBeenCalledWith('live');
+
+    fireEvent.click(screen.getByRole('button', { name: /Run\s*1/ }));
+    expect(screen.getByRole('button', { name: /^Live session/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Saved session/ })).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Loading session history…')).toBeNull());
   });
 });

@@ -15,14 +15,40 @@ describe('Agents command scope', () => {
     const commands = buildCommandList(null, 'agents');
     const ids = commands.map((command) => command.id);
     expect(ids).toContain('skarn.agentsNewSession');
+    expect(ids).toContain('skarn.agentsNextSession');
+    expect(ids).toContain('skarn.agentsPrevSession');
+    expect(ids).toContain('skarn.agentsCycleDensity');
+    expect(ids).toContain('skarn.agentsToggleTerminal');
     expect(ids).toContain('skarn.agentsShowFiles');
     expect(ids).toContain('skarn.agentsShowChanges');
     expect(ids).toContain('skarn.agentsReturnEditor');
     expect(ids).not.toContain('skarn.fileSave');
     expect(ids).not.toContain('skarn.toggleAgentDock');
+    expect(ids).not.toContain('skarn.toggleBottomDock');
     const shortcuts = commands.flatMap((command) => command.shortcut ? [command.shortcut] : []);
     expect(new Set(shortcuts).size).toBe(shortcuts.length);
-    expect(resolveKeymap(null, 'agents').get('skarn.agentsNewSession')).toEqual(parseKeybind('Ctrl+N'));
+    const keymap = resolveKeymap(null, 'agents');
+    expect(keymap.get('skarn.agentsNewSession')).toEqual(parseKeybind('Ctrl+N'));
+    expect(keymap.get('skarn.agentsNextSession')).toEqual(parseKeybind('Ctrl+Tab'));
+    expect(keymap.get('skarn.agentsPrevSession')).toEqual(parseKeybind('Ctrl+Shift+Tab'));
+    expect(keymap.get('skarn.agentsCycleDensity')).toEqual(parseKeybind('Ctrl+O'));
+    expect(keymap.get('skarn.agentsToggleTerminal')).toEqual(parseKeybind('Ctrl+J'));
+  });
+
+  it('dispatches W3 agents commands (density, terminal, session cycling) cleanly', () => {
+    const agentsCommand = vi.fn();
+    for (const [id, expected] of [
+      ['skarn.agentsNextSession', 'next-session'],
+      ['skarn.agentsPrevSession', 'prev-session'],
+      ['skarn.agentsCycleDensity', 'cycle-density'],
+      ['skarn.agentsToggleTerminal', 'toggle-terminal'],
+    ] as const) {
+      agentsCommand.mockClear();
+      runCommandAction(id, {
+        layout: () => null, toggle: vi.fn(), saveLayout: vi.fn(), openPalette: vi.fn(), agentsCommand,
+      });
+      expect(agentsCommand).toHaveBeenCalledWith(expected);
+    }
   });
 
   it('routes Agents actions without mutating editor surfaces', () => {
