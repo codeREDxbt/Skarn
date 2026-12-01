@@ -134,13 +134,19 @@ pub fn classify_model_category(model_id: &str, raw_meta: Option<&Value>) -> Mode
         || base.starts_with("sora")
         || base.starts_with("veo")
         || base.starts_with("parakeet")
+        || lower.contains("video-detector")
         || base.starts_with("canary")
     {
         return ModelCategory::Media;
     }
 
-    // 5. Calibration / specialized non-chat utility models
-    if lower.contains("calibration") || has_token(&base, "reward") {
+    // 5. Calibration / classifiers / detectors / specialized non-chat utility models
+    if lower.contains("calibration")
+        || lower.contains("-detector")
+        || has_token(&base, "detector")
+        || has_token(&base, "classifier")
+        || has_token(&base, "reward")
+    {
         return ModelCategory::Other;
     }
 
@@ -473,6 +479,9 @@ mod tests {
             ("stabilityai/stable-diffusion-xl-base-1.0", ModelCategory::Media),
             ("d-wave/ising-calibration", ModelCategory::Other),
             ("ising-calibration", ModelCategory::Other),
+            ("nvidia/ai-synthetic-video-detector", ModelCategory::Media),
+            ("acme/toxicity-classifier", ModelCategory::Other),
+            ("acme/pii-detector", ModelCategory::Other),
         ];
 
         for (id, expected_category) in cases {

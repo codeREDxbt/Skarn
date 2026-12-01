@@ -575,7 +575,7 @@ pub(crate) fn fuzzy_find(root: &Path, id: &str, query: &str) -> ToolResult {
     let tree = skarn_fs::tree::build_tree(root);
     let mut items: Vec<(PathBuf, String)> = Vec::new();
     collect_files(&tree, root, &mut items);
-    items.retain(|(path, _)| !is_secret_path(&rel_display(root, path)));
+    items.retain(|(path, _)| !is_secret_path(&path.to_string_lossy()));
     let matches = skarn_fs::fuzzy::fuzzy_find(query, &items);
     if matches.is_empty() {
         // No match is a (successful) empty answer, not a tool error.
@@ -588,7 +588,7 @@ pub(crate) fn fuzzy_find(root: &Path, id: &str, query: &str) -> ToolResult {
     }
     let mut out = String::new();
     for m in &matches {
-        out.push_str(&rel_display(root, &m.path));
+        out.push_str(&m.path.to_string_lossy().replace('\\', "/"));
         out.push('\n');
     }
     let (capped, _) = cap_output(&out, MAX_OUTPUT_BYTES);
@@ -611,12 +611,13 @@ fn collect_files(
         if child.is_dir {
             collect_files(child, root, out);
         } else {
+            let rel = rel_display(root, &child.path);
             let tag = child
                 .path
                 .parent()
                 .map(|p| rel_display(root, p))
                 .unwrap_or_default();
-            out.push((child.path.clone(), tag));
+            out.push((PathBuf::from(rel), tag));
         }
     }
 }
