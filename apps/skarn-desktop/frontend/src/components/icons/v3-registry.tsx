@@ -143,6 +143,7 @@ export const TaskChecklistGlyph = makeV3Icon('task-checklist');
 export const Add = makeCustomIcon('Add', <path d="M 8 3 V 13 M 3 8 H 13" />);
 export const Plus: FC<IconProps> = Add;
 export const AddIcon: FC<IconProps> = Add;
+export const Minus = makeCustomIcon('Minus', <path d="M 3 8 H 13" />);
 
 export const ArrowUp = makeV3Icon('send-arrow');
 export const ArrowUpIcon: FC<IconProps> = ArrowUp;

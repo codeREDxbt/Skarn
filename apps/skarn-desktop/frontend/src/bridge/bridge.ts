@@ -203,6 +203,28 @@ export function effectiveModelCategory(model: Pick<Model, 'model_category'>): Mo
 }
 export type SearchQuery = { query: string; case_sensitive: boolean; whole_word: boolean; use_regex: boolean };
 export type SearchHit = { path: string; line: number; column: number; preview: string };
+export type RecentProjectDto = {
+  path: string;
+  name: string;
+  last_opened_at: number;
+};
+
+export type ModelHandoffModeDto = 'carried' | 'compacted';
+
+export type ModelHandoffEventDto = {
+  from_model_id: string;
+  to_model_id: string;
+  mode: ModelHandoffModeDto;
+  estimated_tokens: number;
+  timestamp: number;
+  summary?: string | null;
+};
+
+export type SessionModelHandedOffDto = {
+  session_id: Id;
+  handoff: ModelHandoffEventDto;
+};
+
 export type SessionDto = {
   session_id: Id;
   title: string;
@@ -218,14 +240,28 @@ export type SessionDto = {
   pinned?: boolean;
   reasoning_effort?: string | null;
   last_error?: ProtocolErrorDto | null;
+  project_path?: string | null;
+  project_name?: string | null;
+  handoff_events?: ModelHandoffEventDto[];
 };
 export type ChatSession = SessionDto;
+export type MessageImageAttachmentDto = {
+  id: string;
+  name?: string | null;
+  mime_type: string;
+  width?: number | null;
+  height?: number | null;
+  size_bytes: number;
+  preview_data_url: string;
+};
+
 export type ChatMessage = {
   message_id: Id;
   session_id: Id;
   role: 'user' | 'assistant' | 'tool' | 'system';
   text: string;
   model_id?: string;
+  images?: MessageImageAttachmentDto[];
 };
 export type MessageDto = ChatMessage;
 /** Phase 9b: the session's plan phase. `executing` is the pre-9b default. */
@@ -322,6 +358,10 @@ export type BootstrapState = {
   rules_in_effect?: RuleSourceDto[];
   /** Stage 3: turn checkpoints available for Undo/Reapply in the active workspace. */
   turn_checkpoints?: TurnCheckpointSummaryDto[];
+  /** Pass H1: Currently selected workspace folder path (`null` = No Project / Scratch mode). */
+  active_project_path?: string | null;
+  /** Pass H1: Recently opened workspace folders persisted in settings. */
+  recent_projects?: RecentProjectDto[];
 };
 
 /** One durable agent session in the resume picker (`.selora/agent-sessions`). */ // skarn-v1-migration-compat
@@ -339,6 +379,8 @@ export type AgentSessionSummary = {
   branch_name?: string | null;
   pinned?: boolean;
   reasoning_effort?: string | null;
+  project_path?: string | null;
+  project_name?: string | null;
 };
 export type AgentSessionSummaryDto = AgentSessionSummary;
 
@@ -1015,6 +1057,9 @@ export type AgentSessionLiveDto = {
   pinned?: boolean;
   reasoning_effort?: string | null;
   last_error?: ProtocolErrorDto | null;
+  project_path?: string | null;
+  project_name?: string | null;
+  handoff_events?: ModelHandoffEventDto[];
 };
 
 export type AgentsSnapshotDto = {
@@ -1276,6 +1321,10 @@ export type FrontendCommand =
   | { type: 'add_custom_provider_model'; payload: { provider_id: string; model_id: string } }
   | { type: 'remove_custom_provider_model'; payload: { provider_id: string; model_id: string } }
   | { type: 'probe_model_tool_support'; payload: { provider_id: string; model_id: string } }
+  // Pass H1 — Project-wise workspace switching, Scratch mode, and mid-session model handoff.
+  | { type: 'select_project'; payload: { path: string } }
+  | { type: 'clear_active_project' }
+  | { type: 'handoff_session_model'; payload: { session_id: Id; target_model_id: string; compact?: boolean } }
   | { type: 'open_external'; payload: { url: string } }
   | { type: 'open_logs' };
 
@@ -1365,7 +1414,8 @@ export type FrontendEvent =
   | { type: 'decision_provider_status_changed'; payload: DecisionProviderStatusDto }
   | { type: 'laya_status_changed'; payload: LayaStatusDto }
   | { type: 'decision_telemetry_loaded'; payload: DecisionTelemetryEntryDto[] }
-  | { type: 'decision_eval_completed'; payload: DecisionEvalReportDto };
+  | { type: 'decision_eval_completed'; payload: DecisionEvalReportDto }
+  | { type: 'session_model_handed_off'; payload: SessionModelHandedOffDto };
 
 /** The seven workflow progress events, narrowed out of `FrontendEvent`. */
 export type WorkflowEvent =
@@ -1575,6 +1625,29 @@ export const openFolderAt = (root: string, ctx: EnvelopeContext): Promise<unknow
 /** P1: close the open folder (stops every language server). */
 export const closeFolder = (ctx: EnvelopeContext): Promise<unknown> =>
   dispatchZ2Command({ type: 'close_folder' }, ctx);
+
+/** Pass H1: switch to a project workspace folder (persisted in recent projects). */
+export const selectProject = (path: string, ctx: EnvelopeContext): Promise<unknown> =>
+  dispatchZ2Command({ type: 'select_project', payload: { path } }, { ...ctx, session_id: null });
+
+/** Pass H1: detach active project folder and enter Scratch / No Project mode. */
+export const clearActiveProject = (ctx: EnvelopeContext): Promise<unknown> =>
+  dispatchZ2Command({ type: 'clear_active_project' }, { ...ctx, session_id: null });
+
+/** Pass H1: hand off an active session mid-conversation to another model. */
+export const handoffSessionModel = (
+  sessionId: Id,
+  targetModelId: string,
+  compact: boolean,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'handoff_session_model',
+      payload: { session_id: sessionId, target_model_id: targetModelId, compact },
+    },
+    { ...ctx, session_id: sessionId },
+  );
 
 /** P1: restart one language server; status follows as an event. */
 export const restartLsp = (language: string, ctx: EnvelopeContext): Promise<unknown> =>

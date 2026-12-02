@@ -11,10 +11,12 @@ import type {
   ArtifactItem,
   ChatMessage,
   ComposerGate,
+  MessageImageAttachment,
   PermissionMode,
   QueuedPrompt,
   ReasoningEffort,
   ResumableAgentSession,
+  SessionModelHandoff,
   SubagentInfo,
   SubagentLiveState,
   SubagentStatus,
@@ -24,12 +26,16 @@ import type {
 } from './types';
 import {
   agentDecision,
+  clearActiveProject as bridgeClearActiveProject,
   fetchModels,
+  handoffSessionModel as bridgeHandoffSessionModel,
   newSession as requestNewSessionCommand,
   deleteSession as deleteSessionCommand,
   listAgentSessions,
+  pickFolder,
   retryMessage as bridgeRetryMessage,
   runWorkflow,
+  selectProject as bridgeSelectProject,
   sendAgent,
   sendChat,
   setAgentAutoApprove,
@@ -74,15 +80,18 @@ import {
   type EnvelopeContext,
   type GrantDecisionDto,
   type Model,
+  type ModelHandoffEventDto,
   type PlanApproval,
   type PlanPhase,
   type PlanStateChangedPayload,
   type ProtocolErrorDto,
   type QuestionCountdownUpdatedDto,
+  type RecentProjectDto,
   type RuleSourceDto,
   type RulesLoadedDto,
   type ScopedGrantDto,
   type ScopedGrantsChangedDto,
+  type SessionModelHandedOffDto,
   type SubagentActivityPayload,
   type SubagentCompletedPayload,
   type TodoItem,
@@ -141,6 +150,14 @@ export type AgentState = {
   availableModels: Model[];
   /** Null until the Rust bootstrap reports an open workspace. Never invented. */
   workspace: AgentWorkspace | null;
+  /** Pass H1: Active project folder path (`null` = No Project / Scratch mode). */
+  activeProjectPath: string | null;
+  /** Pass H1: Recently opened workspace folders persisted in settings. */
+  recentProjects: RecentProjectDto[];
+  /** Pass H1: Mid-session model handoff events for the active session. */
+  handoffEvents: SessionModelHandoff[];
+  /** Pass H1: Per-session handoff history keyed by session id. */
+  handoffEventsBySession: Record<string, SessionModelHandoff[]>;
   modelSettings: ModelSettings;
   streamingActivityLevel: number;
   promptHistory: string[];
@@ -449,6 +466,10 @@ let state: AgentState = {
   selectedModel: '',
   availableModels: [],
   workspace: null,
+  activeProjectPath: null,
+  recentProjects: [],
+  handoffEvents: [],
+  handoffEventsBySession: {},
   modelSettings: loadStoredSettings(),
   streamingActivityLevel: 0,
   promptHistory: [
@@ -1032,8 +1053,50 @@ export function workflowApprovalFromArgs(
 // session-scoped ones, so only sessionEnvelopeContext() may add it.
 let context: EnvelopeContext | null = null;
 let activeRequestId: string | null = null;
+export function estimateSessionTokens(
+  messages: readonly ChatMessage[],
+  reportedTotalTokens = 0,
+): number {
+  let chars = 0;
+  for (const msg of messages) {
+    chars += msg.content.length;
+    if (msg.toolCalls) {
+      for (const call of msg.toolCalls) {
+        chars +=
+          call.toolName.length +
+          (call.argsSummary?.length ?? 0) +
+          (call.resultSummary?.length ?? 0) +
+          8;
+      }
+    }
+  }
+  return Math.max(Math.floor(chars / 4), reportedTotalTokens);
+}
+
+function handoffIdentity(event: Pick<ModelHandoffEventDto, 'from_model_id' | 'to_model_id' | 'mode' | 'timestamp'>): string {
+  return `${event.timestamp}:${event.from_model_id}:${event.to_model_id}:${event.mode}`;
+}
+
+function mergeHandoffEvents(
+  incoming: readonly ModelHandoffEventDto[] | undefined,
+  existing: readonly SessionModelHandoff[] | undefined,
+): SessionModelHandoff[] {
+  const existingList = existing ?? [];
+  if (!incoming || incoming.length === 0) return [...existingList];
+  const byKey = new Map<string, SessionModelHandoff>();
+  for (const item of existingList) {
+    byKey.set(handoffIdentity(item), item);
+  }
+  const merged: SessionModelHandoff[] = [];
+  for (const ev of incoming) {
+    const prev = byKey.get(handoffIdentity(ev));
+    merged.push(prev?.afterMessageId !== undefined ? { ...ev, afterMessageId: prev.afterMessageId } : { ...ev });
+  }
+  return merged;
+}
+
 type SessionView = Pick<AgentState, 'messages' | 'todos' | 'plan' | 'planPhase' | 'inFlight' |
-  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode' | 'lastError'> & {
+  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode' | 'lastError' | 'handoffEvents'> & {
   requestId: string | null;
   reasoningEffort: string | null;
 };
@@ -1125,6 +1188,48 @@ async function patchPreferences(patch: Partial<Omit<AgentPreferencesDto, 'revisi
   });
 }
 
+const ALLOWED_MESSAGE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_MESSAGE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_MESSAGE_IMAGES = 4;
+
+function imageAttachmentsFromDtos(attachments?: AttachmentDto[]): MessageImageAttachment[] {
+  if (!attachments || attachments.length === 0) return [];
+  const out: MessageImageAttachment[] = [];
+  for (let idx = 0; idx < attachments.length; idx += 1) {
+    if (out.length >= MAX_MESSAGE_IMAGES) break;
+    const item = attachments[idx]!;
+    if (item.kind !== 'image') continue;
+    const mime = (item.mime_type ?? '').trim().toLowerCase();
+    if (!ALLOWED_MESSAGE_IMAGE_MIMES.has(mime)) continue;
+    const raw = (item.data_base64 ?? '').trim();
+    if (!raw) continue;
+    let base64Part = raw;
+    if (raw.startsWith('data:')) {
+      const commaIdx = raw.indexOf(',');
+      if (commaIdx === -1) continue;
+      const header = raw.slice(5, commaIdx).toLowerCase();
+      const headerMime = header.split(';')[0]?.trim() ?? '';
+      if (headerMime !== mime || !header.includes(';base64')) continue;
+      base64Part = raw.slice(commaIdx + 1);
+    }
+    const cleaned = base64Part.replace(/\s+/g, '');
+    if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) continue;
+    const pad = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+    const sizeBytes = Math.floor((cleaned.length / 4) * 3) - pad;
+    if (sizeBytes <= 0 || sizeBytes > MAX_MESSAGE_IMAGE_BYTES) continue;
+    out.push({
+      id: `local-img-${Date.now()}-${idx}`,
+      name: item.name?.trim() || null,
+      mime_type: mime,
+      width: item.width ?? null,
+      height: item.height ?? null,
+      size_bytes: sizeBytes,
+      preview_data_url: `data:${mime};base64,${cleaned}`,
+    });
+  }
+  return out;
+}
+
 function queueFromDto(queue: AgentQueueItemDto[]): QueuedPrompt[] {
   return queue.map((item) => ({
     id: item.request_id, text: item.request.prompt, createdAt: item.created_at,
@@ -1175,6 +1280,7 @@ function selectSessionView(sessionId: string, clearChildSelection = false) {
     permissionMode: view?.permissionMode ?? DEFAULT_PERMISSION_MODE,
     reasoningEffort: nextEffort,
     lastError: view?.lastError ?? session?.lastError ?? null,
+    handoffEvents: view?.handoffEvents ?? state.handoffEventsBySession[sessionId] ?? [],
     sessionTraces: state.tracesBySession[sessionId] ?? [],
   };
 }
@@ -1426,6 +1532,7 @@ function notify() {
       promptQueue: state.promptQueue, streamingActivityLevel: state.streamingActivityLevel,
       permissionMode: state.permissionMode,
       lastError: state.lastError,
+      handoffEvents: state.handoffEvents,
       requestId: activeRequestId,
       reasoningEffort: state.reasoningEffort || null,
     });
@@ -1433,6 +1540,7 @@ function notify() {
       ...state,
       transcripts: { ...state.transcripts, [state.activeSessionId]: state.messages },
       todosBySession: { ...state.todosBySession, [state.activeSessionId]: state.todos },
+      handoffEventsBySession: { ...state.handoffEventsBySession, [state.activeSessionId]: state.handoffEvents },
     };
   }
   if (routingSessionEvent || hydratingSnapshot) return;
@@ -1546,6 +1654,12 @@ export const agentStore = {
         pinned: Boolean(session.pinned),
         reasoningEffort: session.reasoning_effort ?? null,
         lastError: session.last_error ?? null,
+        projectPath: session.project_path ?? null,
+        projectName: session.project_name ?? null,
+        handoffEvents: mergeHandoffEvents(
+          session.handoff_events,
+          state.handoffEventsBySession[session.session_id],
+        ),
         isRunning: Boolean(session.active_request_id),
       })), pinnedSessionIds: [...nextPinned], transcripts: {}, todosBySession: {}, subagents: [], activeSubagentId: null };
       for (const session of snapshot.sessions) {
@@ -1554,6 +1668,7 @@ export const agentStore = {
           message.role === 'assistant' || message.role === 'user' ? [{
             id: message.message_id, role: message.role, content: message.text,
             ...(message.model_id ? { modelId: message.model_id } : {}),
+            ...(message.images && message.images.length > 0 ? { images: message.images } : {}),
             status: 'complete' as const, timestamp: 0,
           }] : []);
         const timeline = [...session.timeline].sort((a, b) => a.sequence - b.sequence);
@@ -1671,14 +1786,19 @@ export const agentStore = {
         const lastError = rawLastError && dismissedKey === sessionErrorKey(rawLastError)
           ? null
           : rawLastError;
+        const sessionHandoffs = mergeHandoffEvents(
+          session.handoff_events,
+          state.handoffEventsBySession[session.session_id],
+        );
         state = { ...state, activeSessionId: session.session_id, messages: visibleMessages,
           todos, plan, planPhase, inFlight, thinkingState, metrics,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0, promptQueue,
-          permissionMode, lastError };
+          permissionMode, lastError, handoffEvents: sessionHandoffs };
         state = {
           ...state,
           transcripts: { ...state.transcripts, [session.session_id]: visibleMessages },
           todosBySession: { ...state.todosBySession, [session.session_id]: todos },
+          handoffEventsBySession: { ...state.handoffEventsBySession, [session.session_id]: sessionHandoffs },
         };
         sessionViews.set(session.session_id, {
           messages: visibleMessages,
@@ -1692,6 +1812,7 @@ export const agentStore = {
           permissionMode,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0,
           lastError,
+          handoffEvents: sessionHandoffs,
           requestId: session.active_request_id,
           reasoningEffort: session.reasoning_effort ?? null,
         });
@@ -1822,9 +1943,15 @@ export const agentStore = {
     // The Rust snapshot is the source of truth for the session rail and the
     // transcript after a reload — never invent a synthetic session.
     const nextPinned = new Set(state.pinnedSessionIds);
+    const handoffEventsBySession: Record<string, SessionModelHandoff[]> = {};
     const sessions: AgentSession[] = bootstrap.chat.sessions.map((session) => {
       if (session.pinned === true) nextPinned.add(session.session_id);
       else if (session.pinned === false) nextPinned.delete(session.session_id);
+      const mergedHandoffs = mergeHandoffEvents(
+        session.handoff_events,
+        state.handoffEventsBySession[session.session_id],
+      );
+      handoffEventsBySession[session.session_id] = mergedHandoffs;
       return {
         id: session.session_id,
         title: session.title,
@@ -1837,6 +1964,9 @@ export const agentStore = {
         pinned: Boolean(session.pinned),
         reasoningEffort: session.reasoning_effort ?? null,
         lastError: session.last_error ?? null,
+        projectPath: session.project_path ?? null,
+        projectName: session.project_name ?? null,
+        handoffEvents: mergedHandoffs,
         isRunning: session.active,
       };
     });
@@ -1884,6 +2014,8 @@ export const agentStore = {
           ...(session.branch_name !== undefined ? { branchName: session.branch_name } : {}),
           ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
           ...(session.reasoning_effort !== undefined ? { reasoningEffort: session.reasoning_effort } : {}),
+          ...(session.project_path !== undefined ? { projectPath: session.project_path } : {}),
+          ...(session.project_name !== undefined ? { projectName: session.project_name } : {}),
         };
       },
     );
@@ -1900,8 +2032,9 @@ export const agentStore = {
         role: message.role,
         content: message.text,
         ...(message.model_id ? { modelId: message.model_id } : {}),
+        ...(message.images && message.images.length > 0 ? { images: message.images } : {}),
         status: 'complete',
-        timestamp: Date.now(),
+        timestamp: 0,
       });
     }
     const liveSessions = new Set<string>();
@@ -1957,6 +2090,14 @@ export const agentStore = {
       const previous = state.transcripts[session.id] ?? [];
       for (let position = 0; position < previous.length; position += 1) {
         const message = previous[position] as TerminalChatMessage;
+        if (message.role === 'user' && message.images?.length && !retriedMessages.has(message)) {
+          const list = transcripts[session.id]!;
+          const matchedUserIdx = hydratedPromptIndex(previous, list, position);
+          if (matchedUserIdx >= 0 && !list[matchedUserIdx]?.images?.length) {
+            list[matchedUserIdx] = { ...list[matchedUserIdx]!, images: message.images };
+          }
+          continue;
+        }
         const terminal = message.role === 'assistant' && (message.status === 'error' || message.cancelled);
         if (retriedMessages.has(message) || (!message.toolCalls?.length && !terminal)) continue;
         const list = transcripts[session.id]!;
@@ -2054,6 +2195,7 @@ export const agentStore = {
         permissionMode: previous?.permissionMode ?? DEFAULT_PERMISSION_MODE,
         streamingActivityLevel: isLive ? previous?.streamingActivityLevel ?? 0 : 0,
         lastError: hydratedSessionLastError,
+        handoffEvents: handoffEventsBySession[session.session_id] ?? [],
         requestId: hydratedRequests.get(session.session_id) ?? null,
         reasoningEffort: session.reasoning_effort ?? previous?.reasoningEffort ?? null,
       });
@@ -2204,10 +2346,14 @@ export const agentStore = {
       availableModels: models,
       selectedModel: nextSelectedModel,
       workspace,
+      activeProjectPath: bootstrap.active_project_path ?? workspace?.root ?? null,
+      recentProjects: bootstrap.recent_projects ?? state.recentProjects,
       sessions,
       pinnedSessionIds: [...nextPinned],
       transcripts,
       todosBySession,
+      handoffEventsBySession,
+      handoffEvents: handoffEventsBySession[activeSessionId] ?? [],
       messages: transcripts[activeSessionId] ?? [],
       resumableSessions,
       subagents,
@@ -2351,6 +2497,10 @@ export const agentStore = {
       availableModels: [],
       selectedModel: '',
       workspace: null,
+      activeProjectPath: null,
+      recentProjects: [],
+      handoffEvents: [],
+      handoffEventsBySession: {},
       sessionBusy: false,
       sessionError: null,
       resumableSessions: [],
@@ -2979,6 +3129,7 @@ export const agentStore = {
       : state.activeSessionId;
     const { [sessionId]: _removedTranscript, ...transcripts } = state.transcripts;
     const { [sessionId]: _removedTodos, ...todosBySession } = state.todosBySession;
+    const { [sessionId]: _removedHandoffs, ...handoffEventsBySession } = state.handoffEventsBySession;
     // Children belong to their parent session: deleting the parent deletes
     // only their byte-for-byte child ledger, never a parent transcript entry.
     const subagents = state.subagents.filter((child) => child.parentSessionId !== sessionId);
@@ -2994,6 +3145,8 @@ export const agentStore = {
       resumableSessions: state.resumableSessions.filter((session) => session.id !== sessionId),
       transcripts,
       todosBySession,
+      handoffEventsBySession,
+      handoffEvents: handoffEventsBySession[nextActive] ?? [],
       subagents,
       unreadSubagentCount: countUnreadSubagents(subagents),
       activeSubagentId,
@@ -3261,10 +3414,12 @@ export const agentStore = {
     this.addPromptToHistory(displayPrompt);
 
     const targetSessionId = sessionContext.session_id ?? 'sess_default';
+    const userImages = imageAttachmentsFromDtos(attachments);
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}_u`,
       role: 'user',
       content: displayPrompt,
+      ...(userImages.length > 0 ? { images: userImages } : {}),
       isSteer: isSteer || undefined,
       status: 'complete',
       timestamp: Date.now(),
@@ -4740,5 +4895,197 @@ export const agentStore = {
       updateToolCallCard(approvalId, { decisionError: decisionErrorMessage(error) });
       return false;
     }
+  },
+
+  handleSessionModelHandedOff(payload: SessionModelHandedOffDto): void {
+    const sessionId = payload.session_id;
+    const existingList = state.handoffEventsBySession[sessionId] ?? [];
+    const sessionMessages =
+      sessionId === state.activeSessionId
+        ? state.messages
+        : (state.transcripts[sessionId] ?? []);
+    const afterMessageId = sessionMessages[sessionMessages.length - 1]?.id ?? null;
+    const key = handoffIdentity(payload.handoff);
+    const alreadyExists = existingList.some((item) => handoffIdentity(item) === key);
+    const entry: SessionModelHandoff = {
+      ...payload.handoff,
+      afterMessageId,
+    };
+    const nextList = alreadyExists
+      ? existingList.map((item) =>
+          handoffIdentity(item) === key
+            ? { ...entry, afterMessageId: item.afterMessageId ?? afterMessageId }
+            : item,
+        )
+      : [...existingList, entry];
+
+    const view = sessionViews.get(sessionId);
+    if (view) {
+      sessionViews.set(sessionId, { ...view, handoffEvents: nextList });
+    }
+    state = {
+      ...state,
+      handoffEventsBySession: { ...state.handoffEventsBySession, [sessionId]: nextList },
+      handoffEvents: sessionId === state.activeSessionId ? nextList : state.handoffEvents,
+      sessions: state.sessions.map((session) =>
+        session.id === sessionId
+          ? { ...session, modelId: payload.handoff.to_model_id, handoffEvents: nextList }
+          : session,
+      ),
+    };
+    notify();
+  },
+
+  async handoffSessionModel(targetModelId: string, compact = false): Promise<ModelHandoffEventDto | null> {
+    const trimmed = targetModelId.trim();
+    if (!trimmed) return null;
+    const sessionId = state.activeSessionId;
+    const previousModel = resolveModelId(state) ?? state.selectedModel.trim();
+    const sessionMessages = state.messages;
+    const hasExistingTurns = sessionMessages.some(
+      (msg) => msg.role === 'user' || msg.role === 'assistant',
+    );
+    const estimatedTokens = estimateSessionTokens(sessionMessages, state.metrics.totalTokens);
+    const beforeCount = sessionId ? (state.handoffEventsBySession[sessionId]?.length ?? 0) : 0;
+
+    await this.setSelectedModel(trimmed);
+
+    if (!sessionId || !hasExistingTurns || (previousModel && previousModel === trimmed && !compact)) {
+      return null;
+    }
+
+    const ctx = context;
+    if (!ctx) return null;
+
+    try {
+      const reply = await bridgeHandoffSessionModel(sessionId, trimmed, compact, ctx);
+      // If the reply is a BootstrapState snapshot (real Rust dispatch), sync from it cleanly.
+      if (reply && typeof reply === 'object' && 'chat' in reply) {
+        const snap = reply as BootstrapState;
+        const matched = snap.chat.sessions.find((s) => s.session_id === sessionId);
+        if (matched?.handoff_events && matched.handoff_events.length > 0) {
+          const prevList = state.handoffEventsBySession[sessionId] ?? [];
+          const nextList = matched.handoff_events.map((ev, index) => {
+            const existing = prevList[index];
+            const fallbackAnchor =
+              index >= prevList.length ? (sessionMessages[sessionMessages.length - 1]?.id ?? null) : undefined;
+            return {
+              ...ev,
+              afterMessageId: existing?.afterMessageId ?? fallbackAnchor,
+            };
+          });
+          const view = sessionViews.get(sessionId);
+          if (view) sessionViews.set(sessionId, { ...view, handoffEvents: nextList });
+          state = {
+            ...state,
+            handoffEventsBySession: { ...state.handoffEventsBySession, [sessionId]: nextList },
+            handoffEvents: sessionId === state.activeSessionId ? nextList : state.handoffEvents,
+          };
+          notify();
+          return matched.handoff_events[matched.handoff_events.length - 1] ?? null;
+        }
+      }
+      // If an event didn't already append during await (e.g. unit test mock), record locally.
+      const afterCount = state.handoffEventsBySession[sessionId]?.length ?? 0;
+      if (afterCount === beforeCount) {
+        const fallbackEvent: ModelHandoffEventDto = {
+          from_model_id: previousModel || 'unknown',
+          to_model_id: trimmed,
+          mode: compact ? 'compacted' : 'carried',
+          estimated_tokens: estimatedTokens,
+          timestamp: Date.now(),
+          summary: null,
+        };
+        this.handleSessionModelHandedOff({ session_id: sessionId, handoff: fallbackEvent });
+        return fallbackEvent;
+      }
+      const latest = state.handoffEventsBySession[sessionId];
+      return latest?.[latest.length - 1] ?? null;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not hand off model context: ${decisionErrorMessage(error)}`);
+      return null;
+    }
+  },
+
+  async selectProject(path: string): Promise<boolean> {
+    const trimmed = path.trim();
+    if (!trimmed) return false;
+    const ctx = context;
+    if (!ctx) {
+      toastStore.pushLocal('warning', 'Connect to the core before switching projects.');
+      return false;
+    }
+    try {
+      const reply = await bridgeSelectProject(trimmed, ctx);
+      if (reply && typeof reply === 'object' && 'workspace' in reply && 'chat' in reply) {
+        this.hydrate(reply as BootstrapState);
+      } else {
+        const name = trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed;
+        state = {
+          ...state,
+          activeProjectPath: trimmed,
+          workspace: state.workspace
+            ? { ...state.workspace, root: trimmed, displayName: name }
+            : { id: 'selected-project', root: trimmed, displayName: name },
+        };
+        notify();
+      }
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not open project: ${decisionErrorMessage(error)}`);
+      return false;
+    }
+  },
+
+  async clearActiveProject(): Promise<boolean> {
+    const ctx = context;
+    if (!ctx) {
+      toastStore.pushLocal('warning', 'Connect to the core before switching to scratch mode.');
+      return false;
+    }
+    try {
+      const reply = await bridgeClearActiveProject(ctx);
+      if (reply && typeof reply === 'object' && 'workspace' in reply && 'chat' in reply) {
+        this.hydrate(reply as BootstrapState);
+      } else {
+        state = {
+          ...state,
+          activeProjectPath: null,
+          workspace: state.workspace
+            ? { ...state.workspace, root: null, displayName: 'No workspace open' }
+            : { id: 'no-workspace', root: null, displayName: 'No workspace open' },
+        };
+        notify();
+      }
+      return true;
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not switch to No Project mode: ${decisionErrorMessage(error)}`);
+      return false;
+    }
+  },
+
+  async openProjectFolder(): Promise<boolean> {
+    try {
+      const picked = await pickFolder();
+      if (!picked) return false;
+      return await this.selectProject(picked);
+    } catch (error) {
+      toastStore.pushLocal('error', `Could not open folder picker: ${decisionErrorMessage(error)}`);
+      return false;
+    }
+  },
+
+  async startNewChatInProject(projectPath: string | null): Promise<boolean> {
+    const normalize = (p: string | null | undefined) =>
+      p ? p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : null;
+    const current = normalize(state.activeProjectPath ?? state.workspace?.root ?? null);
+    const target = normalize(projectPath);
+    if (target !== current) {
+      const switched = projectPath
+        ? await this.selectProject(projectPath)
+        : await this.clearActiveProject();
+      if (!switched) return false;
+    }
+    return await this.requestNewSession();
   },
 };

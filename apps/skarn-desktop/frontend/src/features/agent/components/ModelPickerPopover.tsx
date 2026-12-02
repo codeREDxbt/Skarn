@@ -68,6 +68,9 @@ export interface ModelPickerPopoverProps {
   onManageProviderModels?: () => void;
   onProbeModel?: (providerId: string, modelId: string) => Promise<unknown>;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
+  hasExistingTurns?: boolean;
+  estimatedSessionTokens?: number;
+  onHandoffModel?: (modelId: string, compact: boolean) => Promise<unknown> | void;
 }
 
 export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
@@ -85,6 +88,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   onManageProviderModels,
   onProbeModel,
   returnFocusRef,
+  hasExistingTurns = false,
+  estimatedSessionTokens = 0,
+  onHandoffModel,
 }) => {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
@@ -96,6 +102,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     isError: boolean;
   } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [pendingCompactConfirm, setPendingCompactConfirm] = useState<{
+    model: Model;
+    estimatedTokens: number;
+    contextWindow: number;
+  } | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -422,6 +434,50 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           )}
 
+          {pendingCompactConfirm && (
+            <div className="model-picker-compact-strip" role="alert">
+              <div className="model-picker-compact-copy">
+                <span className="model-picker-compact-title">
+                  Transcript exceeds{' '}
+                  {pendingCompactConfirm.model.display_name || pendingCompactConfirm.model.id} window
+                  {' — '}Compact &amp; hand off
+                </span>
+                <span className="model-picker-compact-meta tabular-nums">
+                  ~{Math.max(1, Math.round(pendingCompactConfirm.estimatedTokens / 1000))}k est. /{' '}
+                  {formatContextWindow(pendingCompactConfirm.contextWindow) ??
+                    `${Math.round(pendingCompactConfirm.contextWindow / 1000)}k`}{' '}
+                  max
+                </span>
+              </div>
+              <div className="model-picker-compact-actions">
+                <button
+                  type="button"
+                  className="model-picker-compact-btn is-primary"
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    const targetId = pendingCompactConfirm.model.id;
+                    setHandoffBusy(true);
+                    void Promise.resolve(onHandoffModel?.(targetId, true)).finally(() => {
+                      setHandoffBusy(false);
+                      setPendingCompactConfirm(null);
+                      onClose();
+                    });
+                  }}
+                >
+                  {handoffBusy ? 'Handing off…' : 'Compact & hand off'}
+                </button>
+                <button
+                  type="button"
+                  className="model-picker-compact-btn"
+                  disabled={handoffBusy}
+                  onClick={() => setPendingCompactConfirm(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           <div ref={listRef} className="model-picker-list">
             {filteredModels.length === 0 ? (
               <div className="model-picker-empty">No matching models found</div>
@@ -460,10 +516,31 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                       type="button"
                       role="menuitem"
                       className="model-picker-select-btn"
-                      disabled={disabledForAgent}
+                      disabled={disabledForAgent || handoffBusy}
                       title={rowTitle}
                       onClick={() => {
-                        if (disabledForAgent) return;
+                        if (disabledForAgent || handoffBusy) return;
+                        if (hasExistingTurns && !isSelected && onHandoffModel) {
+                          const targetWindow = model.context_window;
+                          if (
+                            typeof targetWindow === 'number' &&
+                            targetWindow > 0 &&
+                            estimatedSessionTokens > targetWindow
+                          ) {
+                            setPendingCompactConfirm({
+                              model,
+                              estimatedTokens: estimatedSessionTokens,
+                              contextWindow: targetWindow,
+                            });
+                            return;
+                          }
+                          setHandoffBusy(true);
+                          void Promise.resolve(onHandoffModel(model.id, false)).finally(() => {
+                            setHandoffBusy(false);
+                            onClose();
+                          });
+                          return;
+                        }
                         onSelectModel(model.id);
                         onClose();
                       }}

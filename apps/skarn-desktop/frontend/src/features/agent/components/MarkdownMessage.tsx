@@ -11,9 +11,38 @@ type Block =
   | { type: 'text'; content: string }
   | { type: 'code'; code: string; language: string; title?: string };
 
+type TableAlignment = 'left' | 'center' | 'right' | undefined;
+
+type ListItem = {
+  text: string;
+  children: ListSegment[];
+};
+
+type ListSegment = {
+  type: 'list';
+  ordered: boolean;
+  start: number;
+  items: ListItem[];
+};
+
 type TextSegment =
   | { type: 'heading'; level: 1 | 2 | 3; text: string }
+  | { type: 'hr' }
+  | { type: 'blockquote'; segments: TextSegment[] }
+  | ListSegment
+  | {
+      type: 'table';
+      headers: string[];
+      alignments: TableAlignment[];
+      rows: string[][];
+    }
   | { type: 'paragraph'; text: string };
+
+const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
+const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const BLOCKQUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+const UNORDERED_LIST_RE = /^( *)([-*+])\s+(.*)$/;
+const ORDERED_LIST_RE = /^( *)(\d+)\.\s+(.*)$/;
 
 function parseFenceInfo(rawInfo: string): { language: string; title?: string } {
   const trimmed = rawInfo.trim();
@@ -136,6 +165,192 @@ function parseBlocks(markdown: string): Block[] {
   return blocks;
 }
 
+type ListMarker = {
+  indent: number;
+  ordered: boolean;
+  start: number;
+  content: string;
+};
+
+function parseListMarker(line: string): ListMarker | null {
+  if (HR_RE.test(line)) return null;
+  const ul = line.match(UNORDERED_LIST_RE);
+  if (ul) {
+    return {
+      indent: ul[1].length,
+      ordered: false,
+      start: 1,
+      content: ul[3],
+    };
+  }
+  const ol = line.match(ORDERED_LIST_RE);
+  if (ol) {
+    return {
+      indent: ol[1].length,
+      ordered: true,
+      start: Number.parseInt(ol[2], 10) || 1,
+      content: ol[3],
+    };
+  }
+  return null;
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableSeparator(line: string): TableAlignment[] | null {
+  if (!line.includes('|') && !/^\s*:?-{3,}:?\s*$/.test(line)) {
+    return null;
+  }
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const alignments: TableAlignment[] = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) alignments.push('center');
+    else if (right) alignments.push('right');
+    else if (left) alignments.push('left');
+    else alignments.push(undefined);
+  }
+  return alignments;
+}
+
+function normalizeRowCells(cells: string[], columnCount: number): string[] {
+  if (cells.length === columnCount) return cells;
+  if (cells.length > columnCount) return cells.slice(0, columnCount);
+  return [...cells, ...Array.from({ length: columnCount - cells.length }, () => '')];
+}
+
+function isBlockStarter(line: string, nextLine?: string): boolean {
+  if (HEADING_RE.test(line) || HR_RE.test(line) || BLOCKQUOTE_RE.test(line)) return true;
+  if (parseListMarker(line) !== null) return true;
+  if (nextLine !== undefined && line.includes('|') && parseTableSeparator(nextLine) !== null) {
+    return true;
+  }
+  return false;
+}
+
+function nextNonBlankIndex(lines: readonly string[], from: number): number {
+  let idx = from;
+  while (idx < lines.length && !lines[idx]!.trim()) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function parseList(
+  lines: readonly string[],
+  startIndex: number,
+  baseIndent: number,
+): { segment: ListSegment; nextIndex: number } {
+  const firstMarker = parseListMarker(lines[startIndex]!)!;
+  const ordered = firstMarker.ordered;
+  const start = firstMarker.start;
+  const items: ListItem[] = [];
+  let idx = startIndex;
+
+  while (idx < lines.length) {
+    if (!lines[idx]!.trim()) {
+      const lookahead = nextNonBlankIndex(lines, idx + 1);
+      if (lookahead >= lines.length) {
+        idx = lookahead;
+        break;
+      }
+      const nextMarker = parseListMarker(lines[lookahead]!);
+      if (
+        nextMarker &&
+        nextMarker.indent >= baseIndent &&
+        (nextMarker.indent > baseIndent || nextMarker.ordered === ordered)
+      ) {
+        idx = lookahead;
+        continue;
+      }
+      break;
+    }
+
+    const marker = parseListMarker(lines[idx]!);
+    if (!marker || marker.indent < baseIndent) {
+      break;
+    }
+    if (marker.indent === baseIndent && marker.ordered !== ordered) {
+      break;
+    }
+
+    const itemTextLines: string[] = [marker.content];
+    const children: ListSegment[] = [];
+    idx += 1;
+
+    while (idx < lines.length) {
+      const currentLine = lines[idx]!;
+      if (!currentLine.trim()) {
+        const lookahead = nextNonBlankIndex(lines, idx + 1);
+        if (lookahead >= lines.length) {
+          idx = lookahead;
+          break;
+        }
+        const aheadMarker = parseListMarker(lines[lookahead]!);
+        if (aheadMarker && aheadMarker.indent > baseIndent) {
+          idx = lookahead;
+          continue;
+        }
+        break;
+      }
+
+      const nextMarker = parseListMarker(currentLine);
+      if (nextMarker) {
+        if (nextMarker.indent > baseIndent) {
+          const nested = parseList(lines, idx, nextMarker.indent);
+          children.push(nested.segment);
+          idx = nested.nextIndex;
+          continue;
+        }
+        break;
+      }
+
+      if (isBlockStarter(currentLine, lines[idx + 1])) {
+        break;
+      }
+
+      itemTextLines.push(currentLine.trim());
+      idx += 1;
+    }
+
+    items.push({
+      text: itemTextLines.join(' ').trim(),
+      children,
+    });
+  }
+
+  return {
+    segment: { type: 'list', ordered, start, items },
+    nextIndex: idx,
+  };
+}
+
 function parseTextSegments(text: string): TextSegment[] {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const segments: TextSegment[] = [];
@@ -149,21 +364,78 @@ function parseTextSegments(text: string): TextSegment[] {
     paraLines = [];
   };
 
-  for (const line of lines) {
-    const headingMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+
+    if (!line.trim()) {
+      flushPara();
+      i += 1;
+      continue;
+    }
+
+    const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
       flushPara();
       const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
       segments.push({ type: 'heading', level, text: headingMatch[2] });
+      i += 1;
       continue;
     }
 
-    if (!line.trim()) {
+    // GFM table (header line + delimiter row)
+    if (i + 1 < lines.length && line.includes('|')) {
+      const alignments = parseTableSeparator(lines[i + 1]!);
+      if (alignments) {
+        const headers = normalizeRowCells(splitTableRow(line), alignments.length);
+        flushPara();
+        const rows: string[][] = [];
+        i += 2;
+        while (i < lines.length) {
+          const rowLine = lines[i]!;
+          if (!rowLine.trim() || !rowLine.includes('|') || isBlockStarter(rowLine, lines[i + 1])) {
+            break;
+          }
+          rows.push(normalizeRowCells(splitTableRow(rowLine), headers.length));
+          i += 1;
+        }
+        segments.push({ type: 'table', headers, alignments, rows });
+        continue;
+      }
+    }
+
+    if (HR_RE.test(line)) {
       flushPara();
+      segments.push({ type: 'hr' });
+      i += 1;
+      continue;
+    }
+
+    if (BLOCKQUOTE_RE.test(line)) {
+      flushPara();
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const qMatch = lines[i]!.match(BLOCKQUOTE_RE);
+        if (!qMatch) break;
+        quoteLines.push(qMatch[1]);
+        i += 1;
+      }
+      const innerSegments = parseTextSegments(quoteLines.join('\n'));
+      segments.push({ type: 'blockquote', segments: innerSegments });
+      continue;
+    }
+
+    const listMarker = parseListMarker(line);
+    if (listMarker) {
+      flushPara();
+      const parsed = parseList(lines, i, listMarker.indent);
+      segments.push(parsed.segment);
+      i = parsed.nextIndex;
       continue;
     }
 
     paraLines.push(line);
+    i += 1;
   }
 
   flushPara();
@@ -171,8 +443,9 @@ function parseTextSegments(text: string): TextSegment[] {
 }
 
 function renderFormattedInline(text: string): React.ReactNode {
-  // Parse `inline code`, **bold**, and *italic* without disturbing code spans.
-  const inlineRegex = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*(?:[^\s*\n][^*\n]*?[^\s*\n]|[^\s*\n])\*)/g;
+  // Parse `inline code`, **bold**, *italic*, and safe [label](https?://...) links without disturbing code spans.
+  const inlineRegex =
+    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*(?:[^\s*\n][^*\n]*?[^\s*\n]|[^\s*\n])\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -201,6 +474,23 @@ function renderFormattedInline(text: string): React.ReactNode {
           {token.slice(1, -1)}
         </em>,
       );
+    } else if (token.startsWith('[')) {
+      const linkMatch = token.match(/^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (linkMatch) {
+        nodes.push(
+          <a
+            key={`tok-${keyIdx++}`}
+            className="message-link"
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {linkMatch[1]}
+          </a>,
+        );
+      } else {
+        nodes.push(token);
+      }
     } else {
       nodes.push(token);
     }
@@ -212,6 +502,95 @@ function renderFormattedInline(text: string): React.ReactNode {
   }
 
   return nodes.length > 0 ? nodes : text;
+}
+
+function renderListSegment(segment: ListSegment, key: React.Key): React.ReactNode {
+  const Tag = segment.ordered ? 'ol' : 'ul';
+  return (
+    <Tag
+      key={key}
+      className={`message-list ${segment.ordered ? 'message-list-ordered tabular-nums' : 'message-list-unordered'}`}
+      start={segment.ordered && segment.start !== 1 ? segment.start : undefined}
+    >
+      {segment.items.map((item, idx) => (
+        <li key={idx} className="message-list-item">
+          <span className="message-list-item-text">{renderFormattedInline(item.text)}</span>
+          {item.children.map((child, childIdx) => renderListSegment(child, `${idx}-${childIdx}`))}
+        </li>
+      ))}
+    </Tag>
+  );
+}
+
+function renderTextSegments(segments: readonly TextSegment[]): React.ReactNode {
+  return segments.map((seg, segIdx) => {
+    switch (seg.type) {
+      case 'heading': {
+        const Tag = (`h${seg.level}`) as 'h1' | 'h2' | 'h3';
+        return (
+          <Tag key={segIdx} className={`message-heading message-heading-${seg.level}`}>
+            {renderFormattedInline(seg.text)}
+          </Tag>
+        );
+      }
+      case 'hr':
+        return <hr key={segIdx} className="message-hr" />;
+      case 'blockquote':
+        return (
+          <blockquote key={segIdx} className="message-blockquote">
+            {renderTextSegments(seg.segments)}
+          </blockquote>
+        );
+      case 'list':
+        return renderListSegment(seg, segIdx);
+      case 'table':
+        return (
+          <div key={segIdx} className="message-table-wrap">
+            <table className="message-table tabular-nums">
+              <thead>
+                <tr>
+                  {seg.headers.map((header, colIdx) => {
+                    const align = seg.alignments[colIdx];
+                    return (
+                      <th
+                        key={colIdx}
+                        style={align ? { textAlign: align } : undefined}
+                      >
+                        {renderFormattedInline(header)}
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {seg.rows.map((row, rowIdx) => (
+                  <tr key={rowIdx}>
+                    {row.map((cell, colIdx) => {
+                      const align = seg.alignments[colIdx];
+                      return (
+                        <td
+                          key={colIdx}
+                          style={align ? { textAlign: align } : undefined}
+                        >
+                          {renderFormattedInline(cell)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      case 'paragraph':
+      default:
+        return (
+          <p key={segIdx} className="message-paragraph">
+            {renderFormattedInline(seg.text)}
+          </p>
+        );
+    }
+  });
 }
 
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, className = '' }) => {
@@ -240,25 +619,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, class
           );
         }
 
-        return (
-          <React.Fragment key={idx}>
-            {segments.map((seg, segIdx) => {
-              if (seg.type === 'heading') {
-                const Tag = (`h${seg.level}`) as 'h1' | 'h2' | 'h3';
-                return (
-                  <Tag key={segIdx} className={`message-heading message-heading-${seg.level}`}>
-                    {renderFormattedInline(seg.text)}
-                  </Tag>
-                );
-              }
-              return (
-                <p key={segIdx} className="message-paragraph">
-                  {renderFormattedInline(seg.text)}
-                </p>
-              );
-            })}
-          </React.Fragment>
-        );
+        return <React.Fragment key={idx}>{renderTextSegments(segments)}</React.Fragment>;
       })}
     </div>
   );

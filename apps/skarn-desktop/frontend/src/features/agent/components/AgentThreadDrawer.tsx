@@ -3,6 +3,8 @@
 // switching live & durable agent threads inside the Code Editor dock.
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Edit,
   GitBranch,
   HistoryGlyph,
@@ -12,7 +14,15 @@ import {
   Trash2,
   X,
 } from '../../../components/icons';
+import {
+  filterSessionsByProjectScope,
+  groupNavigationSessionsByProject,
+  projectScopeCounts,
+  type NavigationSession,
+  type ProjectScopeFilter,
+} from '../../agents-workspace/session-navigation';
 import { agentStore } from '../agent-store';
+import { ProjectSwitcherPopover } from './ProjectSwitcherPopover';
 import './agent-thread-drawer.css';
 
 export type ThreadFilter = 'all' | 'running' | 'attention' | 'pinned';
@@ -33,6 +43,8 @@ type ThreadItem = {
   hasError: boolean;
   isPinned: boolean;
   messageCount: number | null;
+  projectPath: string | null;
+  projectName: string | null;
 };
 
 function formatRelativeTime(timestamp: number | null): string {
@@ -58,6 +70,8 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ThreadFilter>('all');
+  const [projectScope, setProjectScope] = useState<ProjectScopeFilter>('all');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -98,6 +112,8 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         hasError,
         isPinned: pinnedSet.has(session.id) || Boolean(session.pinned),
         messageCount: transcript.length > 0 ? transcript.length : null,
+        projectPath: session.projectPath ?? null,
+        projectName: session.projectName ?? null,
       });
     }
 
@@ -110,6 +126,8 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         if (durable.pending) existing.needsAttention = true;
         if (durable.pinned) existing.isPinned = true;
         if (existing.messageCount === null) existing.messageCount = durable.messageCount;
+        if (!existing.projectPath && durable.projectPath) existing.projectPath = durable.projectPath;
+        if (!existing.projectName && durable.projectName) existing.projectName = durable.projectName;
         continue;
       }
       byId.set(durable.id, {
@@ -123,6 +141,8 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         hasError: false,
         isPinned: pinnedSet.has(durable.id) || Boolean(durable.pinned),
         messageCount: durable.messageCount,
+        projectPath: durable.projectPath ?? null,
+        projectName: durable.projectName ?? null,
       });
     }
 
@@ -142,16 +162,56 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
     state.transcripts,
   ]);
 
+  const activeProjectPath = state.activeProjectPath ?? state.workspace?.root ?? null;
+  const activeProjectName =
+    state.workspace?.displayName && state.workspace.displayName !== 'No workspace open'
+      ? state.workspace.displayName
+      : null;
+
+  const navThreads = useMemo<NavigationSession[]>(
+    () =>
+      threads.map((t) => ({
+        id: t.id,
+        title: t.title,
+        isRunning: t.isRunning,
+        isLive: true,
+        pinned: t.isPinned,
+        needsAttention: t.needsAttention || t.hasError,
+        updatedAt: t.updatedAt ?? undefined,
+        model: t.model ?? undefined,
+        branchName: t.branchName ?? undefined,
+        messageCount: t.messageCount ?? undefined,
+        projectPath: t.projectPath,
+        projectName: t.projectName,
+      })),
+    [threads],
+  );
+
+  const scopeCounts = useMemo(
+    () => projectScopeCounts(navThreads, activeProjectPath),
+    [navThreads, activeProjectPath],
+  );
+
+  const scopedThreadIds = useMemo(() => {
+    const scoped = filterSessionsByProjectScope(navThreads, projectScope, activeProjectPath);
+    return new Set(scoped.map((item) => item.id));
+  }, [navThreads, projectScope, activeProjectPath]);
+
+  const scopedThreads = useMemo(
+    () => threads.filter((t) => scopedThreadIds.has(t.id)),
+    [threads, scopedThreadIds],
+  );
+
   const counts = useMemo(() => ({
-    all: threads.length,
-    running: threads.filter((t) => t.isRunning).length,
-    attention: threads.filter((t) => t.needsAttention || t.hasError).length,
-    pinned: threads.filter((t) => t.isPinned).length,
-  }), [threads]);
+    all: scopedThreads.length,
+    running: scopedThreads.filter((t) => t.isRunning).length,
+    attention: scopedThreads.filter((t) => t.needsAttention || t.hasError).length,
+    pinned: scopedThreads.filter((t) => t.isPinned).length,
+  }), [scopedThreads]);
 
   const filteredThreads = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return threads.filter((thread) => {
+    return scopedThreads.filter((thread) => {
       if (filter === 'running' && !thread.isRunning) return false;
       if (filter === 'attention' && !thread.needsAttention && !thread.hasError) return false;
       if (filter === 'pinned' && !thread.isPinned) return false;
@@ -160,10 +220,37 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         thread.title.toLowerCase().includes(q) ||
         thread.id.toLowerCase().includes(q) ||
         (thread.model?.toLowerCase().includes(q) ?? false) ||
-        (thread.branchName?.toLowerCase().includes(q) ?? false)
+        (thread.branchName?.toLowerCase().includes(q) ?? false) ||
+        (thread.projectName?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [threads, filter, query]);
+  }, [scopedThreads, filter, query]);
+
+  const projectGroups = useMemo(() => {
+    const threadById = new Map(filteredThreads.map((t) => [t.id, t]));
+    const filteredNav = filteredThreads.map((t) => ({
+      id: t.id,
+      title: t.title,
+      isRunning: t.isRunning,
+      isLive: true,
+      pinned: t.isPinned,
+      needsAttention: t.needsAttention || t.hasError,
+      updatedAt: t.updatedAt ?? undefined,
+      model: t.model ?? undefined,
+      branchName: t.branchName ?? undefined,
+      messageCount: t.messageCount ?? undefined,
+      projectPath: t.projectPath,
+      projectName: t.projectName,
+    }));
+    return groupNavigationSessionsByProject(filteredNav, activeProjectPath, activeProjectName).map(
+      (group) => ({
+        ...group,
+        items: group.sessions
+          .map((s) => threadById.get(s.id))
+          .filter((item): item is ThreadItem => item !== undefined),
+      }),
+    );
+  }, [filteredThreads, activeProjectPath, activeProjectName]);
 
   if (!open) return null;
 
@@ -225,6 +312,10 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         </div>
       </div>
 
+      <div className="agent-thread-drawer-project-bar">
+        <ProjectSwitcherPopover compact placement="down" align="left" />
+      </div>
+
       <div className="agent-thread-search-wrap">
         <Search size={12} className="agent-thread-search-icon" aria-hidden="true" />
         <input
@@ -246,6 +337,30 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
             <X size={11} aria-hidden="true" />
           </button>
         )}
+      </div>
+
+      <div className="agent-thread-scope-bar" role="group" aria-label="Filter by project">
+        {(
+          [
+            { id: 'current', label: 'Current', count: scopeCounts.current },
+            { id: 'all', label: 'All Projects', count: scopeCounts.all },
+            { id: 'scratch', label: 'No Project', count: scopeCounts.scratch },
+          ] as const
+        ).map((pill) => {
+          const active = projectScope === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              aria-pressed={active}
+              className={`agent-thread-scope-pill${active ? ' is-active' : ''}`}
+              onClick={() => setProjectScope(pill.id)}
+            >
+              <span>{pill.label}</span>
+              <span className="agent-thread-filter-count tabular-nums">{pill.count}</span>
+            </button>
+          );
+        })}
       </div>
 
       <div className="agent-thread-filters" role="tablist" aria-label="Filter threads">
@@ -282,7 +397,57 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
               : 'No threads match this filter.'}
           </p>
         ) : (
-          filteredThreads.map((thread) => {
+          projectGroups.map((group) => {
+            const isCollapsed = Boolean(collapsedGroups[group.key]);
+            return (
+              <section
+                key={group.key}
+                className="agent-thread-project-group"
+                aria-label={group.label}
+              >
+                <div className="agent-thread-group-header">
+                  <button
+                    type="button"
+                    className="agent-thread-group-toggle"
+                    aria-expanded={!isCollapsed}
+                    onClick={() =>
+                      setCollapsedGroups((prev) => ({
+                        ...prev,
+                        [group.key]: !prev[group.key],
+                      }))
+                    }
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight size={11} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={11} aria-hidden="true" />
+                    )}
+                    <span className="agent-thread-group-label">{group.label}</span>
+                    {group.isActiveProject && (
+                      <span className="agent-thread-group-active">Active</span>
+                    )}
+                    <span className="agent-thread-group-count tabular-nums">
+                      {group.items.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="agent-thread-group-new"
+                    disabled={state.sessionBusy}
+                    aria-label={`New chat in ${group.label}`}
+                    title={`New chat in ${group.label}`}
+                    onClick={() => {
+                      void agentStore.startNewChatInProject(group.projectPath).then((ok) => {
+                        if (ok) onClose();
+                      });
+                    }}
+                  >
+                    <Plus size={11} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {!isCollapsed &&
+                  group.items.map((thread) => {
             const isActive = thread.id === state.activeSessionId;
             const isRenaming = renamingId === thread.id;
             const statusClass = thread.isRunning
@@ -426,6 +591,9 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                   </div>
                 )}
               </div>
+            );
+          })}
+              </section>
             );
           })
         )}

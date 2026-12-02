@@ -313,7 +313,15 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
                           <p className="agent-welcome-workspace" title={workspaceName}>
                             {workspaceName}
                           </p>
-                        ) : null}
+                        ) : (
+                          <button
+                            type="button"
+                            className="agent-welcome-project-pill"
+                            onClick={() => void agentStore.openProjectFolder()}
+                          >
+                            No project attached · Open folder
+                          </button>
+                        )}
                         <div className="agent-suggestions" role="group" aria-label="Suggested prompts">
                           {suggestions.map((suggestion) => (
                             <button

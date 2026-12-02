@@ -6,8 +6,9 @@ import { AgentSessionContextMenu } from '../agent/components/AgentSessionContext
 import {
   Add,
   AgentSparkGlyph,
+  ChevronDown,
+  ChevronRight,
   CloseIcon,
-  FolderOpen,
   GitBranch,
   Messages1,
   More,
@@ -16,9 +17,18 @@ import {
   Setting2,
   WorkflowsGlyph,
 } from '../../components/icons';
+import { ProjectSwitcherPopover } from '../agent/components/ProjectSwitcherPopover';
 import {
-  filterNavigationSessions, formatSessionDate, groupNavigationSessions, mergeNavigationSessions, sessionAttention,
-  type NavigationSession, type SessionFilter,
+  filterNavigationSessions,
+  filterSessionsByProjectScope,
+  formatSessionDate,
+  groupNavigationSessionsByProject,
+  mergeNavigationSessions,
+  projectScopeCounts,
+  sessionAttention,
+  type NavigationSession,
+  type ProjectScopeFilter,
+  type SessionFilter,
 } from './session-navigation';
 import './agents-navigation-rail.css';
 
@@ -32,6 +42,8 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<SessionFilter>('all');
+  const [projectScope, setProjectScope] = useState<ProjectScopeFilter>('all');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -40,7 +52,18 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
   const [rename, setRename] = useState<{ id: string; title: string } | null>(null);
   const attention = sessionAttention(state.transcripts);
   const rows = mergeNavigationSessions(state.sessions, state.resumableSessions, state.pinnedSessionIds, [...attention.keys()]);
-  const groups = groupNavigationSessions(filterNavigationSessions(rows, query, filter));
+  const activeProjectPath = state.activeProjectPath ?? state.workspace?.root ?? null;
+  const activeProjectName =
+    state.workspace?.root && state.workspace.displayName && state.workspace.displayName !== 'No workspace open'
+      ? state.workspace.displayName
+      : null;
+  const scopeCounts = projectScopeCounts(rows, activeProjectPath);
+  const scopedRows = filterSessionsByProjectScope(rows, projectScope, activeProjectPath);
+  const groups = groupNavigationSessionsByProject(
+    filterNavigationSessions(scopedRows, query, filter),
+    activeProjectPath,
+    activeProjectName,
+  );
   const target = rows.find((row) => row.id === menu?.id);
   const busy = pending || state.sessionBusy;
 
@@ -80,11 +103,10 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
     setMenu({ id: row.id, x, y });
   };
 
-  const runningCount = rows.filter((r) => r.isRunning).length;
-  const attentionCount = rows.filter((r) => r.needsAttention).length;
-  const pinnedCount = rows.filter((r) => r.pinned).length;
+  const runningCount = scopedRows.filter((r) => r.isRunning).length;
+  const attentionCount = scopedRows.filter((r) => r.needsAttention).length;
+  const pinnedCount = scopedRows.filter((r) => r.pinned).length;
   const activeRow = rows.find((r) => r.id === state.activeSessionId);
-  const workspaceDisplay = state.workspace?.root ? state.workspace.displayName : null;
 
   return (
     <aside className="agents-navigation-rail" aria-label="Agents navigation">
@@ -109,18 +131,15 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
       </nav>
       <div className="agents-navigation-heading-row">
         <h2 className="agents-navigation-heading">Sessions</h2>
-        {workspaceDisplay && (
-          <span className="agents-nav-workspace-context" title={state.workspace?.root ?? workspaceDisplay}>
-            <FolderOpen size={11} aria-hidden="true" />
-            <span>{workspaceDisplay}</span>
-            {activeRow?.branchName && (
-              <span className="agents-nav-workspace-branch">
-                <GitBranch size={10} aria-hidden="true" />
-                <span>{activeRow.branchName}</span>
-              </span>
-            )}
-          </span>
-        )}
+        <div className="agents-nav-project-slot">
+          <ProjectSwitcherPopover compact placement="down" align="right" />
+          {activeRow?.branchName && (
+            <span className="agents-nav-workspace-branch" title={`Branch: ${activeRow.branchName}`}>
+              <GitBranch size={10} aria-hidden="true" />
+              <span>{activeRow.branchName}</span>
+            </span>
+          )}
+        </div>
       </div>
       <label className="agents-navigation-search">
         <span className="sr-only">Search sessions</span>
@@ -155,10 +174,30 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
             <option value="pinned">Pinned</option>
           </select>
         </label>
+        <div className="agents-nav-scope-chips" role="group" aria-label="Filter by project">
+          {(
+            [
+              { id: 'current', label: 'Current', count: scopeCounts.current },
+              { id: 'all', label: 'All Projects', count: scopeCounts.all },
+              { id: 'scratch', label: 'No Project', count: scopeCounts.scratch },
+            ] as const
+          ).map((scope) => (
+            <button
+              key={scope.id}
+              type="button"
+              aria-pressed={projectScope === scope.id}
+              className={`agents-nav-scope-chip${projectScope === scope.id ? ' is-active' : ''}`}
+              onClick={() => setProjectScope(scope.id)}
+            >
+              <span>{scope.label}</span>
+              <span className="agents-nav-chip-count tabular-nums">{scope.count}</span>
+            </button>
+          ))}
+        </div>
         <div className="agents-nav-filter-chips" role="group" aria-label="Quick filters">
           <button type="button" className={`agents-nav-chip${filter === 'all' ? ' is-active' : ''}`} onClick={() => setFilter('all')} title="All sessions">
             <span>All</span>
-            <span className="agents-nav-chip-count tabular-nums">{rows.length}</span>
+            <span className="agents-nav-chip-count tabular-nums">{scopedRows.length}</span>
           </button>
           <button type="button" className={`agents-nav-chip${filter === 'running' ? ' is-active' : ''}`} onClick={() => setFilter('running')} title="Running sessions">
             <span>Run</span>
@@ -194,13 +233,52 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
         )}
         {!historyLoading && !historyError && groups.length === 0 &&
           <p>{rows.length ? 'No matching sessions' : 'No sessions yet'}</p>}
-        {groups.map((group) => (
-          <section key={group.label} aria-label={group.label}>
-            <h3>
-              <span>{group.label}</span>
-              <span className="agents-nav-group-count tabular-nums">{group.sessions.length}</span>
+        {groups.map((group) => {
+          const isCollapsed = Boolean(collapsedGroups[group.key]);
+          return (
+          <section key={group.key} aria-label={group.label}>
+            <h3 className="agents-nav-group-heading">
+              <button
+                type="button"
+                className="agents-nav-group-toggle"
+                aria-expanded={!isCollapsed}
+                onClick={() =>
+                  setCollapsedGroups((prev) => ({
+                    ...prev,
+                    [group.key]: !prev[group.key],
+                  }))
+                }
+              >
+                {isCollapsed ? (
+                  <ChevronRight size={11} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={11} aria-hidden="true" />
+                )}
+                <span className="agents-nav-group-title">{group.label}</span>
+                {group.isActiveProject && (
+                  <span className="agents-nav-group-active-dot" title="Active project" aria-hidden="true" />
+                )}
+                <span className="agents-nav-group-count tabular-nums">{group.sessions.length}</span>
+              </button>
+              <button
+                type="button"
+                className="agents-nav-group-new"
+                disabled={busy}
+                aria-label={`New chat in ${group.label}`}
+                title={`New chat in ${group.label}`}
+                onClick={() =>
+                  void perform(async () => {
+                    const ok = agentStore.startNewChatInProject
+                      ? await agentStore.startNewChatInProject(group.projectPath)
+                      : await agentStore.requestNewSession();
+                    if (ok) onNavigate('conversation');
+                  })
+                }
+              >
+                <Add size={11} aria-hidden="true" />
+              </button>
             </h3>
-            {group.sessions.map((row) => (
+            {!isCollapsed && group.sessions.map((row) => (
               <div className={`agents-navigation-session${page === 'conversation' && state.activeSessionId === row.id ? ' is-active' : ''}`} key={row.id}>
                 <button type="button" disabled={busy}
                   aria-current={page === 'conversation' && state.activeSessionId === row.id ? 'page' : undefined}
@@ -293,7 +371,8 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
               </div>
             ))}
           </section>
-        ))}
+          );
+        })}
       </div>
       {rename && (
         <form className="agents-navigation-rename" aria-label="Rename session" onSubmit={(event) => {

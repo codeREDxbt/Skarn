@@ -55,7 +55,7 @@ import {
   type FileTreeNode,
 } from '../../../bridge/bridge';
 import type { PermissionMode, ReasoningEffort } from '../types';
-import { agentStore, findCatalogModel, getComposerGate, resolveModelId } from '../agent-store';
+import { agentStore, estimateSessionTokens, findCatalogModel, getComposerGate, resolveModelId } from '../agent-store';
 import {
   formatReasoningLevelLabel,
   getReasoningLevelOptions,
@@ -817,8 +817,16 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const rulesInEffect = storeState.rulesInEffect;
   const activeRulesCount = rulesInEffect.filter((rule) => rule.active).length;
   const skippedRulesCount = Math.max(0, rulesInEffect.length - activeRulesCount);
+  const hasRules = activeRulesCount > 0 || skippedRulesCount > 0;
   const isNarrowDock = Boolean(compact) || (containerWidth > 0 && containerWidth < 440);
-  const showRulesLabel = !isNarrowDock || activeRulesCount > 0 || skippedRulesCount > 0;
+  const showRulesLabel = !isNarrowDock && hasRules;
+  const hasExistingTurns = storeState.messages.some(
+    (msg) => msg.role === 'user' || msg.role === 'assistant',
+  );
+  const estimatedSessionTokens = estimateSessionTokens(
+    storeState.messages,
+    storeState.metrics.totalTokens,
+  );
   const fullModelLabel = rawMatchedModel?.id || selectedModelId || displayModelName;
   const composerModelLabel = isNarrowDock ? shortModelSlug(displayModelName) : displayModelName;
 
@@ -1016,6 +1024,11 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           }
           placement="up"
           refreshError={modelError}
+          hasExistingTurns={hasExistingTurns}
+          estimatedSessionTokens={estimatedSessionTokens}
+          onHandoffModel={(targetModelId, compactMode) =>
+            agentStore.handoffSessionModel(targetModelId, compactMode)
+          }
           onSelectModel={(modelId) => {
             void agentStore.setSelectedModel(modelId);
             setActiveMenu(null);
@@ -1262,50 +1275,8 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         </div>
       )}
 
-      {/* 5. Bottom Toolbar */}
+      {/* 5. Bottom Toolbar (Two-sided: Left = Attach/Model/Effort/Rules, Right = Permissions + Send/Stop) */}
       <div className="composer-toolbar">
-        <div className="toolbar-row toolbar-row-policy">
-          {/* Permission Mode pill (4 canonical modes; Shift+Tab hint shown in wider surfaces & popover) */}
-          <button
-            type="button"
-            className="composer-pill mode-pill"
-            onClick={() => setActiveMenu((cur) => (cur === 'mode' ? null : 'mode'))}
-            title="Toggle permission policy (Shift+Tab to cycle)"
-            aria-haspopup="menu"
-            aria-expanded={activeMenu === 'mode'}
-            aria-controls={activeMenu === 'mode' ? 'composer-mode-menu' : undefined}
-          >
-            <CurrentModeIcon size={13} className={currentMode.colorClass} />
-            <span className="pill-text">{currentMode.label}</span>
-            {!isNarrowDock && <kbd className="composer-kbd-hint" aria-hidden="true">Shift+Tab</kbd>}
-            <ChevronDown size={11} className="pill-chevron" />
-          </button>
-
-          {/* Rules in effect chip */}
-          <button
-            type="button"
-            className={`composer-pill rules-pill${rulesOpen ? ' is-open' : ''}${!showRulesLabel ? ' is-icon-only' : ''}`}
-            onClick={() => setRulesOpen((open) => !open)}
-            title={`Rules in effect (${activeRulesCount}) — inspect loaded AGENTS.md and .skarn/rules sources`}
-            aria-label={`Rules in effect (${activeRulesCount})`}
-            aria-haspopup="dialog"
-            aria-expanded={rulesOpen}
-            aria-controls={rulesOpen ? 'composer-rules-popover' : undefined}
-          >
-            <RulesScrollGlyph size={12} />
-            {showRulesLabel && (
-              <span className="pill-text">Rules in effect ({activeRulesCount})</span>
-            )}
-          </button>
-
-          {/* Prompt word count (measured, not estimated) */}
-          {text.trim() && (
-            <span className="composer-token-pill tabular-nums" title="Word count for this prompt">
-              {wordCount}w
-            </span>
-          )}
-        </div>
-
         <div className="toolbar-row toolbar-row-controls">
           <div className="toolbar-left">
             {/* Attach workspace files. Paths only, read by the agent's tools. */}
@@ -1400,9 +1371,49 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                 </button>
               )
             )}
+
+            {/* Rules in effect indicator (icon-only unless rules exist) */}
+            <button
+              type="button"
+              className={`composer-pill rules-pill${rulesOpen ? ' is-open' : ''}${!showRulesLabel ? ' is-icon-only' : ''}`}
+              onClick={() => setRulesOpen((open) => !open)}
+              title={`Rules in effect (${activeRulesCount}) — inspect loaded AGENTS.md and .skarn/rules sources`}
+              aria-label={`Rules in effect (${activeRulesCount})`}
+              aria-haspopup="dialog"
+              aria-expanded={rulesOpen}
+              aria-controls={rulesOpen ? 'composer-rules-popover' : undefined}
+            >
+              <RulesScrollGlyph size={12} />
+              {showRulesLabel && (
+                <span className="pill-text">Rules ({activeRulesCount})</span>
+              )}
+            </button>
           </div>
 
           <div className="toolbar-right">
+            {/* Prompt word count (measured, not estimated) */}
+            {text.trim() && !isNarrowDock && (
+              <span className="composer-token-pill tabular-nums" title="Word count for this prompt">
+                {wordCount}w
+              </span>
+            )}
+
+            {/* Permission Mode pill immediately left of Send / Stop */}
+            <button
+              type="button"
+              className="composer-pill mode-pill"
+              onClick={() => setActiveMenu((cur) => (cur === 'mode' ? null : 'mode'))}
+              title="Toggle permission policy (Shift+Tab to cycle)"
+              aria-haspopup="menu"
+              aria-expanded={activeMenu === 'mode'}
+              aria-controls={activeMenu === 'mode' ? 'composer-mode-menu' : undefined}
+            >
+              <CurrentModeIcon size={13} className={currentMode.colorClass} />
+              <span className="pill-text">{currentMode.label}</span>
+              {!isNarrowDock && <kbd className="composer-kbd-hint" aria-hidden="true">Shift+Tab</kbd>}
+              <ChevronDown size={11} className="pill-chevron" />
+            </button>
+
             {/* In-Flight Actions vs Send/Stop Button */}
             {inFlight && (text.trim() || attachments.length > 0 || images.length > 0) ? (
               <div className="composer-inflight-actions-group">

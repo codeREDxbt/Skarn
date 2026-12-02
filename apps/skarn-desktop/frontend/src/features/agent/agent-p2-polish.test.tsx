@@ -801,3 +801,158 @@ describe('P2 decluttered dock header/composer & single inline probe status', () 
     unsub();
   });
 });
+
+describe('Chat Attachment Viewer/Lightbox & Editorial Markdown Upgrades', () => {
+  it('renders attached images inside user bubble optimistically and after hydration, opens ImageLightboxModal, and closes on Esc', async () => {
+    const sampleImg = {
+      id: 'img-hydrated-1',
+      name: 'stacktrace.png',
+      mime_type: 'image/png',
+      width: 1280,
+      height: 720,
+      size_bytes: 8,
+      preview_data_url: 'data:image/png;base64,iVBORw0KGgo=',
+    };
+
+    const snap = makeBootstrap({
+      workspace: WORKSPACE,
+      connection: 'connected',
+      models: MODELS,
+      active_model_id: 'minimaxai/minimax-m3.1-flash',
+      chat: {
+        sessions: [
+          { session_id: 'sess-img', title: 'Inspect screenshot', active: true, message_ids: ['m-user'] },
+        ],
+        messages: [
+          {
+            message_id: 'm-user',
+            session_id: 'sess-img',
+            role: 'user',
+            text: 'Check this screenshot',
+            images: [sampleImg],
+          },
+        ],
+        active_session_id: 'sess-img',
+        active_request_id: null,
+        active_turn_id: null,
+        pending_approval: null,
+      },
+    });
+    agentStore.hydrate(snap);
+
+    const view = render(
+      <AgentExecutionFeed
+        messages={agentStore.getSnapshot().messages}
+        inFlight={false}
+        thinkingState="breathing"
+        metrics={{
+          totalTokens: 0,
+          costUsd: 0,
+          activeToolsCount: 0,
+          approvedCount: 0,
+          deniedCount: 0,
+          latencyMs: 0,
+        }}
+      />,
+    );
+
+    const thumbBtn = within(view.container as HTMLElement).getByRole('button', {
+      name: 'View attached image stacktrace.png',
+    });
+    expect(thumbBtn).not.toBeNull();
+    const imgEl = within(thumbBtn).getByRole('img', { name: 'stacktrace.png' }) as HTMLImageElement;
+    expect(imgEl.src).toBe(sampleImg.preview_data_url);
+
+    // Click opens ImageLightboxModal with metadata & zoom controls
+    fireEvent.click(thumbBtn);
+    const modal = screen.getByTestId('image-lightbox-modal');
+    expect(modal.textContent).toContain('stacktrace.png');
+    expect(modal.textContent).toContain('1280×720 · image/png');
+    expect(modal.textContent).toContain('100%');
+
+    fireEvent.click(within(modal).getByRole('button', { name: 'Zoom In' }));
+    expect(modal.textContent).toContain('125%');
+
+    fireEvent.click(within(modal).getByRole('button', { name: 'Reset (100%)' }));
+    expect(modal.textContent).toContain('100%');
+
+    // Esc closes modal
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('image-lightbox-modal')).toBeNull();
+    });
+
+    // Also verify optimistic send attaches images onto user ChatMessage in store
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    const sent = agentStore.sendUserMessage('Optimistic image', false, undefined, [
+      {
+        kind: 'image',
+        mime_type: 'image/png',
+        data_base64: 'iVBORw0KGgo=',
+        name: 'optimistic.png',
+        width: 64,
+        height: 64,
+      },
+    ]);
+    expect(sent).toBe(true);
+    const latestUser = agentStore
+      .getSnapshot()
+      .messages.filter((m) => m.role === 'user')
+      .pop();
+    expect(latestUser?.images).toHaveLength(1);
+    expect(latestUser?.images?.[0]?.name).toBe('optimistic.png');
+    expect(latestUser?.images?.[0]?.preview_data_url).toBe('data:image/png;base64,iVBORw0KGgo=');
+  });
+
+  it('renders semantic lists, blockquotes, tables, and hr in MarkdownMessage without breaking fenced code blocks', () => {
+    const markdown = [
+      '## Findings',
+      '',
+      '- First **bullet** with `code`',
+      '- Second bullet',
+      '  - Nested child bullet',
+      '',
+      '1. Step one',
+      '2. Step two',
+      '',
+      '> Callout line one',
+      '> Callout line two',
+      '',
+      '| Option | Latency | Notes |',
+      '| :--- | ---: | :--- |',
+      '| Fast | 12ms | Recommended |',
+      '| Deep | 48ms | Thorough |',
+      '',
+      '---',
+      '',
+      '```rust',
+      'fn check() {}',
+      '```',
+    ].join('\n');
+
+    const { container } = render(<MarkdownMessage content={markdown} />);
+
+    const lists = container.querySelectorAll('ul.message-list-unordered');
+    expect(lists.length).toBe(2); // outer + nested
+    const ol = container.querySelector('ol.message-list-ordered');
+    expect(ol).not.toBeNull();
+    expect(ol?.querySelectorAll(':scope > li')).toHaveLength(2);
+
+    const quote = container.querySelector('blockquote.message-blockquote');
+    expect(quote).not.toBeNull();
+    expect(quote?.textContent).toContain('Callout line one');
+
+    const table = container.querySelector('table.message-table');
+    expect(table).not.toBeNull();
+    expect(table?.className).toContain('tabular-nums');
+    expect(table?.querySelectorAll('thead th')).toHaveLength(3);
+    expect(table?.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(table?.querySelector('tbody td')?.textContent).toBe('Fast');
+
+    expect(container.querySelector('hr.message-hr')).not.toBeNull();
+
+    const codeBlocks = container.querySelectorAll('.skarn-code-block-root');
+    expect(codeBlocks).toHaveLength(1);
+    expect(codeBlocks[0]?.textContent).toContain('fn check() {}');
+  });
+});

@@ -17,6 +17,7 @@ import {
 import type { BootstrapState } from '../bridge/bridge';
 import { getAppSnapshot, subscribeApp } from '../app/app-store';
 import { agentStore } from '../features/agent/agent-store';
+import { ProjectSwitcherPopover } from '../features/agent/components/ProjectSwitcherPopover';
 import { SubagentPets } from '../features/agent/components/SubagentPets';
 
 type MenuKind = 'file' | 'edit' | 'view' | 'help';
@@ -243,8 +244,9 @@ export function TitleBar({
         <TitleBarMenu kind="help" commands={commands} onRunCommand={onRunCommand} />
       </nav>
 
-      {/* Clean 3-Zone Center Bar: Command Search Pill, Active Session Companions & View Mode Switcher */}
+      {/* Clean 3-Zone Center Bar: Project Switcher, Command Search Pill, Active Session Companions & View Mode Switcher */}
       <div className="titlebar-center" data-tauri-drag-region="">
+        <ProjectSwitcherPopover compact placement="down" align="left" />
         {/* Quick-action command search trigger pill */}
         <button
           type="button"

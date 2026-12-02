@@ -84,7 +84,7 @@
   height: 26px;
   min-height: 26px;
   border: 1px solid transparent;
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   padding: 0 var(--space-2);
   background: transparent;
   color: var(--fg-muted);
@@ -155,7 +155,7 @@
   color: var(--fg-default);
   padding: 3px var(--space-2);
   background: var(--surface-2);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--agents-border-subtle);
 }
 
@@ -234,7 +234,7 @@
   padding: 2px;
   background: var(--ink-well);
   border: 1px solid var(--grid-major);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   flex-shrink: 0;
 }
 
@@ -242,6 +242,7 @@
   height: 20px;
   min-height: 20px;
   padding: 0 6px;
+  border-radius: var(--radius-2);
   font-size: var(--type-xs);
   color: var(--fg-muted);
 }
@@ -256,7 +257,7 @@
 .agents-workspace .agents-workspace__header-kbd {
   padding: 1px 4px;
   border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   background: var(--ink-low);
   color: var(--fg-faint);
   font-family: var(--font-mono);
@@ -332,7 +333,7 @@
   height: 20px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-muted);
   cursor: pointer;
@@ -448,7 +449,7 @@
   flex: 0 0 auto;
   padding: var(--space-1) 10px;
   border: 1px solid var(--agents-border-card);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   color: var(--fg-default);
   background: var(--agents-surface-card);
   cursor: pointer;
@@ -544,7 +545,7 @@
   margin: var(--space-2) auto var(--space-3) auto;
   background: var(--ink-mid);
   border: 1px solid var(--grid-major);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-md);
   box-shadow: var(--elev-card);
   transition: border-color var(--dur-hover) var(--ease-out);
 }

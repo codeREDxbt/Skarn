@@ -13,9 +13,45 @@ export type NavigationSession = {
   messageCount?: number;
   subagentCount?: number;
   pending?: ResumableAgentSession['pending'];
+  projectPath?: string | null;
+  projectName?: string | null;
 };
 
 export type SessionFilter = 'all' | 'running' | 'pinned' | 'attention';
+export type ProjectScopeFilter = 'current' | 'all' | 'scratch';
+
+export type ProjectSessionGroup = {
+  key: string;
+  label: string;
+  projectPath: string | null;
+  isActiveProject: boolean;
+  isScratch: boolean;
+  sessions: NavigationSession[];
+  latestUpdatedAt: number;
+};
+
+export function normalizeProjectPath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  // Preserve Windows drive/UNC or POSIX slashes consistently for comparison while keeping readable label.
+  return trimmed.replace(/\\/g, '/').replace(/\/+$/, '') || trimmed;
+}
+
+function projectKey(path: string | null | undefined): string {
+  const norm = normalizeProjectPath(path);
+  return norm ? norm.toLowerCase() : '__no_project__';
+}
+
+function projectLabelFromPath(path: string | null | undefined, explicitName?: string | null): string {
+  if (explicitName && explicitName.trim() && explicitName !== 'No workspace open') {
+    return explicitName.trim();
+  }
+  const norm = normalizeProjectPath(path);
+  if (!norm) return 'No Project';
+  const parts = norm.split('/').filter(Boolean);
+  return parts[parts.length - 1] || norm;
+}
 
 export function sessionAttention(transcripts: Record<string, ChatMessage[]>) {
   const attention = new Map<string, 'error' | 'approval'>();
@@ -65,6 +101,8 @@ export function mergeNavigationSessions(
       branchName: session.branchName ?? undefined,
       messageCount: session.messageCount,
       pending: session.pending,
+      projectPath: session.projectPath ?? null,
+      projectName: session.projectName ?? null,
     });
   }
   for (const session of live) {
@@ -83,6 +121,8 @@ export function mergeNavigationSessions(
       model: session.modelId ?? previous?.model,
       branchName: session.branchName ?? previous?.branchName,
       messageCount: previous?.messageCount,
+      projectPath: session.projectPath !== undefined ? session.projectPath : previous?.projectPath ?? null,
+      projectName: session.projectName !== undefined ? session.projectName : previous?.projectName ?? null,
     });
   }
   return [...rows.values()].sort((a, b) =>
@@ -128,4 +168,84 @@ export function groupNavigationSessions(rows: NavigationSession[], now = new Dat
   return ['Pinned', 'Today', 'Yesterday', 'Earlier', 'Undated']
     .filter((label) => groups.has(label))
     .map((label) => ({ label, sessions: groups.get(label)! }));
+}
+
+export function filterSessionsByProjectScope(
+  rows: readonly NavigationSession[],
+  scope: ProjectScopeFilter,
+  activeProjectPath: string | null | undefined,
+): NavigationSession[] {
+  if (scope === 'all') return [...rows];
+  if (scope === 'scratch') {
+    return rows.filter((row) => !normalizeProjectPath(row.projectPath));
+  }
+  const activeKey = projectKey(activeProjectPath);
+  if (activeKey === '__no_project__') {
+    return rows.filter((row) => !normalizeProjectPath(row.projectPath));
+  }
+  return rows.filter((row) => projectKey(row.projectPath) === activeKey);
+}
+
+export function projectScopeCounts(
+  rows: readonly NavigationSession[],
+  activeProjectPath: string | null | undefined,
+): { current: number; all: number; scratch: number } {
+  const activeKey = projectKey(activeProjectPath);
+  let current = 0;
+  let scratch = 0;
+  for (const row of rows) {
+    const key = projectKey(row.projectPath);
+    if (key === '__no_project__') scratch += 1;
+    if (key === activeKey) current += 1;
+  }
+  return { current, all: rows.length, scratch };
+}
+
+export function groupNavigationSessionsByProject(
+  rows: readonly NavigationSession[],
+  activeProjectPath: string | null | undefined,
+  activeProjectName?: string | null,
+): ProjectSessionGroup[] {
+  const activeNorm = normalizeProjectPath(activeProjectPath);
+  const activeKey = projectKey(activeNorm);
+  const grouped = new Map<string, ProjectSessionGroup>();
+
+  for (const row of rows) {
+    const normPath = normalizeProjectPath(row.projectPath);
+    const isScratch = !normPath;
+    const key = projectKey(normPath);
+    const isActiveProject = !isScratch && activeKey !== '__no_project__' && key === activeKey;
+    const existing = grouped.get(key);
+    const updated = row.updatedAt ?? 0;
+
+    if (existing) {
+      existing.sessions.push(row);
+      if (updated > existing.latestUpdatedAt) existing.latestUpdatedAt = updated;
+      if ((!existing.projectPath && row.projectPath) || (existing.label === 'No Project' && row.projectName)) {
+        existing.projectPath = row.projectPath ?? existing.projectPath;
+        existing.label = isScratch
+          ? 'No Project'
+          : projectLabelFromPath(row.projectPath, isActiveProject ? activeProjectName ?? row.projectName : row.projectName);
+      }
+    } else {
+      grouped.set(key, {
+        key,
+        label: isScratch
+          ? 'No Project'
+          : projectLabelFromPath(row.projectPath, isActiveProject ? activeProjectName ?? row.projectName : row.projectName),
+        projectPath: row.projectPath ?? null,
+        isActiveProject,
+        isScratch,
+        sessions: [row],
+        latestUpdatedAt: updated,
+      });
+    }
+  }
+
+  return [...grouped.values()].sort((a, b) => {
+    if (a.isActiveProject !== b.isActiveProject) return a.isActiveProject ? -1 : 1;
+    if (a.isScratch !== b.isScratch) return a.isScratch ? 1 : -1;
+    if (b.latestUpdatedAt !== a.latestUpdatedAt) return b.latestUpdatedAt - a.latestUpdatedAt;
+    return a.label.localeCompare(b.label);
+  });
 }

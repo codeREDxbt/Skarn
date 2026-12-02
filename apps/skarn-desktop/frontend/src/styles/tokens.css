@@ -164,11 +164,14 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  /* --- 4. Radii — Sharp 0 / 2 / 4 px identity --------------------------- */
+  /* --- 4. Radii — Concentric curved scale & sharp shell bounds ----------- */
   --radius-0: 0; /* panels, sidebars, status bar, editor canvas */
-  --radius-1: 2px; /* buttons, inputs, chips, tabs */
-  --radius-2: 4px; /* modals, command palette, dropdowns, cards */
-  --radius-pill: 999px; /* status dots, badges */
+  --radius-1: 2px; /* legacy micro-tokens */
+  --radius-2: 4px; /* nested compact badges & thumbs */
+  --radius-sm: 6px; /* inner controls, buttons, inputs, rows, tracks */
+  --radius-md: 10px; /* rounded cards, composer console, floating popovers */
+  --radius-lg: 14px; /* large modal & welcome cards */
+  --radius-pill: 999px; /* status dots, badges, pills */
 
   /* --- 5. Borders — 1px hairlines --------------------------------------- */
   --hairline: 1px;

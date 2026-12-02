@@ -1150,6 +1150,38 @@ pub struct TodosDto {
     #[serde(default)]
     pub todos: Vec<TodoDto>,
 }
+/// Safe user-message image attachment metadata and local preview URL carried on [`MessageDto`].
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MessageImageAttachmentDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub size_bytes: usize,
+    pub preview_data_url: String,
+}
+
+impl fmt::Debug for MessageImageAttachmentDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageImageAttachmentDto")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("mime_type", &self.mime_type)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("size_bytes", &self.size_bytes)
+            .field(
+                "preview_data_url",
+                &format!("[image: {}, {}B]", self.mime_type, self.size_bytes),
+            )
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MessageDto {
     pub message_id: MessageId,
@@ -1158,6 +1190,8 @@ pub struct MessageDto {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImageAttachmentDto>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5790,5 +5824,39 @@ mod tests {
         assert_eq!(legacy_session.project_path, None);
         assert_eq!(legacy_session.project_name, None);
         assert!(legacy_session.handoff_events.is_empty());
+    }
+
+    #[test]
+    fn message_dto_image_attachments_round_trip_and_redact_debug() {
+        let msg = MessageDto {
+            message_id: MessageId::new("msg-1").unwrap(),
+            session_id: sid("session-1"),
+            role: MessageRole::User,
+            text: "Inspect this screenshot".into(),
+            model_id: None,
+            images: vec![MessageImageAttachmentDto {
+                id: "img-1".into(),
+                name: Some("clip.png".into()),
+                mime_type: "image/png".into(),
+                width: Some(1280),
+                height: Some(720),
+                size_bytes: 8,
+                preview_data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+            }],
+        };
+        let debug = format!("{msg:?}");
+        assert!(!debug.contains("iVBORw0KGgo="));
+        assert!(debug.contains("[image: image/png, 8B]"));
+
+        let encoded = serde_json::to_string(&msg).unwrap();
+        let decoded: MessageDto = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+
+        // Legacy MessageDto without images deserializes cleanly.
+        let legacy: MessageDto = serde_json::from_str(
+            r#"{"message_id":"msg-0","session_id":"session-1","role":"user","text":"hi"}"#,
+        )
+        .unwrap();
+        assert!(legacy.images.is_empty());
     }
 }

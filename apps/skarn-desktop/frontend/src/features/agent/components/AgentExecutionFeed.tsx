@@ -29,12 +29,21 @@ import {
   VerifiedCheckGlyph,
   ArrowDownGlyph,
 } from '../../../components/icons';
-import type { AgentToolCall, ChatMessage, ThinkingState, AgentMetrics, QueuedPrompt } from '../types';
+import type {
+  AgentToolCall,
+  ChatMessage,
+  MessageImageAttachment,
+  ThinkingState,
+  AgentMetrics,
+  QueuedPrompt,
+  SessionModelHandoff,
+} from '../types';
 import type { DecisionTraceDto, ProtocolErrorDto, TurnCheckpointSummaryDto } from '../../../bridge/bridge';
 import type { TranscriptDensity } from '../../agents-workspace/agents-workspace-store';
 import { ToolCard } from './ToolCard';
 import { ReasoningAccordion } from './ReasoningAccordion';
 import { MarkdownMessage } from './MarkdownMessage';
+import { ImageLightboxModal, isSafeImageDataUrl } from './ImageLightboxModal';
 import { ThinkingOrb } from '../presence/ThinkingOrb';
 import { PromptSuggestions } from './PromptSuggestions';
 import { BotAvatar } from '../presence/BotAvatar';
@@ -46,10 +55,50 @@ export type AgentExecutionFeedProps = {
   thinkingState: ThinkingState;
   metrics: AgentMetrics;
   promptQueue?: QueuedPrompt[];
+  handoffEvents?: SessionModelHandoff[];
   scrollKey?: string;
   surface?: 'main' | 'agents';
   density?: TranscriptDensity;
 };
+
+function formatHandoffTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens < 1000) return `${tokens}`;
+  return `${Math.max(1, Math.round(tokens / 1000))}k`;
+}
+
+function anchorIndexForHandoff(
+  ev: SessionModelHandoff,
+  messages: readonly ChatMessage[],
+  hasNonZeroTimestamps: boolean,
+  claimedHydratedIndices: Set<number>,
+): number {
+  if (ev.afterMessageId) {
+    const explicitIdx = messages.findIndex((msg) => msg.id === ev.afterMessageId);
+    if (explicitIdx >= 0) return explicitIdx;
+  }
+  if (hasNonZeroTimestamps) {
+    let lastIdx = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+      const ts = messages[i]!.timestamp;
+      if (ts > 0 && ts <= ev.timestamp) {
+        lastIdx = i;
+      }
+    }
+    return lastIdx;
+  }
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    if (!claimedHydratedIndices.has(i) && msg.role === 'assistant' && msg.modelId === ev.to_model_id) {
+      claimedHydratedIndices.add(i);
+      if (i > 0 && messages[i - 1]!.role === 'user') {
+        return i - 2;
+      }
+      return i - 1;
+    }
+  }
+  return messages.length - 1;
+}
 
 export const ROUTINE_READ_SEARCH_TOOLS = new Set([
   'read_file',
@@ -363,6 +412,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   thinkingState,
   metrics,
   promptQueue,
+  handoffEvents,
   scrollKey,
   surface = 'main',
   density = 'normal',
@@ -376,9 +426,12 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBuffer, setEditBuffer] = useState<string>('');
+  const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
+  const [lightboxImage, setLightboxImage] = useState<MessageImageAttachment | null>(null);
   const storeState = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
 
   const activeQueue = promptQueue ?? storeState.promptQueue;
+  const activeHandoffs = handoffEvents ?? storeState.handoffEvents ?? [];
   const sessionCheckpoints = storeState.turnCheckpoints.filter(
     (cp) => !storeState.activeSessionId || cp.session_id === storeState.activeSessionId,
   );
@@ -471,7 +524,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
       lastScrollTopRef.current = list.scrollTop;
     }
     updateScrollIndicators(list);
-  }, [messages, inFlight, activeQueue.length, scrollKey]);
+  }, [messages, activeHandoffs.length, inFlight, activeQueue.length, scrollKey]);
 
   useEffect(() => {
     const list = listRef.current;
@@ -568,19 +621,85 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
         }}
         onTouchMove={pauseAutoFollowOnUserUp}
       >
-        {messages.map((msg) => {
-          const isUser = msg.role === 'user';
-          const parsed = !isUser ? parseMessageContent(msg.content) : { mainContent: msg.content };
-          const thoughtToShow = parsed.thoughtText || msg.thought;
-          const contentToShow = parsed.mainContent || (!parsed.thoughtText ? msg.content : '');
+        {(() => {
+          const buckets = new Map<number, SessionModelHandoff[]>();
+          if (activeHandoffs.length > 0) {
+            const hasNonZeroTs = messages.some((m) => m.timestamp > 0);
+            const claimed = new Set<number>();
+            const sortedHandoffs = [...activeHandoffs].sort((a, b) => a.timestamp - b.timestamp);
+            for (const ev of sortedHandoffs) {
+              const anchor = anchorIndexForHandoff(ev, messages, hasNonZeroTs, claimed);
+              const list = buckets.get(anchor) ?? [];
+              list.push(ev);
+              buckets.set(anchor, list);
+            }
+          }
 
-          return (
-            <div
-              key={msg.id}
-              className={`feed-message-row ${
-                isUser ? 'row-user' : 'row-assistant'
-              }`}
-            >
+          const renderHandoff = (ev: SessionModelHandoff, seq: number) => {
+            const evKey = `${ev.timestamp}-${ev.to_model_id}-${seq}`;
+            const targetSlug = shortModelSlug(ev.to_model_id);
+            const isCompacted = ev.mode === 'compacted';
+            const hasSummary = Boolean(ev.summary && ev.summary.trim().length > 0);
+            const isExpanded = Boolean(expandedHandoffs[evKey]);
+            return (
+              <div
+                key={`handoff-${evKey}`}
+                className={`feed-handoff-divider${isCompacted ? ' is-compacted' : ''}`}
+                data-testid="model-handoff-divider"
+                data-handoff-mode={ev.mode}
+              >
+                <div className="feed-handoff-row">
+                  <span className="feed-handoff-line" aria-hidden="true" />
+                  <div className="feed-handoff-pill">
+                    <span className="feed-handoff-text tabular-nums">
+                      Switched to {targetSlug} ·{' '}
+                      {isCompacted
+                        ? `Context compacted · ${formatHandoffTokens(ev.estimated_tokens)} tokens`
+                        : 'Context carried'}
+                    </span>
+                    {hasSummary && (
+                      <button
+                        type="button"
+                        className="feed-handoff-preview-btn"
+                        aria-expanded={isExpanded}
+                        onClick={() =>
+                          setExpandedHandoffs((prev) => ({ ...prev, [evKey]: !prev[evKey] }))
+                        }
+                      >
+                        {isExpanded ? 'Hide summary' : 'Preview summary'}
+                      </button>
+                    )}
+                  </div>
+                  <span className="feed-handoff-line" aria-hidden="true" />
+                </div>
+                {hasSummary && isExpanded && (
+                  <div className="feed-handoff-summary" role="region" aria-label="Handoff summary">
+                    <p>{ev.summary}</p>
+                  </div>
+                )}
+              </div>
+            );
+          };
+
+          let handoffSeq = 0;
+          const beforeFirst = buckets.get(-1) ?? [];
+          const timelineNodes: React.ReactNode[] = beforeFirst.map((ev) =>
+            renderHandoff(ev, handoffSeq++),
+          );
+
+          messages.forEach((msg, index) => {
+            const isUser = msg.role === 'user';
+            const parsed = !isUser ? parseMessageContent(msg.content) : { mainContent: msg.content };
+            const thoughtToShow = parsed.thoughtText || msg.thought;
+            const contentToShow = parsed.mainContent || (!parsed.thoughtText ? msg.content : '');
+
+            timelineNodes.push(
+              <div
+                key={msg.id}
+                className={`feed-message-row ${
+                  isUser ? 'row-user' : 'row-assistant'
+                }`}
+              >
               {isUser ? (
                 /* --- USER MESSAGE CONTAINER WITH MICRO-ACTION TOOLBAR --- */
                 <div className="user-bubble-wrapper">
@@ -596,6 +715,44 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                         <span>Steer Directive</span>
                       </div>
                     )}
+
+                    {/* Attached User Images */}
+                    {(() => {
+                      const safeImages = (msg.images ?? []).filter((img) =>
+                        isSafeImageDataUrl(img.preview_data_url),
+                      );
+                      if (safeImages.length === 0) return null;
+                      return (
+                        <div className="user-message-images" role="list" aria-label="Attached images">
+                          {safeImages.map((img) => {
+                            const label = img.name?.trim() || 'Attached image';
+                            const dims =
+                              img.width && img.height ? `${img.width}×${img.height}` : img.mime_type;
+                            const caption = `${label} · ${dims}`;
+                            return (
+                              <div key={img.id} role="listitem" className="user-message-image-item">
+                                <button
+                                  type="button"
+                                  className="user-message-image-card"
+                                  onClick={() => setLightboxImage(img)}
+                                  title={caption}
+                                  aria-label={`View attached image ${label}`}
+                                >
+                                  <img
+                                    className="user-message-image-thumb"
+                                    src={img.preview_data_url}
+                                    alt={label}
+                                  />
+                                  <span className="user-message-image-caption tabular-nums">
+                                    {caption}
+                                  </span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
 
                     {/* Inline Edit Mode vs Display Mode */}
                     {editingId === msg.id ? (
@@ -883,8 +1040,17 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                 </div>
               )}
             </div>
-          );
-        })}
+            );
+            const afterThis = buckets.get(index);
+            if (afterThis) {
+              for (const ev of afterThis) {
+                timelineNodes.push(renderHandoff(ev, handoffSeq++));
+              }
+            }
+          });
+
+          return timelineNodes;
+        })()}
 
         {/* Unattached Turn Checkpoints (e.g. restored from bootstrap) */}
         {unattachedCheckpoints.length > 0 && (
@@ -1148,6 +1314,8 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
           <ArrowDownGlyph size={14} aria-hidden="true" />
         </button>
       )}
+
+      <ImageLightboxModal image={lightboxImage} onClose={() => setLightboxImage(null)} />
     </div>
   );
 };

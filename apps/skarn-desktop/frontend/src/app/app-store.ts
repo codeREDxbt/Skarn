@@ -109,7 +109,7 @@ const agentEventTypes = new Set([
   'chat_delta', 'chat_completed', 'chat_failed', 'tool_call_started', 'tool_result',
   'approval_needed', 'agent_state_changed', 'agent_turn_done', 'plan_state_changed', 'todos_changed',
   'subagent_activity', 'subagent_completed', 'subagent_cancelled', 'agent_event',
-  'agent_queue_changed', 'agent_session_renamed', 'agent_compaction_failed',
+  'agent_queue_changed', 'agent_session_renamed', 'agent_compaction_failed', 'session_model_handed_off',
 ]);
 
 function markReadyOnce(): void {
@@ -556,6 +556,9 @@ case 'plan_state_changed':
       return;
     case 'agent_session_renamed':
       agentStore.handleSessionRenamed(payload.payload);
+      return;
+    case 'session_model_handed_off':
+      agentStore.handleSessionModelHandedOff(payload.payload);
       return;
     case 'skarn_status_changed':
       if (state.bootstrap) {

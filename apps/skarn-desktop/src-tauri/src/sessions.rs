@@ -49,7 +49,7 @@ use skarn_ai::{
     ApprovalCard, ChatEvent, ChatMessage, ChatReceipt, ChatRequest, CompactionConfig,
     CompactionError, Model, ModelCategory, ParkedCard, RouterToolRunner, ToolCapability,
     ToolContext, ToolProbeOutcome, ToolRunner, ToolSpec, ToolSupportStatus, TranscriptEntry,
-    TurnCaps, TurnInput,
+    TranscriptImageAttachment, TurnCaps, TurnInput,
 };
 use skarn_core::SkarnError;
 use skarn_decision::{
@@ -66,7 +66,8 @@ use skarn_protocol::{
     ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
     DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
     DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
-    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageRole, ModelCategoryDto,
+    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageImageAttachmentDto, MessageRole,
+    ModelCategoryDto,
     ModelDto, ModelHandoffEventDto, ModelHandoffModeDto, ModelsDto, PlanApprovalDto,
     PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
     QuestionPromptOptionDto, QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto,
@@ -682,6 +683,8 @@ struct StoredMessage {
     tool_call_id: Option<String>,
     /// Actual wire model id used to generate this message (assistant replies).
     model_id: Option<String>,
+    /// Safe user-message image attachments (local preview data URL + metadata).
+    images: Vec<MessageImageAttachmentDto>,
     ok: bool,
     timestamp: u64,
 }
@@ -1888,7 +1891,7 @@ impl SessionEngine {
         if self.drain_pending_transcript(&store).is_err() {
             return;
         }
-        let (start, entries, state, todos) = {
+        let (start, entries, pending_images, state, todos) = {
             let inner = self
                 .inner
                 .lock()
@@ -1900,17 +1903,31 @@ impl SessionEngine {
                 return;
             }
             let start = session.durable_entries.min(session.messages.len());
-            let entries: Vec<TranscriptEntry> = session.messages[start..]
+            let slice = &session.messages[start..];
+            let entries: Vec<TranscriptEntry> = slice.iter().map(message_entry).collect();
+            let pending_images: Vec<MessageImageAttachmentDto> = slice
                 .iter()
-                .map(message_entry)
+                .flat_map(|msg| msg.images.iter().cloned())
                 .collect();
             (
                 start,
                 entries,
+                pending_images,
                 session_state(session_id, session),
                 skarn_ai::plan::snapshot(&session.plan_store).todos,
             )
         };
+        for img in &pending_images {
+            let _ = store.save_image_attachment(
+                session_id.as_str(),
+                &img.id,
+                &img.mime_type,
+                &img.preview_data_url,
+                img.name.clone(),
+                img.width,
+                img.height,
+            );
+        }
         let mut appended = 0usize;
         for entry in &entries {
             if store.append(session_id.as_str(), entry).is_err() {
@@ -2515,7 +2532,11 @@ impl SessionEngine {
             live.todos = loaded.todos.clone();
         }
         session.compaction = loaded.state.compaction;
-        session.messages = stored_transcript(&loaded.transcript.entries);
+        session.messages = stored_transcript_with_store(
+            Some(&store),
+            Some(session_id.as_str()),
+            &loaded.transcript.entries,
+        );
         session.durable_entries = session.messages.len();
         let mut msg_count_seen = 0usize;
         for entry in &loaded.transcript.entries {
@@ -3307,6 +3328,11 @@ impl SessionEngine {
                     } else {
                         None
                     },
+                    images: if key_available {
+                        message.images.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             if let Some(request_id) = &session.active_request {
@@ -3454,6 +3480,7 @@ impl SessionEngine {
                             role: message.role,
                             text: message.text.clone(),
                             model_id: message.model_id.clone(),
+                            images: message.images.clone(),
                         })
                         .collect(),
                     timeline: Vec::new(),
@@ -3755,6 +3782,7 @@ impl SessionEngine {
                 &payload.session_id,
                 &payload.message,
                 Some(spec),
+                Vec::new(),
             )?;
             if session.project_path.is_none() && project_meta.0.is_some() {
                 session.project_path = project_meta.0;
@@ -4170,12 +4198,25 @@ impl SessionEngine {
             system_instructions: payload.system_instructions.clone(),
             temperature: payload.temperature,
         };
+        let message_images: Vec<MessageImageAttachmentDto> = validated_images
+            .iter()
+            .map(|img| MessageImageAttachmentDto {
+                id: format!("img-{}", Uuid::new_v4()),
+                name: img.name.clone(),
+                mime_type: img.mime_type.clone(),
+                width: img.width,
+                height: img.height,
+                size_bytes: img.decoded_bytes,
+                preview_data_url: img.to_data_url(),
+            })
+            .collect();
         let session = begin_turn(
             &mut inner,
             &request_id,
             &payload.session_id,
             &payload.prompt,
             Some(spec),
+            message_images,
         )?;
         let prior_len = session.messages.len().saturating_sub(1);
         let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
@@ -5003,7 +5044,11 @@ impl SessionEngine {
             store
                 .rewrite_transcript(session_id.as_str(), &entries)
                 .map_err(|error| session_persistence_error(&error))?;
-            session.messages = stored_transcript(&entries);
+            session.messages = stored_transcript_with_store(
+                Some(&store),
+                Some(session_id.as_str()),
+                &entries,
+            );
             session.durable_entries = session.messages.len();
             session.pending_approval = None;
             session.pending_card = None;
@@ -5209,6 +5254,7 @@ impl SessionEngine {
                         text,
                         None,
                         model_id,
+                        Vec::new(),
                     );
                 }
                 session.updated_at = skarn_ai::now_millis();
@@ -5254,6 +5300,7 @@ impl SessionEngine {
                         text,
                         None,
                         model_id,
+                        Vec::new(),
                     );
                 }
                 session.updated_at = skarn_ai::now_millis();
@@ -6938,18 +6985,18 @@ fn system_prompt_for_scope(
     };
 
     format!(
-        "You are Skarn, an autonomous coding agent in Skarn.\n\
+        "You are Skarn, a senior autonomous coding agent in Skarn.\n\
          Operating System: Windows. Shell: PowerShell.\n\
          {}\n\
          Available tools: read_file, list_dir, fuzzy_find, search_files, write_file, edit_file, delete_file, bash, web_search, web_fetch, run_workflow, enter_plan_mode, exit_plan_mode, todo_read, todo_write, spawn_subagent, wait, send_message, ask_user_question.\n\
          Instructions:\n\
-         1. You can read and change the project. Use `list_dir`, `fuzzy_find`, `search_files`, and `read_file` to inspect it, then `write_file`, `edit_file`, or `delete_file` to make the change.\n\
-         2. Do not stop at describing a change: when the user asks for a code change, perform it with the tools. {}\n\
-         3. Always inspect relevant files before modifying them, and re-read after a failed edit rather than guessing.\n\
-         4. Break complex work into clear steps and keep the live todo list current with `todo_write` (read it with `todo_read`).\n\
-         5. For a non-trivial change, call `enter_plan_mode`, explore read-only, then propose the plan with `exit_plan_mode`; while planning, every write, delete, bash command, and workflow is blocked until the user approves the plan. Approving the plan still leaves each write behind its own diff card.\n\
-         6. Make clean, accurate edits and verify your work (build, test, or read the result back).\n\
-         7. Use `spawn_subagent` for a bounded independent task. Give each child a short `name`; it labels the child session and its title-bar pet. For fan-out, parallelize, or independent work, call `spawn_subagent` several times with `background: true` in one round, then collect with `wait`. Default policy is read-only; use full only for delegated edits. Children cannot spawn children. Full child writes/bash still require individual approval.\n\
+         1. Inspect & Act: Use `list_dir`, `fuzzy_find`, `search_files`, and `read_file` to inspect raw source before concluding or editing; use `write_file`, `edit_file`, or `delete_file` to apply requested code changes rather than only describing them. Re-read after a failed edit rather than guessing. {}\n\
+         2. Silent Routine Tooling: Do not emit narration prose (e.g. \"I'll search for...\" or \"Let me fetch...\") before routine read/search calls—Skarn's tool rail already tracks execution.\n\
+         3. Planning & Todos: Track complex work with `todo_write` and `todo_read`. For non-trivial changes, call `enter_plan_mode`, explore read-only, then propose the plan with `exit_plan_mode` (writes, deletes, bash, and workflows stay blocked until approved, and each write still uses its own diff card).\n\
+         4. Verification-First Engineering: Prefer raw source inspection over speculation. Validate code changes and state the concrete verification check (test, build, typecheck, or runtime command) that confirms the result.\n\
+         5. Subagents: Use `spawn_subagent` for bounded independent tasks with a short `name` (labels the child session and title-bar pet). Fan out with `background: true` in one round, then collect via `wait`. Default policy is read-only; use `full` only for delegated edits (children cannot spawn children, and writes/bash still require individual approval).\n\
+         6. Direct Senior Tone: Lead immediately with the concrete answer, diagnosis, or result. Omit sycophantic openers and filler closers (e.g. \"What would you like me to do with it?\") unless genuinely blocked on missing input.\n\
+         7. Editorial Structure: Use clean Markdown headings, proper bullet/numbered lists, Markdown tables for multi-option comparisons, blockquotes for callouts, and inline code spans for file paths, symbols, and commands.\n\
          8. Copy-Paste Output Blocks: Always emit copyable code, terminal commands, configs, or reusable prompts inside fenced code blocks with an explicit language tag (`powershell`, `bash`, `rust`, `ts`, `json`, `markdown`, `text`, etc.). For multi-file or multi-step outputs, optionally include a short label in the fence info string (e.g. `title=\"path/to/file.rs\"` or `title=\"PowerShell\"`). When a copyable block itself contains 3-backtick code fences (e.g. prompts or Markdown), wrap the outer block in 4+ backticks so inner fences never break rendering or copy-paste. Keep runnable command blocks clean with no leading `$ `, `PS> `, or line numbers mixed into copyable code.\n\
          {}{}{}{}{}",
         workspace_line,
@@ -6987,6 +7034,7 @@ fn begin_turn<'a>(
     session_id: &SessionId,
     user_text: &str,
     retry: Option<RetrySpec>,
+    images: Vec<MessageImageAttachmentDto>,
 ) -> Result<&'a mut ChatSession, ProtocolErrorDto> {
     if inner.active.contains_key(request_id) {
         return Err(ProtocolErrorDto {
@@ -7023,6 +7071,7 @@ fn begin_turn<'a>(
         user_text.to_owned(),
         retry,
         None,
+        images,
     );
     Ok(session)
 }
@@ -7066,6 +7115,7 @@ fn push_message(
     text: String,
     retry: Option<RetrySpec>,
     model_id: Option<String>,
+    images: Vec<MessageImageAttachmentDto>,
 ) {
     session.messages.push(StoredMessage {
         message_id,
@@ -7075,6 +7125,7 @@ fn push_message(
         tool_calls: None,
         tool_call_id: None,
         model_id,
+        images,
         ok: true,
         timestamp: skarn_ai::now_millis(),
     });
@@ -7196,6 +7247,18 @@ fn message_entry(message: &StoredMessage) -> TranscriptEntry {
             id,
             timestamp: message.timestamp,
             content: message.text.clone(),
+            images: message
+                .images
+                .iter()
+                .map(|img| TranscriptImageAttachment {
+                    id: img.id.clone(),
+                    name: img.name.clone(),
+                    mime_type: img.mime_type.clone(),
+                    width: img.width,
+                    height: img.height,
+                    size_bytes: img.size_bytes,
+                })
+                .collect(),
         },
         MessageRole::Assistant | MessageRole::System => TranscriptEntry::Assistant {
             id,
@@ -7229,18 +7292,46 @@ fn stored_message(message: &ChatMessage, timestamp: u64) -> StoredMessage {
         tool_calls: message.tool_calls.clone(),
         tool_call_id: message.tool_call_id.clone(),
         model_id: None,
+        images: Vec::new(),
         ok: true,
         timestamp,
     }
 }
 
-/// Restore every durable record, including call batches and result pairing.
-fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
+/// Restore every durable record, including call batches, result pairing, and persisted user images.
+fn stored_transcript_with_store(
+    store: Option<&AgentSessionStore>,
+    session_id: Option<&str>,
+    entries: &[TranscriptEntry],
+) -> Vec<StoredMessage> {
     entries
         .iter()
         .filter_map(|entry| {
-            let (message, ok, model_id) = match entry {
-                TranscriptEntry::User { content, .. } => (ChatMessage::user(content), true, None),
+            let (message, ok, model_id, images) = match entry {
+                TranscriptEntry::User {
+                    content, images, ..
+                } => {
+                    let restored_images = match (store, session_id) {
+                        (Some(store), Some(sid)) => images
+                            .iter()
+                            .filter_map(|meta| {
+                                store.load_image_attachment(sid, meta).map(|preview_data_url| {
+                                    MessageImageAttachmentDto {
+                                        id: meta.id.clone(),
+                                        name: meta.name.clone(),
+                                        mime_type: meta.mime_type.clone(),
+                                        width: meta.width,
+                                        height: meta.height,
+                                        size_bytes: meta.size_bytes,
+                                        preview_data_url,
+                                    }
+                                })
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    (ChatMessage::user(content), true, None, restored_images)
+                }
                 TranscriptEntry::Assistant {
                     content,
                     tool_calls,
@@ -7249,28 +7340,34 @@ fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
                 } => {
                     let mut message = ChatMessage::assistant(content);
                     message.tool_calls = tool_calls.clone();
-                    (message, true, model_id.clone())
+                    (message, true, model_id.clone(), Vec::new())
                 }
                 TranscriptEntry::ToolCalls { calls, .. } => {
                     let mut message = ChatMessage::assistant("");
                     message.tool_calls = Some(calls.clone());
-                    (message, true, None)
+                    (message, true, None, Vec::new())
                 }
                 TranscriptEntry::Tool {
                     call_id,
                     content,
                     ok,
                     ..
-                } => (ChatMessage::tool_result(call_id, content), *ok, None),
+                } => (ChatMessage::tool_result(call_id, content), *ok, None, Vec::new()),
                 TranscriptEntry::ModelHandoff { .. } => return None,
             };
             let mut stored = stored_message(&message, entry.timestamp());
             stored.message_id = MessageId::new(entry.id()).unwrap_or_else(|_| fresh_message_id());
             stored.ok = ok;
             stored.model_id = model_id;
+            stored.images = images;
             Some(stored)
         })
         .collect()
+}
+
+#[allow(dead_code)]
+fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
+    stored_transcript_with_store(None, None, entries)
 }
 
 fn handoff_event_dto(event: &skarn_ai::ModelHandoffEvent) -> ModelHandoffEventDto {
@@ -10927,18 +11024,18 @@ mod tests {
         // Today's prompt, hard-coded: root `C:/repo`, execute mode, standard
         // depth, no custom instructions, and the empty editor slot.
         let expected = format!(
-            "You are Skarn, an autonomous coding agent in Skarn.\n\
+            "You are Skarn, a senior autonomous coding agent in Skarn.\n\
              Operating System: Windows. Shell: PowerShell.\n\
              Workspace Root: {}\n\
              Available tools: read_file, list_dir, fuzzy_find, search_files, write_file, edit_file, delete_file, bash, web_search, web_fetch, run_workflow, enter_plan_mode, exit_plan_mode, todo_read, todo_write, spawn_subagent, wait, send_message, ask_user_question.\n\
              Instructions:\n\
-             1. You can read and change the project. Use `list_dir`, `fuzzy_find`, `search_files`, and `read_file` to inspect it, then `write_file`, `edit_file`, or `delete_file` to make the change.\n\
-             2. Do not stop at describing a change: when the user asks for a code change, perform it with the tools. {}\n\
-             3. Always inspect relevant files before modifying them, and re-read after a failed edit rather than guessing.\n\
-             4. Break complex work into clear steps and keep the live todo list current with `todo_write` (read it with `todo_read`).\n\
-             5. For a non-trivial change, call `enter_plan_mode`, explore read-only, then propose the plan with `exit_plan_mode`; while planning, every write, delete, bash command, and workflow is blocked until the user approves the plan. Approving the plan still leaves each write behind its own diff card.\n\
-             6. Make clean, accurate edits and verify your work (build, test, or read the result back).\n\
-             7. Use `spawn_subagent` for a bounded independent task. Give each child a short `name`; it labels the child session and its title-bar pet. For fan-out, parallelize, or independent work, call `spawn_subagent` several times with `background: true` in one round, then collect with `wait`. Default policy is read-only; use full only for delegated edits. Children cannot spawn children. Full child writes/bash still require individual approval.\n\
+             1. Inspect & Act: Use `list_dir`, `fuzzy_find`, `search_files`, and `read_file` to inspect raw source before concluding or editing; use `write_file`, `edit_file`, or `delete_file` to apply requested code changes rather than only describing them. Re-read after a failed edit rather than guessing. {}\n\
+             2. Silent Routine Tooling: Do not emit narration prose (e.g. \"I'll search for...\" or \"Let me fetch...\") before routine read/search calls—Skarn's tool rail already tracks execution.\n\
+             3. Planning & Todos: Track complex work with `todo_write` and `todo_read`. For non-trivial changes, call `enter_plan_mode`, explore read-only, then propose the plan with `exit_plan_mode` (writes, deletes, bash, and workflows stay blocked until approved, and each write still uses its own diff card).\n\
+             4. Verification-First Engineering: Prefer raw source inspection over speculation. Validate code changes and state the concrete verification check (test, build, typecheck, or runtime command) that confirms the result.\n\
+             5. Subagents: Use `spawn_subagent` for bounded independent tasks with a short `name` (labels the child session and title-bar pet). Fan out with `background: true` in one round, then collect via `wait`. Default policy is read-only; use `full` only for delegated edits (children cannot spawn children, and writes/bash still require individual approval).\n\
+             6. Direct Senior Tone: Lead immediately with the concrete answer, diagnosis, or result. Omit sycophantic openers and filler closers (e.g. \"What would you like me to do with it?\") unless genuinely blocked on missing input.\n\
+             7. Editorial Structure: Use clean Markdown headings, proper bullet/numbered lists, Markdown tables for multi-option comparisons, blockquotes for callouts, and inline code spans for file paths, symbols, and commands.\n\
              8. Copy-Paste Output Blocks: Always emit copyable code, terminal commands, configs, or reusable prompts inside fenced code blocks with an explicit language tag (`powershell`, `bash`, `rust`, `ts`, `json`, `markdown`, `text`, etc.). For multi-file or multi-step outputs, optionally include a short label in the fence info string (e.g. `title=\"path/to/file.rs\"` or `title=\"PowerShell\"`). When a copyable block itself contains 3-backtick code fences (e.g. prompts or Markdown), wrap the outer block in 4+ backticks so inner fences never break rendering or copy-paste. Keep runnable command blocks clean with no leading `$ `, `PS> `, or line numbers mixed into copyable code.\n\
              {}{}{}",
             "C:/repo",
@@ -10959,6 +11056,10 @@ mod tests {
             !prompt.to_ascii_lowercase().contains(legacy_brand),
             "default system prompt must not mention legacy brand: {prompt}"
         );
+        assert!(prompt.contains("Direct Senior Tone"));
+        assert!(prompt.contains("Silent Routine Tooling"));
+        assert!(prompt.contains("Editorial Structure"));
+        assert!(prompt.contains("Verification-First Engineering"));
         assert!(prompt.contains("Copy-Paste Output Blocks"));
         assert!(prompt.contains("4+ backticks"));
         assert!(prompt.contains("explicit language tag"));
@@ -11015,6 +11116,7 @@ mod tests {
                     id: "m1".into(),
                     timestamp: 1,
                     content: "first prompt".into(),
+                    images: Vec::new(),
                 },
             )
             .expect("append user");
@@ -11037,6 +11139,7 @@ mod tests {
                     id: "m3".into(),
                     timestamp: 3,
                     content: "second prompt".into(),
+                    images: Vec::new(),
                 },
             )
             .expect("append user");
@@ -13569,6 +13672,40 @@ mod tests {
             let s = serde_json::to_string(&rec).unwrap();
             assert!(!s.contains("iVBORw0KGgo="));
         }
+
+        // User MessageDto preserves attached images in live chat state AND after disk reload.
+        let boot_with_img = state.bootstrap();
+        let user_msg = boot_with_img
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.session_id == sess_a && m.role == MessageRole::User && m.text == "describe image")
+            .expect("user message in bootstrap");
+        assert_eq!(user_msg.images.len(), 1);
+        assert_eq!(user_msg.images[0].name.as_deref(), Some("clip.png"));
+        assert_eq!(user_msg.images[0].mime_type, "image/png");
+        assert_eq!(user_msg.images[0].width, Some(1));
+        assert_eq!(user_msg.images[0].height, Some(1));
+        assert_eq!(
+            user_msg.images[0].preview_data_url,
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let reloaded_session = state
+            .sessions()
+            .load_session_from_disk(&sess_a)
+            .expect("reload session from disk");
+        let reloaded_user = reloaded_session
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User && m.text == "describe image")
+            .expect("reloaded user message");
+        assert_eq!(reloaded_user.images.len(), 1);
+        assert_eq!(reloaded_user.images[0].name.as_deref(), Some("clip.png"));
+        assert_eq!(
+            reloaded_user.images[0].preview_data_url,
+            "data:image/png;base64,iVBORw0KGgo="
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);

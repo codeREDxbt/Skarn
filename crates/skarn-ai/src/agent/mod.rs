@@ -43,9 +43,9 @@ pub use session::{
     AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary,
     CompactionCursor, CompactionError, CompactionOutcome, LoadedAgentSession, ModelHandoffEvent,
     ModelHandoffMode, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
-    TranscriptEntry, TranscriptLoad, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
-    COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
-    TRANSCRIPT_FILE,
+    TranscriptEntry, TranscriptImageAttachment, TranscriptLoad, AGENT_SESSIONS_DIR,
+    COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE,
+    TODOS_FILE, TRANSCRIPT_FILE,
 };
 #[allow(unused_imports)]
 pub use subagent::{

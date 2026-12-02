@@ -6,10 +6,16 @@ import type {
   AgentDecisionPrompt,
   AgentDecisionResolution,
   DecisionTraceDto,
+  ModelHandoffEventDto,
   ProtocolErrorDto,
   QuestionTimeoutDto,
   RiskLevelDto,
 } from '../../bridge/bridge';
+
+export type SessionModelHandoff = ModelHandoffEventDto & {
+  /** Local anchor when recorded mid-session so dividers stay chronologically placed even if message timestamps are 0. */
+  afterMessageId?: string | null;
+};
 
 export type ThinkingState =
   | 'breathing'
@@ -118,6 +124,16 @@ export type AgentToolCall = {
 
 export type MessageRole = 'user' | 'assistant' | 'system';
 
+export type MessageImageAttachment = {
+  id: string;
+  name?: string | null;
+  mime_type: string;
+  width?: number | null;
+  height?: number | null;
+  size_bytes: number;
+  preview_data_url: string;
+};
+
 export type ChatMessage = {
   id: string;
   role: MessageRole;
@@ -125,6 +141,7 @@ export type ChatMessage = {
   thought?: string;
   thoughtDurationSeconds?: number;
   toolCalls?: AgentToolCall[];
+  images?: MessageImageAttachment[];
   status: 'complete' | 'streaming' | 'error';
   timestamp: number;
   isSteer?: boolean;
@@ -230,6 +247,9 @@ export type AgentSession = {
   pinned?: boolean;
   reasoningEffort?: string | null;
   lastError?: ProtocolErrorDto | null;
+  projectPath?: string | null;
+  projectName?: string | null;
+  handoffEvents?: SessionModelHandoff[];
 };
 
 /**
@@ -249,6 +269,8 @@ export type ResumableAgentSession = {
   branchName?: string | null;
   pinned?: boolean;
   reasoningEffort?: string | null;
+  projectPath?: string | null;
+  projectName?: string | null;
 };
 
 export type AgentMetrics = {

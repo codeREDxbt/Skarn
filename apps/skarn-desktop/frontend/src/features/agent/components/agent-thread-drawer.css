@@ -62,7 +62,7 @@
   height: 24px;
   padding: 0 var(--space-2);
   border: 1px solid var(--fg-bright);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--fg-bright);
   box-shadow: var(--elev-key);
   color: var(--accent-ink);
@@ -97,7 +97,7 @@
   height: 24px;
   padding: 0;
   border: var(--border-hairline);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-muted);
   cursor: pointer;
@@ -126,7 +126,7 @@
   height: 28px;
   padding: 0 var(--space-5) 0 26px;
   border: 1px solid var(--grid-major);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--ink-well);
   color: var(--fg-default);
   font-family: var(--font-sans);
@@ -151,10 +151,56 @@
   width: 20px;
   height: 20px;
   border: none;
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   background: transparent;
   color: var(--fg-faint);
   cursor: pointer;
+}
+
+.agent-thread-drawer-project-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.agent-thread-scope-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.agent-thread-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-sm);
+  background: var(--ink-well);
+  color: var(--fg-muted);
+  font-family: var(--font-sans);
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.agent-thread-scope-pill:hover {
+  color: var(--fg-bright);
+  background: var(--surface-hover);
+}
+
+.agent-thread-scope-pill.is-active {
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--accent);
 }
 
 .agent-thread-filters {
@@ -170,7 +216,7 @@
   height: 22px;
   padding: 0 var(--space-2);
   border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--ink-mid);
   color: var(--fg-muted);
   font-family: var(--font-sans);
@@ -204,7 +250,103 @@
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  gap: var(--space-2);
+}
+
+.agent-thread-project-group {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-1);
+}
+
+.agent-thread-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding: 2px 0;
+}
+
+.agent-thread-group-toggle {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-1);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-sans);
+  font-size: var(--type-eyebrow);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  cursor: pointer;
+  text-align: left;
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out);
+}
+
+.agent-thread-group-toggle:hover {
+  color: var(--fg-bright);
+  background: var(--surface-hover);
+}
+
+.agent-thread-group-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-thread-group-active {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-20);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.agent-thread-group-count {
+  margin-left: auto;
+  color: var(--fg-faint);
+  font-family: var(--font-mono);
+  font-weight: var(--weight-medium);
+}
+
+.agent-thread-group-new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--grid-minor);
+  border-radius: var(--radius-sm);
+  background: var(--ink-mid);
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color var(--dur-hover) var(--ease-out),
+    background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out);
+}
+
+.agent-thread-group-new:hover:not(:disabled) {
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--grid-major);
+}
+
+.agent-thread-group-new:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .agent-thread-empty {
@@ -220,7 +362,7 @@
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--ink-mid);
   transition: background-color var(--dur-hover) var(--ease-out),
     border-color var(--dur-hover) var(--ease-out);
@@ -314,7 +456,7 @@
 
 .agent-thread-status-badge {
   padding: 1px var(--space-1);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   font-size: var(--type-eyebrow);
   font-weight: var(--weight-medium);
   line-height: 1.2;
@@ -341,7 +483,7 @@
   gap: 3px;
   padding: 1px var(--space-1);
   border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   background: var(--ink-well);
   color: var(--fg-faint);
   font-family: var(--font-mono);
@@ -374,7 +516,7 @@
   height: 22px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-2);
   background: transparent;
   color: var(--fg-faint);
   cursor: pointer;
@@ -412,7 +554,7 @@
   height: 24px;
   padding: 0 var(--space-2);
   border: 1px solid var(--focus-color);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--ink-well);
   color: var(--fg-bright);
   font-family: var(--font-sans);
@@ -423,7 +565,7 @@
   height: 24px;
   padding: 0 var(--space-2);
   border: 1px solid var(--grid-major);
-  border-radius: var(--radius-1);
+  border-radius: var(--radius-sm);
   background: var(--surface-3);
   color: var(--fg-bright);
   font-size: var(--type-xs);

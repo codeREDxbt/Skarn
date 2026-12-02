@@ -187,6 +187,24 @@ impl ParkedCard {
     }
 }
 
+/// Safe metadata for an attached user image stored alongside `transcript.jsonl`.
+///
+/// The base64 payload lives in `<session_dir>/attachments/<id>.b64` rather than
+/// inline in `transcript.jsonl`, keeping transcript logs compact and free of raw
+/// base64 blobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptImageAttachment {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub size_bytes: usize,
+}
+
 /// One transcript record (`transcript.jsonl`, one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -195,6 +213,8 @@ pub enum TranscriptEntry {
         id: String,
         timestamp: u64,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<TranscriptImageAttachment>,
     },
     Assistant {
         id: String,
@@ -732,6 +752,62 @@ impl AgentSessionStore {
         atomic_write(&dir.join(TRANSCRIPT_FILE), &body)
     }
 
+    /// Persist one validated image attachment payload under `<session_dir>/attachments/<id>.b64`.
+    pub fn save_image_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        mime_type: &str,
+        raw_base64_or_data_url: &str,
+        name: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<(), SkarnError> {
+        validate_safe_id("attachment", attachment_id)?;
+        let validated = crate::types::validate_image_attachment(
+            mime_type,
+            raw_base64_or_data_url,
+            name,
+            width,
+            height,
+        )
+        .map_err(SkarnError::Config)?;
+        let dir = self.session_dir(session_id)?.join("attachments");
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(format!("{attachment_id}.b64")), validated.data_base64.as_bytes())
+    }
+
+    /// Load and re-validate one persisted image attachment as a `data:` URL.
+    pub fn load_image_attachment(
+        &self,
+        session_id: &str,
+        meta: &TranscriptImageAttachment,
+    ) -> Option<String> {
+        validate_safe_id("attachment", &meta.id).ok()?;
+        let path = self
+            .session_dir(session_id)
+            .ok()?
+            .join("attachments")
+            .join(format!("{}.b64", meta.id));
+        if !path.is_file() {
+            return None;
+        }
+        let len = fs::metadata(&path).ok()?.len();
+        if len == 0 || len > (crate::types::MAX_IMAGE_BYTES as u64) * 2 {
+            return None;
+        }
+        let raw = fs::read_to_string(&path).ok()?;
+        let validated = crate::types::validate_image_attachment(
+            &meta.mime_type,
+            &raw,
+            meta.name.clone(),
+            meta.width,
+            meta.height,
+        )
+        .ok()?;
+        Some(validated.to_data_url())
+    }
+
     /// Load one session, or `None` when it does not exist.
     pub fn load(&self, session_id: &str) -> Result<Option<LoadedAgentSession>, SkarnError> {
         let Some(mut state) = self.load_state(session_id)? else {
@@ -991,19 +1067,23 @@ impl AgentSessionStore {
     }
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), SkarnError> {
-    let valid = !session_id.is_empty()
-        && session_id.len() <= 128
-        && session_id
+fn validate_safe_id(kind: &str, id: &str) -> Result<(), SkarnError> {
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
     if valid {
         Ok(())
     } else {
         Err(SkarnError::Config(format!(
-            "invalid agent session id: {session_id:?}"
+            "invalid agent {kind} id: {id:?}"
         )))
     }
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), SkarnError> {
+    validate_safe_id("session", session_id)
 }
 
 /// Read a transcript body, keeping the longest valid prefix.
@@ -1608,6 +1688,7 @@ mod tests {
                 id: "m1".into(),
                 timestamp: 1,
                 content: "fix the build".into(),
+                images: Vec::new(),
             },
             TranscriptEntry::Assistant {
                 id: "m2".into(),
@@ -1674,6 +1755,7 @@ mod tests {
                     id: "m5".into(),
                     timestamp: 5,
                     content: "continue".into(),
+                    images: Vec::new(),
                 },
             )
             .expect("append after torn tail");
@@ -1779,6 +1861,7 @@ mod tests {
                     id: "m1".into(),
                     timestamp: 1,
                     content: format!("my key is {KEY}"),
+                    images: Vec::new(),
                 },
             )
             .expect("append");
@@ -2066,6 +2149,7 @@ mod tests {
                     id: "m1".into(),
                     timestamp: 1,
                     content: "see data:image/png;base64,iVBORw0KGgo=".into(),
+                    images: Vec::new(),
                 },
             )
             .unwrap();
