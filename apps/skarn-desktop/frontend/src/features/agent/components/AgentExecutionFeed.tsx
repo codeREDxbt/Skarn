@@ -27,9 +27,10 @@ import {
   FileMdGlyph,
   Search,
   VerifiedCheckGlyph,
+  ArrowDownGlyph,
 } from '../../../components/icons';
 import type { AgentToolCall, ChatMessage, ThinkingState, AgentMetrics, QueuedPrompt } from '../types';
-import type { DecisionTraceDto, TurnCheckpointSummaryDto } from '../../../bridge/bridge';
+import type { DecisionTraceDto, ProtocolErrorDto, TurnCheckpointSummaryDto } from '../../../bridge/bridge';
 import type { TranscriptDensity } from '../../agents-workspace/agents-workspace-store';
 import { ToolCard } from './ToolCard';
 import { ReasoningAccordion } from './ReasoningAccordion';
@@ -318,8 +319,42 @@ function conflictFileIcon(path: string) {
   return <FileText size={12} aria-hidden="true" />;
 }
 
+export function isAuthErrorForCta(
+  error?: ProtocolErrorDto | null,
+  fallbackText?: string,
+): boolean {
+  if (error) {
+    if (error.is_auth_error === true) return true;
+    if (error.http_status === 401 || error.http_status === 403) return true;
+    if (
+      error.code === 'not_connected' ||
+      error.code === 'missing_api_key' ||
+      error.code === 'auth_error'
+    ) {
+      return true;
+    }
+    if (error.is_auth_error === false || typeof error.http_status === 'number') {
+      return false;
+    }
+  }
+
+  const lower = (fallbackText || '').toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('no ai provider is connected') ||
+    lower.includes('configure your api key') ||
+    lower.includes('missing api key')
+  );
+}
+
+function shortModelSlug(modelId: string): string {
+  const trimmed = modelId.trim();
+  const slashIdx = trimmed.lastIndexOf('/');
+  return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
+
 /** Distance from the bottom (px) that still counts as "following" the stream. */
-const NEAR_BOTTOM_THRESHOLD_PX = 120;
+const NEAR_BOTTOM_THRESHOLD_PX = 48;
 const scrollPositions = new Map<string, { top: number; following: boolean }>();
 
 export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
@@ -335,6 +370,8 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   const bottomRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBuffer, setEditBuffer] = useState<string>('');
@@ -358,38 +395,81 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   );
   const checkpointConflict = storeState.checkpointConflict;
 
+  const updateScrollIndicators = (list: HTMLDivElement | null, userScrolledUp = false) => {
+    if (!list) {
+      nearBottomRef.current = true;
+      setShowScrollToBottom(false);
+      return;
+    }
+    const scrollable = list.scrollHeight - list.clientHeight > 8;
+    const distanceFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
+    const atBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX && (!userScrolledUp || distanceFromBottom <= 8);
+    nearBottomRef.current = scrollable ? atBottom : true;
+    setShowScrollToBottom(scrollable && !atBottom);
+  };
+
   const handleScroll = () => {
     const list = listRef.current;
     if (!list) return;
-    nearBottomRef.current =
-      list.scrollHeight - list.scrollTop - list.clientHeight <= NEAR_BOTTOM_THRESHOLD_PX;
+    const scrolledUp = list.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = list.scrollTop;
+    updateScrollIndicators(list, scrolledUp);
     if (scrollKey) {
       scrollPositions.set(scrollKey, { top: list.scrollTop, following: nearBottomRef.current });
       if (scrollPositions.size > 100) scrollPositions.delete(scrollPositions.keys().next().value!);
     }
   };
 
+  const handleScrollToBottom = () => {
+    const list = listRef.current;
+    nearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    if (list) {
+      if (typeof list.scrollTo === 'function') {
+        list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+      } else {
+        list.scrollTop = list.scrollHeight;
+      }
+      lastScrollTopRef.current = list.scrollHeight;
+      if (scrollKey) {
+        scrollPositions.set(scrollKey, { top: list.scrollHeight, following: true });
+      }
+    }
+    bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+  };
+
   useLayoutEffect(() => {
     const list = listRef.current;
     const saved = scrollKey ? scrollPositions.get(scrollKey) : undefined;
     nearBottomRef.current = saved?.following ?? true;
-    if (list) list.scrollTop = saved && !saved.following ? saved.top : list.scrollHeight;
+    if (list) {
+      list.scrollTop = saved && !saved.following ? saved.top : list.scrollHeight;
+      lastScrollTopRef.current = list.scrollTop;
+    }
+    updateScrollIndicators(list);
     setEditingId(null);
   }, [scrollKey]);
 
   useEffect(() => {
+    const list = listRef.current;
     // Follow new output only while the reader is already at the bottom; a
     // reader who scrolled back into history is never yanked forward.
-    if (!nearBottomRef.current) return;
-    const list = listRef.current;
-    if (list) list.scrollTop = list.scrollHeight;
+    if (nearBottomRef.current && list) {
+      list.scrollTop = list.scrollHeight;
+      lastScrollTopRef.current = list.scrollTop;
+    }
+    updateScrollIndicators(list);
   }, [messages, inFlight, activeQueue.length, scrollKey]);
 
   useEffect(() => {
     const list = listRef.current;
     if (!list || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (nearBottomRef.current) list.scrollTop = list.scrollHeight;
+      if (nearBottomRef.current) {
+        list.scrollTop = list.scrollHeight;
+        lastScrollTopRef.current = list.scrollTop;
+      }
+      updateScrollIndicators(list);
     });
     for (const child of Array.from(list.children)) observer.observe(child);
     return () => observer.disconnect();
@@ -643,6 +723,11 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                       name="Skarn Coding Agent"
                     />
                     <span className="assistant-meta-label">Skarn Agent</span>
+                    {msg.modelId && (
+                      <span className="assistant-meta-model" title={msg.modelId}>
+                        {shortModelSlug(msg.modelId)}
+                      </span>
+                    )}
                   </div>
 
                   {/* 1. Reasoning Accordion (Cursor/Windsurf parity) */}
@@ -691,7 +776,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                   {contentToShow ? (
                     <div className="assistant-content-wrap">
                       <MarkdownMessage content={contentToShow} />
-                      {(contentToShow.toLowerCase().includes('api key') || msg.status === 'error') && (
+                      {msg.status === 'error' && isAuthErrorForCta(msg.error ?? null, contentToShow) && (
                         <div className="feed-connect-key-row">
                           <button
                             type="button"
@@ -712,17 +797,21 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                   ) : msg.status === 'error' ? (
                     <div className="message-text-content">
                       <p className="message-paragraph text-error">
-                        Encountered an issue executing request. Check model provider or API key.
+                        {msg.terminalError ||
+                          msg.error?.message ||
+                          'Encountered an issue executing request.'}
                       </p>
-                      <div className="feed-connect-key-row">
-                        <button
-                          type="button"
-                          className="feed-connect-key-btn"
-                          onClick={() => window.dispatchEvent(new CustomEvent('skarn:open-connect'))}
-                        >
-                          Configure API Key &amp; Provider
-                        </button>
-                      </div>
+                      {isAuthErrorForCta(msg.error ?? null, msg.terminalError || msg.error?.message) && (
+                        <div className="feed-connect-key-row">
+                          <button
+                            type="button"
+                            className="feed-connect-key-btn"
+                            onClick={() => window.dispatchEvent(new CustomEvent('skarn:open-connect'))}
+                          >
+                            Configure API Key &amp; Provider
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : !thoughtToShow ? (
                     <div className="message-text-content">
@@ -975,6 +1064,42 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
           </div>
         )}
 
+        {/* 5b. Active Session-Level Error Banner (only when not already anchored on tail row) */}
+        {!inFlight &&
+          storeState.lastError &&
+          messages[messages.length - 1]?.status !== 'error' && (
+            <div
+              className="session-last-error-banner"
+              role="alert"
+              data-testid="session-last-error-banner"
+            >
+              <div className="session-last-error-main">
+                <ProblemsDiagGlyph size={13} className="session-last-error-icon" aria-hidden="true" />
+                <span className="session-last-error-message">{storeState.lastError.message}</span>
+              </div>
+              <div className="session-last-error-actions">
+                {isAuthErrorForCta(storeState.lastError) && (
+                  <button
+                    type="button"
+                    className="feed-connect-key-btn"
+                    onClick={() => window.dispatchEvent(new CustomEvent('skarn:open-connect'))}
+                  >
+                    Configure API Key &amp; Provider
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="session-last-error-dismiss"
+                  onClick={() => agentStore.dismissLastError()}
+                  aria-label="Dismiss error"
+                  title="Dismiss error"
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
         {/* 6. Turn Summary Footer (when done and tools ran) */}
         {!inFlight && metrics.activeToolsCount > 0 && (
           <div className="turn-summary-footer tabular-nums">
@@ -988,6 +1113,21 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
 
         <div ref={bottomRef} />
       </div>
+
+      {showScrollToBottom && (
+        <button
+          type="button"
+          className={`feed-scroll-to-bottom-btn${inFlight ? ' is-streaming' : ''}`}
+          data-testid="scroll-to-bottom-btn"
+          onClick={handleScrollToBottom}
+          aria-label={inFlight ? 'Scroll to new output' : 'Scroll to bottom'}
+          title={inFlight ? 'Jump to latest output' : 'Scroll to bottom'}
+        >
+          {inFlight && <span className="scroll-new-output-dot" aria-hidden="true" />}
+          {inFlight && <span className="scroll-new-output-label">New output</span>}
+          <ArrowDownGlyph size={14} aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 };

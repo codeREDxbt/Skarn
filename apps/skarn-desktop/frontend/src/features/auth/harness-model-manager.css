@@ -452,3 +452,21 @@
   font-size: var(--type-xs);
   color: var(--fg-muted);
 }
+
+.harness-row-probe-status {
+  margin-top: 2px;
+  padding: 3px 6px;
+  border-radius: var(--radius-1);
+  background: var(--ink-well);
+  border: 1px solid var(--grid-minor);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.harness-row-probe-status.is-error {
+  background: var(--err-well);
+  border-color: var(--err);
+  color: var(--err);
+}

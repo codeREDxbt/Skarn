@@ -89,7 +89,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [probingModelId, setProbingModelId] = useState<string | null>(null);
-  const [probeNotice, setProbeNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [probeNotice, setProbeNotice] = useState<{
+    modelId?: string;
+    kind: 'info' | 'probed' | 'error';
+    text?: string;
+    isError: boolean;
+  } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -188,7 +193,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     try {
       await onRefreshModels();
     } catch (err) {
-      setProbeNotice({ text: formatProbeErrorText(err), isError: true });
+      setProbeNotice({ kind: 'error', text: formatProbeErrorText(err), isError: true });
     } finally {
       setRefreshing(false);
     }
@@ -199,6 +204,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     const targetProvider = resolvedProviderId ?? 'custom';
     if (!onProbeModel && !envelopeContext) {
       setProbeNotice({
+        kind: 'info',
         text: 'Open a workspace folder to probe live tool support.',
         isError: false,
       });
@@ -213,12 +219,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         await probeModelToolSupport(targetProvider, model.id, envelopeContext);
       }
       setProbeNotice({
-        text: `Probed ${model.id}. Capability badge updated from endpoint.`,
+        modelId: model.id,
+        kind: 'probed',
         isError: false,
       });
     } catch (err) {
       const parsed = normalizeCommandError(err);
       setProbeNotice({
+        modelId: model.id,
+        kind: 'error',
         text: formatProbeErrorText(err),
         isError: parsed.code !== 'local_only_blocked' && parsed.code !== 'model_capability_unknown',
       });
@@ -226,6 +235,31 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       setProbingModelId(null);
     }
   };
+
+  const resolvedProbeText = (() => {
+    if (!probeNotice) return null;
+    if (probeNotice.kind !== 'probed' || !probeNotice.modelId) {
+      return probeNotice.text ?? null;
+    }
+    const probed = models.find((m) => m.id === probeNotice.modelId);
+    const status = probed ? effectiveToolSupportStatus(probed) : 'unverified';
+    if (status === 'verified') {
+      return `Verified — tool calling supported for ${probeNotice.modelId}.`;
+    }
+    if (status === 'unsupported') {
+      return `Unsupported — tool calling failed on ${probeNotice.modelId}.`;
+    }
+    return `Probed ${probeNotice.modelId}. Capability badge updated from endpoint.`;
+  })();
+
+  const resolvedProbeIsError = (() => {
+    if (!probeNotice) return false;
+    if (probeNotice.kind === 'probed' && probeNotice.modelId) {
+      const probed = models.find((m) => m.id === probeNotice.modelId);
+      if (probed && effectiveToolSupportStatus(probed) === 'unsupported') return true;
+    }
+    return probeNotice.isError;
+  })();
 
   const statusPillFor = (status: ToolSupportStatusDto) => {
     if (status === 'verified') {
@@ -312,9 +346,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               <span>{refreshing ? 'Refreshing…' : 'Refresh models'}</span>
             </button>
           )}
-          {(refreshError || probeNotice) && (
-            <div className="model-picker-status is-error" role="status">
-              {refreshError ?? probeNotice?.text}
+          {(refreshError || resolvedProbeText) && (
+            <div
+              className={`model-picker-status ${
+                refreshError || resolvedProbeIsError ? 'is-error' : ''
+              }`}
+              role="status"
+            >
+              {refreshError ?? resolvedProbeText}
             </div>
           )}
         </div>
@@ -372,14 +411,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           </div>
 
-          {(refreshError || probeNotice) && (
+          {(refreshError || resolvedProbeText) && (
             <div
               className={`model-picker-status ${
-                refreshError || probeNotice?.isError ? 'is-error' : ''
+                refreshError || resolvedProbeIsError ? 'is-error' : ''
               }`}
               role="status"
             >
-              {refreshError ?? probeNotice?.text}
+              {refreshError ?? resolvedProbeText}
             </div>
           )}
 

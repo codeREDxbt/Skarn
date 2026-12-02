@@ -6,14 +6,51 @@
 // - "Apply to Editor" button with custom event dispatch & feedback
 // - Line numbers with faint styling
 // - Clean syntax colors (monochrome/syntax palette tokens)
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Copy, Check, Code2, Sparkles } from '../../../components/icons';
 
 export type CodeBlockProps = {
   code: string;
   language?: string;
+  title?: string;
   showLineNumbers?: boolean;
 };
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea selection for WebView2 / non-secure frames.
+    }
+  }
+
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.top = '0';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+
+  let ok = false;
+  try {
+    textarea.focus();
+    textarea.select();
+    ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
 
 // Lightweight tokenizer for syntax highlighting without external heavy dependencies
 function highlightLine(line: string): React.ReactNode {
@@ -79,22 +116,33 @@ function highlightLine(line: string): React.ReactNode {
 export const CodeBlock: React.FC<CodeBlockProps> = ({
   code,
   language = 'TEXT',
+  title,
   showLineNumbers = true,
 }) => {
   const [copied, setCopied] = useState(false);
   const [applied, setApplied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const applyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (applyTimerRef.current) clearTimeout(applyTimerRef.current);
+    };
+  }, []);
 
   const cleanLang = (language || 'CODE').toUpperCase().trim();
+  const cleanTitle = title?.trim() || '';
   const trimmedCode = code.replace(/\r\n/g, '\n').replace(/^\n+|\n+$/g, '');
   const lines = trimmedCode.split('\n');
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(trimmedCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
+    const ok = await copyTextWithFallback(trimmedCode);
+    setCopied(ok);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    if (ok) {
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
     }
   };
 
@@ -102,27 +150,45 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('skarn:apply-code', {
-          detail: { code: trimmedCode, language: cleanLang.toLowerCase() },
+          detail: { code: trimmedCode, language: cleanLang.toLowerCase(), title: cleanTitle || undefined },
         })
       );
     }
     setApplied(true);
-    setTimeout(() => setApplied(false), 2000);
+    if (applyTimerRef.current) clearTimeout(applyTimerRef.current);
+    applyTimerRef.current = setTimeout(() => setApplied(false), 2000);
   };
 
   return (
-    <div className="skarn-code-block-root">
+    <div className={`skarn-code-block-root${wrapped ? ' is-wrapped' : ''}`}>
       {/* Code Header Bar */}
       <div className="code-block-header">
         <div className="code-header-left">
           <Code2 size={12} className="code-lang-icon" />
           <span className="code-lang-badge">{cleanLang}</span>
+          {cleanTitle && (
+            <span className="code-title-badge" title={cleanTitle}>
+              {cleanTitle}
+            </span>
+          )}
           <span className="code-line-count-badge tabular-nums">
             {lines.length} {lines.length === 1 ? 'line' : 'lines'}
           </span>
         </div>
 
         <div className="code-header-actions">
+          {/* Wrap / No wrap Toggle */}
+          <button
+            type="button"
+            className={`code-action-btn wrap-btn${wrapped ? ' is-active' : ''}`}
+            onClick={() => setWrapped((prev) => !prev)}
+            aria-pressed={wrapped}
+            title={wrapped ? 'Disable line wrapping' : 'Wrap long lines'}
+            aria-label={wrapped ? 'No wrap' : 'Wrap'}
+          >
+            <span>{wrapped ? 'No wrap' : 'Wrap'}</span>
+          </button>
+
           {/* Apply to Editor Button */}
           <button
             type="button"
@@ -141,7 +207,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({
             className={`code-action-btn copy-btn ${copied ? 'is-copied' : ''}`}
             onClick={handleCopy}
             title={copied ? 'Copied code to clipboard!' : 'Copy code block'}
-            aria-label={copied ? 'Copied code' : 'Copy code'}
+            aria-label={copied ? 'Copied' : 'Copy'}
           >
             {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
             <span>{copied ? 'Copied' : 'Copy'}</span>

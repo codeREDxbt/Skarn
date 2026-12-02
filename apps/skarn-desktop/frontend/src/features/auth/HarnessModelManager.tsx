@@ -54,6 +54,12 @@ export const HarnessModelManager: React.FC<HarnessModelManagerProps> = ({
   const [busy, setBusy] = useState(false);
   const [probingModelId, setProbingModelId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [rowProbeNotice, setRowProbeNotice] = useState<{
+    modelId: string;
+    kind: 'probed' | 'error';
+    text?: string;
+    isError: boolean;
+  } | null>(null);
 
   const normalizedProvider = providerId.trim() || 'custom';
   const ctx: EnvelopeContext = envelopeContext ?? {
@@ -213,16 +219,19 @@ export const HarnessModelManager: React.FC<HarnessModelManagerProps> = ({
   const handleProbeModel = async (model: Model) => {
     if (probingModelId) return;
     setProbingModelId(model.id);
-    setStatusNotice(null);
+    setRowProbeNotice(null);
     try {
       await probeModelToolSupport(normalizedProvider, model.id, ctx);
-      setStatusNotice({
-        text: `Probed ${model.id}. Capability status updated.`,
+      setRowProbeNotice({
+        modelId: model.id,
+        kind: 'probed',
         isError: false,
       });
     } catch (err) {
       const parsed = normalizeCommandError(err);
-      setStatusNotice({
+      setRowProbeNotice({
+        modelId: model.id,
+        kind: 'error',
         text: formatProbeErrorText(err),
         isError: parsed.code !== 'local_only_blocked' && parsed.code !== 'model_capability_unknown',
       });
@@ -445,6 +454,28 @@ export const HarnessModelManager: React.FC<HarnessModelManagerProps> = ({
                     <span className="model-cap-pill is-context tabular-nums">{contextText}</span>
                   )}
                 </div>
+
+                {rowProbeNotice?.modelId === model.id && (() => {
+                  const resolvedText =
+                    rowProbeNotice.kind === 'probed'
+                      ? toolStatus === 'verified'
+                        ? `Verified — tool calling supported.`
+                        : toolStatus === 'unsupported'
+                        ? `Unsupported — endpoint does not support tool calling.`
+                        : `Probed ${model.id}. Capability status updated.`
+                      : (rowProbeNotice.text ?? '');
+                  const resolvedErr =
+                    rowProbeNotice.isError || (rowProbeNotice.kind === 'probed' && toolStatus === 'unsupported');
+                  return (
+                    <div
+                      className={`harness-row-probe-status${resolvedErr ? ' is-error' : ''}`}
+                      data-testid="harness-row-probe-status"
+                      role="status"
+                    >
+                      {resolvedText}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })

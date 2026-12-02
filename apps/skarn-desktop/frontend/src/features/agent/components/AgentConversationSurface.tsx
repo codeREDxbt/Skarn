@@ -11,16 +11,11 @@
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   AgentsWindowGlyph,
-  AskShieldGlyph,
-  AutoEditBoltGlyph,
-  Code2,
-  Columns,
   HistoryGlyph,
-  StopSquareGlyph,
+  Plus,
 } from '../../../components/icons';
 import { agentStore, getComposerGate } from '../agent-store';
 import { agentsWorkspaceStore } from '../../agents-workspace/agents-workspace-store';
-import { AgentSessionTabs } from './AgentSessionTabs';
 import { AgentSessionContextMenu } from './AgentSessionContextMenu';
 import { AgentExecutionFeed } from './AgentExecutionFeed';
 import { AgentPlanSpine } from './AgentPlanSpine';
@@ -29,7 +24,6 @@ import { AgentThreadDrawer } from './AgentThreadDrawer';
 import { AgentComposer } from './AgentComposer';
 import { SubagentResults } from './SubagentResults';
 import { SubagentSessionView } from './SubagentSessionView';
-import { ThinkingOrb } from '../presence/ThinkingOrb';
 import { BrandMark } from '../../onboarding/BrandFx';
 import '../../../styles/onboarding.css';
 import './agent-welcome.css';
@@ -50,7 +44,7 @@ export type AgentConversationSurfaceProps = {
 };
 
 /** Shared composition; sidebar chrome remains exclusive to the main window. */
-export function AgentConversationSurface({ bootstrap, onExit, presentation = 'sidebar' }: AgentConversationSurfaceProps = {}) {
+export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentation = 'sidebar' }: AgentConversationSurfaceProps = {}) {
   const state = useSyncExternalStore(
     agentStore.subscribe,
     agentStore.getSnapshot
@@ -90,24 +84,10 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
       ? state.workspace.displayName
       : null;
   const gate = getComposerGate(state);
-  const autoApplyArmed = state.permissionMode === 'auto_edit' || state.permissionMode === 'full_access';
-  const activeSessionTabId = activeSession
-    ? `agent-session-tab-${activeSession.id}`
-    : undefined;
-
-  const exitWorkbench = (mode: 'editor' | 'split') => {
-    if (onExit) {
-      onExit(mode);
-      return;
-    }
-    // The shell listens for this when AgentDock is rendered outside ShellGrid
-    // (tests, isolated previews). One event, no local layout fiction.
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('skarn:set-view-mode', { detail: { mode } }),
-      );
-    }
-  };
+  const completedTodos = state.todos.filter((t) => t.status === 'completed').length;
+  const totalTodos = state.todos.length;
+  const traceCount = state.sessionTraces.length;
+  const headerThreadTitle = activeSession ? activeSession.title : 'New thread';
   const activeChild = state.activeSubagentId
     ? state.subagents.find((subagent) =>
         subagent.id === state.activeSubagentId && subagent.parentSessionId === state.activeSessionId,
@@ -127,39 +107,10 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
 
   return (
     <div className={`agent-dock agent-workbench-root${presentation === 'agents' ? ' agents-conversation-surface' : ''}`} data-presentation={presentation} data-conversation-state={hasMessages ? 'active' : 'welcome'} role="region" aria-label="Agent workbench">
-      {/* 1. Workbench header: Identity / Run / View sections. */}
+      {/* 1. Compact single-row dock header */}
       {presentation === 'sidebar' && <>
       <header className="agent-header agent-workbench-header">
-        <div className="header-left-group agent-header-identity" role="group" aria-label="Identity">
-          <span className="agent-presence-slot" aria-hidden="true">
-            <ThinkingOrb state={state.thinkingState} size={20} />
-          </span>
-
-          <span className="agent-session-label">Agent</span>
-
-          <span
-            className="agent-session-badge"
-            role="status"
-            onContextMenu={(event) => {
-              if (!activeSession) return;
-              event.preventDefault();
-              setSessionMenu({ sessionId: activeSession.id, x: event.clientX, y: event.clientY });
-            }}
-            title={
-              activeSession
-                ? `Active task: ${activeSession.title}`
-                : 'No active task yet'
-            }
-          >
-            <span
-              className={`agent-session-badge-dot${state.inFlight ? ' is-live' : ''}`}
-              aria-hidden="true"
-            />
-            <span className="agent-session-badge-title">
-              {activeSession ? activeSession.title : 'No task'}
-            </span>
-          </span>
-
+        <div className="header-left-group agent-header-identity" role="group" aria-label="Thread controls">
           <button
             type="button"
             className={`agent-history-btn${historyDrawerOpen ? ' is-active' : ''}`}
@@ -171,107 +122,102 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
           >
             <HistoryGlyph size={13} aria-hidden="true" />
           </button>
-        </div>
 
-        <div className="agent-header-run" role="group" aria-label="Run">
-          {autoApplyArmed && (
-            <span
-              className="agent-auto-apply-badge"
-              role="status"
-              title="Auto-edit is active: file writes, edits and deletes apply immediately for this session. Bash commands still ask for approval."
-            >
-              {state.permissionMode === 'auto_edit' ? (
-                <AutoEditBoltGlyph size={11} aria-hidden="true" />
-              ) : (
-                <AskShieldGlyph size={11} aria-hidden="true" />
-              )}
-              <span>{state.permissionMode === 'full_access' ? 'Full access' : 'Auto-edit'}</span>
-            </span>
-          )}
+          <span
+            className="agent-header-thread-title"
+            role="status"
+            onContextMenu={(event) => {
+              if (!activeSession) return;
+              event.preventDefault();
+              setSessionMenu({ sessionId: activeSession.id, x: event.clientX, y: event.clientY });
+            }}
+            title={headerThreadTitle}
+          >
+            {headerThreadTitle}
+          </span>
 
           <button
             type="button"
-            className="agent-header-stop"
-            onClick={() => agentStore.stopActiveTurn()}
-            disabled={!state.inFlight}
-            title={state.inFlight ? 'Stop the running agent turn (Esc)' : 'No agent turn is running'}
-            aria-label="Stop agent run"
+            className="agent-header-new-btn"
+            onClick={() => void agentStore.requestNewSession()}
+            disabled={state.sessionBusy}
+            aria-busy={state.sessionBusy}
+            aria-label="New thread"
+            title="New thread"
           >
-            <StopSquareGlyph size={11} aria-hidden="true" />
-            <span>Stop</span>
+            <Plus size={12} aria-hidden="true" />
           </button>
         </div>
 
         <div className="header-right-group agent-header-view" role="group" aria-label="View">
-          <button
-            type="button"
-            className={`agent-view-tab ${activeTab === 'feed' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('feed')}
-            aria-pressed={activeTab === 'feed'}
-            disabled={Boolean(activeChild)}
-            title={activeChild ? 'Back to parent to leave the child session' : undefined}
-          >
-            Chat
-          </button>
-          <button
-            type="button"
-            className={`agent-view-tab tabular-nums ${activeTab === 'plan' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('plan')}
-            aria-pressed={activeTab === 'plan'}
-            disabled={Boolean(activeChild)}
-            title={activeChild ? 'Back to parent to leave the child session' : undefined}
-          >
-            Plan ({state.todos.filter((t) => t.status === 'completed').length}/
-            {state.todos.length})
-          </button>
+          <div className="agent-view-segmented" role="group" aria-label="Agent surface view">
+            <button
+              type="button"
+              className={`agent-view-tab ${activeTab === 'feed' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('feed')}
+              aria-pressed={activeTab === 'feed'}
+              disabled={Boolean(activeChild)}
+              title={activeChild ? 'Back to parent to leave the child session' : 'Conversation feed'}
+            >
+              Chat
+            </button>
+            <button
+              type="button"
+              className={`agent-view-tab ${activeTab === 'plan' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('plan')}
+              aria-pressed={activeTab === 'plan'}
+              aria-label={totalTodos > 0 ? `Plan (${completedTodos}/${totalTodos})` : 'Plan'}
+              disabled={Boolean(activeChild)}
+              title={activeChild ? 'Back to parent to leave the child session' : 'Execution plan'}
+            >
+              <span>Plan</span>
+              {totalTodos > 0 && (
+                <span className="agent-view-tab-count tabular-nums">
+                  {completedTodos}/{totalTodos}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`agent-view-tab ${tracePopoverOpen ? 'is-active' : ''}`}
+              onClick={() => setTracePopoverOpen((open) => !open)}
+              aria-expanded={tracePopoverOpen}
+              aria-controls={tracePopoverOpen ? 'session-trace-popover' : undefined}
+              aria-label={traceCount > 0 ? `Trace (${traceCount})` : 'Trace'}
+              title="Inspect session decision traces"
+            >
+              <span>Trace</span>
+              {traceCount > 0 && (
+                <span className="agent-view-tab-count tabular-nums">{traceCount}</span>
+              )}
+            </button>
+          </div>
 
           <button
             type="button"
-            className={`agent-view-tab tabular-nums ${tracePopoverOpen ? 'is-active' : ''}`}
-            onClick={() => setTracePopoverOpen((open) => !open)}
-            aria-expanded={tracePopoverOpen}
-            aria-controls={tracePopoverOpen ? 'session-trace-popover' : undefined}
-            title="Inspect session decision traces"
-          >
-            Trace ({state.sessionTraces.length})
-          </button>
-
-          <button type="button" className="agent-exit-btn" aria-label="Open Agents window"
+            className="agent-exit-btn"
+            aria-label="Open Agents window"
             title="Open this conversation in the Agents window"
             onClick={() => {
               setWindowError(null);
-               void Promise.resolve(openAgentsWindow({ sessionId: state.activeSessionId ?? undefined,
-                 childId: state.activeSubagentId ?? undefined, workspaceId: state.workspace?.id }))
-                 .catch((error: unknown) => setWindowError(error instanceof Error ? error.message : String(error)));
-            }}>
+              void Promise.resolve(openAgentsWindow({
+                sessionId: state.activeSessionId ?? undefined,
+                childId: state.activeSubagentId ?? undefined,
+                workspaceId: state.workspace?.id,
+              })).catch((error: unknown) =>
+                setWindowError(error instanceof Error ? error.message : String(error)),
+              );
+            }}
+          >
             <AgentsWindowGlyph size={12} aria-hidden="true" />
           </button>
-
-          <div className="agent-exit-group" role="group" aria-label="Switch workspace view">
-            <button
-              type="button"
-              className="agent-exit-btn"
-              onClick={() => exitWorkbench('editor')}
-              title="Hide agent dock and focus editor"
-              aria-label="Editor only"
-            >
-              <Code2 size={12} aria-hidden="true" />
-              <span>Editor only</span>
-            </button>
-            <button
-              type="button"
-              className="agent-exit-btn"
-              onClick={() => exitWorkbench('split')}
-              title="Show the agent beside the editor"
-              aria-label="Split view"
-            >
-              <Columns size={12} aria-hidden="true" />
-              <span>Split</span>
-            </button>
-          </div>
         </div>
       </header>
-      {windowError && <p className="agent-session-error" role="alert">{windowError}</p>}
+      {(windowError || state.sessionError) && (
+        <p className="agent-session-error" role="alert">
+          {windowError || state.sessionError}
+        </p>
+      )}
 
       {tracePopoverOpen && (
         <div
@@ -315,19 +261,6 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
           )}
         </div>
       )}
-
-      {/* 2. Backend session tabs (new / select via real protocol commands). */}
-      <AgentSessionTabs
-        sessions={state.sessions}
-        activeSessionId={state.activeSessionId}
-        busy={state.sessionBusy}
-        error={state.sessionError}
-        pinnedSessionIds={state.pinnedSessionIds}
-        onNew={() => void agentStore.requestNewSession()}
-        onSelect={(sessionId) => void agentStore.requestSwitchSession(sessionId)}
-        onTogglePin={(sessionId) => agentStore.toggleSessionPinned(sessionId)}
-        onDelete={(sessionId) => void agentStore.requestDeleteSession(sessionId)}
-      />
       </>}
       {/* Phase 9e: running and finished children under the selected parent.
           Opening one swaps the body below for its read-only transcript. */}
@@ -347,7 +280,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
         className={`agent-workbench-body${activeChild ? ' has-subagent-session' : ''}`}
         id={presentation === 'sidebar' ? 'agent-session-panel' : 'agents-session-panel'}
         role={presentation === 'sidebar' ? 'tabpanel' : undefined}
-        aria-labelledby={presentation === 'sidebar' ? activeSessionTabId : undefined}
+        aria-label={presentation === 'sidebar' ? headerThreadTitle : undefined}
       >
         <div className="agent-parent-layer" aria-hidden={activeChild ? true : undefined}>
           <div className="agent-feed-column">
@@ -416,6 +349,7 @@ export function AgentConversationSurface({ bootstrap, onExit, presentation = 'si
 
             <AgentComposer
               surface={presentation === 'agents' ? 'agents' : 'main'}
+              compact={presentation === 'sidebar'}
               onPreviewAttachment={presentation === 'agents' ? (path) => window.dispatchEvent(new CustomEvent('skarn:preview-agent-file', {
                 detail: { path, workspaceId: state.workspace?.id, sessionId: state.activeSessionId, surface: 'agents' },
               })) : undefined}

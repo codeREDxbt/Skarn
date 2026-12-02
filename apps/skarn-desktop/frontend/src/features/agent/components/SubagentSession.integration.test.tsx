@@ -212,7 +212,7 @@ describe('compact child disclosure', () => {
     const summary = screen.getByRole('button', { name: 'Subagent sessions (6)' });
     expect(summary.getAttribute('aria-expanded')).toBe('false');
     expect(summary.textContent).toContain('5 running · 1 finished · 1 unread');
-    fireEvent.click(screen.getByRole('button', { name: 'Plan (0/0)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
 
     await act(async () => {
       expect(await agentStore.revealSubagent(PARENT, 'child-6')).toBe(true);

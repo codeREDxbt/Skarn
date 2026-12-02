@@ -6,6 +6,7 @@ import type {
   AgentDecisionPrompt,
   AgentDecisionResolution,
   DecisionTraceDto,
+  ProtocolErrorDto,
   QuestionTimeoutDto,
   RiskLevelDto,
 } from '../../bridge/bridge';
@@ -131,6 +132,12 @@ export type ChatMessage = {
   forkedFromSessionId?: string;
   /** Stage 3: backend turn id associated with this turn's assistant message. */
   turnId?: string;
+  /** P1/P2: backend-attributed model id for this message. */
+  modelId?: string;
+  /** P1/P2: structured protocol error attached to a failed turn message. */
+  error?: ProtocolErrorDto;
+  /** P1/P2: preserved terminal error string for cancelled/failed messages. */
+  terminalError?: string;
 };
 
 export type QueuedPrompt = {
@@ -222,6 +229,7 @@ export type AgentSession = {
   modelId?: string | null;
   pinned?: boolean;
   reasoningEffort?: string | null;
+  lastError?: ProtocolErrorDto | null;
 };
 
 /**

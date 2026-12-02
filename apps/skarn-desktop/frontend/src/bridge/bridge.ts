@@ -217,9 +217,17 @@ export type SessionDto = {
   branch_name?: string | null;
   pinned?: boolean;
   reasoning_effort?: string | null;
+  last_error?: ProtocolErrorDto | null;
 };
 export type ChatSession = SessionDto;
-export type ChatMessage = { message_id: Id; session_id: Id; role: 'user' | 'assistant' | 'tool' | 'system'; text: string };
+export type ChatMessage = {
+  message_id: Id;
+  session_id: Id;
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  text: string;
+  model_id?: string;
+};
+export type MessageDto = ChatMessage;
 /** Phase 9b: the session's plan phase. `executing` is the pre-9b default. */
 export type PlanPhase = 'planning' | 'executing';
 export type PlanApproval = { summary?: string | null; steps: string[] };
@@ -351,7 +359,14 @@ export type WorkflowPersistedRun = {
   cost_usd?: number;
 };
 
-export type ProtocolError = { code: string; message: string; retryable: boolean };
+export type ProtocolError = {
+  code: string;
+  message: string;
+  retryable: boolean;
+  is_auth_error?: boolean;
+  http_status?: number;
+};
+export type ProtocolErrorDto = ProtocolError;
 
 export type ConnectResult = {
   connected: boolean;
@@ -840,7 +855,10 @@ export type AgentTurnDonePayload = {
   denied: number;
   completed: boolean;
   end_message: string;
+  model_id?: string;
+  error?: ProtocolErrorDto | null;
 };
+export type AgentTurnDoneDto = AgentTurnDonePayload;
 
 /** Phase 9d: the summarize round failed; the turn also ends with a typed
  *  `CompactionFailed`. `partial_summary` is the text streamed before failure. */
@@ -929,7 +947,9 @@ export type ChatCompletedPayload = {
   text: string;
   total_tokens: number;
   cost_usd: number;
+  model_id?: string;
 };
+export type ChatCompletedDto = ChatCompletedPayload;
 
 export type AgentRequestDto = {
   session_id: Id;
@@ -994,6 +1014,7 @@ export type AgentSessionLiveDto = {
   branch_name?: string | null;
   pinned?: boolean;
   reasoning_effort?: string | null;
+  last_error?: ProtocolErrorDto | null;
 };
 
 export type AgentsSnapshotDto = {
@@ -2298,12 +2319,14 @@ export const probeModelToolSupport = (
   modelId: string,
   ctx: EnvelopeContext,
 ): Promise<unknown> =>
-  dispatchZ2Command(
-    {
-      type: 'probe_model_tool_support',
-      payload: { provider_id: providerId, model_id: modelId },
-    },
-    ctx,
+  dispatchCommand<unknown>(
+    envelopeFor(
+      {
+        type: 'probe_model_tool_support',
+        payload: { provider_id: providerId, model_id: modelId },
+      },
+      ctx,
+    ),
   );
 
 // --- In-app updates (UI_SPEC §11) -------------------------------------------

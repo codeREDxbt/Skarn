@@ -77,6 +77,7 @@ import {
   type PlanApproval,
   type PlanPhase,
   type PlanStateChangedPayload,
+  type ProtocolErrorDto,
   type QuestionCountdownUpdatedDto,
   type RuleSourceDto,
   type RulesLoadedDto,
@@ -149,6 +150,8 @@ export type AgentState = {
   sessionBusy: boolean;
   /** Truthful session-command failure (unsupported slice, transport, ...). */
   sessionError: string | null;
+  /** P1/P2: transient last turn error for the active session (cleared on turn start/clean completion/dismiss). */
+  lastError: ProtocolErrorDto | null;
   /** Stage 3: active & skipped rules sources (global + workspace). */
   rulesInEffect: RuleSourceDto[];
   /** Stage 3: whether the current workspace is trusted. */
@@ -208,7 +211,10 @@ const INITIAL_SESSIONS: AgentSession[] = [];
 export type CancelledChatMessage = ChatMessage & { cancelled?: boolean };
 
 /** Local failure detail is not carried by Rust's persisted message DTO. */
-type TerminalChatMessage = CancelledChatMessage & { terminalError?: string };
+type TerminalChatMessage = CancelledChatMessage & {
+  terminalError?: string;
+  error?: ProtocolErrorDto;
+};
 
 /**
  * Mark the live assistant row as cancelled by the user. The partial text is
@@ -236,6 +242,8 @@ export function markActiveMessageCancelled(messages: ChatMessage[]): ChatMessage
 export function markActiveMessageFailed(
   messages: ChatMessage[],
   message: string,
+  error?: ProtocolErrorDto,
+  turnId?: string,
 ): ChatMessage[] {
   const index = messages.length - 1;
   if (index < 0 || messages[index]?.role !== 'assistant') {
@@ -245,6 +253,8 @@ export function markActiveMessageFailed(
       content: `[Error: ${message}]`,
       status: 'error',
       terminalError: message,
+      ...(error ? { error } : {}),
+      ...(turnId ? { turnId } : {}),
       timestamp: Date.now(),
       toolCalls: [],
     };
@@ -256,6 +266,8 @@ export function markActiveMessageFailed(
     content: last.content ? `${last.content}\n\n[Error: ${message}]` : `[Error: ${message}]`,
     status: 'error',
     terminalError: message,
+    ...(error ? { error } : {}),
+    ...(turnId && !last.turnId ? { turnId } : {}),
   };
   const next = [...messages];
   next[index] = updated;
@@ -455,6 +467,7 @@ let state: AgentState = {
   promptQueue: [],
   sessionBusy: false,
   sessionError: null,
+  lastError: null,
   rulesInEffect: [],
   workspaceTrusted: false,
   effectiveLocalOnly: false,
@@ -1020,11 +1033,27 @@ export function workflowApprovalFromArgs(
 let context: EnvelopeContext | null = null;
 let activeRequestId: string | null = null;
 type SessionView = Pick<AgentState, 'messages' | 'todos' | 'plan' | 'planPhase' | 'inFlight' |
-  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode'> & {
+  'thinkingState' | 'metrics' | 'promptQueue' | 'streamingActivityLevel' | 'permissionMode' | 'lastError'> & {
   requestId: string | null;
   reasoningEffort: string | null;
 };
 const sessionViews = new Map<string, SessionView>();
+const dismissedSessionErrors = new Map<string, string>();
+
+function sessionErrorKey(error: ProtocolErrorDto): string {
+  return `${error.code}:${error.http_status ?? ''}:${error.message}`;
+}
+
+function isLatestTurnCleanComplete(messages: readonly ChatMessage[]): boolean {
+  const last = messages[messages.length - 1];
+  return Boolean(last && last.role === 'assistant' && last.status === 'complete' && !(last as CancelledChatMessage).cancelled);
+}
+
+function updateSessionLastError(sessionId: string, lastError: ProtocolErrorDto | null): AgentSession[] {
+  return state.sessions.map((session) =>
+    session.id === sessionId ? { ...session, lastError } : session,
+  );
+}
 // Explicit Retry invalidates metadata on its old tail. Weak keys disappear
 // with those messages, without granting a replacement turn their old status.
 const retriedMessages = new WeakSet<ChatMessage>();
@@ -1145,6 +1174,7 @@ function selectSessionView(sessionId: string, clearChildSelection = false) {
     streamingActivityLevel: view?.streamingActivityLevel ?? 0,
     permissionMode: view?.permissionMode ?? DEFAULT_PERMISSION_MODE,
     reasoningEffort: nextEffort,
+    lastError: view?.lastError ?? session?.lastError ?? null,
     sessionTraces: state.tracesBySession[sessionId] ?? [],
   };
 }
@@ -1395,6 +1425,7 @@ function notify() {
       inFlight: state.inFlight, thinkingState: state.thinkingState, metrics: state.metrics,
       promptQueue: state.promptQueue, streamingActivityLevel: state.streamingActivityLevel,
       permissionMode: state.permissionMode,
+      lastError: state.lastError,
       requestId: activeRequestId,
       reasoningEffort: state.reasoningEffort || null,
     });
@@ -1514,6 +1545,7 @@ export const agentStore = {
         branchName: session.branch_name ?? undefined,
         pinned: Boolean(session.pinned),
         reasoningEffort: session.reasoning_effort ?? null,
+        lastError: session.last_error ?? null,
         isRunning: Boolean(session.active_request_id),
       })), pinnedSessionIds: [...nextPinned], transcripts: {}, todosBySession: {}, subagents: [], activeSubagentId: null };
       for (const session of snapshot.sessions) {
@@ -1521,6 +1553,7 @@ export const agentStore = {
         const messages: ChatMessage[] = session.messages.flatMap((message) =>
           message.role === 'assistant' || message.role === 'user' ? [{
             id: message.message_id, role: message.role, content: message.text,
+            ...(message.model_id ? { modelId: message.model_id } : {}),
             status: 'complete' as const, timestamp: 0,
           }] : []);
         const timeline = [...session.timeline].sort((a, b) => a.sequence - b.sequence);
@@ -1581,6 +1614,7 @@ export const agentStore = {
             case 'chat_completed':
               message.turnId = event.payload.turn_id;
               message.content = event.payload.text;
+              if (event.payload.model_id) message.modelId = event.payload.model_id;
               message.status = 'complete';
               terminalRequests.add(event.payload.request_id);
               break;
@@ -1588,14 +1622,21 @@ export const agentStore = {
               message.turnId = message.turnId ?? event.payload.turn_id;
               message.content = message.content ? `${message.content}\n\n[Error: ${event.payload.error.message}]` : `[Error: ${event.payload.error.message}]`;
               message.status = 'error';
+              (message as TerminalChatMessage).error = event.payload.error;
+              (message as TerminalChatMessage).terminalError = event.payload.error.message;
               terminalRequests.add(event.payload.request_id);
               break;
             case 'agent_turn_done': {
               const done = event.payload;
               const stopped = isUserStoppedTurn(done.completed, done.end_message);
               message.turnId = done.turn_id;
+              if (done.model_id) message.modelId = done.model_id;
               if (!message.content) message.content = done.end_message;
               message.status = done.completed || stopped ? 'complete' : 'error';
+              if (done.error) {
+                (message as TerminalChatMessage).error = done.error;
+                (message as TerminalChatMessage).terminalError = done.error.message;
+              }
               if (stopped) (message as CancelledChatMessage).cancelled = true;
               terminalRequests.add(done.request_id);
               metrics = { totalTokens: done.total_tokens, costUsd: done.cost_usd, activeToolsCount: done.num_tools,
@@ -1623,10 +1664,17 @@ export const agentStore = {
           : session.state === 'thinking' ? 'working' : 'breathing';
         const promptQueue = queueFromDto(session.queue);
         const permissionMode = fromAgentMode(session.mode);
+        const rawLastError = inFlight || isLatestTurnCleanComplete(visibleMessages)
+          ? null
+          : (session.last_error ?? null);
+        const dismissedKey = dismissedSessionErrors.get(session.session_id);
+        const lastError = rawLastError && dismissedKey === sessionErrorKey(rawLastError)
+          ? null
+          : rawLastError;
         state = { ...state, activeSessionId: session.session_id, messages: visibleMessages,
           todos, plan, planPhase, inFlight, thinkingState, metrics,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0, promptQueue,
-          permissionMode };
+          permissionMode, lastError };
         state = {
           ...state,
           transcripts: { ...state.transcripts, [session.session_id]: visibleMessages },
@@ -1643,6 +1691,7 @@ export const agentStore = {
           promptQueue,
           permissionMode,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0,
+          lastError,
           requestId: session.active_request_id,
           reasoningEffort: session.reasoning_effort ?? null,
         });
@@ -1787,6 +1836,7 @@ export const agentStore = {
         modelId: session.model_id ?? null,
         pinned: Boolean(session.pinned),
         reasoningEffort: session.reasoning_effort ?? null,
+        lastError: session.last_error ?? null,
         isRunning: session.active,
       };
     });
@@ -1849,6 +1899,7 @@ export const agentStore = {
         id: message.message_id,
         role: message.role,
         content: message.text,
+        ...(message.model_id ? { modelId: message.model_id } : {}),
         status: 'complete',
         timestamp: Date.now(),
       });
@@ -1916,6 +1967,9 @@ export const agentStore = {
         const currentPrompt = list.reduce((found, entry, index) => entry.role === 'user' ? index : found, -1);
         const replacingLiveTurn = liveSessions.has(session.id) && matchingPrompt === currentPrompt;
         let index = list.findIndex((entry) => entry.id === message.id && entry.role === message.role);
+        if (index < 0 && message.turnId) {
+          index = list.findIndex((entry) => entry.turnId === message.turnId && entry.role === message.role);
+        }
         // A terminal agent snapshot assigns a fresh assistant id. Match only
         // the same turn's position and user prompt before carrying UI cards.
         if (index < 0 && matchingPrompt >= 0 && !replacingLiveTurn &&
@@ -1926,10 +1980,12 @@ export const agentStore = {
           const errorText = message.terminalError === undefined ? undefined : `[Error: ${message.terminalError}]`;
           list[index] = {
             ...target,
+            ...(!target.modelId && message.modelId ? { modelId: message.modelId } : {}),
             ...(message.toolCalls?.length ? { toolCalls: message.toolCalls } : {}),
             ...(keepTerminal ? {
               status: message.status,
               ...(message.cancelled ? { cancelled: true } : {}),
+              ...(message.error ? { error: message.error } : {}),
               ...(errorText ? {
                 terminalError: message.terminalError,
                 content: target.content.endsWith(errorText) ? target.content
@@ -1976,17 +2032,28 @@ export const agentStore = {
     activeRequestId = hydratedRequests.get(activeSessionId) ?? null;
     for (const session of bootstrap.chat.sessions) {
       const previous = sessionViews.get(session.session_id);
+      const sessionMessages = transcripts[session.session_id] ?? [];
+      const isLive = liveSessions.has(session.session_id);
+      const rawLastError = isLive || isLatestTurnCleanComplete(sessionMessages)
+        ? null
+        : (session.last_error ?? null);
+      const dismissedKey = dismissedSessionErrors.get(session.session_id);
+      const hydratedSessionLastError =
+        rawLastError && dismissedKey === sessionErrorKey(rawLastError)
+          ? null
+          : rawLastError;
       sessionViews.set(session.session_id, {
-        messages: transcripts[session.session_id] ?? [],
+        messages: sessionMessages,
         todos: todosBySession[session.session_id] ?? [],
         plan: validPlanApproval(session.plan) ? session.plan : null,
         planPhase: session.plan_phase ?? 'executing',
-        inFlight: liveSessions.has(session.session_id),
-        thinkingState: liveSessions.has(session.session_id) ? previous?.thinkingState ?? 'breathing' : 'breathing',
+        inFlight: isLive,
+        thinkingState: isLive ? previous?.thinkingState ?? 'breathing' : 'breathing',
         metrics: previous?.metrics ?? { totalTokens: 0, costUsd: 0, activeToolsCount: 0, approvedCount: 0, deniedCount: 0, latencyMs: 0 },
         promptQueue: previous?.promptQueue ?? [],
         permissionMode: previous?.permissionMode ?? DEFAULT_PERMISSION_MODE,
-        streamingActivityLevel: liveSessions.has(session.session_id) ? previous?.streamingActivityLevel ?? 0 : 0,
+        streamingActivityLevel: isLive ? previous?.streamingActivityLevel ?? 0 : 0,
+        lastError: hydratedSessionLastError,
         requestId: hydratedRequests.get(session.session_id) ?? null,
         reasoningEffort: session.reasoning_effort ?? previous?.reasoningEffort ?? null,
       });
@@ -2156,6 +2223,7 @@ export const agentStore = {
       streamingActivityLevel: liveSessions.has(activeSessionId) ? state.streamingActivityLevel : 0,
       sessionBusy: false,
       sessionError: null,
+      lastError: sessionViews.get(activeSessionId)?.lastError ?? null,
       scopedGrants: bootstrap.scoped_grants ?? [],
       rulesInEffect: bootstrap.rules_in_effect ?? [],
       workspaceTrusted: bootstrap.settings.workspace_trusted ?? false,
@@ -2246,6 +2314,7 @@ export const agentStore = {
 
   reset() {
     sessionViews.clear();
+    dismissedSessionErrors.clear();
     context = null;
     pendingModelSelection = null;
     explicitModelSelection = null;
@@ -2274,6 +2343,7 @@ export const agentStore = {
       revealedSubagentId: null,
       activeSubagentId: null,
       inFlight: false,
+      lastError: null,
       thinkingState: 'breathing',
       permissionMode: DEFAULT_PERMISSION_MODE,
       streamingActivityLevel: 0,
@@ -3233,7 +3303,8 @@ export const agentStore = {
 
     // The backend owns the transcript; these are the live render rows only.
     // Todos are NOT seeded from the prompt — `manage_todo` is the only writer.
-    const nextSessions =
+    dismissedSessionErrors.delete(targetSessionId);
+    const nextSessions = (
       state.activeSessionId || state.sessions.some((session) => session.id === targetSessionId)
         ? state.sessions
         : [
@@ -3247,13 +3318,17 @@ export const agentStore = {
               isRunning: true,
             },
             ...state.sessions,
-          ];
+          ]
+    ).map((session) =>
+      session.id === targetSessionId ? { ...session, lastError: null } : session,
+    );
     state = {
       ...state,
       sessions: nextSessions,
       activeSessionId: state.activeSessionId || targetSessionId,
       messages: [...state.messages, userMsg, assistantMsg],
       inFlight: true,
+      lastError: null,
       thinkingState: 'working',
       streamingActivityLevel: isSteer ? 0.9 : 0.7,
     };
@@ -3270,13 +3345,22 @@ export const agentStore = {
       const payload = { request_id: requestId, session_id: targetSessionId };
       const applyFailure = () => {
         if (!isActiveEvent(payload)) return;
-        const errObj = err as { code?: string; message?: string } | undefined;
+        const errObj = err as
+          | { code?: string; message?: string; retryable?: boolean; is_auth_error?: boolean; http_status?: number }
+          | undefined;
         const content =
           errObj?.code === 'not_connected'
             ? 'No AI provider is connected yet. Click the "connect" button in the bottom status bar or open Settings to configure your API key.'
             : errObj?.code === 'no_workspace'
             ? 'No workspace is currently open. Open a folder to start using the autonomous coding agent.'
             : `Could not reach the assistant: ${errObj?.message || 'Connection unavailable.'}`;
+        const structuredError: ProtocolErrorDto = {
+          code: errObj?.code || 'transport_error',
+          message: content,
+          retryable: typeof errObj?.retryable === 'boolean' ? errObj.retryable : false,
+          is_auth_error: errObj?.code === 'not_connected' || Boolean(errObj?.is_auth_error),
+          ...(typeof errObj?.http_status === 'number' ? { http_status: errObj.http_status } : {}),
+        };
 
         const lastIdx = state.messages.length - 1;
         const nextMessages =
@@ -3290,14 +3374,18 @@ export const agentStore = {
                       content,
                       status: 'error' as const,
                       terminalError: content,
+                      error: structuredError,
                     }
                   : message,
               )
-            : markActiveMessageFailed(state.messages, content);
+            : markActiveMessageFailed(state.messages, content, structuredError);
 
+        dismissedSessionErrors.delete(targetSessionId);
         state = {
           ...state,
           messages: nextMessages,
+          sessions: updateSessionLastError(targetSessionId, structuredError),
+          lastError: structuredError,
           inFlight: false,
           thinkingState: 'breathing',
           streamingActivityLevel: 0,
@@ -3764,24 +3852,65 @@ export const agentStore = {
         id: payload.message_id,
         content: payload.text,
         turnId: payload.turn_id,
+        ...(payload.model_id ? { modelId: payload.model_id } : {}),
       };
       state = { ...state, messages };
     }
+    const targetId = payload.session_id || state.activeSessionId;
+    if (targetId) dismissedSessionErrors.delete(targetId);
+    state = {
+      ...state,
+      lastError: null,
+      sessions: targetId ? updateSessionLastError(targetId, null) : state.sessions,
+    };
     this.completeActiveTurn({
       totalTokens: payload.total_tokens,
       costUsd: payload.cost_usd,
     });
   },
 
-  handleChatFailed(payload: { request_id?: string; session_id?: string; error: { message: string } }) {
+  handleChatFailed(payload: {
+    request_id?: string;
+    session_id?: string;
+    turn_id?: string;
+    error: Partial<ProtocolErrorDto> & { message: string };
+  }) {
     if (!isActiveEvent(payload)) return;
+    const normalizedError: ProtocolErrorDto = {
+      code: payload.error.code ?? 'chat_failed',
+      message: payload.error.message,
+      retryable: payload.error.retryable ?? false,
+      ...(typeof payload.error.is_auth_error === 'boolean'
+        ? { is_auth_error: payload.error.is_auth_error }
+        : {}),
+      ...(typeof payload.error.http_status === 'number'
+        ? { http_status: payload.error.http_status }
+        : {}),
+    };
+    const targetId = payload.session_id || state.activeSessionId;
+    if (targetId) dismissedSessionErrors.delete(targetId);
     // Partial text is preserved and the surfaced error is appended, never
     // substituted; the row is flagged as an error for the feed.
     state = {
       ...state,
-      messages: markActiveMessageFailed(state.messages, payload.error.message),
+      lastError: normalizedError,
+      sessions: targetId ? updateSessionLastError(targetId, normalizedError) : state.sessions,
+      messages: markActiveMessageFailed(state.messages, normalizedError.message, normalizedError, payload.turn_id),
     };
     this.completeActiveTurn();
+  },
+
+  dismissLastError(): void {
+    const targetId = state.activeSessionId;
+    if (targetId && state.lastError) {
+      dismissedSessionErrors.set(targetId, sessionErrorKey(state.lastError));
+    }
+    state = {
+      ...state,
+      lastError: null,
+      sessions: targetId ? updateSessionLastError(targetId, null) : state.sessions,
+    };
+    notify();
   },
 
   handleToolCallStarted(payload: ToolCallStartedPayload) {
@@ -4072,10 +4201,23 @@ export const agentStore = {
           content = 'The assistant completed without output. Please check your model settings and connection.';
         }
       }
+      const turnFailed = !payload.completed && !stoppedByUser;
+      const resolvedError: ProtocolErrorDto | null =
+        payload.error ??
+        (turnFailed
+          ? {
+              code: 'turn_failed',
+              message: payload.end_message?.trim() || content,
+              retryable: true,
+              is_auth_error: false,
+            }
+          : null);
       const updated: CancelledChatMessage = {
         ...lastMsg,
         content,
         turnId: lastMsg.turnId ?? payload.turn_id,
+        ...(payload.model_id ? { modelId: payload.model_id } : {}),
+        ...(resolvedError ? { error: resolvedError, terminalError: resolvedError.message } : {}),
         // A user stop is a lifecycle end, not a failure: keep the partial
         // text, flag the row cancelled, and only real errors use `error`.
         status: payload.completed || stoppedByUser ? 'complete' : 'error',
@@ -4088,11 +4230,24 @@ export const agentStore = {
       const fallbackContent = payload.end_message?.trim()
         ? payload.end_message
         : 'The assistant completed without output. Please check your model settings and connection.';
+      const turnFailed = !payload.completed && !stoppedByUser;
+      const resolvedError: ProtocolErrorDto | null =
+        payload.error ??
+        (turnFailed
+          ? {
+              code: 'turn_failed',
+              message: fallbackContent,
+              retryable: true,
+              is_auth_error: false,
+            }
+          : null);
       const appended: CancelledChatMessage = {
         id: `msg_${payload.request_id}_a`,
         role: 'assistant',
         content: fallbackContent,
         turnId: payload.turn_id,
+        ...(payload.model_id ? { modelId: payload.model_id } : {}),
+        ...(resolvedError ? { error: resolvedError, terminalError: resolvedError.message } : {}),
         status: payload.completed || stoppedByUser ? 'complete' : 'error',
         cancelled: stoppedByUser || undefined,
         timestamp: Date.now(),
@@ -4101,12 +4256,26 @@ export const agentStore = {
       state = { ...state, messages: [...state.messages, appended] };
     }
 
-// Todos are not rewritten here: the plan stays exactly what the backend
+    const targetId = payload.session_id || state.activeSessionId;
+    const cleanComplete = (payload.completed && !payload.error) || stoppedByUser;
+    const nextLastError: ProtocolErrorDto | null = cleanComplete
+      ? null
+      : (payload.error ?? {
+          code: 'turn_failed',
+          message: payload.end_message?.trim() || 'Turn failed.',
+          retryable: true,
+          is_auth_error: false,
+        });
+    if (targetId) dismissedSessionErrors.delete(targetId);
+
+    // Todos are not rewritten here: the plan stays exactly what the backend
     // last stored. A turn ending is not a todo status change, and a child
     // that outlives the parent turn keeps its own backend-reported state.
     state = {
       ...state,
       inFlight: false,
+      lastError: nextLastError,
+      sessions: targetId ? updateSessionLastError(targetId, nextLastError) : state.sessions,
       thinkingState: 'breathing',
       streamingActivityLevel: 0,
       metrics: {

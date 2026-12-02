@@ -211,9 +211,12 @@ export const ReasoningAccordion: React.FC<ReasoningAccordionProps> = ({
             <span className="reasoning-header-title tabular-nums">{thoughtLabel}</span>
 
             {steps.length > 0 && (
-              <span className="reasoning-checkpoint-chip tabular-nums" title={`${steps.length} thinking checkpoints`}>
-                {steps.length} {steps.length === 1 ? 'step' : 'steps'}
-              </span>
+              <>
+                <span className="reasoning-dot-sep" aria-hidden="true">·</span>
+                <span className="reasoning-checkpoint-chip tabular-nums" title={`${steps.length} thinking checkpoints`}>
+                  {steps.length} {steps.length === 1 ? 'step' : 'steps'}
+                </span>
+              </>
             )}
           </div>
         </button>

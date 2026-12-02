@@ -50,6 +50,7 @@ export type V3IconName =
   | 'chevron-right'
   | 'chevron-left'
   | 'chevron-up'
+  | 'arrow-down'
   | 'trace-inspect'
   | 'file-ts'
   | 'file-rs'
@@ -606,6 +607,10 @@ export const V3_ICONS: Record<V3IconName, V3IconSpec> = {
   'chevron-up': {
     s16: <path d="M 4 10 L 8 6 L 12 10" />,
     s20: <path d="M 5 12.5 L 10 7.5 L 15 12.5" />,
+  },
+  'arrow-down': {
+    s16: <path d="M 8 3 L 8 13 M 3.8 8.8 L 8 13 L 12.2 8.8" />,
+    s20: <path d="M 10 3.75 L 10 16.25 M 4.75 11 L 10 16.25 L 15.25 11" />,
   },
   'trace-inspect': {
     s16: (

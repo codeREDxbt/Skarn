@@ -78,6 +78,7 @@ import './agent-attachments.css';
 
 export type AgentComposerProps = {
   surface?: 'main' | 'agents';
+  compact?: boolean;
   onPreviewAttachment?: (path: string) => void;
   inFlight: boolean;
   streamingActivityLevel: number;
@@ -85,6 +86,12 @@ export type AgentComposerProps = {
   reasoningEffort: ReasoningEffort;
   promptHistory: string[];
 };
+
+function shortModelSlug(value: string): string {
+  const trimmed = value.trim();
+  const slashIdx = trimmed.lastIndexOf('/');
+  return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
 
 type MenuType = 'mode' | 'model' | 'effort' | null;
 
@@ -300,6 +307,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = (props) => {
 
 const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   surface = 'main',
+  compact = false,
   onPreviewAttachment,
   inFlight,
   streamingActivityLevel,
@@ -535,6 +543,19 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    setContainerWidth(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect.width ?? el.getBoundingClientRect().width;
+      setContainerWidth(nextWidth);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const saved = draftRef.current;
@@ -795,12 +816,18 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
   const rulesInEffect = storeState.rulesInEffect;
   const activeRulesCount = rulesInEffect.filter((rule) => rule.active).length;
+  const skippedRulesCount = Math.max(0, rulesInEffect.length - activeRulesCount);
+  const isNarrowDock = Boolean(compact) || (containerWidth > 0 && containerWidth < 440);
+  const showRulesLabel = !isNarrowDock || activeRulesCount > 0 || skippedRulesCount > 0;
+  const fullModelLabel = rawMatchedModel?.id || selectedModelId || displayModelName;
+  const composerModelLabel = isNarrowDock ? shortModelSlug(displayModelName) : displayModelName;
 
   return (
     <div
       ref={containerRef}
       data-composer-surface={surface}
-      className={`agent-composer hero-composer-card ${isFocused ? 'is-focused' : ''} ${
+      data-narrow-dock={isNarrowDock ? 'true' : 'false'}
+      className={`agent-composer composer-console hero-composer-card ${isNarrowDock ? 'is-narrow-dock ' : ''}${isFocused ? 'is-focused' : ''} ${
         inFlight ? 'is-in-flight' : ''
       }${isDragOver ? ' is-drag-over' : ''}`}
       onDragOver={(event) => {
@@ -936,7 +963,10 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       {/* Permission Mode Selector */}
       {activeMenu === 'mode' && (
         <div id="composer-mode-menu" className="composer-floating-menu mode-menu scale-in-menu" role="menu">
-          <div className="floating-menu-header">Permission Mode</div>
+          <div className="floating-menu-header">
+            <span>Permission Mode</span>
+            <kbd className="composer-kbd-hint">Shift+Tab</kbd>
+          </div>
           {MODE_OPTIONS.map((opt) => {
             const Icon = opt.icon;
             const isSelected = opt.id === permissionMode;
@@ -1235,7 +1265,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       {/* 5. Bottom Toolbar */}
       <div className="composer-toolbar">
         <div className="toolbar-row toolbar-row-policy">
-          {/* Permission Mode pill (4 canonical modes + Shift+Tab keycap hint) */}
+          {/* Permission Mode pill (4 canonical modes; Shift+Tab hint shown in wider surfaces & popover) */}
           <button
             type="button"
             className="composer-pill mode-pill"
@@ -1247,22 +1277,25 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           >
             <CurrentModeIcon size={13} className={currentMode.colorClass} />
             <span className="pill-text">{currentMode.label}</span>
-            <kbd className="composer-kbd-hint" aria-hidden="true">Shift+Tab</kbd>
+            {!isNarrowDock && <kbd className="composer-kbd-hint" aria-hidden="true">Shift+Tab</kbd>}
             <ChevronDown size={11} className="pill-chevron" />
           </button>
 
           {/* Rules in effect chip */}
           <button
             type="button"
-            className={`composer-pill rules-pill${rulesOpen ? ' is-open' : ''}`}
+            className={`composer-pill rules-pill${rulesOpen ? ' is-open' : ''}${!showRulesLabel ? ' is-icon-only' : ''}`}
             onClick={() => setRulesOpen((open) => !open)}
-            title="Inspect loaded AGENTS.md and .skarn/rules sources"
+            title={`Rules in effect (${activeRulesCount}) — inspect loaded AGENTS.md and .skarn/rules sources`}
+            aria-label={`Rules in effect (${activeRulesCount})`}
             aria-haspopup="dialog"
             aria-expanded={rulesOpen}
             aria-controls={rulesOpen ? 'composer-rules-popover' : undefined}
           >
             <RulesScrollGlyph size={12} />
-            <span className="pill-text">Rules in effect ({activeRulesCount})</span>
+            {showRulesLabel && (
+              <span className="pill-text">Rules in effect ({activeRulesCount})</span>
+            )}
           </button>
 
           {/* Prompt word count (measured, not estimated) */}
@@ -1309,7 +1342,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               aria-controls={activeMenu === 'model' ? 'composer-model-menu' : undefined}
             >
               <span className="model-dot" />
-              <span className="pill-text">{displayModelName}</span>
+              <span className="pill-text" title={fullModelLabel}>{composerModelLabel}</span>
               <ChevronDown size={11} className="pill-chevron" />
             </button>
 

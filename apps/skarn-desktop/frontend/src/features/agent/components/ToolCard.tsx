@@ -332,11 +332,21 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
 
   const durationText = formatDuration();
   const parsedDiff = tool.diff?.hunks ? parseDiffHunks(tool.diff.hunks) : null;
+  const isSafetyPinned =
+    isApproval ||
+    highOrCriticalRisk ||
+    Boolean(tool.policyBlocked) ||
+    showDecisionPrompt ||
+    (showWorkflowGrant && isApproval);
+  const isQuietInline = !expanded && !isSafetyPinned;
+  const showCollapsedInlineError = isQuietInline && isError && !tool.policyBlocked;
 
   return (
     <div
       className={`agent-tool-card tool-${tool.toolName} status-${tool.status} ${
         expanded ? 'is-expanded' : ''
+      } ${isQuietInline ? 'is-quiet-inline' : ''} ${
+        isSafetyPinned ? 'is-safety-pinned' : ''
       } ${isApproval ? 'is-approval-pending' : ''} ${
         highOrCriticalRisk ? 'is-high-risk' : ''
       } ${tool.policyBlocked ? 'is-policy-blocked' : ''}`}
@@ -395,55 +405,63 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
         </div>
 
         <div className="tool-header-telemetry">
-          {/* Risk level badge */}
-          {effectiveRisk && (
-            <span
-              className={`tool-risk-badge risk-${effectiveRisk}`}
-              title={`Action risk level: ${effectiveRisk}`}
-              data-testid="tool-risk-badge"
-            >
-              {effectiveRisk}
-            </span>
-          )}
-
-          {/* Diff badge if present (+X -Y) */}
-          {tool.diff && (
-            <span className="tool-diff-badge tabular-nums" title={`+${tool.diff.added} / -${tool.diff.removed}`}>
-              <span className="diff-add">+{tool.diff.added}</span>
-              <span className="diff-remove">-{tool.diff.removed}</span>
-            </span>
-          )}
-
-          {/* Elapsed Duration Badge */}
-          {durationText && (
-            <span
-              className={`tool-duration-badge tabular-nums ${isRunning ? 'is-running' : ''}`}
-              title="Execution duration"
-            >
-              <CountdownClockGlyph size={10} className="duration-icon" />
-              <span>{durationText}</span>
-            </span>
-          )}
-
-          {/* Policy-blocked badge replaces exit code when rejected by Skarn policy */}
-          {tool.policyBlocked ? (
-            <span
-              className="tool-blocked-badge"
-              title="Blocked by Skarn policy"
-              data-testid="tool-blocked-badge"
-            >
-              <BlockedShieldGlyph size={11} aria-hidden="true" />
-              <span>Blocked</span>
+          {showCollapsedInlineError ? (
+            <span className="tool-inline-failed-label tabular-nums" title={tool.resultSummary || 'Tool call failed'}>
+              {durationText ? `failed · ${durationText}` : 'Failed'}
             </span>
           ) : (
-            tool.exitCode !== undefined && (
-              <span
-                className={`tool-exit-badge tabular-nums ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
-                title="Exit code"
-              >
-                exit {tool.exitCode}
-              </span>
-            )
+            <>
+              {/* Risk level badge */}
+              {effectiveRisk && (
+                <span
+                  className={`tool-risk-badge risk-${effectiveRisk}`}
+                  title={`Action risk level: ${effectiveRisk}`}
+                  data-testid="tool-risk-badge"
+                >
+                  {effectiveRisk}
+                </span>
+              )}
+
+              {/* Diff badge if present (+X -Y) */}
+              {tool.diff && (
+                <span className="tool-diff-badge tabular-nums" title={`+${tool.diff.added} / -${tool.diff.removed}`}>
+                  <span className="diff-add">+{tool.diff.added}</span>
+                  <span className="diff-remove">-{tool.diff.removed}</span>
+                </span>
+              )}
+
+              {/* Elapsed Duration Badge */}
+              {durationText && (
+                <span
+                  className={`tool-duration-badge tabular-nums ${isRunning ? 'is-running' : ''}`}
+                  title="Execution duration"
+                >
+                  <CountdownClockGlyph size={10} className="duration-icon" />
+                  <span>{durationText}</span>
+                </span>
+              )}
+
+              {/* Policy-blocked badge replaces exit code when rejected by Skarn policy */}
+              {tool.policyBlocked ? (
+                <span
+                  className="tool-blocked-badge"
+                  title="Blocked by Skarn policy"
+                  data-testid="tool-blocked-badge"
+                >
+                  <BlockedShieldGlyph size={11} aria-hidden="true" />
+                  <span>Blocked</span>
+                </span>
+              ) : (
+                tool.exitCode !== undefined && (
+                  <span
+                    className={`tool-exit-badge tabular-nums ${tool.exitCode === 0 ? 'is-ok' : 'is-error'}`}
+                    title="Exit code"
+                  >
+                    exit {tool.exitCode}
+                  </span>
+                )
+              )}
+            </>
           )}
 
           {/* Status Indicator */}

@@ -37,8 +37,8 @@ describe('main sidebar and detached conversation composition', () => {
     const layout = layoutStore.getSnapshot();
     const editor = editorStore.getSnapshot();
     const transcript = agentStore.getSnapshot().messages;
-    expect(screen.getByRole('button', { name: 'Editor only' })).not.toBeNull();
-    expect(screen.getByRole('button', { name: 'Split view' })).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Editor only' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Split view' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Plan (0/1)' })).not.toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Open Agents window' }));
 
