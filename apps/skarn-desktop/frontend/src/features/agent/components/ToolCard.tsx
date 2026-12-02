@@ -163,6 +163,12 @@ function extractTargetInfo(tool: AgentToolCall): { path: string; isCommand: bool
     if (typeof tool.argsRaw.cmd === 'string' && tool.argsRaw.cmd) {
       return { path: tool.argsRaw.cmd, isCommand: true };
     }
+    if (typeof tool.argsRaw.url === 'string' && tool.argsRaw.url) {
+      return { path: tool.argsRaw.url, isCommand: false };
+    }
+    if (typeof tool.argsRaw.query === 'string' && tool.argsRaw.query) {
+      return { path: tool.argsRaw.query, isCommand: false };
+    }
   }
 
   const summary = tool.argsSummary?.trim();
@@ -407,7 +413,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
         <div className="tool-header-telemetry">
           {showCollapsedInlineError ? (
             <span className="tool-inline-failed-label tabular-nums" title={tool.resultSummary || 'Tool call failed'}>
-              {durationText ? `failed · ${durationText}` : 'Failed'}
+              {durationText ? `failed · ${durationText}` : 'failed'}
             </span>
           ) : (
             <>

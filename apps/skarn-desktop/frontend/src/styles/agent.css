@@ -490,7 +490,7 @@
   height: 28px;
   min-width: 28px;
   padding: 0 9px;
-  background: var(--ink-high);
+  background: var(--surface-floating);
   border: 1px solid var(--grid-major);
   border-radius: var(--radius-pill);
   box-shadow: var(--elev-floating);
@@ -1048,7 +1048,11 @@
   color: var(--fg-default);
   width: 100%;
   max-width: var(--agent-feed-measure);
-  padding: var(--space-1) 0;
+  padding: 2px 0;
+}
+
+.feed-message-row.row-assistant + .feed-message-row.row-assistant .bubble-assistant {
+  padding-top: 0;
 }
 
 .assistant-bubble-meta {
@@ -1056,7 +1060,7 @@
   align-items: center;
   gap: var(--space-2);
   min-height: var(--type-xs-lh);
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-1);
   padding-bottom: 0;
   border-bottom: none;
 }
@@ -1107,19 +1111,21 @@
 
 .reasoning-accordion-root.is-collapsed:hover {
   background: var(--surface-hover);
-  border-color: var(--grid-minor);
+  border-color: transparent;
 }
 
 .reasoning-accordion-root.is-expanded {
-  background: var(--ink-raised);
+  background: var(--ink-mid);
   border: 1px solid var(--grid-minor);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
 }
 
 .reasoning-accordion-root.is-streaming {
   border-color: var(--info);
-  background: var(--ink-raised);
+  background: var(--ink-mid);
   border-radius: var(--radius-2);
+  box-shadow: var(--elev-card);
 }
 
 .reasoning-accordion-header {
@@ -1199,7 +1205,7 @@
 
 .reasoning-header-title {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--type-sm);
   font-weight: var(--weight-medium);
   color: var(--fg-muted);
   letter-spacing: -0.01em;
@@ -1716,7 +1722,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-1);
   padding-left: var(--space-2);
   border-left: 1px solid var(--grid-minor);
 }
@@ -1984,7 +1990,8 @@
   color: var(--fg-muted);
 }
 
-.agent-tool-card.is-quiet-inline .tool-target-chip {
+.agent-tool-card.is-quiet-inline .tool-target-chip,
+.agent-tool-card.is-quiet-inline .tool-args-summary {
   padding: 0;
   background: transparent;
   border-color: transparent;

@@ -152,7 +152,7 @@ function summarizeToolCounts(tools: AgentToolCall[]): string {
 }
 
 function extractToolTargetPath(tool: AgentToolCall): string {
-  const rawPath = tool.argsRaw?.path ?? tool.argsRaw?.filePath ?? tool.argsRaw?.query;
+  const rawPath = tool.argsRaw?.path ?? tool.argsRaw?.filePath ?? tool.argsRaw?.url ?? tool.argsRaw?.query;
   if (typeof rawPath === 'string' && rawPath.trim()) return rawPath.trim();
   return tool.argsSummary?.trim() || tool.toolName;
 }
@@ -371,6 +371,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   const listRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const lastUserScrollUpAtRef = useRef(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -411,12 +412,23 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   const handleScroll = () => {
     const list = listRef.current;
     if (!list) return;
-    const scrolledUp = list.scrollTop < lastScrollTopRef.current - 2;
+    const recentWheelUp = Date.now() - lastUserScrollUpAtRef.current < 250;
+    const scrolledUp = list.scrollTop < lastScrollTopRef.current - 2 || recentWheelUp;
     lastScrollTopRef.current = list.scrollTop;
     updateScrollIndicators(list, scrolledUp);
     if (scrollKey) {
       scrollPositions.set(scrollKey, { top: list.scrollTop, following: nearBottomRef.current });
       if (scrollPositions.size > 100) scrollPositions.delete(scrollPositions.keys().next().value!);
+    }
+  };
+
+  const pauseAutoFollowOnUserUp = () => {
+    lastUserScrollUpAtRef.current = Date.now();
+    const list = listRef.current;
+    if (!list) return;
+    if (list.scrollHeight - list.clientHeight > 8) {
+      nearBottomRef.current = false;
+      setShowScrollToBottom(true);
     }
   };
 
@@ -547,7 +559,15 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
       aria-relevant="additions text"
       aria-label="Conversation Feed"
     >
-      <div ref={listRef} className="feed-messages-list" onScroll={handleScroll}>
+      <div
+        ref={listRef}
+        className="feed-messages-list"
+        onScroll={handleScroll}
+        onWheel={(e) => {
+          if (e.deltaY < 0) pauseAutoFollowOnUserUp();
+        }}
+        onTouchMove={pauseAutoFollowOnUserUp}
+      >
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
           const parsed = !isUser ? parseMessageContent(msg.content) : { mainContent: msg.content };

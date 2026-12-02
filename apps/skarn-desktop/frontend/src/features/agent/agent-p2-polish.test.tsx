@@ -486,6 +486,43 @@ describe('P2 smart auto-follow & floating scroll-to-bottom button', () => {
       />,
     );
     expect(list.scrollTop).toBe(1200);
+
+    // Wheel-up immediately pauses auto-follow even before large scroll delta accumulates
+    fireEvent.wheel(list, { deltaY: -40 });
+    expect(screen.getByTestId('scroll-to-bottom-btn').textContent).toContain('New output');
+  });
+
+  it('works in both dock (sidebar) and dedicated agents surface presentations', () => {
+    for (const presentation of ['sidebar', 'agents'] as const) {
+      const snap = makeBootstrap({
+        workspace: WORKSPACE,
+        connection: 'connected',
+        models: MODELS,
+        active_model_id: 'openai/gpt-5',
+        chat: {
+          sessions: [{ session_id: `sess-${presentation}`, title: 'Scroll surface', active: true, message_ids: ['u1', 'a1'] }],
+          messages: [
+            { message_id: 'u1', session_id: `sess-${presentation}`, role: 'user', text: 'Hello' },
+            { message_id: 'a1', session_id: `sess-${presentation}`, role: 'assistant', text: 'World' },
+          ],
+          active_session_id: `sess-${presentation}`,
+          active_request_id: null,
+          active_turn_id: null,
+          pending_approval: null,
+        },
+      });
+      agentStore.hydrate(snap);
+      const view = render(<AgentConversationSurface bootstrap={snap} presentation={presentation} />);
+      const list = view.container.querySelector('.feed-messages-list') as HTMLDivElement;
+      Object.defineProperties(list, {
+        scrollHeight: { configurable: true, value: 900 },
+        clientHeight: { configurable: true, value: 300 },
+      });
+      list.scrollTop = 100;
+      fireEvent.scroll(list);
+      expect(within(view.container).getByTestId('scroll-to-bottom-btn')).not.toBeNull();
+      view.unmount();
+    }
   });
 });
 
@@ -500,15 +537,25 @@ describe('P2 quiet thought/tool rows vs Stage 3/4 safety cards', () => {
       exitCode: 0,
       startedAt: 1,
     };
-    const failedBashTool: AgentToolCall = {
+    const failedFetchTool: AgentToolCall = {
       id: 't-fail',
-      toolName: 'bash',
-      argsSummary: 'npm test',
+      toolName: 'web_fetch',
+      argsSummary: 'https://example.com/missing',
+      argsRaw: { url: 'https://example.com/missing' },
       status: 'error',
       durationMs: 508,
       exitCode: 1,
       resultSummary: 'Command failed with exit 1',
       startedAt: 2,
+    };
+    const searchTool: AgentToolCall = {
+      id: 't-search',
+      toolName: 'web_search',
+      argsSummary: 'skarn desktop',
+      argsRaw: { query: 'skarn desktop' },
+      status: 'completed',
+      durationMs: 120,
+      startedAt: 2.5,
     };
     const approvalBashTool: AgentToolCall = {
       id: 't-approval',
@@ -537,7 +584,8 @@ describe('P2 quiet thought/tool rows vs Stage 3/4 safety cards', () => {
           defaultExpanded={false}
         />
         <ToolCard tool={readTool} />
-        <ToolCard tool={failedBashTool} />
+        <ToolCard tool={searchTool} />
+        <ToolCard tool={failedFetchTool} />
         <ToolCard tool={approvalBashTool} />
         <ToolCard tool={blockedBashTool} />
       </div>,
@@ -552,12 +600,17 @@ describe('P2 quiet thought/tool rows vs Stage 3/4 safety cards', () => {
     expect(readCard.className).toContain('is-quiet-inline');
     expect(readCard.className).not.toContain('is-safety-pinned');
 
-    const [failedBash, approvalBash, blockedBash] = screen.getAllByTestId('tool-card-bash') as HTMLElement[];
-    expect(failedBash.className).toContain('is-quiet-inline');
-    expect(failedBash.textContent).toContain('failed · 508ms');
-    fireEvent.click(within(failedBash).getByRole('button', { name: 'Toggle bash tool details' }));
-    expect(failedBash.className).toContain('is-expanded');
-    expect(failedBash.textContent).toContain('Command failed with exit 1');
+    const searchCard = screen.getByTestId('tool-card-web_search');
+    expect(searchCard.className).toContain('is-quiet-inline');
+
+    const failedFetch = screen.getByTestId('tool-card-web_fetch');
+    expect(failedFetch.className).toContain('is-quiet-inline');
+    expect(failedFetch.textContent).toContain('failed · 508ms');
+    fireEvent.click(within(failedFetch).getByRole('button', { name: 'Toggle web_fetch tool details' }));
+    expect(failedFetch.className).toContain('is-expanded');
+    expect(failedFetch.textContent).toContain('Command failed with exit 1');
+
+    const [approvalBash, blockedBash] = screen.getAllByTestId('tool-card-bash') as HTMLElement[];
 
     // Stage 3/4 safety cards MUST remain full machined cards (never quiet/collapsed)
     expect(approvalBash.className).toContain('is-safety-pinned');
@@ -576,10 +629,10 @@ describe('P2 code/prompt blocks, WebView2 copy fallback & markdown headings/ital
   it('parses 4-backtick outer fence containing 3-backtick code, handles title/wrap/copy fallback, and renders headings & italics safely', async () => {
     const markdown = [
       '# Main Heading',
-      '## Section Title',
+      '## Grand Finals',
       '### Subsection *Note*',
       '',
-      'Use *italic* text and keep `*literal*` inside inline code.',
+      'Use *italic* text and *Sources: https://example.com* while keeping `*literal*` inside inline code.',
       '',
       '````markdown title="System Prompt"',
       'Wrap instructions:',
@@ -592,10 +645,10 @@ describe('P2 code/prompt blocks, WebView2 copy fallback & markdown headings/ital
     const { container } = render(<MarkdownMessage content={markdown} />);
 
     expect(container.querySelector('h1.message-heading-1')?.textContent).toBe('Main Heading');
-    expect(container.querySelector('h2.message-heading-2')?.textContent).toBe('Section Title');
+    expect(container.querySelector('h2.message-heading-2')?.textContent).toBe('Grand Finals');
     expect(container.querySelector('h3.message-heading-3')?.textContent).toBe('Subsection Note');
     const ems = Array.from(container.querySelectorAll('em.message-italic')).map((el) => el.textContent);
-    expect(ems).toEqual(['Note', 'italic']);
+    expect(ems).toEqual(['Note', 'italic', 'Sources: https://example.com']);
     expect(container.querySelector('code.inline-code-pill')?.textContent).toBe('*literal*');
 
     // Single CodeBlock parsed from 4-backtick outer fence (not split on inner 3-backtick fence)

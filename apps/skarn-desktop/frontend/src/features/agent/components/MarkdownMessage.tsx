@@ -150,10 +150,10 @@ function parseTextSegments(text: string): TextSegment[] {
   };
 
   for (const line of lines) {
-    const headingMatch = line.match(/^\s{0,3}(#{1,3})\s+(.+?)\s*#*\s*$/);
+    const headingMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (headingMatch) {
       flushPara();
-      const level = headingMatch[1].length as 1 | 2 | 3;
+      const level = Math.min(3, headingMatch[1].length) as 1 | 2 | 3;
       segments.push({ type: 'heading', level, text: headingMatch[2] });
       continue;
     }
