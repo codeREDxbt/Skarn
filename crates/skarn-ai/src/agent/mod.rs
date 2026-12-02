@@ -37,10 +37,12 @@ pub use router::{
     tool_manifest, AgentToolSettings, ToolContext, ToolDecisionTrace, ToolOutcome,
 };
 pub use session::{
-    bound_summary, compact_conversation, compacted_conversation, now_millis, should_compact,
-    summary_request, transcript_conversation, AgentSessionMode, AgentSessionState,
-    AgentSessionStore, AgentSessionSummary, CompactionCursor, CompactionError, CompactionOutcome,
-    LoadedAgentSession, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
+    bound_summary, build_handoff_summary_with_fallback, compact_conversation,
+    compacted_conversation, extractive_handoff_summary, handoff_summary_request, now_millis,
+    should_compact, should_compact_for_handoff, summary_request, transcript_conversation,
+    AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary,
+    CompactionCursor, CompactionError, CompactionOutcome, LoadedAgentSession, ModelHandoffEvent,
+    ModelHandoffMode, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
     TranscriptEntry, TranscriptLoad, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
     COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
     TRANSCRIPT_FILE,

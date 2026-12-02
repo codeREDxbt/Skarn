@@ -25,26 +25,30 @@ mod types;
 pub mod updates;
 
 pub use agent::{
-    bound_summary, compact_conversation, compacted_conversation, denied_result, execute_approved,
-    execute_tool, new_store, now_millis, plan, plan_approved_result, revise_plan_result,
-    run_agent_turn, should_compact, spawn_agent_turn, summary_request, tool_manifest,
+    bound_summary, build_handoff_summary_with_fallback, compact_conversation,
+    compacted_conversation, denied_result, execute_approved, execute_tool,
+    extractive_handoff_summary, handoff_summary_request, new_store, now_millis, plan,
+    plan_approved_result, revise_plan_result, run_agent_turn, should_compact,
+    should_compact_for_handoff, spawn_agent_turn, summary_request, tool_manifest,
     transcript_conversation, wait_tool_result, wait_tool_spec, AgentDecision, AgentEvent,
     AgentQuestion, AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary,
     AgentSummary, AgentToolSettings, AgentTurn, AgentTurnReport, AgentTurnState, ApprovalCard,
     ApprovalId, ArtifactRef, BashAbortHandle, CancelToken, ChatStream, ChildId, ChildOutcome,
     ChildState, ClientChatStream, CompactionConfig, CompactionCursor, CompactionError,
-    CompactionOutcome, CompletionDisposition, LoadedAgentSession, ParkSummary, ParkedCard,
-    PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanState, PlanStatus, PlanStore,
-    QuestionCard, QuestionOption, RouterToolRunner, SessionErrorInfo, SpawnError, SpawnRequest,
-    SubagentActivity, SubagentActivityKind, SubagentBackend, SubagentCard, SubagentCompletion,
-    SubagentControlError, SubagentEvent, SubagentHandle, SubagentPolicy, SubagentRunState,
-    SubagentRuntime, SubagentSession, TodoItem, TodoStatus, ToolContext, ToolDecisionTrace,
-    ToolOutcome, ToolRunner, TranscriptEntry, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd,
-    TurnInput, WaitError, WaitOutcome, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
-    COMPACTION_THRESHOLD, DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE,
-    MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA,
-    STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE, WAIT_TOOL_NAME,
+    CompactionOutcome, CompletionDisposition, LoadedAgentSession, ModelHandoffEvent,
+    ModelHandoffMode, ParkSummary, ParkedCard, PlanDraft, PlanPhase, PlanSession, PlanSnapshot,
+    PlanState, PlanStatus, PlanStore, QuestionCard, QuestionOption, RouterToolRunner,
+    SessionErrorInfo, SpawnError, SpawnRequest, SubagentActivity, SubagentActivityKind,
+    SubagentBackend, SubagentCard, SubagentCompletion, SubagentControlError, SubagentEvent,
+    SubagentHandle, SubagentPolicy, SubagentRunState, SubagentRuntime, SubagentSession, TodoItem,
+    TodoStatus, ToolContext, ToolDecisionTrace, ToolOutcome, ToolRunner, TranscriptEntry,
+    TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput, WaitError, WaitOutcome,
+    AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
+    DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE, MAX_SUMMARY_CHARS,
+    MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
+    TRANSCRIPT_FILE, WAIT_TOOL_NAME,
 };
+pub use agent::turn::estimate_conversation_tokens;
 pub use agent::{
     format_subagent_completion, question_answer_result, run_subagent_turn,
     run_subagent_turn_blocking, spawn_child_turn,
@@ -52,8 +56,9 @@ pub use agent::{
 pub use chat_types::{ToolCall, ToolCallAccumulator, ToolCallId, ToolResult, ToolSpec};
 pub use client::{
     apply_catalog_policy, apply_model_policy, classify_failure, extract_http_status,
-    is_auth_failure, is_timeout, safe_provider_label, user_message, GatewayFailure, SkarnClient,
-    ToolProbeOutcome, TIMEOUT_MARKER,
+    handoff_boundary_prompt, inject_handoff_boundary_before_last_user, is_auth_failure, is_timeout,
+    normalize_conversation_for_handoff, safe_provider_label, scrub_non_portable_thinking,
+    user_message, GatewayFailure, SkarnClient, ToolProbeOutcome, TIMEOUT_MARKER,
 };
 pub use reasoning::{
     apply_provider_reasoning_policy, infer_reasoning_capability, infer_vision_support,

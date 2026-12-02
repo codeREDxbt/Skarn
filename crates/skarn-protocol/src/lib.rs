@@ -940,6 +940,17 @@ pub enum FrontendCommand {
         provider_id: String,
         model_id: String,
     },
+    // Pass H1 — Project-wise workspace switching, Scratch mode, and mid-session model handoff.
+    SelectProject {
+        path: String,
+    },
+    ClearActiveProject,
+    HandoffSessionModel {
+        session_id: SessionId,
+        target_model_id: String,
+        #[serde(default)]
+        compact: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -990,6 +1001,38 @@ pub enum FileTreeNodeKind {
     File,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecentProjectDto {
+    pub path: String,
+    pub name: String,
+    pub last_opened_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelHandoffModeDto {
+    #[default]
+    Carried,
+    Compacted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelHandoffEventDto {
+    pub from_model_id: String,
+    pub to_model_id: String,
+    pub mode: ModelHandoffModeDto,
+    pub estimated_tokens: u64,
+    pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionModelHandedOffDto {
+    pub session_id: SessionId,
+    pub handoff: ModelHandoffEventDto,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionDto {
     pub session_id: SessionId,
     pub title: String,
@@ -1019,6 +1062,15 @@ pub struct SessionDto {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProtocolErrorDto>,
+    /// Pass H1: Owning project folder path (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// Pass H1: Durable mid-session model handoff boundaries recorded for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_events: Vec<ModelHandoffEventDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1324,15 @@ pub struct AgentSessionLiveDto {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProtocolErrorDto>,
+    /// Pass H1: Owning project folder path (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// Pass H1: Durable mid-session model handoff boundaries recorded for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_events: Vec<ModelHandoffEventDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1375,6 +1436,12 @@ pub struct AgentSessionSummaryDto {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Pass H1: Owning project folder path (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1845,6 +1912,12 @@ pub struct BootstrapState {
     /// Stage 3: turn checkpoints available for Undo/Reapply in the active workspace.
     #[serde(default)]
     pub turn_checkpoints: Vec<TurnCheckpointSummaryDto>,
+    /// Pass H1: Currently selected workspace folder path (`None` = No Project / Scratch mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_project_path: Option<String>,
+    /// Pass H1: Recently opened workspace folders persisted in settings.
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProjectDto>,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -3170,6 +3243,8 @@ pub enum FrontendEvent {
     LayaStatusChanged(LayaStatusDto),
     DecisionTelemetryLoaded(Vec<DecisionTelemetryEntryDto>),
     DecisionEvalCompleted(DecisionEvalReportDto),
+    // Pass H1 — Mid-session model context handoff event.
+    SessionModelHandedOff(SessionModelHandedOffDto),
     Error(ProtocolErrorDto),
 }
 
@@ -3388,6 +3463,9 @@ mod tests {
                     pinned: false,
                     reasoning_effort: None,
                     last_error: None,
+                    project_path: None,
+                    project_name: None,
+                    handoff_events: vec![],
                 }],
                 messages: vec![],
                 active_session_id: None,
@@ -3454,6 +3532,8 @@ mod tests {
             scoped_grants: vec![],
             rules_in_effect: vec![],
             turn_checkpoints: vec![],
+            active_project_path: None,
+            recent_projects: vec![],
         }
     }
     #[test]
@@ -3583,6 +3663,8 @@ mod tests {
             branch_name: None,
             pinned: false,
             reasoning_effort: None,
+            project_path: None,
+            project_name: None,
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
@@ -5663,5 +5745,50 @@ mod tests {
             },
             r#"{"type":"probe_model_tool_support","payload":{"provider_id":"custom","model_id":"acme/custom-chat"}}"#,
         );
+    }
+
+    #[test]
+    fn pass_h1_project_scratch_and_handoff_wire_contracts() {
+        assert_command_wire(
+            FrontendCommand::SelectProject {
+                path: "E:/Projects/Demo".into(),
+            },
+            r#"{"type":"select_project","payload":{"path":"E:/Projects/Demo"}}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::ClearActiveProject,
+            r#"{"type":"clear_active_project"}"#,
+        );
+        assert_command_wire(
+            FrontendCommand::HandoffSessionModel {
+                session_id: sid("session-1"),
+                target_model_id: "anthropic/claude-sonnet-4".into(),
+                compact: true,
+            },
+            r#"{"type":"handoff_session_model","payload":{"session_id":"session-1","target_model_id":"anthropic/claude-sonnet-4","compact":true}}"#,
+        );
+
+        let handoff = ModelHandoffEventDto {
+            from_model_id: "deepseek/deepseek-r1".into(),
+            to_model_id: "anthropic/claude-sonnet-4".into(),
+            mode: ModelHandoffModeDto::Compacted,
+            estimated_tokens: 96_000,
+            timestamp: 1_700_000_000_000,
+            summary: Some("## Goal\nContinue cleanly".into()),
+        };
+        let encoded = serde_json::to_string(&handoff).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ModelHandoffEventDto>(&encoded).unwrap(),
+            handoff
+        );
+
+        // Pre-H1 SessionDto without new fields deserializes with Scratch / empty defaults.
+        let legacy_session: SessionDto = serde_json::from_str(
+            r#"{"session_id":"session-1","title":"Old","message_ids":[],"active":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_session.project_path, None);
+        assert_eq!(legacy_session.project_name, None);
+        assert!(legacy_session.handoff_events.is_empty());
     }
 }

@@ -66,16 +66,17 @@ use skarn_protocol::{
     ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
     DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
     DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
-    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageRole, ModelDto, ModelsDto,
-    PlanApprovalDto, PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
+    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageRole, ModelCategoryDto,
+    ModelDto, ModelHandoffEventDto, ModelHandoffModeDto, ModelsDto, PlanApprovalDto,
+    PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
     QuestionPromptOptionDto, QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto,
     RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto,
-    ScopedGrantsChangedDto, SessionDto, SessionId, SkarnStatusDto, SubagentActivityDto,
-    SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
-    SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
-    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto,
-    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
-    ModelCategoryDto,
+    ScopedGrantsChangedDto, SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto,
+    SubagentActivityDto, SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto,
+    SubagentPolicyDto, SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto,
+    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
+    ToolSupportStatusDto, TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto,
+    WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -754,6 +755,25 @@ struct ChatSession {
     pinned: bool,
     reasoning_effort: Option<String>,
     last_error: Option<ProtocolErrorDto>,
+    /// Pass H1: Owning project folder (`None` = No Project / Scratch chat).
+    project_path: Option<String>,
+    /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
+    project_name: Option<String>,
+    /// Pass H1: Durable model handoff events recorded on this session.
+    handoff_events: Vec<skarn_ai::ModelHandoffEvent>,
+    /// Pass H1: Wire-level handoff boundary queued to be injected before the next user turn.
+    pending_handoff: Option<PendingModelHandoff>,
+    /// Pass H1: Compacted context bridge summary active for subsequent turns.
+    handoff_bridge_summary: Option<String>,
+    /// Pass H1: Number of transcript messages superseded by `handoff_bridge_summary`.
+    handoff_bridge_after_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingModelHandoff {
+    from_model_id: String,
+    to_model_id: String,
+    summary: Option<String>,
 }
 
 impl ChatSession {
@@ -782,6 +802,12 @@ impl ChatSession {
             pinned: false,
             reasoning_effort: None,
             last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            pending_handoff: None,
+            handoff_bridge_summary: None,
+            handoff_bridge_after_len: 0,
         }
     }
 }
@@ -860,6 +886,7 @@ pub(crate) struct SessionEngine {
     sync_grants_hook: Mutex<Option<Arc<dyn Fn(&[ScopedGrantEntry]) + Send + Sync>>>,
     scoped_policy: Arc<Mutex<ScopedPolicyStore>>,
     app_data_dir: Mutex<PathBuf>,
+    allow_scratch_store: AtomicBool,
     checkpoint_store: Mutex<Arc<TurnCheckpointStore>>,
     turn_checkpoints: Mutex<Vec<TurnCheckpointSummaryDto>>,
     active_cancel_tokens: Mutex<BTreeMap<RequestId, DecisionCancelToken>>,
@@ -941,6 +968,7 @@ impl SessionEngine {
             sync_grants_hook: Mutex::new(None),
             scoped_policy: Arc::new(Mutex::new(scoped_store)),
             app_data_dir: Mutex::new(app_data_dir),
+            allow_scratch_store: AtomicBool::new(false),
             checkpoint_store: Mutex::new(checkpoint_store),
             turn_checkpoints: Mutex::new(Vec::new()),
             active_cancel_tokens: Mutex::new(BTreeMap::new()),
@@ -995,6 +1023,7 @@ impl SessionEngine {
             .app_data_dir
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = app_data_dir.clone();
+        self.allow_scratch_store.store(true, Ordering::SeqCst);
         *self
             .checkpoint_store
             .lock()
@@ -1290,6 +1319,7 @@ impl SessionEngine {
             .app_data_dir
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir.clone();
+        self.allow_scratch_store.store(true, Ordering::SeqCst);
         *self
             .checkpoint_store
             .lock()
@@ -1354,6 +1384,36 @@ impl SessionEngine {
         RulesLoadedDto {
             session_id,
             workspace_trusted: trusted,
+            sources,
+        }
+    }
+
+    pub(crate) fn load_scratch_rules(&self, session_id: Option<SessionId>) -> RulesLoadedDto {
+        let global_path = self.global_agents_md_path();
+        let mut sources = Vec::new();
+        let mut instructions = String::new();
+        if global_path.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&global_path) {
+                if !text.trim().is_empty() {
+                    instructions = text.trim().to_owned();
+                    sources.push(RuleSourceDto {
+                        path: global_path.to_string_lossy().into_owned(),
+                        scope: RuleScopeDto::Global,
+                        active: true,
+                        inactive_reason: None,
+                        digest: None,
+                    });
+                }
+            }
+        }
+        *self
+            .rules_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            (sources.clone(), instructions, None);
+        RulesLoadedDto {
+            session_id,
+            workspace_trusted: false,
             sources,
         }
     }
@@ -1658,25 +1718,22 @@ impl SessionEngine {
     // Phase 9d — durable sessions
     // -----------------------------------------------------------------
 
-    /// The store rooted at the live workspace. No workspace means no agent
-    /// session can exist (the same rule as `SendAgent`).
-    fn store(&self) -> Option<AgentSessionStore> {
-        self.store_with_keys().ok().flatten()
-    }
-
-    /// [`Self::store`] that distinguishes a transient keyring failure
-    /// (`Err`) from "no workspace" (`Ok(None)`). The keyring error must never
-    /// be mistaken for a missing store: writing without the active key would
-    /// leak it into the durable transcript.
-    fn store_with_keys(&self) -> Result<Option<AgentSessionStore>, ()> {
+    fn current_project_metadata(&self) -> (Option<String>, Option<String>) {
         let root = self
             .workspace_root
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let Some(root) = root else {
-            return Ok(None);
-        };
+        match root {
+            Some(path) => (
+                Some(path.to_string_lossy().into_owned()),
+                Some(skarn_settings::project_basename(&path)),
+            ),
+            None => (None, None),
+        }
+    }
+
+    fn store_for_project_root(&self, root: Option<&Path>) -> Result<AgentSessionStore, ()> {
         let current = self.config.key_source.get().map_err(|_| ())?;
         if let Some(key) = current {
             self.register_subagent_redaction_key(&key);
@@ -1685,12 +1742,41 @@ impl SessionEngine {
             .subagent_redaction_keys
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(Some(
-            keys.iter()
-                .fold(AgentSessionStore::new(root), |store, key| {
-                    store.with_redaction_key(key)
-                }),
-        ))
+        let base_store = match root {
+            Some(project_root) => AgentSessionStore::new(project_root),
+            None => {
+                let scratch_dir = self
+                    .app_data_dir
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .join("scratch-sessions");
+                AgentSessionStore::from_store_root(scratch_dir)
+            }
+        };
+        Ok(keys
+            .iter()
+            .fold(base_store, |store, key| store.with_redaction_key(key)))
+    }
+
+    /// The store rooted at the live workspace, or `<app_data_dir>/scratch-sessions`
+    /// when in Scratch (`No Project`) mode.
+    fn store(&self) -> Option<AgentSessionStore> {
+        self.store_with_keys().ok().flatten()
+    }
+
+    /// [`Self::store`] that distinguishes a transient keyring failure (`Err`)
+    /// from an unconfigured store (`Ok(None)`). Writing without the active key
+    /// would leak it into the durable transcript.
+    fn store_with_keys(&self) -> Result<Option<AgentSessionStore>, ()> {
+        let root = self
+            .workspace_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if root.is_none() && !self.allow_scratch_store.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.store_for_project_root(root.as_deref()).map(Some)
     }
 
     /// Append one live transcript record. A transient keyring failure queues
@@ -1780,6 +1866,8 @@ impl SessionEngine {
                     branch_name: summary.branch_name,
                     pinned: summary.pinned,
                     reasoning_effort: summary.reasoning_effort,
+                    project_path: summary.project_path,
+                    project_name: summary.project_name,
                 })
             })
             .collect()
@@ -1965,10 +2053,12 @@ impl SessionEngine {
         }
         let mut session = ChatSession::new(title, now);
         session.mode = AgentModeDto::AskBeforeChanges;
-        session.model = state.model;
+        session.model = state.model.clone();
         session.durable = true;
         session.branch_name = branch_name;
         session.reasoning_effort = validated_effort;
+        session.project_path = state.project_path;
+        session.project_name = state.project_name;
         let mut inner = self
             .inner
             .lock()
@@ -2404,6 +2494,9 @@ impl SessionEngine {
         session.pinned = loaded.state.pinned;
         session.reasoning_effort = loaded.state.reasoning_effort.clone();
         session.last_error = loaded.state.last_error.as_ref().map(protocol_error_from_session_info);
+        session.project_path = loaded.state.project_path.clone();
+        session.project_name = loaded.state.project_name.clone();
+        session.handoff_events = loaded.state.handoff_events.clone();
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -2424,6 +2517,22 @@ impl SessionEngine {
         session.compaction = loaded.state.compaction;
         session.messages = stored_transcript(&loaded.transcript.entries);
         session.durable_entries = session.messages.len();
+        let mut msg_count_seen = 0usize;
+        for entry in &loaded.transcript.entries {
+            match entry {
+                TranscriptEntry::ModelHandoff { mode, summary, .. } => {
+                    if *mode == skarn_ai::ModelHandoffMode::Compacted {
+                        if let Some(text) = summary {
+                            session.handoff_bridge_summary = Some(text.clone());
+                            session.handoff_bridge_after_len = msg_count_seen;
+                        }
+                    }
+                }
+                _ => {
+                    msg_count_seen += 1;
+                }
+            }
+        }
         // A restored park is shown once. It has no live request, so any
         // decision expires instead of executing (see `agent_decision`).
         if let Some(park) = loaded.state.parks.first() {
@@ -2752,6 +2861,326 @@ impl SessionEngine {
         }
     }
 
+    pub(crate) fn handoff_session_model<R: tauri::Runtime>(
+        &self,
+        log: &EventLog,
+        app: &tauri::AppHandle<R>,
+        session_id: &SessionId,
+        target_model_id: &str,
+        compact: bool,
+        request_id: Option<RequestId>,
+    ) -> Result<Option<ModelHandoffEventDto>, ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let trimmed = target_model_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 {
+            return Err(ProtocolErrorDto {
+                code: "invalid_model".into(),
+                message: "Target model id must be 1..=512 non-whitespace characters.".into(),
+                retryable: false,
+                ..Default::default()
+            });
+        }
+        let target_model = self.resolve_model_for_dispatch(Some(trimmed))?;
+        let base_url = self.base_url();
+        let (recorded_event, should_flush) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !inner.sessions.contains_key(session_id) {
+                let loaded = self.load_session_from_disk(session_id)?;
+                inner.sessions.insert(session_id.clone(), loaded);
+            }
+            let has_active = inner
+                .active
+                .values()
+                .any(|active| active.session_id() == session_id);
+            let is_active_session = inner.active_session.as_ref() == Some(session_id);
+            let (recorded_event, durable) = {
+                let session = inner
+                    .sessions
+                    .get_mut(session_id)
+                    .ok_or_else(|| unknown_session(session_id))?;
+                if session.active_request.is_some() || has_active {
+                    return Err(session_busy());
+                }
+                let prior_len = session.messages.len();
+                let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
+                let transition = self.prepare_session_handoff_in_memory(
+                    session,
+                    &base_url,
+                    &target_model,
+                    compact,
+                    prior_len,
+                    &todos_snap,
+                );
+                session.model = Some(target_model.id.clone());
+                session.updated_at = skarn_ai::now_millis();
+                (transition.recorded_event, session.durable)
+            };
+            if is_active_session {
+                inner.active_model = Some(target_model.id.clone());
+            }
+            (recorded_event, durable)
+        };
+        if let Some(ref ev) = recorded_event {
+            self.persist_and_emit_handoff(log, app, session_id, ev, request_id);
+        } else if should_flush {
+            self.flush_session(session_id);
+        }
+        let keys = self
+            .subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(recorded_event.map(|ev| scrub_serializable(handoff_event_dto(&ev), &keys)))
+    }
+
+    fn prepare_session_handoff_in_memory(
+        &self,
+        session: &mut ChatSession,
+        base_url: &str,
+        target_model: &Model,
+        force_compact: bool,
+        prior_len: usize,
+        todos: &[skarn_ai::TodoItem],
+    ) -> HandoffTransition {
+        let prior_slice = &session.messages[..prior_len.min(session.messages.len())];
+        let has_prior_turn = prior_slice
+            .iter()
+            .any(|msg| msg.role != MessageRole::System);
+        if !has_prior_turn {
+            return HandoffTransition::default();
+        }
+        // Check if an explicit `HandoffSessionModel` already queued a boundary
+        // waiting for the very next user turn.
+        if let Some(pending) = session.pending_handoff.take() {
+            if pending.to_model_id == target_model.id {
+                return HandoffTransition {
+                    recorded_event: None,
+                    wire_notice: Some(pending),
+                    normalize_history: true,
+                    summary_already_bridged: session.handoff_bridge_summary.is_some(),
+                };
+            }
+            // Switched again to another model before sending: fall through using
+            // the intermediate queued target as `from_model_id`.
+            let estimated = skarn_ai::estimate_conversation_tokens(&conversation_tail_slice(
+                session, prior_len,
+            )) as u64;
+            return self.create_handoff_transition(
+                session,
+                base_url,
+                pending.from_model_id,
+                target_model,
+                force_compact,
+                prior_len,
+                estimated,
+                todos,
+            );
+        }
+
+        // Determine the model that generated the prior turn(s).
+        let previous_model = prior_slice
+            .iter()
+            .rev()
+            .find_map(|msg| msg.model_id.clone())
+            .or_else(|| {
+                session
+                    .handoff_events
+                    .last()
+                    .map(|ev| ev.to_model_id.clone())
+            })
+            .or_else(|| session.model.clone());
+
+        let Some(from_model_id) = previous_model else {
+            return HandoffTransition {
+                normalize_history: !session.handoff_events.is_empty(),
+                ..Default::default()
+            };
+        };
+
+        if from_model_id == target_model.id && !force_compact {
+            return HandoffTransition {
+                normalize_history: !session.handoff_events.is_empty(),
+                ..Default::default()
+            };
+        }
+
+        let conv_slice = conversation_tail_slice(session, prior_len);
+        let estimated = skarn_ai::estimate_conversation_tokens(&conv_slice) as u64;
+        self.create_handoff_transition(
+            session,
+            base_url,
+            from_model_id,
+            target_model,
+            force_compact,
+            prior_len,
+            estimated,
+            todos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_handoff_transition(
+        &self,
+        session: &mut ChatSession,
+        base_url: &str,
+        from_model_id: String,
+        target_model: &Model,
+        force_compact: bool,
+        prior_len: usize,
+        estimated_tokens: u64,
+        todos: &[skarn_ai::TodoItem],
+    ) -> HandoffTransition {
+        let target_cw = target_model
+            .context_window
+            .or_else(|| skarn_ai::known_context_window(&target_model.id));
+        let use_compact =
+            skarn_ai::should_compact_for_handoff(estimated_tokens, target_cw, force_compact);
+        let conv_slice = conversation_tail_slice(session, prior_len);
+        let summary = if use_compact {
+            Some(self.try_model_handoff_summary(base_url, &from_model_id, &conv_slice, todos))
+        } else {
+            None
+        };
+        let mode = if use_compact {
+            skarn_ai::ModelHandoffMode::Compacted
+        } else {
+            skarn_ai::ModelHandoffMode::Carried
+        };
+        let event = skarn_ai::ModelHandoffEvent {
+            from_model_id: from_model_id.clone(),
+            to_model_id: target_model.id.clone(),
+            mode,
+            estimated_tokens,
+            timestamp: skarn_ai::now_millis(),
+            summary: summary.clone(),
+        };
+        session.handoff_events.push(event.clone());
+        let summary_already_bridged = if use_compact {
+            session.handoff_bridge_summary = summary.clone();
+            session.handoff_bridge_after_len = prior_len;
+            true
+        } else {
+            false
+        };
+        let notice = PendingModelHandoff {
+            from_model_id,
+            to_model_id: target_model.id.clone(),
+            summary,
+        };
+        // If called from `HandoffSessionModel`, `pending_handoff` holds the
+        // wire notice until the next user turn consumes it. When called inline
+        // from `send_*_inner`, caller immediately consumes `transition.wire_notice`.
+        session.pending_handoff = Some(notice.clone());
+        HandoffTransition {
+            recorded_event: Some(event),
+            wire_notice: Some(notice),
+            normalize_history: true,
+            summary_already_bridged,
+        }
+    }
+
+    fn try_model_handoff_summary(
+        &self,
+        base_url: &str,
+        from_model_id: &str,
+        conversation: &[ChatMessage],
+        todos: &[skarn_ai::TodoItem],
+    ) -> String {
+        let key_opt = self.config.key_source.get().ok().flatten();
+        let base_url = base_url.to_owned();
+        let allow_network =
+            !self.trust.effective_local_only() || is_loopback_base_url(&base_url);
+        let Some(api_key) = key_opt.filter(|k| !k.trim().is_empty()) else {
+            return skarn_ai::extractive_handoff_summary(conversation, todos);
+        };
+        if !allow_network || from_model_id.trim().is_empty() || from_model_id == "unknown" {
+            return skarn_ai::extractive_handoff_summary(conversation, todos);
+        }
+        let from_id = from_model_id.to_owned();
+        let conv_owned = conversation.to_vec();
+        let todos_owned = todos.to_vec();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return skarn_ai::extractive_handoff_summary(&conv_owned, &todos_owned);
+            };
+            rt.block_on(async move {
+                let mut stream = skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(
+                    &base_url,
+                    &api_key,
+                ));
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    skarn_ai::build_handoff_summary_with_fallback(
+                        Some(&mut stream),
+                        &from_id,
+                        &conv_owned,
+                        &todos_owned,
+                    ),
+                )
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(_) => skarn_ai::extractive_handoff_summary(&conv_owned, &todos_owned),
+                }
+            })
+        })
+        .join()
+        .unwrap_or_else(|_| skarn_ai::extractive_handoff_summary(conversation, todos))
+    }
+
+    fn persist_and_emit_handoff<R: tauri::Runtime>(
+        &self,
+        log: &EventLog,
+        app: &tauri::AppHandle<R>,
+        session_id: &SessionId,
+        event: &skarn_ai::ModelHandoffEvent,
+        request_id: Option<RequestId>,
+    ) {
+        let is_durable = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.durable);
+        if is_durable {
+            let _ = self.append_transcript(
+                session_id,
+                TranscriptEntry::ModelHandoff {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: event.timestamp,
+                    from_model_id: event.from_model_id.clone(),
+                    to_model_id: event.to_model_id.clone(),
+                    mode: event.mode,
+                    estimated_tokens: event.estimated_tokens,
+                    summary: event.summary.clone(),
+                },
+            );
+            self.flush_session(session_id);
+        }
+        let keys = self
+            .subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let dto = scrub_serializable(handoff_event_dto(event), &keys);
+        log.record_session(
+            app,
+            FrontendEvent::SessionModelHandedOff(SessionModelHandedOffDto {
+                session_id: session_id.clone(),
+                handoff: dto,
+            }),
+            request_id,
+            session_id.clone(),
+        );
+    }
+
     /// The bootstrap's `chat` block: every session, the flattened
     /// transcript, the live request/turn ids, the newest parked approval,
     /// and the active session's authoritative todos.
@@ -2847,6 +3276,17 @@ impl SessionEngine {
                         .map(|err| scrub_serializable(err.clone(), &keys))
                 } else {
                     None
+                },
+                project_path: session.project_path.clone(),
+                project_name: session.project_name.clone(),
+                handoff_events: if key_available {
+                    session
+                        .handoff_events
+                        .iter()
+                        .map(|ev| scrub_serializable(handoff_event_dto(ev), &keys))
+                        .collect()
+                } else {
+                    Vec::new()
                 },
             });
             for message in &session.messages {
@@ -3027,6 +3467,13 @@ impl SessionEngine {
                     pinned: session.pinned,
                     reasoning_effort: session.reasoning_effort.clone(),
                     last_error: session.last_error.clone(),
+                    project_path: session.project_path.clone(),
+                    project_name: session.project_name.clone(),
+                    handoff_events: session
+                        .handoff_events
+                        .iter()
+                        .map(handoff_event_dto)
+                        .collect(),
                 }
             })
             .collect()
@@ -3287,43 +3734,80 @@ impl SessionEngine {
         }
         let api_key = self.fetch_api_key()?;
         let model = self.resolve_model_for_dispatch(payload.model_id.as_deref())?;
-        let model_id = model.id;
+        let model_id = model.id.clone();
+        let project_meta = self.current_project_metadata();
+        let base_url = self.base_url();
 
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(target) = &retry {
-            truncate_for_retry(&mut inner, target)?;
-        }
-        let spec = RetrySpec::Chat {
-            model_id: payload.model_id.clone(),
+        let (recorded_handoff, conversation) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(target) = &retry {
+                truncate_for_retry(&mut inner, target)?;
+            }
+            let spec = RetrySpec::Chat {
+                model_id: payload.model_id.clone(),
+            };
+            let session = begin_turn(
+                &mut inner,
+                &request_id,
+                &payload.session_id,
+                &payload.message,
+                Some(spec),
+            )?;
+            if session.project_path.is_none() && project_meta.0.is_some() {
+                session.project_path = project_meta.0;
+                session.project_name = project_meta.1;
+            }
+            let prior_len = session.messages.len().saturating_sub(1);
+            let todos_snap = skarn_ai::plan::snapshot(&session.plan_store).todos;
+            let transition = self.prepare_session_handoff_in_memory(
+                session,
+                &base_url,
+                &model,
+                false,
+                prior_len,
+                &todos_snap,
+            );
+            session.model = Some(model_id.clone());
+            let mut tail = conversation_tail_for_turn(session);
+            if transition.normalize_history {
+                skarn_ai::normalize_conversation_for_handoff(&mut tail);
+            }
+            if let Some(pending) = &transition.wire_notice {
+                skarn_ai::inject_handoff_boundary_before_last_user(
+                    &mut tail,
+                    &pending.from_model_id,
+                    &pending.to_model_id,
+                    if transition.summary_already_bridged {
+                        None
+                    } else {
+                        pending.summary.as_deref()
+                    },
+                );
+            }
+            let turn_id = fresh_turn_id();
+            let message_id = fresh_message_id();
+            let request = ChatRequest::new(model_id, tail);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            inner.active.insert(
+                request_id.clone(),
+                ActiveRequest::Chat {
+                    session_id: payload.session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    cancel: cancel_tx,
+                },
+            );
+            (
+                transition.recorded_event,
+                (turn_id, message_id, request, cancel_rx),
+            )
         };
-        let session = begin_turn(
-            &mut inner,
-            &request_id,
-            &payload.session_id,
-            &payload.message,
-            Some(spec),
-        )?;
-        session.model = Some(model_id.clone());
-        // One turn, one streaming assistant message. The conversation is
-        // the transcript's tail — `begin_turn` already landed the user's
-        // message on it.
-        let turn_id = fresh_turn_id();
-        let message_id = fresh_message_id();
-        let conversation: Vec<ChatMessage> = conversation_tail(session);
-        let request = ChatRequest::new(model_id, conversation);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        inner.active.insert(
-            request_id.clone(),
-            ActiveRequest::Chat {
-                session_id: payload.session_id.clone(),
-                turn_id: turn_id.clone(),
-                cancel: cancel_tx,
-            },
-        );
-        drop(inner);
+        if let Some(ev) = recorded_handoff {
+            self.persist_and_emit_handoff(&log, &app, &payload.session_id, &ev, Some(request_id.clone()));
+        }
+        let (turn_id, message_id, request, cancel_rx) = conversation;
 
         tauri::async_runtime::spawn(chat_relay(ChatRelayCtx {
             log,
@@ -3645,14 +4129,16 @@ impl SessionEngine {
         let validated_images = validate_attachments(&payload.attachments)?;
         let api_key = self.fetch_api_key()?;
         let mut model = self.resolve_model_for_dispatch(payload.model_id.as_deref())?;
-        let root = self
+        let workspace_root_opt = self
             .workspace_root
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .ok_or_else(no_workspace)?;
-        let branch_name = skarn_git::open_repo(&root)
-            .ok()
+            .clone();
+        let has_workspace = workspace_root_opt.is_some();
+        let project_meta = self.current_project_metadata();
+        let branch_name = workspace_root_opt
+            .as_ref()
+            .and_then(|root| skarn_git::open_repo(root).ok())
             .and_then(|repo| repo.current_branch());
         let base_url = self.base_url();
         let catalog_snapshot = self.catalog_models();
@@ -3691,6 +4177,16 @@ impl SessionEngine {
             &payload.prompt,
             Some(spec),
         )?;
+        let prior_len = session.messages.len().saturating_sub(1);
+        let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
+        let transition = self.prepare_session_handoff_in_memory(
+            session,
+            &base_url,
+            &model,
+            false,
+            prior_len,
+            &open_todos,
+        );
         // Mode and model are durable session facts. Full access is not: the
         // flag lives only in this `ChatSession` and is reset on switch/new.
         session.model = Some(model.id.clone());
@@ -3698,6 +4194,10 @@ impl SessionEngine {
         session.auto_approve = matches!(payload.mode, AgentModeDto::FullAccess);
         session.durable = true;
         session.updated_at = skarn_ai::now_millis();
+        if session.project_path.is_none() && project_meta.0.is_some() {
+            session.project_path = project_meta.0;
+            session.project_name = project_meta.1;
+        }
         if session.branch_name.is_none() {
             session.branch_name = branch_name;
         }
@@ -3716,8 +4216,22 @@ impl SessionEngine {
             session.pending_tool_name = None;
             session.restored_park = false;
         }
-        let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
-        let mut tail = conversation_tail(session);
+        let mut tail = conversation_tail_for_turn(session);
+        if transition.normalize_history {
+            skarn_ai::normalize_conversation_for_handoff(&mut tail);
+        }
+        if let Some(pending) = &transition.wire_notice {
+            skarn_ai::inject_handoff_boundary_before_last_user(
+                &mut tail,
+                &pending.from_model_id,
+                &pending.to_model_id,
+                if transition.summary_already_bridged {
+                    None
+                } else {
+                    pending.summary.as_deref()
+                },
+            );
+        }
         if !validated_images.is_empty() {
             if let Some(last) = tail.last_mut() {
                 if last.role == skarn_ai::Role::User {
@@ -3728,7 +4242,13 @@ impl SessionEngine {
         let plan_store = session.plan_store.clone();
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
-        let rules_dto = self.load_and_cache_rules(&root, self.trust.is_trusted());
+        if let Some(ev) = transition.recorded_event {
+            self.persist_and_emit_handoff(&log, &app, &payload.session_id, &ev, Some(request_id.clone()));
+        }
+        let rules_dto = match workspace_root_opt.as_ref() {
+            Some(root) => self.load_and_cache_rules(root, self.trust.is_trusted()),
+            None => self.load_scratch_rules(Some(payload.session_id.clone())),
+        };
         let rules_instructions = self
             .rules_state
             .lock()
@@ -3745,7 +4265,8 @@ impl SessionEngine {
             effective_local_only,
             effective_local_only,
         );
-        let sys_prompt = system_prompt(&payload, &root, &rules_instructions);
+        let sys_prompt =
+            system_prompt_for_scope(&payload, workspace_root_opt.as_deref(), &rules_instructions);
         let mut conversation: Vec<ChatMessage> = vec![ChatMessage::system(sys_prompt)];
         conversation.extend(tail);
         self.flush_session(&payload.session_id);
@@ -3780,7 +4301,7 @@ impl SessionEngine {
             input = input.with_reasoning_effort(effort.clone());
         }
         let mut tool_settings = agent_tool_settings(&self.config.agent, self.brave_key());
-        tool_settings.workspace_trusted = self.trust.is_trusted();
+        tool_settings.workspace_trusted = has_workspace && self.trust.is_trusted();
         tool_settings.local_only = effective_local_only;
         // §19.3: a child never inherits the parent's command allowlist or
         // session auto-approve grant: `full` means writes and bash still card
@@ -3791,26 +4312,33 @@ impl SessionEngine {
         };
         self.register_subagent_redaction_key(&api_key);
         let orchestrator = self.build_decision_orchestrator();
+        let scratch_root = self
+            .app_data_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .join("scratch-workspace");
+        let tool_root = workspace_root_opt.clone().unwrap_or(scratch_root);
         let backend: Arc<dyn skarn_ai::SubagentBackend> = Arc::new(DesktopSubagentBackend {
-            root: root.clone(),
+            root: tool_root.clone(),
+            has_workspace,
             settings: child_settings,
             base_url: self.base_url(),
             api_key: api_key.clone(),
             orchestrator: Arc::clone(&orchestrator),
         });
-        let checkpoint_store = self
-            .checkpoint_store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let ws_id = workspace_id_for(&root);
-        let tools = RouterToolRunner::new(
+        let tool_ctx = if let Some(ref root) = workspace_root_opt {
+            let checkpoint_store = self
+                .checkpoint_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let ws_id = workspace_id_for(root);
             ToolContext::new(root.clone(), tool_settings)
                 .with_plan(plan_store)
                 .with_subagents(self.subagents.clone(), payload.session_id.as_str())
                 .with_subagent_backend(backend, model.clone(), caps.clone())
                 .with_permission_mode(perm_mode)
-                .with_workspace_reader(self.workspace_reader_for(&root))
+                .with_workspace_reader(self.workspace_reader_for(root))
                 .with_orchestrator(orchestrator)
                 .with_scoped_policy(Arc::clone(&self.scoped_policy))
                 .with_checkpoint_store(
@@ -3819,8 +4347,19 @@ impl SessionEngine {
                     payload.session_id.as_str(),
                     turn_id.as_str(),
                 )
-                .with_cancel_token(cancel_token.clone()),
-        );
+                .with_cancel_token(cancel_token.clone())
+        } else {
+            ToolContext::new(tool_root, tool_settings)
+                .with_has_workspace(false)
+                .with_plan(plan_store)
+                .with_subagents(self.subagents.clone(), payload.session_id.as_str())
+                .with_subagent_backend(backend, model.clone(), caps.clone())
+                .with_permission_mode(perm_mode)
+                .with_orchestrator(orchestrator)
+                .with_scoped_policy(Arc::clone(&self.scoped_policy))
+                .with_cancel_token(cancel_token.clone())
+        };
+        let tools = RouterToolRunner::new(tool_ctx);
         self.active_cancel_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6137,6 +6676,7 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
 /// router per child turn. It deliberately carries no session approval grant.
 struct DesktopSubagentBackend {
     root: PathBuf,
+    has_workspace: bool,
     settings: skarn_ai::AgentToolSettings,
     base_url: String,
     api_key: String,
@@ -6152,6 +6692,7 @@ impl skarn_ai::SubagentBackend for DesktopSubagentBackend {
 
     fn tools(&self, policy: skarn_ai::SubagentPolicy) -> Result<Box<dyn ToolRunner>, String> {
         let context = ToolContext::new(self.root.clone(), self.settings.clone())
+            .with_has_workspace(self.has_workspace)
             .with_policy(policy)
             .with_orchestrator(Arc::clone(&self.orchestrator));
         Ok(Box::new(RouterToolRunner::new(context)))
@@ -6223,9 +6764,18 @@ fn validate_attachments(
 /// reasoning-depth line, the user's extra instructions, and the editor
 /// reference (path/language/selection/dirty — never the file text; the
 /// tools read the bytes).
+#[cfg(test)]
 fn system_prompt(
     payload: &skarn_protocol::AgentRequestDto,
     root: &Path,
+    rules_instructions: &str,
+) -> String {
+    system_prompt_for_scope(payload, Some(root), rules_instructions)
+}
+
+fn system_prompt_for_scope(
+    payload: &skarn_protocol::AgentRequestDto,
+    root: Option<&Path>,
     rules_instructions: &str,
 ) -> String {
     let depth_instructions = match payload.reasoning_effort.as_deref() {
@@ -6382,10 +6932,15 @@ fn system_prompt(
         None => String::new(),
     };
 
+    let workspace_line = match root {
+        Some(path) => format!("Workspace Root: {}", path.display()),
+        None => "Workspace Mode: No Project attached (Scratch Mode). Do not assume workspace files exist; web_search, web_fetch, reasoning, todo tools, planning, and copyable fenced code blocks work normally. If a task requires reading or modifying local project files, ask the user to attach or select a project folder first.".to_owned(),
+    };
+
     format!(
         "You are Skarn, an autonomous coding agent in Skarn.\n\
          Operating System: Windows. Shell: PowerShell.\n\
-         Workspace Root: {}\n\
+         {}\n\
          Available tools: read_file, list_dir, fuzzy_find, search_files, write_file, edit_file, delete_file, bash, web_search, web_fetch, run_workflow, enter_plan_mode, exit_plan_mode, todo_read, todo_write, spawn_subagent, wait, send_message, ask_user_question.\n\
          Instructions:\n\
          1. You can read and change the project. Use `list_dir`, `fuzzy_find`, `search_files`, and `read_file` to inspect it, then `write_file`, `edit_file`, or `delete_file` to make the change.\n\
@@ -6397,7 +6952,7 @@ fn system_prompt(
          7. Use `spawn_subagent` for a bounded independent task. Give each child a short `name`; it labels the child session and its title-bar pet. For fan-out, parallelize, or independent work, call `spawn_subagent` several times with `background: true` in one round, then collect with `wait`. Default policy is read-only; use full only for delegated edits. Children cannot spawn children. Full child writes/bash still require individual approval.\n\
          8. Copy-Paste Output Blocks: Always emit copyable code, terminal commands, configs, or reusable prompts inside fenced code blocks with an explicit language tag (`powershell`, `bash`, `rust`, `ts`, `json`, `markdown`, `text`, etc.). For multi-file or multi-step outputs, optionally include a short label in the fence info string (e.g. `title=\"path/to/file.rs\"` or `title=\"PowerShell\"`). When a copyable block itself contains 3-backtick code fences (e.g. prompts or Markdown), wrap the outer block in 4+ backticks so inner fences never break rendering or copy-paste. Keep runnable command blocks clean with no leading `$ `, `PS> `, or line numbers mixed into copyable code.\n\
          {}{}{}{}{}",
-        root.display(),
+        workspace_line,
         approval_note,
         depth_instructions,
         custom_sys,
@@ -6496,6 +7051,11 @@ fn truncate_for_retry(
         return Err(not_a_user_message(&target.message_id));
     }
     session.messages.truncate(index);
+    if index <= session.handoff_bridge_after_len {
+        session.handoff_bridge_after_len = 0;
+        session.handoff_bridge_summary = None;
+    }
+    session.pending_handoff = None;
     Ok(())
 }
 
@@ -6518,37 +7078,76 @@ fn push_message(
         ok: true,
         timestamp: skarn_ai::now_millis(),
     });
-    // The transcript keeps the full history; the in-memory tail is what
-    // the request needs. Never re-append a message that was already
-    // written. Request construction bounds context independently of presentation.
 }
 
-/// The trailing transcript as request messages. Tool-call/tool-result
-/// pairing is preserved for restored sessions (Z3's live-only behaviour
-/// would lose the model's own tool context on resume).
-fn conversation_tail(session: &ChatSession) -> Vec<ChatMessage> {
-    session
-        .messages
+#[derive(Default)]
+struct HandoffTransition {
+    recorded_event: Option<skarn_ai::ModelHandoffEvent>,
+    wire_notice: Option<PendingModelHandoff>,
+    normalize_history: bool,
+    summary_already_bridged: bool,
+}
+
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+fn stored_message_to_chat(message: &StoredMessage) -> ChatMessage {
+    let mut chat = match message.role {
+        MessageRole::User => ChatMessage::user(&message.text),
+        MessageRole::Assistant => ChatMessage::assistant(&message.text),
+        MessageRole::Tool => ChatMessage::tool_result(
+            message.tool_call_id.clone().unwrap_or_default(),
+            &message.text,
+        ),
+        MessageRole::System => ChatMessage::system(&message.text),
+    };
+    if message.role == MessageRole::Assistant {
+        chat.tool_calls = message.tool_calls.clone();
+    }
+    chat
+}
+
+fn conversation_tail_slice(session: &ChatSession, end_len: usize) -> Vec<ChatMessage> {
+    let bounded_end = end_len.min(session.messages.len());
+    let start = if session.handoff_bridge_summary.is_some()
+        && session.handoff_bridge_after_len <= bounded_end
+    {
+        session.handoff_bridge_after_len
+    } else {
+        0
+    };
+    let slice = &session.messages[start..bounded_end];
+    let mut tail: Vec<ChatMessage> = slice
         .iter()
         .rev()
         .take(REQUEST_HISTORY_MESSAGES)
         .rev()
-        .map(|message| {
-            let mut chat = match message.role {
-                MessageRole::User => ChatMessage::user(&message.text),
-                MessageRole::Assistant => ChatMessage::assistant(&message.text),
-                MessageRole::Tool => ChatMessage::tool_result(
-                    message.tool_call_id.clone().unwrap_or_default(),
-                    &message.text,
-                ),
-                MessageRole::System => ChatMessage::system(&message.text),
-            };
-            if message.role == MessageRole::Assistant {
-                chat.tool_calls = message.tool_calls.clone();
-            }
-            chat
-        })
-        .collect()
+        .map(stored_message_to_chat)
+        .collect();
+    while tail.first().is_some_and(|m| m.role == skarn_ai::Role::Tool) {
+        tail.remove(0);
+    }
+    if let Some(ref bridge) = session.handoff_bridge_summary {
+        if start == session.handoff_bridge_after_len && !bridge.trim().is_empty() {
+            tail.insert(
+                0,
+                ChatMessage::system(format!(
+                    "Compacted handoff context bridge from prior turns:\n\n{bridge}"
+                )),
+            );
+        }
+    }
+    tail
+}
+
+fn conversation_tail_for_turn(session: &ChatSession) -> Vec<ChatMessage> {
+    conversation_tail_slice(session, session.messages.len())
 }
 
 fn title_from(text: &str) -> String {
@@ -6639,7 +7238,7 @@ fn stored_message(message: &ChatMessage, timestamp: u64) -> StoredMessage {
 fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
     entries
         .iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let (message, ok, model_id) = match entry {
                 TranscriptEntry::User { content, .. } => (ChatMessage::user(content), true, None),
                 TranscriptEntry::Assistant {
@@ -6663,14 +7262,29 @@ fn stored_transcript(entries: &[TranscriptEntry]) -> Vec<StoredMessage> {
                     ok,
                     ..
                 } => (ChatMessage::tool_result(call_id, content), *ok, None),
+                TranscriptEntry::ModelHandoff { .. } => return None,
             };
             let mut stored = stored_message(&message, entry.timestamp());
             stored.message_id = MessageId::new(entry.id()).unwrap_or_else(|_| fresh_message_id());
             stored.ok = ok;
             stored.model_id = model_id;
-            stored
+            Some(stored)
         })
         .collect()
+}
+
+fn handoff_event_dto(event: &skarn_ai::ModelHandoffEvent) -> ModelHandoffEventDto {
+    ModelHandoffEventDto {
+        from_model_id: event.from_model_id.clone(),
+        to_model_id: event.to_model_id.clone(),
+        mode: match event.mode {
+            skarn_ai::ModelHandoffMode::Carried => ModelHandoffModeDto::Carried,
+            skarn_ai::ModelHandoffMode::Compacted => ModelHandoffModeDto::Compacted,
+        },
+        estimated_tokens: event.estimated_tokens,
+        timestamp: event.timestamp,
+        summary: event.summary.clone(),
+    }
 }
 
 fn session_error_info_from_protocol(err: &ProtocolErrorDto) -> skarn_ai::SessionErrorInfo {
@@ -6727,6 +7341,9 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
             .last_error
             .as_ref()
             .map(session_error_info_from_protocol),
+        project_path: session.project_path.clone(),
+        project_name: session.project_name.clone(),
+        handoff_events: session.handoff_events.clone(),
     }
 }
 
@@ -8232,18 +8849,60 @@ mod tests {
     }
 
     #[test]
-    fn send_agent_without_a_workspace_fails_no_workspace() {
+    fn send_agent_in_scratch_mode_guides_fs_tools_without_raw_error() {
         let app = mock_app_handle();
-        let state = DesktopState::with_settings(skarn_settings::Settings::default());
-        let error = state
+        let app_data_dir = temp_workspace("scratch-mode-agent");
+        let settings_path = app_data_dir.join("settings.json");
+        let server = mock_gateway(
+            vec![
+                (
+                    "no_project_attached",
+                    answer_round_sse("Please attach a project folder first.", 0.001),
+                ),
+                (
+                    "create hello.txt",
+                    tool_round_sse(
+                        &[(
+                            "c1",
+                            "write_file",
+                            r#"{"path":"hello.txt","content":"hi"}"#,
+                        )],
+                        "calling write_file",
+                        0.001,
+                    ),
+                ),
+            ],
+            true,
+        );
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        seed_supported_test_model(&state);
+        assert_eq!(state.bootstrap().active_project_path, None);
+
+        state
             .dispatch(
                 &app,
-                envelope(&state, send_agent("agent-1", "session-1", "fix it")),
+                envelope(&state, send_agent("agent-scratch-1", "sess-scratch-1", "create hello.txt")),
             )
-            .expect_err("no root is a typed refusal");
-        assert_eq!(error.code, "no_workspace");
-        assert!(!error.retryable);
-        assert!(state.events_after(0).is_empty());
+            .expect("agent turn runs cleanly in Scratch mode");
+        let events = wait_for(&state, |event| {
+            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "agent-scratch-1")
+        });
+        assert!(events.iter().any(|e| matches!(
+            &e.payload,
+            FrontendEvent::ToolResult(tr) if tr.is_err && tr.result_summary.contains("no_project_attached")
+        )));
+        let boot = state.bootstrap();
+        let sess = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id.as_str() == "sess-scratch-1")
+            .unwrap();
+        assert_eq!(sess.project_path, None);
+        assert_eq!(sess.project_name, None);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
     }
 
     #[test]
@@ -13212,6 +13871,449 @@ mod tests {
 
         let disk_cleared = store.load_state(sess_id.as_str()).unwrap().unwrap();
         assert!(disk_cleared.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn pass_h1_project_and_scratch_persistence_preserves_metadata_across_reloads() {
+        let app = mock_app_handle();
+        let proj_a = temp_workspace("h1-proj-alpha");
+        let proj_b = temp_workspace("h1-proj-beta");
+        let app_data_dir = temp_workspace("h1-proj-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+        let server = mock_gateway(
+            vec![
+                ("alpha prompt", answer_round_sse("alpha ok", 0.001)),
+                ("beta prompt", answer_round_sse("beta ok", 0.001)),
+                ("scratch prompt", answer_round_sse("scratch ok", 0.001)),
+            ],
+            false,
+        );
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+
+        let state = desktop_with_settings_path(settings_path.clone());
+        seed_supported_test_model(&state);
+
+        // Project A
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: proj_a.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .expect("select Project A");
+        let boot_a = state.bootstrap();
+        assert!(boot_a.active_project_path.is_some());
+        let sess_a = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new session in Project A")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        state
+            .dispatch(
+                &app,
+                envelope(&state, send_agent("req-a", sess_a.as_str(), "alpha prompt")),
+            )
+            .unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-a")
+        });
+
+        // Switch to Project B -> Project A chat stays preserved on disk
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: proj_b.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .expect("select Project B");
+        let sess_b = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new session in Project B")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        state
+            .dispatch(
+                &app,
+                envelope(&state, send_agent("req-b", sess_b.as_str(), "beta prompt")),
+            )
+            .unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-b")
+        });
+
+        // Clear active project -> Scratch / No Project mode
+        state
+            .dispatch(&app, envelope(&state, FrontendCommand::ClearActiveProject))
+            .expect("clear_active_project");
+        let boot_scratch = state.bootstrap();
+        assert_eq!(boot_scratch.active_project_path, None);
+        assert_eq!(boot_scratch.recent_projects.len(), 2);
+
+        let sess_s = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new scratch session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        state
+            .dispatch(
+                &app,
+                envelope(&state, send_agent("req-s", sess_s.as_str(), "scratch prompt")),
+            )
+            .unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-s")
+        });
+
+        // Reload fresh DesktopState from same settings_path -> verify all 3 scopes & recent_projects!
+        let reloaded = desktop_with_settings_path(settings_path);
+        seed_supported_test_model(&reloaded);
+        let r_boot_scratch = reloaded.bootstrap();
+        assert_eq!(r_boot_scratch.active_project_path, None);
+        assert_eq!(r_boot_scratch.recent_projects.len(), 2);
+        let scratch_summary = r_boot_scratch
+            .agent_sessions
+            .iter()
+            .find(|s| s.session_id == sess_s)
+            .expect("scratch session persisted across reload");
+        assert_eq!(scratch_summary.project_path, None);
+        assert_eq!(scratch_summary.project_name, None);
+
+        reloaded
+            .dispatch(
+                &app,
+                envelope(
+                    &reloaded,
+                    FrontendCommand::SelectProject {
+                        path: proj_a.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let a_summary = reloaded
+            .bootstrap()
+            .agent_sessions
+            .iter()
+            .find(|s| s.session_id == sess_a)
+            .expect("Project A session preserved")
+            .clone();
+        assert!(a_summary.project_path.is_some());
+        assert_eq!(
+            a_summary.project_name.as_deref(),
+            Some(skarn_settings::project_basename(&proj_a).as_str())
+        );
+
+        reloaded
+            .dispatch(
+                &app,
+                envelope(
+                    &reloaded,
+                    FrontendCommand::SelectProject {
+                        path: proj_b.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let b_summary = reloaded
+            .bootstrap()
+            .agent_sessions
+            .iter()
+            .find(|s| s.session_id == sess_b)
+            .expect("Project B session preserved")
+            .clone();
+        assert!(b_summary.project_path.is_some());
+        assert_eq!(
+            b_summary.project_name.as_deref(),
+            Some(skarn_settings::project_basename(&proj_b).as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&proj_a);
+        let _ = std::fs::remove_dir_all(&proj_b);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn pass_h1_mid_session_handoff_scrubs_foreign_thinking_and_injects_boundary() {
+        let app = mock_app_handle();
+        let root = temp_workspace("h1-handoff-scrub");
+        let app_data_dir = temp_workspace("h1-handoff-scrub-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+
+        // Model A emits a reasoning_content delta (wrapped by client as `<think>...</think>`)
+        // plus an opaque `<thought_signature>` tag inside content.
+        let model_a_sse = sse(&[
+            serde_json::json!({
+                "choices": [{ "delta": { "reasoning_content": "secret-deep-thought-from-model-a" } }]
+            }),
+            content_chunk("<thought_signature>opaque-gemini-sig-999</thought_signature>\nClean visible answer from A."),
+            usage_chunk("stop", 100, 50, 0.001),
+        ]);
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("turn-1"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(model_a_sse),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("turn-2"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(answer_round_sse("Continued seamlessly as B.", 0.001)),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        let mk_model = |id: &str| Model {
+            id: id.into(),
+            display_name: id.into(),
+            context_window: Some(128_000),
+            price_per_1k_input: 0.0,
+            price_per_1k_output: 0.0,
+            supports_streaming: true,
+            tool_capability: ToolCapability::Supported,
+            tool_support_status: ToolSupportStatus::Verified,
+            model_category: ModelCategory::Chat,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
+            available: true,
+            family: "test".into(),
+        };
+        state.sessions().set_models_and_connection(
+            vec![mk_model("deepseek/deepseek-r1"), mk_model("anthropic/claude-sonnet-4")],
+            ConnectionStatus::Connected,
+            Some("deepseek/deepseek-r1".into()),
+        );
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let sess_id = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .unwrap()
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        let mut cmd1 = send_agent("req-h1-t1", sess_id.as_str(), "turn-1");
+        if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
+            request.model_id = None;
+        }
+        state.dispatch(&app, envelope(&state, cmd1)).unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t1")
+        });
+
+        // Switch model via HandoffSessionModel command
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::HandoffSessionModel {
+                        session_id: sess_id.clone(),
+                        target_model_id: "anthropic/claude-sonnet-4".into(),
+                        compact: false,
+                    },
+                ),
+            )
+            .expect("explicit handoff command");
+
+        let mut cmd2 = send_agent("req-h1-t2", sess_id.as_str(), "turn-2");
+        if let FrontendCommand::SendAgent { request, .. } = &mut cmd2 {
+            request.model_id = None;
+        }
+        state.dispatch(&app, envelope(&state, cmd2)).unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t2")
+        });
+
+        let reqs = tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        assert_eq!(reqs.len(), 2);
+        let wire_1 = String::from_utf8_lossy(&reqs[1].body);
+        assert!(!wire_1.contains("secret-deep-thought-from-model-a"));
+        assert!(!wire_1.contains("opaque-gemini-sig-999"));
+        assert!(wire_1.contains("Clean visible answer from A."));
+        assert!(wire_1.contains("anthropic/claude-sonnet-4"));
+        assert!(wire_1.contains("deepseek/deepseek-r1"));
+
+        let boot = state.bootstrap();
+        let sess = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .unwrap();
+        assert_eq!(sess.handoff_events.len(), 1);
+        assert_eq!(sess.handoff_events[0].mode, skarn_protocol::ModelHandoffModeDto::Carried);
+        assert_eq!(sess.handoff_events[0].from_model_id, "deepseek/deepseek-r1");
+        assert_eq!(sess.handoff_events[0].to_model_id, "anthropic/claude-sonnet-4");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn pass_h1_compacted_handoff_triggers_on_compact_flag_and_75pct_threshold() {
+        let app = mock_app_handle();
+        let root = temp_workspace("h1-handoff-compact");
+        let app_data_dir = temp_workspace("h1-handoff-compact-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+
+        // Long first prompt (> 900 chars -> > 225 tokens, which exceeds 75% of a 256-token target window).
+        let long_prompt = format!(
+            "Refactor modules {} and keep all tests passing.",
+            "alpha ".repeat(160)
+        );
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            // Mount summary fallback matcher first (wiremock matches in mount order)
+            // so handoff summary call returning 503 exercises extractive fallback.
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("Immediate Next Step"))
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("alpha "))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(answer_round_sse(
+                            "Decided to keep backward compatibility across modules.",
+                            0.001,
+                        )),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        let mk_model = |id: &str, cw: u32| Model {
+            id: id.into(),
+            display_name: id.into(),
+            context_window: Some(cw),
+            price_per_1k_input: 0.0,
+            price_per_1k_output: 0.0,
+            supports_streaming: true,
+            tool_capability: ToolCapability::Supported,
+            tool_support_status: ToolSupportStatus::Verified,
+            model_category: ModelCategory::Chat,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
+            available: true,
+            family: "test".into(),
+        };
+        state.sessions().set_models_and_connection(
+            vec![mk_model("large-model", 128_000), mk_model("small-ctx-model", 256)],
+            ConnectionStatus::Connected,
+            Some("large-model".into()),
+        );
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let sess_id = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .unwrap()
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        let mut cmd1 = send_agent("req-compact-1", sess_id.as_str(), &long_prompt);
+        if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
+            request.model_id = None;
+        }
+        state.dispatch(&app, envelope(&state, cmd1)).unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-compact-1")
+        });
+
+        // Switch to small-ctx-model with compact: false -> >75% threshold triggers Compacted handoff!
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::HandoffSessionModel {
+                        session_id: sess_id.clone(),
+                        target_model_id: "small-ctx-model".into(),
+                        compact: false,
+                    },
+                ),
+            )
+            .expect("compacted handoff via context-window threshold");
+
+        let boot = state.bootstrap();
+        let sess = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .unwrap();
+        assert_eq!(sess.handoff_events.len(), 1);
+        assert_eq!(
+            sess.handoff_events[0].mode,
+            skarn_protocol::ModelHandoffModeDto::Compacted
+        );
+        let summary = sess.handoff_events[0]
+            .summary
+            .as_deref()
+            .expect("compacted handoff carries summary packet");
+        assert!(summary.contains("## Goal"));
+        assert!(summary.contains("## Key Decisions"));
+        assert!(summary.contains("## Files Touched"));
+        assert!(summary.contains("## Open Tasks"));
+        assert!(summary.contains("## Immediate Next Step"));
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);

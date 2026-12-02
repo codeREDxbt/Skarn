@@ -249,6 +249,10 @@ pub struct ToolContext {
     pub checkpoint_turn_id: Option<String>,
     /// Stage 3: cooperative race-free cancel token (Stop + trust revocation).
     pub cancel_token: DecisionCancelToken,
+    /// Pass H1: `true` when an active project folder is attached; `false` in
+    /// Scratch ("No Project") mode where workspace filesystem/execution tools
+    /// return structured attach-project guidance instead of raw path errors.
+    pub has_workspace: bool,
     pending_executions: Arc<Mutex<HashMap<String, PendingExecutionState>>>,
     turn_changes: Arc<Mutex<Vec<TurnFileChange>>>,
     traces: Arc<Mutex<Vec<ToolDecisionTrace>>>,
@@ -293,10 +297,25 @@ impl ToolContext {
             checkpoint_session_id: None,
             checkpoint_turn_id: None,
             cancel_token: DecisionCancelToken::new(),
+            has_workspace: true,
             pending_executions: Arc::new(Mutex::new(HashMap::new())),
             turn_changes: Arc::new(Mutex::new(Vec::new())),
             traces: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[must_use]
+    pub fn with_has_workspace(mut self, has_workspace: bool) -> Self {
+        self.has_workspace = has_workspace;
+        self
+    }
+
+    /// Construct a `ToolContext` for Scratch ("No Project") mode where web,
+    /// todo, and reasoning/planning tools run normally and workspace filesystem
+    /// tools return structured attach-project guidance.
+    pub fn scratch(settings: AgentToolSettings) -> Self {
+        let fallback = std::env::temp_dir().join("skarn-scratch-workspace");
+        Self::new(fallback, settings).with_has_workspace(false)
     }
 
     #[must_use]
@@ -881,6 +900,33 @@ fn evaluate_ctx_policy(
     )
 }
 
+fn is_workspace_filesystem_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "fuzzy_find"
+            | "search_files"
+            | "write_file"
+            | "edit_file"
+            | "delete_file"
+            | "bash"
+            | "run_workflow"
+    )
+}
+
+fn no_project_attached_message(tool_name: &str) -> String {
+    serde_json::json!({
+        "error_code": "no_project_attached",
+        "tool": tool_name,
+        "action_required": "attach_project_folder",
+        "message": format!(
+            "No project folder is attached (No Project / Scratch mode). Ask the user to attach or select a project folder before calling `{tool_name}`."
+        ),
+    })
+    .to_string()
+}
+
 async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String> {
     if ctx.cancel_token.is_cancelled() {
         ctx.push_trace(ToolDecisionTrace::simple(
@@ -896,6 +942,22 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
         return Ok(ToolOutcome::Ready(ToolResult::error(
             &call.id,
             "action cancelled before execution",
+        )));
+    }
+    if !ctx.has_workspace && is_workspace_filesystem_tool(&call.name) {
+        ctx.push_trace(ToolDecisionTrace::simple(
+            call.id.clone(),
+            call.name.clone(),
+            RiskLevel::Low,
+            DecisionPhase::Rejected,
+            build_tier1_explanation(
+                "no_project_attached",
+                vec![DecisionPhase::PolicyEvaluated, DecisionPhase::Rejected],
+            ),
+        ));
+        return Ok(ToolOutcome::Ready(ToolResult::error(
+            &call.id,
+            no_project_attached_message(&call.name),
         )));
     }
     // §19.3: a child policy is structural on both router entry points.
@@ -2049,6 +2111,9 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             &call.id,
             "action cancelled: workspace trust revoked or turn stopped",
         );
+    }
+    if !ctx.has_workspace && is_workspace_filesystem_tool(&call.name) {
+        return ToolResult::error(&call.id, no_project_attached_message(&call.name));
     }
     // §19.3: a child policy is structural on both router entry points.
     if let Some(policy) = ctx.policy {
@@ -3917,6 +3982,45 @@ mod tests {
                 );
             }
             other => panic!("expected policy-blocked Ready, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pass_h1_scratch_mode_guides_fs_tools_and_allows_todos() {
+        let scratch_ctx = ToolContext::scratch(AgentToolSettings::default());
+        assert!(!scratch_ctx.has_workspace);
+
+        for (tool_name, args) in [
+            ("write_file", r#"{"path":"main.rs","content":"fn main() {}"}"#),
+            ("edit_file", r#"{"path":"main.rs","old_str":"a","new_str":"b"}"#),
+            ("delete_file", r#"{"path":"main.rs"}"#),
+            ("bash", r#"{"command":"git status"}"#),
+            ("read_file", r#"{"path":"main.rs"}"#),
+        ] {
+            match execute_tool(&scratch_ctx, call(tool_name, args)).await {
+                ToolOutcome::Ready(result) => {
+                    assert!(!result.ok, "{tool_name} must not execute without a project");
+                    let parsed: Value = serde_json::from_str(&result.content)
+                        .expect("scratch error must be clean structured JSON");
+                    assert_eq!(parsed["error_code"], "no_project_attached");
+                    assert_eq!(parsed["action_required"], "attach_project_folder");
+                }
+                other => panic!("expected structured guidance for {tool_name}, got {other:?}"),
+            }
+        }
+
+        // Non-workspace session tools (todo_write, todo_read, enter_plan_mode) still work normally.
+        match execute_tool(
+            &scratch_ctx,
+            call(
+                "todo_write",
+                r#"{"todos":[{"title":"Research API options","status":"in_progress"}]}"#,
+            ),
+        )
+        .await
+        {
+            ToolOutcome::Ready(result) => assert!(result.ok),
+            other => panic!("expected Ready for todo_write in scratch mode, got {other:?}"),
         }
     }
 }

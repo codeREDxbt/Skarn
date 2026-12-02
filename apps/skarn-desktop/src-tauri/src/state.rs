@@ -6,8 +6,9 @@ use skarn_protocol::{
     EventEnvelope, FileTreeDto, FrontendCommand, FrontendEvent, GeminiTierModeDto,
     GitCommandReplyDto, LayaHardwareProbeDto, LayaLifecycleStateDto, LayaProfileDto,
     LayaSelfTestReportDto, LayaStatusDto, LayoutConstraintsDto, LayoutDto, ModelsDto,
-    ProtocolErrorDto, ProviderHarnessConfigDto, RegionId, RequestEnvelope, RequestId, SessionId,
-    SettingsPatchDto, SettingsViewDto, SurfaceId, ToastDto, ToastSeverity, WorkflowApprovalNeededDto,
+    ProtocolErrorDto, ProviderHarnessConfigDto, RecentProjectDto, RegionId, RequestEnvelope,
+    RequestId, SessionId, SettingsPatchDto, SettingsViewDto, SurfaceId, ToastDto, ToastSeverity,
+    WorkflowApprovalNeededDto,
     WorkflowArtifactDto, WorkflowArtifactEventDto, WorkflowFinishedDto, WorkflowPhaseDto,
     WorkflowPhaseEventDto, WorkflowReportDto, WorkflowReportEventDto, WorkflowSpecDto,
     WorkflowStartedDto, WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto, WorkspaceId,
@@ -2478,6 +2479,8 @@ pub struct DesktopState {
     /// Stage 4: isolated Laya runtime lifecycle manager and latest self-test report.
     laya_manager: Arc<skarn_decision::LayaLifecycleManager>,
     laya_last_self_test: Arc<Mutex<Option<LayaSelfTestReportDto>>>,
+    /// Pass H1: recently opened project folders (mirrored with `settings.json`).
+    recent_projects: Arc<Mutex<Vec<RecentProjectDto>>>,
 }
 
 /// How [`DesktopState::launch_workflow`] should open the durable run.
@@ -2817,6 +2820,17 @@ impl DesktopState {
             preferences_path,
             laya_manager,
             laya_last_self_test,
+            recent_projects: Arc::new(Mutex::new(
+                settings
+                    .recent_projects
+                    .iter()
+                    .map(|p| RecentProjectDto {
+                        path: p.path.clone(),
+                        name: p.name.clone(),
+                        last_opened_at: p.last_opened_at,
+                    })
+                    .collect(),
+            )),
         }
     }
 
@@ -3204,6 +3218,57 @@ impl DesktopState {
         self.hot_exit_writer.flush(Duration::from_secs(10));
     }
 
+    /// Persist opened workspace folder into `recent_projects` (in memory and,
+    /// when a dedicated settings path is configured, in `settings.json`).
+    fn record_recent_project(&self, root: &std::path::Path) {
+        let now_ms = skarn_ai::now_millis();
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let name = skarn_settings::project_basename(&canonical);
+        let path_str = canonical.to_string_lossy().into_owned();
+        if self.preferences_path.is_some() {
+            if let Ok(mut settings) = self.layout_store.load_settings() {
+                settings.record_recent_project(&canonical, now_ms);
+                let dtos: Vec<RecentProjectDto> = settings
+                    .recent_projects
+                    .iter()
+                    .map(|p| RecentProjectDto {
+                        path: p.path.clone(),
+                        name: p.name.clone(),
+                        last_opened_at: p.last_opened_at,
+                    })
+                    .collect();
+                let _ = self.layout_store.save_settings(&settings);
+                *self
+                    .recent_projects
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = dtos;
+                return;
+            }
+        }
+        let mut guard = self
+            .recent_projects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let norm_new = path_str.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+        guard.retain(|entry| {
+            entry
+                .path
+                .trim()
+                .trim_end_matches(['/', '\\'])
+                .to_ascii_lowercase()
+                != norm_new
+        });
+        guard.insert(
+            0,
+            RecentProjectDto {
+                path: path_str,
+                name,
+                last_opened_at: now_ms,
+            },
+        );
+        guard.truncate(skarn_settings::MAX_RECENT_PROJECTS);
+    }
+
     /// Attach a workspace root: the service for the explorer/editor/Git and
     /// the agent engine's tool root move together, so "open a folder" means
     /// one thing for the whole app.
@@ -3222,6 +3287,7 @@ impl DesktopState {
         self.reset_lsp();
         let root = workspace.root().to_path_buf();
         let ws_id = workspace_id_for(&root);
+        self.record_recent_project(&root);
         let overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
         self.trust.set_workspace_local_only(overrides.local_only);
         self.sessions
@@ -4189,6 +4255,7 @@ impl DesktopState {
         // P1: the live bridge store, never a hard-coded empty vector.
         let (diagnostics, lsp_servers) = self.lsp_snapshot();
         let agent_sessions = self.sessions.agent_sessions();
+        let active_project_path = workspace_dto.root.clone();
         BootstrapState {
             workflows,
             agent_sessions,
@@ -4230,6 +4297,12 @@ impl DesktopState {
             scoped_grants: self.sessions.scoped_grants_dto(),
             rules_in_effect: self.sessions.rules_in_effect_dto(),
             turn_checkpoints: self.sessions.turn_checkpoints_dto(),
+            active_project_path,
+            recent_projects: self
+                .recent_projects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
         }
     }
     pub(crate) fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -4276,6 +4349,7 @@ impl DesktopState {
                 | FrontendCommand::SetSessionPinned { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
+                | FrontendCommand::HandoffSessionModel { .. }
         );
         if !action {
             return self.dispatch_result_once(app, envelope);
@@ -4357,6 +4431,7 @@ impl DesktopState {
                 | FrontendCommand::SetSessionPinned { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
+                | FrontendCommand::HandoffSessionModel { .. }
         );
         // Ã‚Â§2.3: a command may name the workspace it was composed against Ã¢â‚¬â€
         // "no-workspace" before one is open, or the live id after. An
@@ -4395,7 +4470,8 @@ impl DesktopState {
             | FrontendCommand::SetSessionReasoningEffort { session_id, .. }
             | FrontendCommand::SetSessionPinned { session_id, .. }
             | FrontendCommand::ToggleSessionTask { session_id, .. }
-            | FrontendCommand::MutateSessionTasks { session_id, .. } => Some(session_id),
+            | FrontendCommand::MutateSessionTasks { session_id, .. }
+            | FrontendCommand::HandoffSessionModel { session_id, .. } => Some(session_id),
             _ => None,
         };
         if target.is_some_and(|target| {
@@ -4863,7 +4939,7 @@ impl DesktopState {
                 );
                 Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
             }
-            FrontendCommand::OpenFolderAt { root } => {
+            FrontendCommand::OpenFolderAt { root } | FrontendCommand::SelectProject { path: root } => {
                 self.attach_workspace(PathBuf::from(root))
                     .map_err(Self::workspace_error)?;
                 self.publish_hot_exit_restore(app, Some(request_id.clone()));
@@ -4877,7 +4953,7 @@ impl DesktopState {
                 );
                 Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
             }
-            FrontendCommand::CloseFolder => {
+            FrontendCommand::CloseFolder | FrontendCommand::ClearActiveProject => {
                 self.detach_workspace();
                 let snapshot = self.bootstrap();
                 self.record_event(
@@ -4885,6 +4961,22 @@ impl DesktopState {
                     FrontendEvent::BootstrapState(Box::new(snapshot.clone())),
                     Some(request_id),
                 );
+                Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
+            }
+            FrontendCommand::HandoffSessionModel {
+                session_id,
+                target_model_id,
+                compact,
+            } => {
+                self.sessions.handoff_session_model(
+                    &self.log,
+                    app,
+                    &session_id,
+                    &target_model_id,
+                    compact,
+                    Some(request_id.clone()),
+                )?;
+                let snapshot = self.publish_chat_bootstrap(app, Some(request_id));
                 Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
             }
             FrontendCommand::RefreshTree => {

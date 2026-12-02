@@ -674,7 +674,7 @@ impl std::fmt::Debug for TurnInput {
 /// Chars/4 token estimate over the conversation (the same fallback the
 /// client's receipts use, RISKS.md §3) — coarse, but it keeps the
 /// context cap honest without shipping a tokenizer.
-pub(crate) fn estimate_conversation_tokens(conversation: &[ChatMessage]) -> u64 {
+pub fn estimate_conversation_tokens(conversation: &[ChatMessage]) -> u64 {
     conversation
         .iter()
         .map(|message| {

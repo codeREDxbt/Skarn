@@ -172,6 +172,39 @@ pub struct Settings {
     /// routing order). API keys live exclusively in the OS Credential Manager.
     #[serde(default)]
     pub decision_providers: DecisionProviderSettings,
+
+    /// Pass H1: Most recently opened project folders (newest first).
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
+}
+
+/// Maximum number of recent project entries retained in `settings.json`.
+pub const MAX_RECENT_PROJECTS: usize = 20;
+
+/// One recently opened workspace folder entry stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub last_opened_at: u64,
+}
+
+/// Derive a clean human-readable folder basename for a workspace root path.
+pub fn project_basename(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let rendered = path.to_string_lossy();
+    let trimmed = rendered.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        rendered.into_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
@@ -687,7 +720,46 @@ impl Default for Settings {
             layout: LayoutSettings::default(),
             agent: Box::new(AgentSettings::default()),
             decision_providers: DecisionProviderSettings::default(),
+            recent_projects: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Insert or promote `path` to the front of `recent_projects`, keeping at
+    /// most [`MAX_RECENT_PROJECTS`] unique entries ordered newest-first.
+    pub fn record_recent_project(&mut self, path: &Path, now_ms: u64) {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw_path = canonical.to_string_lossy().into_owned();
+        let norm_new = normalize_project_key(&raw_path);
+        let alt_norm = normalize_project_key(&path.to_string_lossy());
+        let name = project_basename(&canonical);
+        self.recent_projects.retain(|entry| {
+            let key = normalize_project_key(&entry.path);
+            key != norm_new && key != alt_norm
+        });
+        self.recent_projects.insert(
+            0,
+            RecentProject {
+                path: raw_path,
+                name,
+                last_opened_at: now_ms,
+            },
+        );
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    }
+}
+
+fn normalize_project_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    #[cfg(windows)]
+    {
+        let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
     }
 }
 
