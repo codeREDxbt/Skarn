@@ -43,7 +43,7 @@ pub use session::{
     AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary,
     CompactionCursor, CompactionError, CompactionOutcome, LoadedAgentSession, ModelHandoffEvent,
     ModelHandoffMode, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
-    TranscriptEntry, TranscriptImageAttachment, TranscriptLoad, AGENT_SESSIONS_DIR,
+    TranscriptEntry, TranscriptContextMention, TranscriptImageAttachment, TranscriptLoad, AGENT_SESSIONS_DIR,
     COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE,
     TODOS_FILE, TRANSCRIPT_FILE,
 };

@@ -372,7 +372,7 @@ impl fmt::Debug for ImageAttachment {
 /// Compute decoded byte count for a base64 string, returning `Err` if invalid.
 pub fn decoded_base64_len(raw: &str) -> Result<usize, String> {
     let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
         return Err("image base64 payload has invalid length".to_owned());
     }
     let bytes = cleaned.as_bytes();

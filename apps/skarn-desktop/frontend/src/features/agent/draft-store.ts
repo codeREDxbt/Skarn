@@ -1,4 +1,4 @@
-import type { AllowedImageMime } from '../../bridge/bridge';
+import type { AllowedImageMime, ContextMentionDto } from '../../bridge/bridge';
 
 export type DraftImageAttachment = {
   id: string;
@@ -15,6 +15,7 @@ export type AgentDraft = {
   text: string;
   attachments: string[];
   images?: DraftImageAttachment[];
+  mentions?: ContextMentionDto[];
   selectionStart?: number;
   selectionEnd?: number;
   revision: number;
@@ -23,7 +24,7 @@ export type AgentDraft = {
 type Surface = 'main' | 'agents';
 const drafts = new Map<string, AgentDraft>();
 const listeners = new Set<() => void>();
-const emptyDraft: AgentDraft = { text: '', attachments: [], images: [], revision: 0 };
+const emptyDraft: AgentDraft = { text: '', attachments: [], images: [], mentions: [], revision: 0 };
 
 function key(workspaceId: string, sessionId: string, surface: Surface): string {
   return `skarn:agent-draft:${JSON.stringify([surface, workspaceId, sessionId])}`;
@@ -41,7 +42,11 @@ export function readAgentDraft(workspaceId: string, sessionId: string, surface: 
           value.attachments.every((path) => typeof path === 'string') &&
           Number.isSafeInteger(value.revision) && value.revision >= 0) {
         // Never restore raw base64 blobs from localStorage; images live in memory only.
-        const hydrated: AgentDraft = { ...value, images: [] };
+        const hydrated: AgentDraft = {
+          ...value,
+          images: [],
+          mentions: Array.isArray(value.mentions) ? value.mentions : [],
+        };
         drafts.set(id, hydrated);
         return hydrated;
       }
@@ -59,6 +64,7 @@ export function writeAgentDraft(
     ...value,
     attachments: [...value.attachments],
     images: value.images ? [...value.images] : [],
+    mentions: value.mentions ? [...value.mentions] : [],
     revision: current.revision + 1,
   };
   const id = key(workspaceId, sessionId, surface);
@@ -75,7 +81,7 @@ export function clearAgentDraft(
 ): boolean {
   const current = readAgentDraft(workspaceId, sessionId, surface);
   if (expectedRevision !== undefined && current.revision !== expectedRevision) return false;
-  writeAgentDraft(workspaceId, sessionId, surface, { ...emptyDraft, images: [], revision: current.revision });
+  writeAgentDraft(workspaceId, sessionId, surface, { ...emptyDraft, images: [], mentions: [], revision: current.revision });
   return true;
 }
 

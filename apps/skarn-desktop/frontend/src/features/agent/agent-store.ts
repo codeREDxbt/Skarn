@@ -75,6 +75,7 @@ import {
   type BootstrapState,
   type ChatCompletedPayload,
   type ChatTodoDto,
+  type ContextMentionDto,
   type DecisionTraceDto,
   type EditorContextDto,
   type EnvelopeContext,
@@ -92,6 +93,7 @@ import {
   type ScopedGrantDto,
   type ScopedGrantsChangedDto,
   type SessionModelHandedOffDto,
+  type SkillSourceDto,
   type SubagentActivityPayload,
   type SubagentCompletedPayload,
   type TodoItem,
@@ -171,6 +173,8 @@ export type AgentState = {
   lastError: ProtocolErrorDto | null;
   /** Stage 3: active & skipped rules sources (global + workspace). */
   rulesInEffect: RuleSourceDto[];
+  /** Discovered skills (global + workspace .agents/skills). */
+  availableSkills: SkillSourceDto[];
   /** Stage 3: whether the current workspace is trusted. */
   workspaceTrusted: boolean;
   /** Stage 3: effective local-only privacy flag (`workspace_local_only ?? local_only`). */
@@ -490,6 +494,7 @@ let state: AgentState = {
   sessionError: null,
   lastError: null,
   rulesInEffect: [],
+  availableSkills: [],
   workspaceTrusted: false,
   effectiveLocalOnly: false,
   scopedGrants: [],
@@ -1244,6 +1249,7 @@ function capturedRequest(
   mode = state.permissionMode,
   editorContext?: EditorContextDto,
   attachments?: AttachmentDto[],
+  contextMentions?: ContextMentionDto[],
 ): AgentRequestDto {
   const effectiveEffort = resolvedEffortForState(state.reasoningEffort);
   return {
@@ -1253,6 +1259,7 @@ function capturedRequest(
     system_instructions: state.modelSettings.systemInstructions, temperature: state.modelSettings.temperature,
     ...(editorContext ? { editor_context: editorContext } : {}),
     ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    ...(contextMentions && contextMentions.length > 0 ? { context_mentions: contextMentions } : {}),
   };
 }
 
@@ -1669,6 +1676,7 @@ export const agentStore = {
             id: message.message_id, role: message.role, content: message.text,
             ...(message.model_id ? { modelId: message.model_id } : {}),
             ...(message.images && message.images.length > 0 ? { images: message.images } : {}),
+            ...(message.context_mentions && message.context_mentions.length > 0 ? { contextMentions: message.context_mentions } : {}),
             status: 'complete' as const, timestamp: 0,
           }] : []);
         const timeline = [...session.timeline].sort((a, b) => a.sequence - b.sequence);
@@ -2033,6 +2041,7 @@ export const agentStore = {
         content: message.text,
         ...(message.model_id ? { modelId: message.model_id } : {}),
         ...(message.images && message.images.length > 0 ? { images: message.images } : {}),
+        ...(message.context_mentions && message.context_mentions.length > 0 ? { contextMentions: message.context_mentions } : {}),
         status: 'complete',
         timestamp: 0,
       });
@@ -2090,11 +2099,23 @@ export const agentStore = {
       const previous = state.transcripts[session.id] ?? [];
       for (let position = 0; position < previous.length; position += 1) {
         const message = previous[position] as TerminalChatMessage;
-        if (message.role === 'user' && message.images?.length && !retriedMessages.has(message)) {
+        if (message.role === 'user' && (message.images?.length || message.contextMentions?.length) && !retriedMessages.has(message)) {
           const list = transcripts[session.id]!;
           const matchedUserIdx = hydratedPromptIndex(previous, list, position);
-          if (matchedUserIdx >= 0 && !list[matchedUserIdx]?.images?.length) {
-            list[matchedUserIdx] = { ...list[matchedUserIdx]!, images: message.images };
+          if (matchedUserIdx >= 0) {
+            const target = list[matchedUserIdx]!;
+            const nextImages = !target.images?.length && message.images?.length ? message.images : target.images;
+            const nextMentions =
+              !target.contextMentions?.length && message.contextMentions?.length
+                ? message.contextMentions
+                : target.contextMentions;
+            if (nextImages !== target.images || nextMentions !== target.contextMentions) {
+              list[matchedUserIdx] = {
+                ...target,
+                ...(nextImages ? { images: nextImages } : {}),
+                ...(nextMentions ? { contextMentions: nextMentions } : {}),
+              };
+            }
           }
           continue;
         }
@@ -2372,6 +2393,7 @@ export const agentStore = {
       lastError: sessionViews.get(activeSessionId)?.lastError ?? null,
       scopedGrants: bootstrap.scoped_grants ?? [],
       rulesInEffect: bootstrap.rules_in_effect ?? [],
+      availableSkills: bootstrap.available_skills ?? state.availableSkills,
       workspaceTrusted: bootstrap.settings.workspace_trusted ?? false,
       effectiveLocalOnly,
       turnCheckpoints: bootstrap.turn_checkpoints ?? [],
@@ -2505,6 +2527,7 @@ export const agentStore = {
       sessionError: null,
       resumableSessions: [],
       rulesInEffect: [],
+      availableSkills: [],
       workspaceTrusted: false,
       effectiveLocalOnly: false,
       scopedGrants: [],
@@ -3395,10 +3418,12 @@ export const agentStore = {
     isSteer = false,
     editorContext?: EditorContextDto,
     attachments?: AttachmentDto[],
+    contextMentions?: ContextMentionDto[],
   ): boolean {
     const trimmed = text.trim();
     const hasAttachments = Boolean(attachments && attachments.length > 0);
-    if (!trimmed && !hasAttachments) return false;
+    const hasMentions = Boolean(contextMentions && contextMentions.length > 0);
+    if (!trimmed && !hasAttachments && !hasMentions) return false;
 
     // Refuse to start a turn without a real workspace and a real catalog
     // model. The composer surfaces the same message and disables send.
@@ -3410,16 +3435,24 @@ export const agentStore = {
     const hasFileAttachment = Boolean(attachments?.some((item) => item.kind !== 'image'));
     const displayPrompt =
       trimmed ||
-      (hasFileAttachment ? 'Please review the attached workspace files.' : 'Please inspect the attached image.');
+      (hasMentions
+        ? 'Please inspect the attached context.'
+        : hasFileAttachment
+        ? 'Please review the attached workspace files.'
+        : 'Please inspect the attached image.');
     this.addPromptToHistory(displayPrompt);
 
     const targetSessionId = sessionContext.session_id ?? 'sess_default';
     const userImages = imageAttachmentsFromDtos(attachments);
+    const badgeMentions = hasMentions
+      ? contextMentions!.map(({ content: _content, ...rest }) => rest)
+      : undefined;
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}_u`,
       role: 'user',
       content: displayPrompt,
       ...(userImages.length > 0 ? { images: userImages } : {}),
+      ...(badgeMentions ? { contextMentions: badgeMentions } : {}),
       isSteer: isSteer || undefined,
       status: 'complete',
       timestamp: Date.now(),
@@ -3452,6 +3485,7 @@ export const agentStore = {
         temperature: state.modelSettings.temperature,
         ...(editorContext ? { editorContext } : {}),
         ...(hasAttachments ? { attachments } : {}),
+        ...(hasMentions ? { contextMentions } : {}),
       },
     );
     activeRequestId = requestId;
@@ -3555,10 +3589,15 @@ export const agentStore = {
     return true;
   },
 
-  async steerActiveTurn(text: string, attachments?: AttachmentDto[]): Promise<void> {
+  async steerActiveTurn(
+    text: string,
+    attachments?: AttachmentDto[],
+    contextMentions?: ContextMentionDto[],
+  ): Promise<void> {
     const trimmed = text.trim();
     const hasAttachments = Boolean(attachments && attachments.length > 0);
-    if (!trimmed && !hasAttachments) return;
+    const hasMentions = Boolean(contextMentions && contextMentions.length > 0);
+    if (!trimmed && !hasAttachments && !hasMentions) return;
     if (state.inFlight) {
       const sessionContext = sessionEnvelopeContext();
       if (sessionContext && activeRequestId) {
@@ -3577,7 +3616,7 @@ export const agentStore = {
       state = { ...state, messages: markActiveMessageCancelled(state.messages) };
       activeRequestId = null;
     }
-    this.sendUserMessage(trimmed, true, undefined, attachments);
+    this.sendUserMessage(trimmed, true, undefined, attachments, contextMentions);
   },
 
   async copyPrompt(text: string): Promise<boolean> {
@@ -3652,15 +3691,17 @@ export const agentStore = {
     mode?: PermissionMode,
     editorContext?: EditorContextDto,
     attachments?: AttachmentDto[],
+    contextMentions?: ContextMentionDto[],
   ): Promise<string> {
     const trimmed = text.trim();
     const hasAttachments = Boolean(attachments && attachments.length > 0);
-    if (!trimmed && !hasAttachments) return '';
+    const hasMentions = Boolean(contextMentions && contextMentions.length > 0);
+    if (!trimmed && !hasAttachments && !hasMentions) return '';
     const ctx = sessionEnvelopeContext();
     if (!ctx || !getComposerGate(state).ready) return '';
     const id = crypto.randomUUID();
-    const prompt = trimmed || 'Please review the attached workspace files.';
-    await queueAgentPrompt(capturedRequest(prompt, mode, editorContext, attachments), ctx, id);
+    const prompt = trimmed || (hasMentions ? 'Please inspect the attached context.' : 'Please review the attached workspace files.');
+    await queueAgentPrompt(capturedRequest(prompt, mode, editorContext, attachments, contextMentions), ctx, id);
     return id;
   },
 
@@ -4934,6 +4975,22 @@ export const agentStore = {
       ),
     };
     notify();
+  },
+
+  async compactActiveSession(): Promise<ModelHandoffEventDto | null> {
+    const activeModel = resolveModelId(state) ?? state.selectedModel.trim();
+    if (!activeModel) {
+      toastStore.pushLocal('info', 'Select a model before compacting the thread.');
+      return null;
+    }
+    const hasExistingTurns = state.messages.some(
+      (msg) => msg.role === 'user' || msg.role === 'assistant',
+    );
+    if (!hasExistingTurns) {
+      toastStore.pushLocal('info', 'Nothing to compact yet in this session.');
+      return null;
+    }
+    return this.handoffSessionModel(activeModel, true);
   },
 
   async handoffSessionModel(targetModelId: string, compact = false): Promise<ModelHandoffEventDto | null> {

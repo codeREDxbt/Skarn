@@ -16,20 +16,15 @@ use crate::types::{
 pub const LAYA_DIR_ENV: &str = "SKARN_LAYA_DIR";
 pub const DEV_MOCK_LAYA_VERSION: &str = "0.1.0-dev-mock";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayaInstallProfile {
+    #[default]
     Recommended,
     CpuOnly,
     GpuAccelerated,
     CustomModel,
     NotNow,
-}
-
-impl Default for LayaInstallProfile {
-    fn default() -> Self {
-        Self::Recommended
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,7 +149,7 @@ pub fn resolve_laya_root() -> Result<PathBuf, LayaError> {
         let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
             LayaError::Io("LOCALAPPDATA is not set; cannot resolve Laya directory".to_owned())
         })?;
-        return Ok(PathBuf::from(local).join("Skarn").join("laya"));
+        Ok(PathBuf::from(local).join("Skarn").join("laya"))
     }
     #[cfg(not(windows))]
     {

@@ -217,6 +217,74 @@ pub struct AgentRequestDto {
     /// Stage 3: typed file/selection/symbol attachments (replaces prose header injection).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentDto>,
+    /// Typed `@` context mentions (`file`, `folder`, `skill`, `rule`, `browser`, `console`, `diff`, `selection`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_mentions: Vec<ContextMentionDto>,
+}
+/// Typed context mention kind for `@` composer mentions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMentionKindDto {
+    #[default]
+    File,
+    Folder,
+    Skill,
+    Rule,
+    Browser,
+    Console,
+    Diff,
+    Selection,
+}
+
+/// Structured context mention dispatched on `AgentRequestDto` and preserved on `MessageDto`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContextMentionDto {
+    pub kind: ContextMentionKindDto,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+/// Discovered skill metadata from `.agents/skills/*/SKILL.md` or configured skill dirs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SkillSourceDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub path: String,
+    pub scope: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MentionEntryKindDto {
+    File,
+    Folder,
+    Skill,
+    Rule,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MentionCandidateDto {
+    pub kind: MentionEntryKindDto,
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MentionSearchResultDto {
+    pub has_workspace: bool,
+    pub items: Vec<MentionCandidateDto>,
+    pub skills: Vec<SkillSourceDto>,
+    pub rules: Vec<RuleSourceDto>,
 }
 /// Stage 3: typed attachment kind for `AgentRequestDto::attachments`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -951,6 +1019,13 @@ pub enum FrontendCommand {
         #[serde(default)]
         compact: bool,
     },
+    /// Composer `@` mention discovery query (workspace files/folders, skills, and rules).
+    SearchMentions {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1192,6 +1267,8 @@ pub struct MessageDto {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<MessageImageAttachmentDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_mentions: Vec<ContextMentionDto>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1952,6 +2029,9 @@ pub struct BootstrapState {
     /// Pass H1: Recently opened workspace folders persisted in settings.
     #[serde(default)]
     pub recent_projects: Vec<RecentProjectDto>,
+    /// Discovered workspace and global skills for composer `@` / `/` discovery.
+    #[serde(default)]
+    pub available_skills: Vec<SkillSourceDto>,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -1967,6 +2047,7 @@ pub struct BootstrapState {
 /// 1 because the variants are additive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum CommandResultDto {
     Snapshot(Box<BootstrapState>),
     Ack(CommandAckDto),
@@ -1979,6 +2060,8 @@ pub enum CommandResultDto {
     /// Stage 4: typed reply for decision provider, Laya lifecycle, telemetry,
     /// and offline A/B eval commands.
     Decision(DecisionCommandReplyDto),
+    /// Typed reply for composer `@` mention discovery (`SearchMentions`).
+    Mentions(MentionSearchResultDto),
 }
 
 /// A mutation acknowledgement: the core identity, the log position after the
@@ -2530,6 +2613,7 @@ pub struct DecisionEvalReportDto {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DecisionCommandReplyDto {
     ProviderStatus(DecisionProviderStatusDto),
     ProviderTest(DecisionProviderTestResultDto),
@@ -3568,6 +3652,7 @@ mod tests {
             turn_checkpoints: vec![],
             active_project_path: None,
             recent_projects: vec![],
+            available_skills: vec![],
         }
     }
     #[test]
@@ -4168,6 +4253,7 @@ mod tests {
                     temperature: None,
                     editor_context: None,
                     attachments: vec![],
+                    context_mentions: vec![],
                 },
             })
             .unwrap(),
@@ -4524,6 +4610,7 @@ mod tests {
                 dirty: true,
             }),
             attachments: vec![],
+            context_mentions: vec![],
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""editor_context""#), "{json}");
@@ -5843,6 +5930,7 @@ mod tests {
                 size_bytes: 8,
                 preview_data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
             }],
+            context_mentions: vec![],
         };
         let debug = format!("{msg:?}");
         assert!(!debug.contains("iVBORw0KGgo="));

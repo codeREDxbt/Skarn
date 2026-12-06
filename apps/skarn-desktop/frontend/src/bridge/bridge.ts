@@ -255,6 +255,48 @@ export type MessageImageAttachmentDto = {
   preview_data_url: string;
 };
 
+export type ContextMentionKindDto =
+  | 'file'
+  | 'folder'
+  | 'skill'
+  | 'rule'
+  | 'browser'
+  | 'console'
+  | 'diff'
+  | 'selection';
+
+export type ContextMentionDto = {
+  kind: ContextMentionKindDto;
+  label: string;
+  path?: string;
+  content?: string;
+  metadata?: string;
+};
+
+export type SkillSourceDto = {
+  name: string;
+  description?: string | null;
+  path: string;
+  scope: string;
+};
+
+export type MentionEntryKindDto = 'file' | 'folder' | 'skill' | 'rule';
+
+export type MentionCandidateDto = {
+  kind: MentionEntryKindDto;
+  label: string;
+  path: string;
+  description?: string | null;
+  active?: boolean | null;
+};
+
+export type MentionSearchResultDto = {
+  has_workspace: boolean;
+  items: MentionCandidateDto[];
+  skills: SkillSourceDto[];
+  rules: RuleSourceDto[];
+};
+
 export type ChatMessage = {
   message_id: Id;
   session_id: Id;
@@ -262,6 +304,7 @@ export type ChatMessage = {
   text: string;
   model_id?: string;
   images?: MessageImageAttachmentDto[];
+  context_mentions?: ContextMentionDto[];
 };
 export type MessageDto = ChatMessage;
 /** Phase 9b: the session's plan phase. `executing` is the pre-9b default. */
@@ -362,6 +405,8 @@ export type BootstrapState = {
   active_project_path?: string | null;
   /** Pass H1: Recently opened workspace folders persisted in settings. */
   recent_projects?: RecentProjectDto[];
+  /** Discovered workspace and global skills for composer `@` / `/` discovery. */
+  available_skills?: SkillSourceDto[];
 };
 
 /** One durable agent session in the resume picker (`.selora/agent-sessions`). */ // skarn-v1-migration-compat
@@ -1004,6 +1049,8 @@ export type AgentRequestDto = {
   editor_context?: EditorContextDto;
   /** Stage 3: typed file/selection/symbol/image attachments. */
   attachments?: AttachmentDto[];
+  /** Structured `@` context mentions resolved by Rust before turn dispatch. */
+  context_mentions?: ContextMentionDto[];
 };
 
 export type AgentQueueItemDto = {
@@ -1325,6 +1372,7 @@ export type FrontendCommand =
   | { type: 'select_project'; payload: { path: string } }
   | { type: 'clear_active_project' }
   | { type: 'handoff_session_model'; payload: { session_id: Id; target_model_id: string; compact?: boolean } }
+  | { type: 'search_mentions'; payload: { query: string; limit?: number } }
   | { type: 'open_external'; payload: { url: string } }
   | { type: 'open_logs' };
 
@@ -1649,6 +1697,22 @@ export const handoffSessionModel = (
     { ...ctx, session_id: sessionId },
   );
 
+/** Discover workspace files/folders, skills, and active rules for `@` mention autocomplete. */
+export const searchMentions = (
+  query: string,
+  ctx: EnvelopeContext,
+  limit?: number,
+): Promise<MentionSearchResultDto> =>
+  dispatchCommand<MentionSearchResultDto>(
+    envelopeFor(
+      {
+        type: 'search_mentions',
+        payload: { query, ...(limit !== undefined ? { limit } : {}) },
+      },
+      { ...ctx, session_id: null },
+    ),
+  );
+
 /** P1: restart one language server; status follows as an event. */
 export const restartLsp = (language: string, ctx: EnvelopeContext): Promise<unknown> =>
   dispatchZ2Command({ type: 'lsp_restart', payload: { language } }, ctx);
@@ -1859,6 +1923,7 @@ export const sendAgent = (
     temperature?: number;
     editorContext?: EditorContextDto;
     attachments?: AttachmentDto[];
+    contextMentions?: ContextMentionDto[];
   },
 ): { requestId: string; promise: Promise<unknown> } => {
   const requestId = newRequestId();
@@ -1883,6 +1948,9 @@ export const sendAgent = (
   }
   if (options?.attachments !== undefined && options.attachments.length > 0) {
     request.attachments = options.attachments;
+  }
+  if (options?.contextMentions !== undefined && options.contextMentions.length > 0) {
+    request.context_mentions = options.contextMentions;
   }
   return {
     requestId,

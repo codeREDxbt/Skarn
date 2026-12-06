@@ -5,6 +5,7 @@ import type {
   ActionClassDto,
   AgentDecisionPrompt,
   AgentDecisionResolution,
+  ContextMentionDto,
   DecisionTraceDto,
   ModelHandoffEventDto,
   ProtocolErrorDto,
@@ -142,6 +143,7 @@ export type ChatMessage = {
   thoughtDurationSeconds?: number;
   toolCalls?: AgentToolCall[];
   images?: MessageImageAttachment[];
+  contextMentions?: ContextMentionDto[];
   status: 'complete' | 'streaming' | 'error';
   timestamp: number;
   isSteer?: boolean;

@@ -17,6 +17,7 @@ import { currentEnvelopeContext, getAppSnapshot, retryBootstrap, subscribeApp } 
 import { openExternal, openFolderAt, pickFolder } from '../bridge/bridge';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { editorStore } from '../features/editor/editor-store';
+import { liveBrowserStore } from '../features/browser/live-browser-store';
 import { startEditorPersistence } from '../features/editor/editor-persistence';
 import { toastStore } from '../features/toasts/toast-store';
 import { AppRuntime } from './providers';
@@ -115,6 +116,9 @@ function AppInner() {
             void layoutStore.toggle('agent');
           }
           window.dispatchEvent(new CustomEvent('skarn:toggle-agent-thread-history'));
+        },
+        toggleLiveBrowser: () => {
+          liveBrowserStore.toggleOpen();
         },
         saveLayout: () => {
           void layoutStore.saveNow();

@@ -34,6 +34,8 @@ export type TerminalState = {
   creating: boolean;
   /** Truthful create/close failure text; null when no failure is showing. */
   error: string | null;
+  /** Loopback dev-server URLs observed in terminal output. */
+  detectedUrls: string[];
 };
 
 type Listener = () => void;
@@ -53,6 +55,7 @@ const EMPTY_STATE: TerminalState = {
   active_id: null,
   creating: false,
   error: null,
+  detectedUrls: [],
 };
 
 let state: TerminalState = EMPTY_STATE;
@@ -70,8 +73,26 @@ function notify(): void {
   snapshot = {
     ...state,
     sessions: state.sessions.slice(),
+    detectedUrls: state.detectedUrls.slice(),
   };
   for (const listener of listeners) listener();
+}
+
+const DEV_SERVER_URL_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{2,5}(?:\/[^\s"'`<>)]*)?/gi;
+
+function extractLoopbackDevUrls(cleanLine: string): string[] {
+  const matches = cleanLine.match(DEV_SERVER_URL_RE);
+  if (!matches) return [];
+  const urls: string[] = [];
+  for (const raw of matches) {
+    try {
+      const parsed = new URL(raw.replace(/[.,;]+$/, ''));
+      urls.push(parsed.origin);
+    } catch {
+      // Ignore malformed fragments.
+    }
+  }
+  return urls;
 }
 
 function describeCause(cause: unknown): string {
@@ -279,6 +300,8 @@ export const terminalStore = {
     const text = (buildOutput.get(payload.terminal_id) ?? '') + payload.data;
     const lines = text.split(/\r\n|\n|\r/);
     buildOutput.set(payload.terminal_id, (lines.pop() ?? '').slice(-4096));
+    let urlsAdded = false;
+    const nextUrls = [...state.detectedUrls];
     for (const line of lines) {
       const clean = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trim();
       if (/^Finished `(?:dev|release|test)` profile .* in \S+$/i.test(clean)) {
@@ -286,6 +309,16 @@ export const terminalStore = {
       } else if (/^error: could not compile .+$/i.test(clean)) {
         toastStore.pushLocal('error', `Cargo build failed: ${clean}`);
       }
+      for (const devUrl of extractLoopbackDevUrls(clean)) {
+        if (!nextUrls.includes(devUrl)) {
+          nextUrls.push(devUrl);
+          urlsAdded = true;
+        }
+      }
+    }
+    if (urlsAdded) {
+      state = { ...state, detectedUrls: nextUrls.slice(-12) };
+      notify();
     }
     const handlers = outputListeners.get(payload.terminal_id);
     if (handlers && handlers.size > 0) {

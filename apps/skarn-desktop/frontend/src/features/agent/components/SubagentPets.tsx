@@ -219,32 +219,14 @@ export function SubagentPets({
   maxVisible = Number.POSITIVE_INFINITY,
 }: SubagentPetsProps) {
   const pets = petsForSession(subagents, activeSessionId);
-  const companionWorld: PetWorld = 'earth';
 
   const activate = (childId: string) => {
     openSubagentSession(childId);
     onSelectViewMode?.('agent');
   };
 
-  // If no child subagents are spawned yet, render an interactive celestial companion
-  // so Earth/Moon/Sun worlds are always present in the title bar!
   if (pets.length === 0) {
-    return (
-      <div className="subagent-pets subagent-pets-companion" role="group" aria-label="Celestial Companion">
-        <button
-          type="button"
-          className={`subagent-pet is-companion world-${companionWorld}`}
-          data-world={companionWorld}
-          onClick={() => onSelectViewMode?.('agent')}
-          onPointerDown={(event) => event.stopPropagation()}
-          title="Earth companion • Open Agent view (not a running subagent)"
-          aria-label="Celestial companion Earth (Click to open Agent view)"
-        >
-          <PetWorldBadge world={companionWorld} />
-          <span className="subagent-pet-name">Earth</span>
-        </button>
-      </div>
-    );
+    return null;
   }
 
   const limit = Number.isFinite(maxVisible) ? Math.max(1, Math.floor(maxVisible)) : pets.length;

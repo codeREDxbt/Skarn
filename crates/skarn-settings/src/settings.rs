@@ -213,30 +213,20 @@ pub const DEFAULT_GEMINI_DECISIONS_MODEL: &str = "gemini-decision-1";
 pub const DEFAULT_GEMINI_DECISIONS_BASE_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/decisions";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeminiTierMode {
+    #[default]
     Free,
     Paid,
 }
 
-impl Default for GeminiTierMode {
-    fn default() -> Self {
-        Self::Free
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomAuthHeaderMode {
+    #[default]
     Bearer,
     XApiKey,
-}
-
-impl Default for CustomAuthHeaderMode {
-    fn default() -> Self {
-        Self::Bearer
-    }
 }
 
 fn default_true() -> bool {
@@ -887,11 +877,11 @@ impl Settings {
             std::mem::take(&mut self.agent.scoped_grants)
                 .into_iter()
                 .filter(|entry| {
-                    !matches!(
+                    !(matches!(
                         entry.decision,
                         skarn_decision::GrantDecision::AllowOnce
                             | skarn_decision::GrantDecision::AllowSession
-                    ) && !(matches!(entry.decision, skarn_decision::GrantDecision::AllowProject)
+                    ) || matches!(entry.decision, skarn_decision::GrantDecision::AllowProject)
                         && entry.max_risk >= skarn_decision::RiskLevel::High)
                 })
                 .collect();

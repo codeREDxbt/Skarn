@@ -88,35 +88,11 @@ describe('pet derivation', () => {
 });
 
 describe('pet strip wiring', () => {
-  it('shows a companion without inventing a running child', () => {
+  it('renders nothing when no real child subagents exist', () => {
     const { container } = render(<PetsFromStore sessionId={PARENT} />);
-    const companion = screen.getByRole('button', { name: /Celestial companion Earth/ });
-    expect(companion.getAttribute('data-world')).toBe('earth');
-    expect(companion.getAttribute('data-status')).toBeNull();
-    expect(companion.title).toContain('not a running subagent');
-    expect(container.querySelector('svg.art-earth .pet-earth')).not.toBeNull();
+    expect(container.firstChild).toBeNull();
     expect(agentStore.getSnapshot().subagents).toEqual([]);
     expect(screen.queryByRole('group', { name: 'Subagent pets' })).toBeNull();
-  });
-
-  it('opens Agent view from the companion without selecting a fake session', () => {
-    const onSelectViewMode = vi.fn();
-    render(<SubagentPets subagents={[]} activeSessionId={PARENT} onSelectViewMode={onSelectViewMode} />);
-    fireEvent.click(screen.getByRole('button', { name: /Celestial companion Earth/ }));
-    expect(onSelectViewMode).toHaveBeenCalledWith('agent');
-    expect(agentStore.getSnapshot().activeSubagentId).toBeNull();
-    expect(agentStore.getSnapshot().activeSessionId).toBe(PARENT);
-  });
-
-  it('does not turn a companion press into a title-bar drag', () => {
-    const onPointerDown = vi.fn();
-    render(
-      <div onPointerDown={onPointerDown}>
-        <SubagentPets subagents={[]} activeSessionId={PARENT} />
-      </div>,
-    );
-    fireEvent.pointerDown(screen.getByRole('button', { name: /Celestial companion Earth/ }));
-    expect(onPointerDown).not.toHaveBeenCalled();
   });
 
   it.each(PET_WORLDS)('renders distinct %s art for real children', (world) => {
@@ -244,7 +220,7 @@ describe('pet strip wiring', () => {
     render(<PetsFromStore sessionId={PARENT} />);
 
     expect(screen.queryByRole('button', { name: /Parser audit/ })).toBeNull();
-    expect(screen.getByRole('button', { name: /Celestial companion Earth/ })).toBeDefined();
+    expect(screen.queryByRole('group', { name: 'Subagent pets' })).toBeNull();
     expect(agentStore.getSnapshot().subagents).toEqual([]);
   });
 

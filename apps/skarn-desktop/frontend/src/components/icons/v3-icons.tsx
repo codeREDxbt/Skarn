@@ -61,7 +61,8 @@ export type V3IconName =
   | 'folder-open'
   | 'history-drawer'
   | 'pin-tack'
-  | 'task-checklist';
+  | 'task-checklist'
+  | 'globe';
 
 export interface V3IconSpec {
   s16: ReactNode;
@@ -795,6 +796,22 @@ export const V3_ICONS: Record<V3IconName, V3IconSpec> = {
         <path d="M 10.25 6.25 L 17 6.25" />
         <rect x="3.125" y="11.5" width="4.5" height="4.5" strokeLinejoin="miter" />
         <path d="M 10.25 13.75 L 17 13.75" />
+      </>
+    ),
+  },
+  globe: {
+    s16: (
+      <>
+        <circle cx="8" cy="8" r="5.5" />
+        <ellipse cx="8" cy="8" rx="2.5" ry="5.5" />
+        <path d="M 2.75 8 H 13.25" />
+      </>
+    ),
+    s20: (
+      <>
+        <circle cx="10" cy="10" r="6.875" />
+        <ellipse cx="10" cy="10" rx="3.125" ry="6.875" />
+        <path d="M 3.438 10 H 16.562" />
       </>
     ),
   },

@@ -233,15 +233,9 @@ export const TerminalIcon: FC<IconProps> = Terminal;
 export const Search = makeV3Icon('search');
 export const SearchIcon: FC<IconProps> = Search;
 
-export const Globe = makeCustomIcon(
-  'Globe',
-  <>
-    <circle cx="8" cy="8" r="5.5" />
-    <ellipse cx="8" cy="8" rx="2.5" ry="5.5" />
-    <path d="M 2.75 8 H 13.25" />
-  </>,
-);
-export const GlobeIcon: FC<IconProps> = Globe;
+export const GlobeGlyph = makeV3Icon('globe');
+export const Globe: FC<IconProps> = GlobeGlyph;
+export const GlobeIcon: FC<IconProps> = GlobeGlyph;
 
 export const AlertCircle = makeV3Icon('problems-diag');
 export const DangerIcon: FC<IconProps> = AlertCircle;

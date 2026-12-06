@@ -754,6 +754,23 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                       );
                     })()}
 
+                    {/* Attached Context Mentions (@file, @skill, @browser, @console, @diff, @selection) */}
+                    {msg.contextMentions && msg.contextMentions.length > 0 && (
+                      <div className="user-message-mentions" role="list" aria-label="Attached context mentions">
+                        {msg.contextMentions.map((mention, mIdx) => (
+                          <span
+                            key={`${mention.kind}:${mention.path ?? mention.label}:${mIdx}`}
+                            className={`user-message-mention-chip kind-${mention.kind}`}
+                            role="listitem"
+                            title={mention.path || mention.metadata || mention.label}
+                          >
+                            <span className="user-message-mention-kind">{mention.kind}</span>
+                            <span className="user-message-mention-label">{mention.label}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
                     {/* Inline Edit Mode vs Display Mode */}
                     {editingId === msg.id ? (
                       <div className="user-prompt-edit-container">

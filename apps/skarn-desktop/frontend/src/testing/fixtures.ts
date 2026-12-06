@@ -42,6 +42,7 @@ export function makeBootstrap(overrides: Partial<BootstrapState> = {}): Bootstra
     file_tree: { root: null },
     models: [],
     discovered_models: [],
+    available_skills: [],
     active_provider_id: null,
     active_model_id: null,
     connection: 'disconnected',

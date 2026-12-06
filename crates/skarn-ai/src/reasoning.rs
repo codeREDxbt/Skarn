@@ -691,7 +691,7 @@ pub fn extract_explicit_reasoning_capability(value: &Value) -> Option<ReasoningC
                 return Some(cap);
             }
             let kind = if supports_max_tokens == Some(true)
-                && !strings.iter().any(|p| *p == "reasoning_effort")
+                && !strings.contains(&"reasoning_effort")
             {
                 ReasoningKind::Budget
             } else {

@@ -31,30 +31,20 @@ pub const GEMINI_DECISIONS_PAID_INPUT_USD_PER_M: f64 = 0.10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeminiTierMode {
+    #[default]
     Free,
     Paid,
 }
 
-impl Default for GeminiTierMode {
-    fn default() -> Self {
-        Self::Free
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomAuthHeaderMode {
+    #[default]
     Bearer,
     XApiKey,
-}
-
-impl Default for CustomAuthHeaderMode {
-    fn default() -> Self {
-        Self::Bearer
-    }
 }
 
 /// Validate that a decision provider endpoint uses `https://` for any remote host,
@@ -213,6 +203,7 @@ fn validate_probs(probs: &BTreeMap<String, f64>) -> Result<(), ProviderError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalize_answer_into_result(
     provider_id: &str,
     model_id: &str,

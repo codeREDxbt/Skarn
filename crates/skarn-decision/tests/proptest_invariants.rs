@@ -114,7 +114,7 @@ proptest! {
         let payload = match variant {
             0 => format!("{{\"provider\":\"p\",\"unexpected_extra_field\":\"{noise}\"}}"),
             1 => format!("{{\"provider\":\"p\",\"model\":\"m\",\"decision_type\":\"action\",\"raw_confidence\":\"not_a_float\",\"noise\":\"{noise}\""),
-            2 => format!("{{\"provider\":12345,\"model\":true,\"decision_type\":\"action\",\"value\":null,\"probabilities\":{{}},\"raw_confidence\":0.9,\"evidence_refs\":[],\"risk\":\"low\",\"latency_ms\":1}}"),
+            2 => r#"{"provider":12345,"model":true,"decision_type":"action","value":null,"probabilities":{},"raw_confidence":0.9,"evidence_refs":[],"risk":"low","latency_ms":1}"#.to_string(),
             _ => noise,
         };
 

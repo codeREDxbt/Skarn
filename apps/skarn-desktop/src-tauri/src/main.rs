@@ -10,6 +10,7 @@ mod events;
 mod explorer;
 mod hot_exit;
 mod lsp_bridge;
+mod mentions;
 mod security;
 mod sessions;
 mod state;

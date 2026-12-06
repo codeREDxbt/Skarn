@@ -64,7 +64,7 @@ use skarn_protocol::{
     AgentParkSummaryDto, AgentPhase, AgentSessionSummaryDto, AgentStateDto, AgentTurnDoneDto,
     ApprovalDto, ApprovalId, ApprovalNeededDto, AttachmentKindDto, CandidateProbabilityDto,
     ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
-    DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
+    ContextMentionDto, DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
     DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
     FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageImageAttachmentDto, MessageRole,
     ModelCategoryDto,
@@ -685,6 +685,8 @@ struct StoredMessage {
     model_id: Option<String>,
     /// Safe user-message image attachments (local preview data URL + metadata).
     images: Vec<MessageImageAttachmentDto>,
+    /// Safe user-message `@` context mention badges.
+    context_mentions: Vec<ContextMentionDto>,
     ok: bool,
     timestamp: u64,
 }
@@ -842,6 +844,8 @@ struct EngineInner {
     active_session: Option<SessionId>,
 }
 
+pub(crate) type SyncGrantsHook = Arc<dyn Fn(&[ScopedGrantEntry]) + Send + Sync>;
+
 /// The Z3 session engine. Every mutation locks [`EngineInner`] briefly on
 /// the calling thread — never across an await (the relays only call the
 /// `finish_*`/`set_*` seams between awaits).
@@ -886,7 +890,7 @@ pub(crate) struct SessionEngine {
     /// Stage 3: desktop workspace reference for live buffer snapshots and post-mutation refreshes.
     workspace: Mutex<Option<Arc<Mutex<Option<Workspace>>>>>,
     refresh_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    sync_grants_hook: Mutex<Option<Arc<dyn Fn(&[ScopedGrantEntry]) + Send + Sync>>>,
+    sync_grants_hook: Mutex<Option<SyncGrantsHook>>,
     scoped_policy: Arc<Mutex<ScopedPolicyStore>>,
     app_data_dir: Mutex<PathBuf>,
     allow_scratch_store: AtomicBool,
@@ -997,7 +1001,7 @@ impl SessionEngine {
         workspace: Arc<Mutex<Option<Workspace>>>,
         app_data_dir: PathBuf,
         refresh_hook: Arc<dyn Fn() + Send + Sync>,
-        sync_grants_hook: Arc<dyn Fn(&[ScopedGrantEntry]) + Send + Sync>,
+        sync_grants_hook: SyncGrantsHook,
     ) {
         // Keep the same `Arc<LiveTrustState>`? Replace internal state? Wait:
         // `SessionEngine` holds `trust: Arc<LiveTrustState>`. Wait — if `SessionEngine`
@@ -1522,6 +1526,7 @@ impl SessionEngine {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(crate) fn undo_or_reapply_turn(
         &self,
         session_id: &SessionId,
@@ -3333,6 +3338,11 @@ impl SessionEngine {
                     } else {
                         Vec::new()
                     },
+                    context_mentions: if key_available {
+                        scrub_serializable(message.context_mentions.clone(), &keys)
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             if let Some(request_id) = &session.active_request {
@@ -3481,6 +3491,7 @@ impl SessionEngine {
                             text: message.text.clone(),
                             model_id: message.model_id.clone(),
                             images: message.images.clone(),
+                            context_mentions: message.context_mentions.clone(),
                         })
                         .collect(),
                     timeline: Vec::new(),
@@ -3702,6 +3713,7 @@ impl SessionEngine {
                     temperature,
                     editor_context: None,
                     attachments: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
                 Some(target),
             )?,
@@ -3782,6 +3794,7 @@ impl SessionEngine {
                 &payload.session_id,
                 &payload.message,
                 Some(spec),
+                Vec::new(),
                 Vec::new(),
             )?;
             if session.project_path.is_none() && project_meta.0.is_some() {
@@ -3933,7 +3946,10 @@ impl SessionEngine {
             {
                 return Err(stale_session());
             }
-            if request.prompt.trim().is_empty() && !has_image_attachments(&request.attachments) {
+            if request.prompt.trim().is_empty()
+                && !has_image_attachments(&request.attachments)
+                && request.context_mentions.is_empty()
+            {
                 return Err(invalid_queue("A queued prompt cannot be empty."));
             }
             validate_attachments(&request.attachments)?;
@@ -3981,7 +3997,8 @@ impl SessionEngine {
                 let request = *request;
                 if &request.session_id != session_id
                     || (request.prompt.trim().is_empty()
-                        && !has_image_attachments(&request.attachments))
+                        && !has_image_attachments(&request.attachments)
+                        && request.context_mentions.is_empty())
                 {
                     return Err(invalid_queue(
                         "The queued prompt must target its existing session and contain text.",
@@ -4182,6 +4199,41 @@ impl SessionEngine {
             self.update_catalog_tool_capability(&model.id, model.tool_capability);
         }
         check_result?;
+        let rules_dto = match workspace_root_opt.as_ref() {
+            Some(root) => self.load_and_cache_rules(root, self.trust.is_trusted()),
+            None => self.load_scratch_rules(Some(payload.session_id.clone())),
+        };
+        let rules_instructions = self
+            .rules_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1
+            .clone();
+        let app_data_dir_for_skills = self
+            .app_data_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let available_skills = crate::mentions::discover_skills(
+            workspace_root_opt.as_deref(),
+            Some(&app_data_dir_for_skills),
+        );
+        let mut redaction_keys = self
+            .subagent_redaction_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !api_key.trim().is_empty() && !redaction_keys.contains(&api_key) {
+            redaction_keys.push(api_key.clone());
+        }
+        let resolved_mentions = crate::mentions::resolve_context_mentions(
+            workspace_root_opt.as_deref(),
+            &payload.context_mentions,
+            &available_skills,
+            &rules_dto.sources,
+            has_workspace && self.trust.is_trusted(),
+            &redaction_keys,
+        )?;
         let turn_id = fresh_turn_id();
 
         let mut inner = self
@@ -4217,6 +4269,7 @@ impl SessionEngine {
             &payload.prompt,
             Some(spec),
             message_images,
+            resolved_mentions.badges,
         )?;
         let prior_len = session.messages.len().saturating_sub(1);
         let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
@@ -4286,16 +4339,6 @@ impl SessionEngine {
         if let Some(ev) = transition.recorded_event {
             self.persist_and_emit_handoff(&log, &app, &payload.session_id, &ev, Some(request_id.clone()));
         }
-        let rules_dto = match workspace_root_opt.as_ref() {
-            Some(root) => self.load_and_cache_rules(root, self.trust.is_trusted()),
-            None => self.load_scratch_rules(Some(payload.session_id.clone())),
-        };
-        let rules_instructions = self
-            .rules_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .1
-            .clone();
         let perm_mode = permission_mode_from_dto(payload.mode);
         let effective_local_only = self.trust.effective_local_only();
         let _ = RulesBoundaryPolicy::enforce_immutable_frame(
@@ -4306,8 +4349,12 @@ impl SessionEngine {
             effective_local_only,
             effective_local_only,
         );
-        let sys_prompt =
-            system_prompt_for_scope(&payload, workspace_root_opt.as_deref(), &rules_instructions);
+        let sys_prompt = system_prompt_for_scope_with_mentions(
+            &payload,
+            workspace_root_opt.as_deref(),
+            &rules_instructions,
+            &resolved_mentions.prompt_block,
+        );
         let mut conversation: Vec<ChatMessage> = vec![ChatMessage::system(sys_prompt)];
         conversation.extend(tail);
         self.flush_session(&payload.session_id);
@@ -5077,6 +5124,7 @@ impl SessionEngine {
                 temperature: None,
                 editor_context: None,
                 attachments: Vec::new(),
+                context_mentions: Vec::new(),
             },
         )
     }
@@ -5255,6 +5303,7 @@ impl SessionEngine {
                         None,
                         model_id,
                         Vec::new(),
+                        Vec::new(),
                     );
                 }
                 session.updated_at = skarn_ai::now_millis();
@@ -5300,6 +5349,7 @@ impl SessionEngine {
                         text,
                         None,
                         model_id,
+                        Vec::new(),
                         Vec::new(),
                     );
                 }
@@ -6817,13 +6867,23 @@ fn system_prompt(
     root: &Path,
     rules_instructions: &str,
 ) -> String {
-    system_prompt_for_scope(payload, Some(root), rules_instructions)
+    system_prompt_for_scope_with_mentions(payload, Some(root), rules_instructions, "")
 }
 
+#[allow(dead_code)]
 fn system_prompt_for_scope(
     payload: &skarn_protocol::AgentRequestDto,
     root: Option<&Path>,
     rules_instructions: &str,
+) -> String {
+    system_prompt_for_scope_with_mentions(payload, root, rules_instructions, "")
+}
+
+fn system_prompt_for_scope_with_mentions(
+    payload: &skarn_protocol::AgentRequestDto,
+    root: Option<&Path>,
+    rules_instructions: &str,
+    resolved_mentions_block: &str,
 ) -> String {
     let depth_instructions = match payload.reasoning_effort.as_deref() {
         Some("none" | "disabled") => {
@@ -6998,13 +7058,14 @@ fn system_prompt_for_scope(
          6. Direct Senior Tone: Lead immediately with the concrete answer, diagnosis, or result. Omit sycophantic openers and filler closers (e.g. \"What would you like me to do with it?\") unless genuinely blocked on missing input.\n\
          7. Editorial Structure: Use clean Markdown headings, proper bullet/numbered lists, Markdown tables for multi-option comparisons, blockquotes for callouts, and inline code spans for file paths, symbols, and commands.\n\
          8. Copy-Paste Output Blocks: Always emit copyable code, terminal commands, configs, or reusable prompts inside fenced code blocks with an explicit language tag (`powershell`, `bash`, `rust`, `ts`, `json`, `markdown`, `text`, etc.). For multi-file or multi-step outputs, optionally include a short label in the fence info string (e.g. `title=\"path/to/file.rs\"` or `title=\"PowerShell\"`). When a copyable block itself contains 3-backtick code fences (e.g. prompts or Markdown), wrap the outer block in 4+ backticks so inner fences never break rendering or copy-paste. Keep runnable command blocks clean with no leading `$ `, `PS> `, or line numbers mixed into copyable code.\n\
-         {}{}{}{}{}",
+         {}{}{}{}{}{}",
         workspace_line,
         approval_note,
         depth_instructions,
         custom_sys,
         editor_note,
         attachments_note,
+        resolved_mentions_block,
         rules_note
     )
 }
@@ -7035,6 +7096,7 @@ fn begin_turn<'a>(
     user_text: &str,
     retry: Option<RetrySpec>,
     images: Vec<MessageImageAttachmentDto>,
+    context_mentions: Vec<ContextMentionDto>,
 ) -> Result<&'a mut ChatSession, ProtocolErrorDto> {
     if inner.active.contains_key(request_id) {
         return Err(ProtocolErrorDto {
@@ -7072,6 +7134,7 @@ fn begin_turn<'a>(
         retry,
         None,
         images,
+        context_mentions,
     );
     Ok(session)
 }
@@ -7108,6 +7171,7 @@ fn truncate_for_retry(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_message(
     session: &mut ChatSession,
     message_id: MessageId,
@@ -7116,6 +7180,7 @@ fn push_message(
     retry: Option<RetrySpec>,
     model_id: Option<String>,
     images: Vec<MessageImageAttachmentDto>,
+    context_mentions: Vec<ContextMentionDto>,
 ) {
     session.messages.push(StoredMessage {
         message_id,
@@ -7126,6 +7191,7 @@ fn push_message(
         tool_call_id: None,
         model_id,
         images,
+        context_mentions,
         ok: true,
         timestamp: skarn_ai::now_millis(),
     });
@@ -7239,6 +7305,32 @@ fn mode_from_disk(mode: AgentSessionMode) -> AgentModeDto {
     }
 }
 
+fn mention_kind_str(kind: skarn_protocol::ContextMentionKindDto) -> &'static str {
+    match kind {
+        skarn_protocol::ContextMentionKindDto::File => "file",
+        skarn_protocol::ContextMentionKindDto::Folder => "folder",
+        skarn_protocol::ContextMentionKindDto::Skill => "skill",
+        skarn_protocol::ContextMentionKindDto::Rule => "rule",
+        skarn_protocol::ContextMentionKindDto::Browser => "browser",
+        skarn_protocol::ContextMentionKindDto::Console => "console",
+        skarn_protocol::ContextMentionKindDto::Diff => "diff",
+        skarn_protocol::ContextMentionKindDto::Selection => "selection",
+    }
+}
+
+fn mention_kind_from_str(raw: &str) -> skarn_protocol::ContextMentionKindDto {
+    match raw {
+        "folder" => skarn_protocol::ContextMentionKindDto::Folder,
+        "skill" => skarn_protocol::ContextMentionKindDto::Skill,
+        "rule" => skarn_protocol::ContextMentionKindDto::Rule,
+        "browser" => skarn_protocol::ContextMentionKindDto::Browser,
+        "console" => skarn_protocol::ContextMentionKindDto::Console,
+        "diff" => skarn_protocol::ContextMentionKindDto::Diff,
+        "selection" => skarn_protocol::ContextMentionKindDto::Selection,
+        _ => skarn_protocol::ContextMentionKindDto::File,
+    }
+}
+
 /// One in-memory message as a durable transcript record.
 fn message_entry(message: &StoredMessage) -> TranscriptEntry {
     let id = message.message_id.as_str().to_owned();
@@ -7257,6 +7349,16 @@ fn message_entry(message: &StoredMessage) -> TranscriptEntry {
                     width: img.width,
                     height: img.height,
                     size_bytes: img.size_bytes,
+                })
+                .collect(),
+            context_mentions: message
+                .context_mentions
+                .iter()
+                .map(|m| skarn_ai::TranscriptContextMention {
+                    kind: mention_kind_str(m.kind).to_owned(),
+                    label: m.label.clone(),
+                    path: m.path.clone(),
+                    metadata: m.metadata.clone(),
                 })
                 .collect(),
         },
@@ -7293,6 +7395,7 @@ fn stored_message(message: &ChatMessage, timestamp: u64) -> StoredMessage {
         tool_call_id: message.tool_call_id.clone(),
         model_id: None,
         images: Vec::new(),
+        context_mentions: Vec::new(),
         ok: true,
         timestamp,
     }
@@ -7307,9 +7410,12 @@ fn stored_transcript_with_store(
     entries
         .iter()
         .filter_map(|entry| {
-            let (message, ok, model_id, images) = match entry {
+            let (message, ok, model_id, images, context_mentions) = match entry {
                 TranscriptEntry::User {
-                    content, images, ..
+                    content,
+                    images,
+                    context_mentions,
+                    ..
                 } => {
                     let restored_images = match (store, session_id) {
                         (Some(store), Some(sid)) => images
@@ -7330,7 +7436,23 @@ fn stored_transcript_with_store(
                             .collect(),
                         _ => Vec::new(),
                     };
-                    (ChatMessage::user(content), true, None, restored_images)
+                    let restored_mentions: Vec<ContextMentionDto> = context_mentions
+                        .iter()
+                        .map(|m| ContextMentionDto {
+                            kind: mention_kind_from_str(&m.kind),
+                            label: m.label.clone(),
+                            path: m.path.clone(),
+                            content: None,
+                            metadata: m.metadata.clone(),
+                        })
+                        .collect();
+                    (
+                        ChatMessage::user(content),
+                        true,
+                        None,
+                        restored_images,
+                        restored_mentions,
+                    )
                 }
                 TranscriptEntry::Assistant {
                     content,
@@ -7340,19 +7462,25 @@ fn stored_transcript_with_store(
                 } => {
                     let mut message = ChatMessage::assistant(content);
                     message.tool_calls = tool_calls.clone();
-                    (message, true, model_id.clone(), Vec::new())
+                    (message, true, model_id.clone(), Vec::new(), Vec::new())
                 }
                 TranscriptEntry::ToolCalls { calls, .. } => {
                     let mut message = ChatMessage::assistant("");
                     message.tool_calls = Some(calls.clone());
-                    (message, true, None, Vec::new())
+                    (message, true, None, Vec::new(), Vec::new())
                 }
                 TranscriptEntry::Tool {
                     call_id,
                     content,
                     ok,
                     ..
-                } => (ChatMessage::tool_result(call_id, content), *ok, None, Vec::new()),
+                } => (
+                    ChatMessage::tool_result(call_id, content),
+                    *ok,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 TranscriptEntry::ModelHandoff { .. } => return None,
             };
             let mut stored = stored_message(&message, entry.timestamp());
@@ -7360,6 +7488,7 @@ fn stored_transcript_with_store(
             stored.ok = ok;
             stored.model_id = model_id;
             stored.images = images;
+            stored.context_mentions = context_mentions;
             Some(stored)
         })
         .collect()
@@ -8709,6 +8838,7 @@ mod tests {
                 temperature: None,
                 editor_context: None,
                 attachments: Vec::new(),
+                context_mentions: Vec::new(),
             },
         }
     }
@@ -10981,6 +11111,7 @@ mod tests {
             temperature: None,
             editor_context,
             attachments: Vec::new(),
+            context_mentions: Vec::new(),
         }
     }
 
@@ -11117,6 +11248,7 @@ mod tests {
                     timestamp: 1,
                     content: "first prompt".into(),
                     images: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect("append user");
@@ -11140,6 +11272,7 @@ mod tests {
                     timestamp: 3,
                     content: "second prompt".into(),
                     images: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect("append user");
@@ -12598,6 +12731,7 @@ mod tests {
                     temperature: None,
                     editor_context: None,
                     attachments: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect_err("unsupported model blocked for agent");
@@ -12648,6 +12782,7 @@ mod tests {
                     temperature: None,
                     editor_context: None,
                     attachments: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect_err("retired model unavailable");
@@ -12671,6 +12806,7 @@ mod tests {
                         temperature: None,
                         editor_context: None,
                         attachments: Vec::new(),
+                        context_mentions: Vec::new(),
                     },
                 )
                 .expect("probed/cached unknown model dispatches");
@@ -14454,5 +14590,153 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn send_agent_resolves_file_and_skill_mentions_safely_and_blocks_traversal() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("workspace");
+        let outside_file = temp.path().join("outside.txt");
+        let settings_path = temp.path().join("settings.json");
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/skills/craft-guard")).unwrap();
+        std::fs::write(
+            root.join("src/bridge.rs"),
+            "// test bridge\nconst TOKEN: &str = \"sk-proj-secret1234567890abcdef\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".agents/skills/craft-guard/SKILL.md"),
+            "---\nname: craft-guard\ndescription: Enforce design tokens\n---\nUse Studio v3 tokens strictly.\n",
+        )
+        .unwrap();
+        std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE_DATA").unwrap();
+
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("src/bridge.rs"))
+                .and(body_string_contains("Use Studio v3 tokens strictly."))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(answer_round_sse("Inspected context.", 0.001)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        seed_supported_test_model(&state);
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let sess_id = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .unwrap()
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        // Valid @file + @skill mention succeeds, injects scrubbed context, and persists mention badges.
+        let cmd = FrontendCommand::SendAgent {
+            request_id: RequestId::new("req-mentions-ok").unwrap(),
+            request: AgentRequestDto {
+                session_id: sess_id.clone(),
+                prompt: "Inspect these context items".into(),
+                model_id: Some("test-model".into()),
+                mode: AgentModeDto::AskBeforeChanges,
+                reasoning_effort: None,
+                system_instructions: None,
+                temperature: None,
+                editor_context: None,
+                attachments: Vec::new(),
+                context_mentions: vec![
+                    skarn_protocol::ContextMentionDto {
+                        kind: skarn_protocol::ContextMentionKindDto::File,
+                        label: "bridge.rs".into(),
+                        path: Some("src/bridge.rs".into()),
+                        content: None,
+                        metadata: None,
+                    },
+                    skarn_protocol::ContextMentionDto {
+                        kind: skarn_protocol::ContextMentionKindDto::Skill,
+                        label: "craft-guard".into(),
+                        path: Some(".agents/skills/craft-guard/SKILL.md".into()),
+                        content: None,
+                        metadata: Some("workspace".into()),
+                    },
+                ],
+            },
+        };
+        state.dispatch(&app, envelope(&state, cmd)).unwrap();
+        wait_for(&state, |e| {
+            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-mentions-ok")
+        });
+
+        // Raw secret must NEVER reach the model wire payload.
+        let recorded = tauri::async_runtime::block_on(server.received_requests()).unwrap();
+        assert_eq!(recorded.len(), 1);
+        let wire_body = String::from_utf8_lossy(&recorded[0].body);
+        assert!(
+            !wire_body.contains("sk-proj-secret1234567890abcdef"),
+            "Resolved @file context must scrub API secrets before model injection"
+        );
+
+        let boot = state.bootstrap();
+        let user_msg = boot
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.session_id == sess_id && m.role == skarn_protocol::MessageRole::User)
+            .expect("persisted user message");
+        assert_eq!(user_msg.context_mentions.len(), 2);
+
+        // Traversal outside workspace root fails closed BEFORE hitting model transport (Mock::expect(1)).
+        let bad_cmd = FrontendCommand::SendAgent {
+            request_id: RequestId::new("req-mentions-traversal").unwrap(),
+            request: AgentRequestDto {
+                session_id: sess_id,
+                prompt: "Leak outside file".into(),
+                model_id: Some("test-model".into()),
+                mode: AgentModeDto::AskBeforeChanges,
+                reasoning_effort: None,
+                system_instructions: None,
+                temperature: None,
+                editor_context: None,
+                attachments: Vec::new(),
+                context_mentions: vec![skarn_protocol::ContextMentionDto {
+                    kind: skarn_protocol::ContextMentionKindDto::File,
+                    label: "outside.txt".into(),
+                    path: Some("../outside.txt".into()),
+                    content: None,
+                    metadata: None,
+                }],
+            },
+        };
+        let err = state
+            .dispatch(&app, envelope(&state, bad_cmd))
+            .expect_err("path traversal in @file mention must fail closed");
+        let err_text = format!("{err:?}");
+        assert!(
+            err_text.contains("outside") || err_text.contains("traversal") || err_text.contains("refused"),
+            "unexpected traversal error: {err_text}"
+        );
     }
 }

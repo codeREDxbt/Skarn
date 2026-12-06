@@ -27,6 +27,8 @@ import {
   subscribeLayout,
   type LayoutState,
 } from '../features/layout/layout-store';
+import { getAppSnapshot, subscribeApp } from '../app/app-store';
+import { liveBrowserStore } from '../features/browser/live-browser-store';
 import type { CommandSpec } from '../features/keymap/commands';
 import { TitleBar } from './TitleBar';
 import { ActivityBar } from './ActivityBar';
@@ -53,6 +55,10 @@ const AgentDock = lazy(async () => {
 const BottomDock = lazy(async () => {
   const module = await import('./BottomDock');
   return { default: module.BottomDock };
+});
+const LiveBrowserPanel = lazy(async () => {
+  const module = await import('../features/browser/LiveBrowserPanel');
+  return { default: module.LiveBrowserPanel };
 });
 
 const REGION_PROPERTY: Record<RegionId, string> = {
@@ -87,6 +93,22 @@ export function ShellGrid({
   const workbenchRef = useRef<HTMLDivElement>(null);
   const activityBarRef = useRef<HTMLDivElement>(null);
   const [viewMode, setViewMode] = useState<'agent' | 'split' | 'editor'>('split');
+  const browserState = useSyncExternalStore(
+    liveBrowserStore.subscribe,
+    liveBrowserStore.getSnapshot,
+  );
+  const browserOpen = browserState.open;
+  const appState = useSyncExternalStore(subscribeApp, getAppSnapshot);
+  const localOnly = Boolean(
+    appState.bootstrap?.settings.effective_local_only ??
+      appState.bootstrap?.settings.workspace_local_only ??
+      appState.bootstrap?.settings.local_only ??
+      false,
+  );
+
+  useEffect(() => {
+    liveBrowserStore.enforceLocalOnly(localOnly);
+  }, [localOnly]);
 
   // Measured geometry feeds the clamping math (the editor-floor and the
   // 50%-of-workbench ceiling). The activity bar width is measured from the
@@ -160,6 +182,7 @@ export function ShellGrid({
         onRunCommand={onRunCommand}
         bootstrap={bootstrap}
         viewMode={agentOpen ? viewMode : 'editor'}
+        onToggleBrowser={() => liveBrowserStore.toggleOpen()}
         onSelectViewMode={(mode) => {
           setViewMode(mode);
           if ((mode === 'agent' || mode === 'split') && !agentOpen) {
@@ -174,6 +197,7 @@ export function ShellGrid({
         data-sidebar-open={sidebarOpen ? 'true' : 'false'}
         data-bottom-open={bottomOpen ? 'true' : 'false'}
         data-agent-open={agentOpen ? 'true' : 'false'}
+        data-browser-open={browserOpen ? 'true' : 'false'}
       >
         <nav className="activitybar" aria-label="Activity bar" ref={activityBarRef}>
           <ActivityBar
@@ -202,9 +226,18 @@ export function ShellGrid({
           </div>
         ) : null}
         <div className="center" role="presentation">
-          <main className="editor-region-slot" aria-label="Editor">
-            <EditorRegion />
-          </main>
+          <div className="center-panes">
+            <main className="editor-region-slot" aria-label="Editor">
+              <EditorRegion />
+            </main>
+            {browserOpen ? (
+              <aside className="live-browser-slot" aria-label="Live Browser">
+                <Suspense fallback={<div className="live-browser-loading" aria-busy="true" />}>
+                  <LiveBrowserPanel onClose={() => liveBrowserStore.setOpen(false)} />
+                </Suspense>
+              </aside>
+            ) : null}
+          </div>
           {bottomOpen ? (
             <div className="handle-track handle-track-bottom">
               <ResizeHandle region="bottom_dock" onPreview={onPreview} />

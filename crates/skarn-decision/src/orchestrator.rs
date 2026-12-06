@@ -132,6 +132,7 @@ impl DecisionOrchestrator {
 
     /// Evaluate a deterministic Tier 1 action proposal (0 model hops) or route
     /// through Tier 2 providers if not Tier 1 eligible.
+    #[allow(clippy::too_many_arguments)]
     pub async fn evaluate_with_tier1_proposal(
         &self,
         request: &DecisionRequest,

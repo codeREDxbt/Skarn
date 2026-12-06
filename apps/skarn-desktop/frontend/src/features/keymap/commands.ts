@@ -34,6 +34,7 @@ export type CommandId =
   | 'skarn.toggleAgentDock'
   | 'skarn.toggleAgentThreadHistory'
   | 'skarn.toggleBottomDock'
+  | 'skarn.toggleLiveBrowser'
   | 'skarn.showFiles'
   | 'skarn.showSearch'
   | 'skarn.showGit'
@@ -69,6 +70,7 @@ export type CommandAction =
   | { kind: 'open-agents-window' }
   | { kind: 'agents-command'; command: AgentsCommand }
   | { kind: 'toggle-surface'; surface: SurfaceId }
+  | { kind: 'toggle-live-browser' }
   | { kind: 'toggle-agent-thread-history' }
   /** Ctrl+B: ToggleSurface{surface: current activity_view} (ARCHITECTURE §7.1). */
   | { kind: 'toggle-activity-view' }
@@ -137,6 +139,7 @@ const COMMANDS: CommandEntry[] = [
   { id: 'skarn.toggleAgentDock', title: 'Toggle Agent Dock', action: { kind: 'toggle-surface', surface: 'agent' }, fixedBinding: null, rebindable: 'toggle_chat' },
   { id: 'skarn.toggleAgentThreadHistory', title: 'Agent: Toggle Thread History', action: { kind: 'toggle-agent-thread-history' }, fixedBinding: 'Ctrl+Shift+H', rebindable: null },
   { id: 'skarn.toggleBottomDock', title: 'Toggle Bottom Dock', action: { kind: 'toggle-bottom-view' }, fixedBinding: 'Ctrl+J', rebindable: null },
+  { id: 'skarn.toggleLiveBrowser', title: 'Toggle Live Browser', action: { kind: 'toggle-live-browser' }, fixedBinding: null, rebindable: null },
   { id: 'skarn.showFiles', title: 'Show Files', action: { kind: 'toggle-surface', surface: 'files' }, fixedBinding: 'Ctrl+Shift+E', rebindable: null },
   { id: 'skarn.showSearch', title: 'Show Search', action: { kind: 'toggle-surface', surface: 'search' }, fixedBinding: 'Ctrl+Shift+F', rebindable: null },
   { id: 'skarn.showGit', title: 'Show Git', action: { kind: 'toggle-surface', surface: 'git' }, fixedBinding: 'Ctrl+Shift+G', rebindable: null },
@@ -219,6 +222,7 @@ const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
   'skarn.toggleAgentDock': 'Agent Tools',
   'skarn.toggleAgentThreadHistory': 'Agent Tools',
   'skarn.toggleBottomDock': 'View & Layout',
+  'skarn.toggleLiveBrowser': 'View & Layout',
   'skarn.showFiles': 'File Actions',
   'skarn.showSearch': 'File Actions',
   'skarn.showGit': 'File Actions',
@@ -380,6 +384,7 @@ export type CommandDeps = {
   openAgentsWindow?: () => void;
   agentsCommand?: (command: AgentsCommand) => void;
   toggleAgentThreadHistory?: () => void;
+  toggleLiveBrowser?: () => void;
   layout: () => Layout | null;
   toggle: (surface: SurfaceId) => void;
   saveLayout: () => void;
@@ -420,6 +425,10 @@ export function runCommandAction(id: CommandId | string, deps: CommandDeps): voi
     case 'toggle-agent-thread-history':
       if (deps.toggleAgentThreadHistory) deps.toggleAgentThreadHistory();
       else window.dispatchEvent(new CustomEvent('skarn:toggle-agent-thread-history'));
+      return;
+    case 'toggle-live-browser':
+      if (deps.toggleLiveBrowser) deps.toggleLiveBrowser();
+      else window.dispatchEvent(new CustomEvent('skarn:toggle-live-browser'));
       return;
     case 'open-palette':
       deps.openPalette();

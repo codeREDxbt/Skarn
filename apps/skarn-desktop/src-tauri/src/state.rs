@@ -2759,7 +2759,7 @@ impl DesktopState {
         });
 
         let grant_store = Arc::clone(&layout_store);
-        let sync_grants_hook: Arc<dyn Fn(&[skarn_decision::ScopedGrantEntry]) + Send + Sync> =
+        let sync_grants_hook: crate::sessions::SyncGrantsHook =
             Arc::new(move |entries| {
                 let persisted: Vec<skarn_decision::ScopedGrantEntry> = entries
                     .iter()
@@ -3988,19 +3988,15 @@ impl DesktopState {
         if let Some(check) = patch.check_for_updates {
             settings.ui.check_for_updates = check;
         }
-        if patch.workspace_local_only.is_some()
+        if (patch.workspace_local_only.is_some()
             || patch.clear_workspace_local_only == Some(true)
-            || patch
-                .decision_providers
-                .as_ref()
-                .is_some_and(|dp| {
-                    dp.workspace_provider_order.is_some()
-                        || dp.clear_workspace_provider_order == Some(true)
-                })
+            || patch.decision_providers.as_ref().is_some_and(|dp| {
+                dp.workspace_provider_order.is_some()
+                    || dp.clear_workspace_provider_order == Some(true)
+            }))
+            && self.current_workspace_id().is_none()
         {
-            if self.current_workspace_id().is_none() {
-                return Err(Self::no_workspace_error());
-            }
+            return Err(Self::no_workspace_error());
         }
         let mut decision_changed = patch.local_only.is_some()
             || patch.workspace_local_only.is_some()
@@ -4256,6 +4252,11 @@ impl DesktopState {
         let (diagnostics, lsp_servers) = self.lsp_snapshot();
         let agent_sessions = self.sessions.agent_sessions();
         let active_project_path = workspace_dto.root.clone();
+        let app_data_dir = self.hot_exit_app_data_dir();
+        let available_skills = crate::mentions::discover_skills(
+            active_project_path.as_deref().map(std::path::Path::new),
+            Some(&app_data_dir),
+        );
         BootstrapState {
             workflows,
             agent_sessions,
@@ -4303,6 +4304,7 @@ impl DesktopState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
+            available_skills,
         }
     }
     pub(crate) fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -4978,6 +4980,20 @@ impl DesktopState {
                 )?;
                 let snapshot = self.publish_chat_bootstrap(app, Some(request_id));
                 Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
+            }
+            FrontendCommand::SearchMentions { query, limit } => {
+                let root = self.workspace_root_path();
+                let app_data = self.hot_exit_app_data_dir();
+                let skills = crate::mentions::discover_skills(root.as_deref(), Some(&app_data));
+                let rules = self.sessions.rules_in_effect_dto();
+                let result = crate::mentions::search_mentions(
+                    root.as_deref(),
+                    &query,
+                    limit,
+                    &skills,
+                    &rules,
+                );
+                Ok(CommandResultDto::Mentions(result))
             }
             FrontendCommand::RefreshTree => {
                 let tree = self.with_workspace(|workspace| workspace.tree())?;
@@ -6197,7 +6213,8 @@ impl DesktopState {
             CommandResultDto::Ack(_)
             | CommandResultDto::Git(_)
             | CommandResultDto::NewSession(_)
-            | CommandResultDto::Decision(_) => Ok(self.bootstrap()),
+            | CommandResultDto::Decision(_)
+            | CommandResultDto::Mentions(_) => Ok(self.bootstrap()),
         }
     }
 
@@ -8683,6 +8700,7 @@ mod tests {
             CommandResultDto::Git(_) => panic!("a toggle answers no git data"),
             CommandResultDto::NewSession(_) => panic!("a toggle does not create a session"),
             CommandResultDto::Decision(_) => panic!("a toggle does not answer a decision reply"),
+            CommandResultDto::Mentions(_) => panic!("a toggle does not answer mentions"),
         }
 
         // The read path still answers the full bootstrap shape unchanged.
@@ -8730,6 +8748,7 @@ mod tests {
             CommandResultDto::Git(_) => panic!("an edit answers no git data"),
             CommandResultDto::NewSession(_) => panic!("an edit does not create a session"),
             CommandResultDto::Decision(_) => panic!("an edit does not answer a decision reply"),
+            CommandResultDto::Mentions(_) => panic!("an edit does not answer mentions"),
         }
 
         let selection = state
@@ -13752,5 +13771,100 @@ mod tests {
             restarted_model.tool_support_status,
             skarn_protocol::ToolSupportStatusDto::Unsupported
         );
+    }
+
+    #[test]
+    fn search_mentions_discovers_workspace_files_skills_and_handles_scratch_mode() {
+        let app = mock_app_handle();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("settings.json");
+        let state = DesktopState::from_settings_path(settings_path);
+
+        // Scratch / No Project mode returns empty workspace files without failing.
+        let scratch_res = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SearchMentions {
+                        query: "bridge".into(),
+                        limit: Some(25),
+                    },
+                ),
+            )
+            .expect("SearchMentions succeeds in scratch mode");
+        match scratch_res {
+            CommandResultDto::Mentions(result) => {
+                assert!(!result.has_workspace);
+                assert!(
+                    result.items.iter().all(|item| {
+                        item.kind != skarn_protocol::MentionEntryKindDto::File
+                            && item.kind != skarn_protocol::MentionEntryKindDto::Folder
+                    }),
+                    "Scratch mode must never return file/folder mentions"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // Open real workspace with gitignore, source file, and .agents/skills/*/SKILL.md
+        let workspace_dir = temp.path().join("project");
+        std::fs::create_dir_all(workspace_dir.join("src")).unwrap();
+        std::fs::create_dir_all(workspace_dir.join(".agents/skills/check-skill")).unwrap();
+        std::fs::write(workspace_dir.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(workspace_dir.join("src/bridge.rs"), "pub fn ping() {}\n").unwrap();
+        std::fs::write(workspace_dir.join("ignored.log"), "secret\n").unwrap();
+        std::fs::write(
+            workspace_dir.join(".agents/skills/check-skill/SKILL.md"),
+            "---\nname: check-skill\ndescription: Verify skill discovery\n---\nAlways check types.\n",
+        )
+        .unwrap();
+
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: workspace_dir.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .expect("SelectProject succeeds");
+
+        let boot = state.bootstrap();
+        assert!(
+            boot.available_skills
+                .iter()
+                .any(|s| s.name == "check-skill" && s.description.as_deref() == Some("Verify skill discovery")),
+            "BootstrapState.available_skills should surface workspace skills"
+        );
+
+        let ws_res = state
+            .dispatch_result(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SearchMentions {
+                        query: "bridge".into(),
+                        limit: Some(25),
+                    },
+                ),
+            )
+            .expect("SearchMentions succeeds in workspace mode");
+        match ws_res {
+            CommandResultDto::Mentions(result) => {
+                assert!(result.has_workspace);
+                assert!(result
+                    .items
+                    .iter()
+                    .any(|item| item.path == "src/bridge.rs"));
+                assert!(
+                    !result.items.iter().any(|item| item.path.contains("ignored.log")),
+                    ".gitignore entries must stay excluded"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

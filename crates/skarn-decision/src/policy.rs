@@ -150,8 +150,8 @@ impl ScopedPolicyStore {
         let grants = entries
             .into_iter()
             .filter(|e| {
-                !matches!(e.decision, GrantDecision::AllowSession)
-                    && !(matches!(e.decision, GrantDecision::AllowProject)
+                !(matches!(e.decision, GrantDecision::AllowSession)
+                    || matches!(e.decision, GrantDecision::AllowProject)
                         && e.max_risk >= RiskLevel::High)
             })
             .collect();
@@ -239,6 +239,7 @@ pub enum PolicyVerdict {
 /// - `Deny*` scoped grants always override `Allow*`.
 /// - `ReadOnly` rejects all mutations and commands.
 /// - Untrusted workspaces never auto-run commands.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_policy(
     mode: PermissionMode,
     snapshot: &WorkspaceSnapshot,

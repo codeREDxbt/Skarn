@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Icon } from '../components/Icon';
+import { GlobeGlyph } from '../components/icons';
 import { NotificationCenter } from '../components/NotificationCenter';
 import { SkarnMark } from '../components/SkarnMark';
 import {
@@ -17,6 +18,7 @@ import {
 import type { BootstrapState } from '../bridge/bridge';
 import { getAppSnapshot, subscribeApp } from '../app/app-store';
 import { agentStore } from '../features/agent/agent-store';
+import { liveBrowserStore } from '../features/browser/live-browser-store';
 import { ProjectSwitcherPopover } from '../features/agent/components/ProjectSwitcherPopover';
 import { SubagentPets } from '../features/agent/components/SubagentPets';
 
@@ -208,6 +210,7 @@ export type TitleBarProps = {
   onRunCommand: (id: CommandSpec['id']) => void;
   viewMode?: 'agent' | 'split' | 'editor';
   onSelectViewMode?: (mode: 'agent' | 'split' | 'editor') => void;
+  onToggleBrowser?: () => void;
   bootstrap?: BootstrapState;
 };
 
@@ -216,6 +219,7 @@ export function TitleBar({
   onRunCommand,
   viewMode = 'split',
   onSelectViewMode,
+  onToggleBrowser,
   bootstrap: initialBootstrap,
 }: TitleBarProps) {
   const appState = useSyncExternalStore(subscribeApp, getAppSnapshot);
@@ -223,8 +227,10 @@ export function TitleBar({
   // The pet strip tracks the agent store directly: children appear as their
   // started events arrive and stay visible through terminal states.
   const agentState = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
+  const browserState = useSyncExternalStore(liveBrowserStore.subscribe, liveBrowserStore.getSnapshot);
   const activeSubagentId =
     (agentState as { activeSubagentId?: string | null }).activeSubagentId ?? null;
+  const hasPreviewSession = browserState.open || browserState.currentUrl !== null;
 
   return (
     <header className="titlebar" data-tauri-drag-region="">
@@ -267,6 +273,21 @@ export function TitleBar({
           activeSubagentId={activeSubagentId}
           onSelectViewMode={onSelectViewMode}
         />
+
+        {/* Skarn Live Browser trigger */}
+        <button
+          type="button"
+          className={`titlebar-browser-btn${browserState.open ? ' is-open' : ''}${hasPreviewSession ? ' has-session' : ''}`}
+          onClick={() => (onToggleBrowser ? onToggleBrowser() : liveBrowserStore.toggleOpen())}
+          onPointerDown={(event) => event.stopPropagation()}
+          title={browserState.currentUrl ? `Live Browser (${browserState.currentUrl})` : 'Toggle Skarn Live Browser'}
+          aria-label="Toggle Live Browser"
+          aria-pressed={browserState.open}
+        >
+          <GlobeGlyph size={16} className="titlebar-browser-glyph" aria-hidden="true" />
+          <span>Browser</span>
+          {hasPreviewSession && <span className="titlebar-browser-dot" aria-hidden="true" />}
+        </button>
 
         {/* Workbench View Mode Switcher */}
         {onSelectViewMode && (

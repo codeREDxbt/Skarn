@@ -476,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_updater_makes_zero_network_calls() {
-        assert!(!UPDATES_ENABLED);
+        const { assert!(!UPDATES_ENABLED); }
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(wiremock::ResponseTemplate::new(200))

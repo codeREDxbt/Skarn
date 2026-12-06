@@ -42,7 +42,7 @@ pub use agent::{
     SubagentBackend, SubagentCard, SubagentCompletion, SubagentControlError, SubagentEvent,
     SubagentHandle, SubagentPolicy, SubagentRunState, SubagentRuntime, SubagentSession, TodoItem,
     TodoStatus, ToolContext, ToolDecisionTrace, ToolOutcome, ToolRunner, TranscriptEntry,
-    TranscriptImageAttachment, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput,
+    TranscriptContextMention, TranscriptImageAttachment, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput,
     WaitError, WaitOutcome,
     AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
     DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE, MAX_SUMMARY_CHARS,

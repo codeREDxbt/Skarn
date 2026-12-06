@@ -50,9 +50,12 @@ import {
   ALLOWED_IMAGE_MIMES,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_MESSAGE,
+  searchMentions,
   type AllowedImageMime,
   type AttachmentDto,
+  type ContextMentionDto,
   type FileTreeNode,
+  type MentionSearchResultDto,
 } from '../../../bridge/bridge';
 import type { PermissionMode, ReasoningEffort } from '../types';
 import { agentStore, estimateSessionTokens, findCatalogModel, getComposerGate, resolveModelId } from '../agent-store';
@@ -64,9 +67,21 @@ import {
   resolveEffectiveReasoningEffort,
 } from '../reasoning';
 import { activeEditorContext, editorStore } from '../../editor/editor-store';
-import { getAppSnapshot, subscribeApp } from '../../../app/app-store';
+import { currentEnvelopeContext, getAppSnapshot, subscribeApp } from '../../../app/app-store';
+import { liveBrowserStore } from '../../browser/live-browser-store';
+import { toastStore } from '../../toasts/toast-store';
 import { safeWorkspaceRelativePath } from './chat-safety';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import {
+  ComposerMentionPopover,
+  orderMentionItems,
+  type MentionPopoverItem,
+} from './ComposerMentionPopover';
+import {
+  ComposerSlashPopover,
+  buildSlashCommands,
+  type SlashCommandItem,
+} from './ComposerSlashPopover';
 import {
   readAgentDraft,
   writeAgentDraft,
@@ -263,6 +278,66 @@ function flattenFileTree(node: FileTreeNode | null, out: string[] = []): string[
   return out;
 }
 
+function flattenFolderTree(node: FileTreeNode | null, out: string[] = []): string[] {
+  if (!node || out.length >= 1000) return out;
+  if (node.kind === 'directory' && node.path && node.path !== '.' && node.path !== '/') {
+    out.push(node.path);
+  }
+  for (const child of node.children ?? []) flattenFolderTree(child, out);
+  return out;
+}
+
+type AtTriggerMatch = {
+  start: number;
+  end: number;
+  query: string;
+  key: string;
+};
+
+type SlashTriggerMatch = {
+  query: string;
+  key: string;
+};
+
+function detectAtTrigger(value: string, cursor: number): AtTriggerMatch | null {
+  const safeCursor = Math.max(0, Math.min(cursor, value.length));
+  let start = -1;
+  for (let i = safeCursor - 1; i >= 0; i -= 1) {
+    const ch = value[i]!;
+    if (ch === '@') {
+      if (i === 0 || /\s/.test(value[i - 1]!)) {
+        start = i;
+      }
+      break;
+    }
+    if (/\s/.test(ch)) {
+      break;
+    }
+  }
+  if (start < 0) return null;
+  const query = value.slice(start + 1, safeCursor);
+  return {
+    start,
+    end: safeCursor,
+    query,
+    key: `at:${start}:${query}`,
+  };
+}
+
+function detectSlashTrigger(value: string): SlashTriggerMatch | null {
+  if (!value.startsWith('/')) return null;
+  if (value.includes('\n')) return null;
+  const query = value;
+  return {
+    query,
+    key: `slash:${query}`,
+  };
+}
+
+function mentionKey(mention: ContextMentionDto): string {
+  return `${mention.kind}:${mention.path ?? mention.label}`;
+}
+
 function attachmentFileIcon(path: string) {
   const lower = path.toLowerCase();
   if (lower.endsWith('.rs')) return <FileRsGlyph size={12} className="agent-attach-chip-glyph" aria-hidden="true" />;
@@ -339,6 +414,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const text = draft.text;
   const attachments = draft.attachments;
   const images = draft.images ?? [];
+  const mentions = draft.mentions ?? [];
   const setText = useCallback((value: string) => updateDraft({ text: value }), [updateDraft]);
   const setAttachments = useCallback((value: string[] | ((current: string[]) => string[])) => {
     updateDraft({ attachments: typeof value === 'function' ? value(draftRef.current.attachments) : value });
@@ -347,6 +423,30 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     const currentImages = draftRef.current.images ?? [];
     updateDraft({ images: typeof value === 'function' ? value(currentImages) : value });
   }, [updateDraft]);
+  const setMentions = useCallback((value: ContextMentionDto[] | ((current: ContextMentionDto[]) => ContextMentionDto[])) => {
+    const currentMentions = draftRef.current.mentions ?? [];
+    updateDraft({ mentions: typeof value === 'function' ? value(currentMentions) : value });
+  }, [updateDraft]);
+  const addMentions = useCallback((incoming: readonly ContextMentionDto[]) => {
+    if (incoming.length === 0) return;
+    setMentions((current) => {
+      const next = [...current];
+      for (const item of incoming) {
+        const key = mentionKey(item);
+        const existingIdx = next.findIndex((entry) => mentionKey(entry) === key);
+        if (existingIdx >= 0) {
+          next[existingIdx] = item;
+        } else if (next.length < 16) {
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  }, [setMentions]);
+  const removeMention = useCallback((target: ContextMentionDto) => {
+    const targetKey = mentionKey(target);
+    setMentions((current) => current.filter((entry) => mentionKey(entry) !== targetKey));
+  }, [setMentions]);
   const clearAcceptedDraft = useCallback((revision: number) => {
     if (draftRef.current.revision !== revision) return;
     if (!clearAgentDraft(workspaceId, sessionId, surface, revision)) return;
@@ -365,20 +465,28 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
   const [customEffortInput, setCustomEffortInput] = useState('');
+  const [cursorPos, setCursorPos] = useState<number>(() => draft.selectionStart ?? draft.text.length);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+  const [remoteMentions, setRemoteMentions] = useState<MentionSearchResultDto | null>(null);
+  const [mentionLoading, setMentionLoading] = useState(false);
   const workspaceRoot = storeState.workspace?.root ?? null;
+  const browserState = useSyncExternalStore(liveBrowserStore.subscribe, liveBrowserStore.getSnapshot);
 
   const editor = useSyncExternalStore(editorStore.subscribe, editorStore.getSnapshot);
 
   const workspaceFiles = useMemo(() => {
     const seen = new Set<string>();
     const options: Array<{ path: string; name: string; open: boolean }> = [];
+    const activeTree = editor.fileTree ?? appSnapshot.bootstrap?.file_tree?.root ?? null;
     for (const tab of editor.tabs ?? []) {
       const path = safeWorkspaceRelativePath(workspaceRoot, tab.path);
       if (!path || seen.has(path)) continue;
       seen.add(path);
       options.push({ path, name: tab.filename, open: true });
     }
-    for (const rawPath of flattenFileTree(editor.fileTree ?? null)) {
+    for (const rawPath of flattenFileTree(activeTree)) {
       const path = safeWorkspaceRelativePath(workspaceRoot, rawPath);
       if (!path) continue;
       if (seen.has(path)) continue;
@@ -386,7 +494,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       options.push({ path, name: baseName(path), open: false });
     }
     return options;
-  }, [editor.tabs, editor.fileTree, workspaceRoot]);
+  }, [editor.tabs, editor.fileTree, appSnapshot.bootstrap?.file_tree, workspaceRoot]);
 
   useEffect(() => {
     const attach = (event: Event) => {
@@ -398,6 +506,417 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     window.addEventListener('skarn:attach-agent-file', attach);
     return () => window.removeEventListener('skarn:attach-agent-file', attach);
   }, [workspaceRoot, workspaceId, sessionId, surface, setAttachments]);
+
+  useEffect(() => {
+    const onAttachMentions = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          mentions?: ContextMentionDto[];
+          suggestedPromptIfEmpty?: string;
+          surface?: 'main' | 'agents';
+        }>
+      ).detail;
+      if (!detail || !Array.isArray(detail.mentions) || detail.mentions.length === 0) return;
+      if (detail.surface && detail.surface !== surface) return;
+      addMentions(detail.mentions);
+      if (detail.suggestedPromptIfEmpty && !draftRef.current.text.trim()) {
+        updateDraft({ text: detail.suggestedPromptIfEmpty });
+        setCursorPos(detail.suggestedPromptIfEmpty.length);
+      }
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    };
+    window.addEventListener('skarn:attach-agent-mentions', onAttachMentions);
+    return () => window.removeEventListener('skarn:attach-agent-mentions', onAttachMentions);
+  }, [surface, addMentions, updateDraft]);
+
+  const effectiveCursor = Math.min(cursorPos, text.length);
+  const atTrigger = useMemo(() => detectAtTrigger(text, effectiveCursor), [text, effectiveCursor]);
+  const slashTrigger = useMemo(
+    () => (atTrigger ? null : detectSlashTrigger(text)),
+    [atTrigger, text],
+  );
+  const activeTriggerKey = atTrigger?.key ?? slashTrigger?.key ?? null;
+  const mentionOpen = Boolean(atTrigger && dismissedTriggerKey !== atTrigger.key);
+  const slashOpen = Boolean(!mentionOpen && slashTrigger && dismissedTriggerKey !== slashTrigger.key);
+
+  useEffect(() => {
+    if (!activeTriggerKey && dismissedTriggerKey !== null) {
+      setDismissedTriggerKey(null);
+    }
+  }, [activeTriggerKey, dismissedTriggerKey]);
+
+  useEffect(() => {
+    setActiveMentionIndex(0);
+  }, [atTrigger?.key]);
+
+  useEffect(() => {
+    setActiveSlashIndex(0);
+  }, [slashTrigger?.key]);
+
+  useEffect(() => {
+    if (!mentionOpen || !atTrigger) {
+      setMentionLoading(false);
+      return;
+    }
+    const ctx = currentEnvelopeContext();
+    if (!ctx) {
+      setMentionLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setMentionLoading(true);
+    void searchMentions(atTrigger.query, ctx)
+      .then((res) => {
+        if (!cancelled) {
+          setRemoteMentions(res);
+          setMentionLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMentionLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mentionOpen, atTrigger?.query, workspaceId]);
+
+  const workspaceFolders = useMemo(() => {
+    if (!workspaceRoot) return [];
+    const activeTree = editor.fileTree ?? appSnapshot.bootstrap?.file_tree?.root ?? null;
+    return flattenFolderTree(activeTree).filter((p) =>
+      safeWorkspaceRelativePath(workspaceRoot, p) !== null,
+    );
+  }, [editor.fileTree, appSnapshot.bootstrap?.file_tree, workspaceRoot]);
+
+  const mentionItems = useMemo<MentionPopoverItem[]>(() => {
+    const query = atTrigger?.query.trim().toLowerCase() ?? '';
+    const git = appSnapshot.bootstrap?.git;
+    const changedCount = (git?.changed_paths.length ?? 0) + (git?.staged_paths.length ?? 0);
+    const activeEdCtx = activeEditorContext();
+    const browserMention = liveBrowserStore.buildBrowserContextMention();
+    const consoleMention = liveBrowserStore.buildConsoleContextMention();
+
+    const items: MentionPopoverItem[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (item: MentionPopoverItem) => {
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      const haystack = `${item.label} ${item.detail ?? ''} ${item.path ?? ''} ${item.kind}`.toLowerCase();
+      if (query && !haystack.includes(query)) return;
+      items.push(item);
+    };
+
+    // Live Context (@browser, @console, @diff, @selection)
+    const errorCount = browserState.consoleEntries.filter((e) => e.level === 'error').length;
+    pushUnique({
+      id: 'live:browser',
+      kind: 'browser',
+      label: '@browser',
+      detail: browserState.currentUrl
+        ? `${browserState.currentUrl} · ${browserMention.metadata ?? ''}`
+        : 'Attach Live Browser URL, viewport, DOM snapshot & console',
+      path: browserState.currentUrl ?? undefined,
+      available: Boolean(browserState.currentUrl || browserState.open),
+      payload: browserMention,
+    });
+    pushUnique({
+      id: 'live:console',
+      kind: 'console',
+      label: '@console',
+      detail:
+        browserState.consoleEntries.length > 0
+          ? `${browserState.consoleEntries.length} captured entries (${errorCount} errors)`
+          : 'Attach Live Browser console warnings & errors',
+      available: browserState.consoleEntries.length > 0,
+      payload: consoleMention,
+    });
+    pushUnique({
+      id: 'live:diff',
+      kind: 'diff',
+      label: '@diff',
+      detail:
+        changedCount > 0
+          ? `${git?.branch ? `${git.branch} · ` : ''}${changedCount} changed path(s)`
+          : 'Attach current git diff context',
+      available: changedCount > 0,
+      payload: {
+        kind: 'diff',
+        label: git?.branch ? `git diff (${git.branch})` : 'git diff',
+        metadata: `${changedCount} changed path(s)`,
+        content: [
+          `Branch: ${git?.branch ?? 'unknown'}`,
+          `Staged: ${(git?.staged_paths ?? []).join(', ') || 'none'}`,
+          `Changed: ${(git?.changed_paths ?? []).join(', ') || 'none'}`,
+        ].join('\n'),
+      },
+    });
+    const activeSelection = activeEdCtx?.selection;
+    const activeBuffer =
+      activeEdCtx && editor.activeBuffer?.path === activeEdCtx.path ? editor.activeBuffer : null;
+    let selectionExcerpt: string | undefined;
+    if (activeBuffer?.text && activeSelection) {
+      const lines = activeBuffer.text.split('\n');
+      const startLine = Math.max(
+        0,
+        Math.min(activeSelection.anchor.line, activeSelection.active.line, lines.length - 1),
+      );
+      const endLine = Math.max(
+        startLine,
+        Math.min(Math.max(activeSelection.anchor.line, activeSelection.active.line), lines.length - 1),
+      );
+      selectionExcerpt = lines.slice(startLine, endLine + 1).join('\n').slice(0, 4000);
+    }
+
+    pushUnique({
+      id: 'live:selection',
+      kind: 'selection',
+      label: '@selection',
+      detail: activeEdCtx
+        ? `${baseName(activeEdCtx.path)}${activeSelection ? ' · selection' : ' · active file'}`
+        : 'Attach active editor selection',
+      path: activeEdCtx?.path,
+      available: Boolean(activeEdCtx),
+      payload: {
+        kind: 'selection',
+        label: activeEdCtx ? baseName(activeEdCtx.path) : 'selection',
+        path: activeEdCtx?.path,
+        metadata: activeSelection ? 'Editor selection' : 'Active buffer',
+        content: selectionExcerpt,
+      },
+    });
+
+    // Skills & Rules (backend index + hydrated store sources)
+    const skills = remoteMentions?.skills?.length ? remoteMentions.skills : storeState.availableSkills;
+    for (const skill of skills) {
+      pushUnique({
+        id: `skill:${skill.name}`,
+        kind: 'skill',
+        label: skill.name,
+        detail: skill.description || skill.path,
+        path: skill.path,
+        available: true,
+        payload: {
+          kind: 'skill',
+          label: skill.name,
+          path: skill.path,
+          metadata: skill.scope,
+        },
+      });
+    }
+
+    const rules = remoteMentions?.rules?.length ? remoteMentions.rules : storeState.rulesInEffect;
+    for (const rule of rules) {
+      pushUnique({
+        id: `rule:${rule.path}`,
+        kind: 'rule',
+        label: baseName(rule.path),
+        detail: rule.active
+          ? `${rule.scope} rule · active`
+          : `${rule.scope} rule · ${rule.inactive_reason ?? 'skipped'}`,
+        path: rule.path,
+        available: rule.active,
+        payload: {
+          kind: 'rule',
+          label: baseName(rule.path),
+          path: rule.path,
+          metadata: rule.scope,
+        },
+      });
+    }
+
+    // Files & Folders (strictly workspace-scoped; empty cleanly in Scratch / No Project mode)
+    if (workspaceRoot) {
+      for (const entry of remoteMentions?.items ?? []) {
+        if (entry.kind === 'file' || entry.kind === 'folder') {
+          pushUnique({
+            id: `${entry.kind}:${entry.path}`,
+            kind: entry.kind,
+            label: entry.path,
+            detail: entry.description ?? undefined,
+            path: entry.path,
+            available: true,
+            payload: {
+              kind: entry.kind,
+              label: baseName(entry.path),
+              path: entry.path,
+            },
+          });
+        }
+      }
+      for (const file of workspaceFiles.slice(0, 60)) {
+        pushUnique({
+          id: `file:${file.path}`,
+          kind: 'file',
+          label: file.path,
+          detail: file.open ? 'open tab' : undefined,
+          path: file.path,
+          available: true,
+          payload: {
+            kind: 'file',
+            label: file.name,
+            path: file.path,
+          },
+        });
+      }
+      for (const folder of workspaceFolders.slice(0, 30)) {
+        pushUnique({
+          id: `folder:${folder}`,
+          kind: 'folder',
+          label: folder,
+          path: folder,
+          available: true,
+          payload: {
+            kind: 'folder',
+            label: baseName(folder),
+            path: folder,
+          },
+        });
+      }
+    }
+
+    return orderMentionItems(items).slice(0, 40);
+  }, [
+    atTrigger?.query,
+    appSnapshot.bootstrap?.git,
+    browserState,
+    remoteMentions,
+    storeState.availableSkills,
+    storeState.rulesInEffect,
+    workspaceRoot,
+    workspaceFiles,
+    workspaceFolders,
+  ]);
+
+  const slashItems = useMemo<SlashCommandItem[]>(() => {
+    if (!slashOpen || !slashTrigger) return [];
+    const skills = remoteMentions?.skills?.length ? remoteMentions.skills : storeState.availableSkills;
+    return buildSlashCommands(slashTrigger.query, skills);
+  }, [slashOpen, slashTrigger, remoteMentions?.skills, storeState.availableSkills]);
+
+  const handleSelectMention = useCallback(
+    (item: MentionPopoverItem) => {
+      let payload = item.payload;
+      if (item.kind === 'browser') {
+        payload = liveBrowserStore.buildBrowserContextMention();
+      } else if (item.kind === 'console') {
+        payload = liveBrowserStore.buildConsoleContextMention();
+      }
+      addMentions([payload]);
+
+      if (atTrigger) {
+        const before = text.slice(0, atTrigger.start);
+        const after = text.slice(atTrigger.end);
+        const nextText = `${before}${after.startsWith(' ') ? after.slice(1) : after}`;
+        const nextCursor = before.length;
+        updateDraft({ text: nextText, selectionStart: nextCursor, selectionEnd: nextCursor });
+        setCursorPos(nextCursor);
+        setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.focus();
+            textareaRef.current.selectionStart = nextCursor;
+            textareaRef.current.selectionEnd = nextCursor;
+          }
+        }, 0);
+      }
+      setDismissedTriggerKey(null);
+    },
+    [addMentions, atTrigger, text, updateDraft],
+  );
+
+  const executeSlashCommand = useCallback(
+    (item: SlashCommandItem, rawText: string) => {
+      const trimmed = rawText.trim();
+      const firstToken = trimmed.split(/\s+/)[0] ?? '';
+      const args = trimmed.slice(firstToken.length).trim();
+      const localOnly = storeState.effectiveLocalOnly;
+
+      setDismissedTriggerKey(null);
+
+      if (item.badge === 'skill' && item.skill) {
+        addMentions([
+          {
+            kind: 'skill',
+            label: item.skill.name,
+            path: item.skill.path,
+            metadata: item.skill.scope,
+          },
+        ]);
+        updateDraft({ text: args, selectionStart: args.length, selectionEnd: args.length });
+        setCursorPos(args.length);
+        setTimeout(() => textareaRef.current?.focus(), 0);
+        return;
+      }
+
+      switch (item.id) {
+        case 'builtin:deepen': {
+          const snap = agentStore.getSnapshot();
+          const matchedModel = findCatalogModel(
+            snap.availableModels,
+            resolveModelId(snap) ?? snap.selectedModel,
+          );
+          const cap = modelReasoningCapability(matchedModel);
+          const options = getReasoningLevelOptions(cap);
+          const highOption =
+            options.find((opt) => opt.id.toLowerCase() === 'high') ??
+            options.find((opt) => opt.id.toLowerCase() === 'xhigh') ??
+            options[options.length - 1];
+          const highTarget = highOption?.id ?? 'high';
+          agentStore.setReasoningEffort(highTarget);
+          updateDraft({ text: args, selectionStart: args.length, selectionEnd: args.length });
+          setCursorPos(args.length);
+          toastStore.pushLocal('info', `Deepen enabled: reasoning effort set to ${highTarget}.`);
+          break;
+        }
+        case 'builtin:compact':
+          updateDraft({ text: '', selectionStart: 0, selectionEnd: 0 });
+          setCursorPos(0);
+          void agentStore.compactActiveSession();
+          break;
+        case 'builtin:browser':
+          updateDraft({ text: '', selectionStart: 0, selectionEnd: 0 });
+          setCursorPos(0);
+          liveBrowserStore.openWithUrl(args || undefined, localOnly);
+          break;
+        case 'builtin:plan':
+          agentStore.setPermissionMode('read_only');
+          updateDraft({ text: args, selectionStart: args.length, selectionEnd: args.length });
+          setCursorPos(args.length);
+          toastStore.pushLocal('info', 'Switched composer to Read-only plan mode.');
+          break;
+        case 'builtin:review': {
+          const git = appSnapshot.bootstrap?.git;
+          const changedCount = (git?.changed_paths.length ?? 0) + (git?.staged_paths.length ?? 0);
+          addMentions([
+            {
+              kind: 'diff',
+              label: git?.branch ? `git diff (${git.branch})` : 'git diff',
+              metadata: `${changedCount} changed path(s)`,
+              content: [
+                `Branch: ${git?.branch ?? 'unknown'}`,
+                `Staged: ${(git?.staged_paths ?? []).join(', ') || 'none'}`,
+                `Changed: ${(git?.changed_paths ?? []).join(', ') || 'none'}`,
+              ].join('\n'),
+            },
+          ]);
+          const nextPrompt = args
+            ? `Please review these changes: ${args}`
+            : 'Please review the current workspace changes.';
+          updateDraft({ text: nextPrompt, selectionStart: nextPrompt.length, selectionEnd: nextPrompt.length });
+          setCursorPos(nextPrompt.length);
+          break;
+        }
+        case 'builtin:new':
+          updateDraft({ text: '', attachments: [], images: [], mentions: [], selectionStart: 0, selectionEnd: 0 });
+          setCursorPos(0);
+          void agentStore.requestNewSession();
+          break;
+      }
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    },
+    [addMentions, appSnapshot.bootstrap?.git, storeState.effectiveLocalOnly, updateDraft],
+  );
 
   const attachImageFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
@@ -589,11 +1108,14 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         setActiveMenu(null);
         setAttachOpen(false);
         setRulesOpen(false);
+        if (activeTriggerKey) {
+          setDismissedTriggerKey(activeTriggerKey);
+        }
       }
     };
     document.addEventListener('pointerdown', handleClickOutside);
     return () => document.removeEventListener('pointerdown', handleClickOutside);
-  }, []);
+  }, [activeTriggerKey]);
 
   // Listen for draft restore events (e.g. from Rewind or Queue edit)
   useEffect(() => {
@@ -636,49 +1158,62 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     if (!gate.ready) return;
     const trimmed = text.trim();
     const hasAnyAttachment = attachments.length > 0 || images.length > 0;
-    if (!trimmed && !hasAnyAttachment) return;
+    const hasAnyMentions = mentions.length > 0;
+    if (!trimmed && !hasAnyAttachment && !hasAnyMentions) return;
     const revision = draftRef.current.revision;
     const context = surface === 'main' ? activeEditorContext() ?? undefined : undefined;
     const attachmentDtos = hasAnyAttachment ? toAttachmentDtos(attachments, images) : undefined;
-    const queued = await agentStore.queuePrompt(trimmed, permissionMode, context, attachmentDtos);
+    const mentionDtos = hasAnyMentions ? mentions : undefined;
+    const queued = await agentStore.queuePrompt(trimmed, permissionMode, context, attachmentDtos, mentionDtos);
     if (!queued) return;
     clearAcceptedDraft(revision);
+    setCursorPos(0);
+    setDismissedTriggerKey(null);
     setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [gate.ready, text, permissionMode, attachments, images, surface, clearAcceptedDraft]);
+  }, [gate.ready, text, permissionMode, attachments, images, mentions, surface, clearAcceptedDraft]);
 
   const handleSteer = useCallback(async () => {
     if (!gate.ready) return;
     const trimmed = text.trim();
     const hasAnyAttachment = attachments.length > 0 || images.length > 0;
-    if (!trimmed && !hasAnyAttachment) return;
+    const hasAnyMentions = mentions.length > 0;
+    if (!trimmed && !hasAnyAttachment && !hasAnyMentions) return;
     const revision = draftRef.current.revision;
     const attachmentDtos = hasAnyAttachment ? toAttachmentDtos(attachments, images) : undefined;
+    const mentionDtos = hasAnyMentions ? mentions : undefined;
     const expectedPrompt =
       trimmed ||
-      (attachments.length > 0 ? 'Please review the attached workspace files.' : 'Please inspect the attached image.');
+      (hasAnyMentions
+        ? 'Please inspect the attached context.'
+        : attachments.length > 0
+        ? 'Please review the attached workspace files.'
+        : 'Please inspect the attached image.');
     const previousMessages = agentStore.getSnapshot().messages;
-    await agentStore.steerActiveTurn(trimmed, attachmentDtos);
+    await agentStore.steerActiveTurn(trimmed, attachmentDtos, mentionDtos);
     if (!agentStore.getSnapshot().messages.some((message) => message.role === 'user' && message.content === expectedPrompt && !previousMessages.includes(message))) return;
     clearAcceptedDraft(revision);
+    setCursorPos(0);
+    setDismissedTriggerKey(null);
     setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [gate.ready, text, attachments, images, clearAcceptedDraft]);
+  }, [gate.ready, text, attachments, images, mentions, clearAcceptedDraft]);
 
   const handleSubmit = useCallback(() => {
     const hasAnyAttachment = attachments.length > 0 || images.length > 0;
+    const hasAnyMentions = mentions.length > 0;
     if (inFlight) {
       if (!gate.ready) return;
       const trimmed = text.trim();
-      if (trimmed || hasAnyAttachment) {
+      if (trimmed || hasAnyAttachment || hasAnyMentions) {
         void handleQueue();
       } else {
         agentStore.stopActiveTurn();
@@ -687,23 +1222,77 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
     }
     if (!gate.ready) return;
     const trimmed = text.trim();
-    if (!trimmed && !hasAnyAttachment) return;
+    if (!trimmed && !hasAnyAttachment && !hasAnyMentions) return;
     const context = surface === 'main' ? activeEditorContext() ?? undefined : undefined;
     const revision = draftRef.current.revision;
-    const accepted = hasAnyAttachment
-      ? agentStore.sendUserMessage(trimmed, false, context, toAttachmentDtos(attachments, images))
+    const attachmentDtos = hasAnyAttachment ? toAttachmentDtos(attachments, images) : undefined;
+    const mentionDtos = hasAnyMentions ? mentions : undefined;
+    const accepted = mentionDtos
+      ? agentStore.sendUserMessage(trimmed, false, context, attachmentDtos, mentionDtos)
+      : attachmentDtos
+      ? agentStore.sendUserMessage(trimmed, false, context, attachmentDtos)
       : agentStore.sendUserMessage(trimmed, false, context);
     if (!accepted) return;
     clearAcceptedDraft(revision);
+    setCursorPos(0);
+    setDismissedTriggerKey(null);
     setImageError(null);
     setHistoryIndex(-1);
     setSavedDraft('');
     setActiveMenu(null);
     setAttachOpen(false);
     setRulesOpen(false);
-  }, [inFlight, gate.ready, text, attachments, images, handleQueue, surface, clearAcceptedDraft]);
+  }, [inFlight, gate.ready, text, attachments, images, mentions, handleQueue, surface, clearAcceptedDraft]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionOpen) {
+      if (e.key === 'ArrowDown' && mentionItems.length > 0) {
+        e.preventDefault();
+        setActiveMentionIndex((cur) => (cur + 1) % mentionItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' && mentionItems.length > 0) {
+        e.preventDefault();
+        setActiveMentionIndex((cur) => (cur - 1 + mentionItems.length) % mentionItems.length);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && mentionItems.length > 0) {
+        e.preventDefault();
+        const picked = mentionItems[activeMentionIndex] ?? mentionItems[0];
+        if (picked) handleSelectMention(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedTriggerKey(activeTriggerKey);
+        return;
+      }
+    }
+
+    if (slashOpen) {
+      if (e.key === 'ArrowDown' && slashItems.length > 0) {
+        e.preventDefault();
+        setActiveSlashIndex((cur) => (cur + 1) % slashItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' && slashItems.length > 0) {
+        e.preventDefault();
+        setActiveSlashIndex((cur) => (cur - 1 + slashItems.length) % slashItems.length);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && slashItems.length > 0) {
+        e.preventDefault();
+        const picked = slashItems[activeSlashIndex] ?? slashItems[0];
+        if (picked) executeSlashCommand(picked, text);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedTriggerKey(activeTriggerKey);
+        return;
+      }
+    }
+
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault();
       const idx = MODE_OPTIONS.findIndex((m) => m.id === permissionMode);
@@ -720,14 +1309,14 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) {
         // Ctrl+Enter or Cmd+Enter: Steer immediately!
-        if (text.trim()) {
+        if (text.trim() || attachments.length > 0 || images.length > 0 || mentions.length > 0) {
           handleSteer();
         }
         return;
       }
       if (inFlight) {
         if (!gate.ready) return;
-        if (text.trim() || attachments.length > 0 || images.length > 0) {
+        if (text.trim() || attachments.length > 0 || images.length > 0 || mentions.length > 0) {
           void handleQueue();
         } else {
           agentStore.stopActiveTurn();
@@ -902,8 +1491,8 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         </div>
       )}
 
-      {/* 1b. Attached workspace files. Paths only: the agent reads them. */}
-      {attachments.length > 0 && (
+      {/* 1b. Attached workspace files & @ context mentions */}
+      {(attachments.length > 0 || mentions.length > 0) && (
         <div className="agent-attach-chips" role="list" aria-label="Attached files">
           {attachments.map((path) => (
             <span className="agent-attach-chip" role="listitem" key={path} title={path}>
@@ -916,6 +1505,25 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                 className="agent-attach-chip-remove"
                 aria-label={`Remove attachment ${baseName(path)}`}
                 onClick={() => toggleAttachment(path)}
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            </span>
+          ))}
+          {mentions.map((mention) => (
+            <span
+              className={`composer-mention-chip kind-${mention.kind}`}
+              role="listitem"
+              key={mentionKey(mention)}
+              title={mention.path || mention.metadata || mention.label}
+            >
+              <span className="composer-mention-chip-kind">{mention.kind}</span>
+              <span className="composer-mention-chip-label">{mention.label}</span>
+              <button
+                type="button"
+                className="composer-mention-chip-remove"
+                aria-label={`Remove mention ${mention.label}`}
+                onClick={() => removeMention(mention)}
               >
                 <X size={10} aria-hidden="true" />
               </button>
@@ -935,19 +1543,30 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               ? 'Open a folder to let the agent read and write…'
               : gate.reason === 'no_model'
               ? 'Choose a provider to start…'
-              : 'Ask anything…'}
+              : 'Ask anything… (@ context, / commands)'}
           </p>
         )}
         <textarea
           ref={textareaRef}
           className="composer-textarea"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            const nextCursor = e.target.selectionStart ?? nextVal.length;
+            const nextEnd = e.target.selectionEnd ?? nextCursor;
+            updateDraft({ text: nextVal, selectionStart: nextCursor, selectionEnd: nextEnd });
+            setCursorPos(nextCursor);
+          }}
           onPaste={handlePaste}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
-          onSelect={(event) => updateDraft({ selectionStart: event.currentTarget.selectionStart, selectionEnd: event.currentTarget.selectionEnd })}
+          onSelect={(event) => {
+            const selStart = event.currentTarget.selectionStart;
+            const selEnd = event.currentTarget.selectionEnd;
+            updateDraft({ selectionStart: selStart, selectionEnd: selEnd });
+            setCursorPos(selStart);
+          }}
           rows={1}
           aria-label="Composer prompt input"
           placeholder=""
@@ -1275,6 +1894,30 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         </div>
       )}
 
+      {/* 4d. Floating @ Context Mentions Popover */}
+      <ComposerMentionPopover
+        open={mentionOpen}
+        query={atTrigger?.query ?? ''}
+        items={mentionItems}
+        activeIndex={activeMentionIndex}
+        hasWorkspace={Boolean(workspaceRoot)}
+        loading={mentionLoading}
+        onHighlight={setActiveMentionIndex}
+        onSelect={handleSelectMention}
+        onClose={() => setDismissedTriggerKey(activeTriggerKey)}
+      />
+
+      {/* 4e. Floating / Slash Commands Popover */}
+      <ComposerSlashPopover
+        open={slashOpen}
+        query={slashTrigger?.query ?? ''}
+        items={slashItems}
+        activeIndex={activeSlashIndex}
+        onHighlight={setActiveSlashIndex}
+        onSelect={(item) => executeSlashCommand(item, text)}
+        onClose={() => setDismissedTriggerKey(activeTriggerKey)}
+      />
+
       {/* 5. Bottom Toolbar (Two-sided: Left = Attach/Model/Effort/Rules, Right = Permissions + Send/Stop) */}
       <div className="composer-toolbar">
         <div className="toolbar-row toolbar-row-controls">
@@ -1415,7 +2058,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
             </button>
 
             {/* In-Flight Actions vs Send/Stop Button */}
-            {inFlight && (text.trim() || attachments.length > 0 || images.length > 0) ? (
+            {inFlight && (text.trim() || attachments.length > 0 || images.length > 0 || mentions.length > 0) ? (
               <div className="composer-inflight-actions-group">
                 {/* Steer button (Ctrl+Enter) */}
                 <button
@@ -1459,7 +2102,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               <button
                 type="button"
                 className={`composer-send-btn ${inFlight ? 'is-stop' : ''} ${
-                  (text.trim() || attachments.length > 0 || images.length > 0) && gate.ready ? 'has-text' : ''
+                  (text.trim() || attachments.length > 0 || images.length > 0 || mentions.length > 0) && gate.ready ? 'has-text' : ''
                 } ${sendBlocked ? 'is-blocked' : ''}`}
                 onClick={handleSubmit}
                 disabled={sendBlocked}

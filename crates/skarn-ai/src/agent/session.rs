@@ -205,6 +205,17 @@ pub struct TranscriptImageAttachment {
     pub size_bytes: usize,
 }
 
+/// Safe user-message context mention badge preserved in transcript history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptContextMention {
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
 /// One transcript record (`transcript.jsonl`, one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -215,6 +226,8 @@ pub enum TranscriptEntry {
         content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<TranscriptImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_mentions: Vec<TranscriptContextMention>,
     },
     Assistant {
         id: String,
@@ -753,6 +766,7 @@ impl AgentSessionStore {
     }
 
     /// Persist one validated image attachment payload under `<session_dir>/attachments/<id>.b64`.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_image_attachment(
         &self,
         session_id: &str,
@@ -1689,6 +1703,7 @@ mod tests {
                 timestamp: 1,
                 content: "fix the build".into(),
                 images: Vec::new(),
+                context_mentions: Vec::new(),
             },
             TranscriptEntry::Assistant {
                 id: "m2".into(),
@@ -1756,6 +1771,7 @@ mod tests {
                     timestamp: 5,
                     content: "continue".into(),
                     images: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect("append after torn tail");
@@ -1862,6 +1878,7 @@ mod tests {
                     timestamp: 1,
                     content: format!("my key is {KEY}"),
                     images: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .expect("append");
@@ -2150,6 +2167,7 @@ mod tests {
                     timestamp: 1,
                     content: "see data:image/png;base64,iVBORw0KGgo=".into(),
                     images: Vec::new(),
+                    context_mentions: Vec::new(),
                 },
             )
             .unwrap();

@@ -257,7 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_and_install_update_are_disabled_with_zero_network_calls() {
-        assert!(!UPDATES_ENABLED);
+        const { assert!(!UPDATES_ENABLED); }
         let check_err = check_for_update()
             .await
             .expect_err("check_for_update must return disabled status");
