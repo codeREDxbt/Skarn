@@ -36,10 +36,10 @@
 #endif
 
 ; v1.0 upgrade compatibility: preserve install dir and clean v0.1.0 payloads.
-#define LegacyAppDirName "Selora IDE" // skarn-v1-migration-compat
-#define LegacyDesktopExe "selora-desktop.exe" // skarn-v1-migration-compat
-#define LegacyIconFile "selora-ide.ico" // skarn-v1-migration-compat
-#define LegacyStartMenuLnk "Selora IDE.lnk" // skarn-v1-migration-compat
+#define LegacyAppDirName "Selora IDE" ; skarn-v1-migration-compat
+#define LegacyDesktopExe "selora-desktop.exe" ; skarn-v1-migration-compat
+#define LegacyIconFile "selora-ide.ico" ; skarn-v1-migration-compat
+#define LegacyStartMenuLnk "Selora IDE.lnk" ; skarn-v1-migration-compat
 
 ; Comma-separated list of the CRT DLLs staged beside the exe. prebuild.bat and
 ; the release workflow pass the dumpbin-derived list; the [Code] loop below
