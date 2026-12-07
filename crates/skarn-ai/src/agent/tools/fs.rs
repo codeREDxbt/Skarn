@@ -42,7 +42,9 @@ pub(crate) struct CasMutationResult {
     pub file_change: Option<skarn_decision::TurnFileChange>,
 }
 
-pub(crate) fn capture_file_precondition(resolved: &Path) -> Result<ExpectedFilePrecondition, String> {
+pub(crate) fn capture_file_precondition(
+    resolved: &Path,
+) -> Result<ExpectedFilePrecondition, String> {
     match std::fs::read(resolved) {
         Ok(bytes) => Ok(ExpectedFilePrecondition {
             existed: true,
@@ -1159,8 +1161,8 @@ fn write_atomic_with_backup(
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    if let Err(e) = std::io::Write::write_all(&mut file, content.as_bytes())
-        .and_then(|()| file.sync_all())
+    if let Err(e) =
+        std::io::Write::write_all(&mut file, content.as_bytes()).and_then(|()| file.sync_all())
     {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
@@ -2115,8 +2117,16 @@ mod tests {
         assert!(write_res.file_change.is_none());
         assert_eq!(std::fs::read_to_string(&resolved).unwrap(), "human edit\n");
 
-        let edit_res =
-            apply_edit_cas(&root, "c2", "cas.txt", "human", "agent", false, Some(&pre), false);
+        let edit_res = apply_edit_cas(
+            &root,
+            "c2",
+            "cas.txt",
+            "human",
+            "agent",
+            false,
+            Some(&pre),
+            false,
+        );
         assert!(!edit_res.tool_result.ok);
         assert!(edit_res.file_change.is_none());
         assert_eq!(std::fs::read_to_string(&resolved).unwrap(), "human edit\n");

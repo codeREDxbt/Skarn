@@ -300,10 +300,7 @@ mod tests {
             label(&SkarnStatus::Disconnected, None),
             "○ skarn disconnected · connect"
         );
-        assert_eq!(
-            label(&SkarnStatus::Connecting, None),
-            "… skarn connecting"
-        );
+        assert_eq!(label(&SkarnStatus::Connecting, None), "… skarn connecting");
         assert_eq!(
             label(&SkarnStatus::Error("401 unauthorized".into()), None),
             "○ skarn error · 401 unauthorized"

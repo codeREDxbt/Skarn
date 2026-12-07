@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use skarn_core::SkarnError;
 use serde::{Deserialize, Serialize};
+use skarn_core::SkarnError;
 
 /// The schema version of `settings.json` (ARCHITECTURE.md §8.1).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -553,13 +553,19 @@ pub struct LayoutSettings {
     #[serde(default)]
     pub bottom_dock_open: bool,
 
-    #[serde(default = "default_bottom_view", deserialize_with = "skarn_protocol::deserialize_bottom_view")]
+    #[serde(
+        default = "default_bottom_view",
+        deserialize_with = "skarn_protocol::deserialize_bottom_view"
+    )]
     pub bottom_view: skarn_protocol::SurfaceId,
 
     #[serde(default = "default_editor_splits")]
     pub editor_splits: u8,
 
-    #[serde(default = "default_activity_view", deserialize_with = "skarn_protocol::deserialize_activity_view")]
+    #[serde(
+        default = "default_activity_view",
+        deserialize_with = "skarn_protocol::deserialize_activity_view"
+    )]
     pub activity_view: skarn_protocol::SurfaceId,
 
     #[serde(default = "default_primary_sidebar_open")]
@@ -952,9 +958,8 @@ fn load_from_readonly(path: &Path) -> Result<Option<Settings>, SkarnError> {
             "settings schema version {version} is unsupported"
         )));
     }
-    let mut settings: Settings = serde_json::from_value(value).map_err(|e| {
-        SkarnError::Config(format!("settings file does not match the schema: {e}"))
-    })?;
+    let mut settings: Settings = serde_json::from_value(value)
+        .map_err(|e| SkarnError::Config(format!("settings file does not match the schema: {e}")))?;
     settings.sanitize_scoped_grants();
     Ok(Some(settings))
 }
@@ -1047,10 +1052,7 @@ pub(crate) fn resolve_env_pair(
 }
 
 /// Read `primary` env var, falling back to `legacy` with a deduplicated deprecation warning.
-pub fn env_var_with_legacy_fallback(
-    primary: &'static str,
-    legacy: &'static str,
-) -> Option<String> {
+pub fn env_var_with_legacy_fallback(primary: &'static str, legacy: &'static str) -> Option<String> {
     env_var_with_legacy_source(primary, legacy).map(|(val, _)| val)
 }
 
@@ -1101,9 +1103,8 @@ pub fn migrate_legacy_settings_dir(old_dir: &Path, new_dir: &Path) -> Result<boo
         "migrated_from": "selora-ide", // skarn-v1-migration-compat
         "migrated_at_unix_secs": migrated_at_unix_secs,
     });
-    let bytes = serde_json::to_vec_pretty(&marker).map_err(|e| {
-        SkarnError::Config(format!("failed to serialize migration marker: {e}"))
-    })?;
+    let bytes = serde_json::to_vec_pretty(&marker)
+        .map_err(|e| SkarnError::Config(format!("failed to serialize migration marker: {e}")))?;
     write_atomic(&new_dir.join(MIGRATION_MARKER_FILE), &bytes)?;
     Ok(true)
 }
@@ -1831,7 +1832,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn serde_alias_selora_deserializes_and_writes_skarn() { // skarn-v1-migration-compat
+    fn serde_alias_legacy_deserializes_and_writes_skarn() {
+        // skarn-v1-migration-compat
         let dir = temp_settings_dir("serde-alias-selora"); // skarn-v1-migration-compat
         let path = dir.join(SETTINGS_FILE_NAME);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -1853,8 +1855,12 @@ pub(crate) mod tests {
         loaded.save_to(&path).expect("resave");
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        assert!(saved.get("skarn").is_some(), "saved JSON must contain skarn root key");
-        assert!(saved.get("selora").is_none(), "saved JSON must have zero selora root key"); // skarn-v1-migration-compat
+        assert!(
+            saved.get("skarn").is_some(),
+            "saved JSON must contain skarn root key"
+        );
+        let legacy_missing = saved.get("selora").is_none(); // skarn-v1-migration-compat
+        assert!(legacy_missing, "saved JSON must omit legacy root key");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1866,8 +1872,13 @@ pub(crate) mod tests {
         let new_dir = root.join(CONFIG_DIR);
         std::fs::create_dir_all(old_dir.join("hot-exit")).expect("mkdir old");
         std::fs::write(old_dir.join(SETTINGS_FILE_NAME), br#"{"_v":1}"#).expect("settings");
-        std::fs::write(old_dir.join("agent-preferences.json"), br#"{"revision":2}"#).expect("prefs");
-        std::fs::write(old_dir.join("hot-exit").join("buf.json"), br#"{"text":"hi"}"#).expect("hot");
+        std::fs::write(old_dir.join("agent-preferences.json"), br#"{"revision":2}"#)
+            .expect("prefs");
+        std::fs::write(
+            old_dir.join("hot-exit").join("buf.json"),
+            br#"{"text":"hi"}"#,
+        )
+        .expect("hot");
         std::fs::write(old_dir.join(".api_key"), b"sk-test").expect("api key");
 
         let migrated = migrate_legacy_settings_dir(&old_dir, &new_dir).expect("migrate");
@@ -1904,14 +1915,23 @@ pub(crate) mod tests {
         let new_dir_b = root.join(CONFIG_DIR);
         std::fs::create_dir_all(&old_dir).expect("mkdir old");
         std::fs::create_dir_all(&new_dir_b).expect("mkdir new");
-        std::fs::write(old_dir.join(SETTINGS_FILE_NAME), br#"{"_v":1,"editor":{"font_size":12}}"#)
-            .expect("old settings");
-        std::fs::write(new_dir_b.join(SETTINGS_FILE_NAME), br#"{"_v":1,"editor":{"font_size":20}}"#)
-            .expect("new settings");
+        std::fs::write(
+            old_dir.join(SETTINGS_FILE_NAME),
+            br#"{"_v":1,"editor":{"font_size":12}}"#,
+        )
+        .expect("old settings");
+        std::fs::write(
+            new_dir_b.join(SETTINGS_FILE_NAME),
+            br#"{"_v":1,"editor":{"font_size":20}}"#,
+        )
+        .expect("new settings");
 
         assert!(!migrate_legacy_settings_dir(&old_dir, &new_dir_b).expect("skip existing"));
         let loaded = Settings::load_from(&new_dir_b.join(SETTINGS_FILE_NAME)).expect("load");
-        assert_eq!(loaded.editor.font_size, 20, "existing new settings must never be overwritten");
+        assert_eq!(
+            loaded.editor.font_size, 20,
+            "existing new settings must never be overwritten"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1931,7 +1951,10 @@ pub(crate) mod tests {
             load_from_with_legacy_fallback(&new_path, Some(&old_path)).expect("fallback load");
         assert_eq!(loaded.editor.font_size, 19);
         assert_eq!(loaded.skarn.base_url, "https://legacy.example/v1");
-        assert!(!new_path.exists(), "read-only fallback must not fabricate new file");
+        assert!(
+            !new_path.exists(),
+            "read-only fallback must not fabricate new file"
+        );
         assert_eq!(
             std::fs::read_to_string(&old_path).expect("old unchanged"),
             raw,
@@ -1942,7 +1965,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn env_override_prefers_skarn_and_falls_back_to_selora() { // skarn-v1-migration-compat
+    fn env_override_prefers_skarn_and_falls_back_to_legacy() {
+        // skarn-v1-migration-compat
         let resolved = resolve_env_pair(
             Some("C:\\skarn-dir".into()),
             Some("C:\\selora-dir".into()), // skarn-v1-migration-compat
@@ -1964,7 +1988,7 @@ pub(crate) mod tests {
         assert_eq!(
             fallback,
             Some(("C:\\selora-dir".into(), LEGACY_SETTINGS_DIR_ENV)), // skarn-v1-migration-compat
-            "SELORA_SETTINGS_DIR must work as fallback" // skarn-v1-migration-compat
+            "SELORA_SETTINGS_DIR must work as fallback"               // skarn-v1-migration-compat
         );
     }
 

@@ -1064,10 +1064,9 @@ impl SkarnApp {
                     let diagnostics = self.state.lsp.diagnostics.clone();
                     for event in skarn_ui::panel::problems::show(ui, &diagnostics) {
                         match event {
-                            skarn_ui::panel::problems::ProblemsEvent::OpenAtLine {
-                                path,
-                                line,
-                            } => self.open_at_line(path, line),
+                            skarn_ui::panel::problems::ProblemsEvent::OpenAtLine { path, line } => {
+                                self.open_at_line(path, line)
+                            }
                         }
                     }
                 }
@@ -1655,12 +1654,10 @@ impl SkarnApp {
             .get_mut(&(view.pane, path.clone()))
             .expect("the editor was just painted");
         if !self.lsp_shapes.contains_key(&path) {
-            let _ = self
-                .effect_tx
-                .send(Effect::Lsp(skarn_lsp::LspEffect::Open {
-                    path: path.clone(),
-                    text: editor.text(),
-                }));
+            let _ = self.effect_tx.send(Effect::Lsp(skarn_lsp::LspEffect::Open {
+                path: path.clone(),
+                text: editor.text(),
+            }));
             self.lsp_shapes.insert(path.clone(), shape);
         } else if self.lsp_shapes.get(&path).is_none_or(|last| *last != shape) || edit_input {
             self.lsp_shapes.insert(path.clone(), shape);
@@ -2067,11 +2064,9 @@ impl SkarnApp {
         });
         // The save also tells the language server (didSave flushes any
         // pending debounced didChange first, Phase 3a).
-        let _ = self
-            .effect_tx
-            .send(Effect::Lsp(skarn_lsp::LspEffect::Save {
-                path: path.to_path_buf(),
-            }));
+        let _ = self.effect_tx.send(Effect::Lsp(skarn_lsp::LspEffect::Save {
+            path: path.to_path_buf(),
+        }));
     }
 
     fn save_all(&mut self) {
@@ -3970,12 +3965,10 @@ mod tests {
         // The boot keyring read found a key and it validated: Pending
         // resolves to Dismissed without painting.
         app.msg_tx
-            .send(AppMessage::SkarnStatus(
-                skarn_ai::SkarnStatus::Connected {
-                    model: None,
-                    latency_ms: 40,
-                },
-            ))
+            .send(AppMessage::SkarnStatus(skarn_ai::SkarnStatus::Connected {
+                model: None,
+                latency_ms: 40,
+            }))
             .expect("send");
         agent_frame(&ctx, &mut app, raw_screen());
         assert!(matches!(app.splash, SplashState::Dismissed));
@@ -4121,8 +4114,7 @@ mod tests {
         app.msg_tx
             .send(AppMessage::UpdateChecked(Ok(skarn_ai::ReleaseInfo {
                 tag: "v9.9.9".to_owned(),
-                html_url: "https://github.com/codeREDxbt/Skarn/releases/tag/v9.9.9"
-                    .to_owned(),
+                html_url: "https://github.com/codeREDxbt/Skarn/releases/tag/v9.9.9".to_owned(),
                 newer: true,
                 installer: None,
                 checksum: None,
@@ -4176,17 +4168,13 @@ mod tests {
         assert!(app.state.chat_panel.is_gateway_connected());
 
         app.msg_tx
-            .send(AppMessage::SkarnStatus(
-                skarn_ai::SkarnStatus::Disconnected,
-            ))
+            .send(AppMessage::SkarnStatus(skarn_ai::SkarnStatus::Disconnected))
             .expect("send");
         agent_frame(&ctx, &mut app, raw_screen());
         assert!(!app.state.chat_panel.is_gateway_connected());
 
         app.msg_tx
-            .send(AppMessage::SkarnStatus(
-                skarn_ai::SkarnStatus::Connecting,
-            ))
+            .send(AppMessage::SkarnStatus(skarn_ai::SkarnStatus::Connecting))
             .expect("send");
         agent_frame(&ctx, &mut app, raw_screen());
         assert!(app.state.chat_panel.is_gateway_connected());

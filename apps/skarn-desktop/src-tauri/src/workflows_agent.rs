@@ -722,9 +722,9 @@ mod tests {
         time::Duration,
     };
 
+    use serde_json::{json, Value};
     use skarn_ai::ApprovalCard;
     use skarn_workflow::{Host, WorkflowEvent, WorkflowSpec};
-    use serde_json::{json, Value};
 
     use super::super::{WorkflowApprovalHandler, WorkflowHostConfig};
 
@@ -1731,8 +1731,12 @@ mod tests {
 
         let host = WorkflowHost::new(
             root.path().to_owned(),
-            WorkflowHostConfig::new(format!("{}/v1", server.uri()), "nvapi-secret", "chat/no-tools")
-                .with_model(unsupported_model),
+            WorkflowHostConfig::new(
+                format!("{}/v1", server.uri()),
+                "nvapi-secret",
+                "chat/no-tools",
+            )
+            .with_model(unsupported_model),
         );
         let worker = host.clone();
         let err = tokio::task::spawn_blocking(move || worker.ask("reader", None, "read evidence"))

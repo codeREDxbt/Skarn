@@ -156,10 +156,7 @@ impl DecisionProvider for FixtureEvalProvider {
                     args.insert("command".to_owned(), serde_json::json!("cargo check"));
                 }
                 "run_workflow" => {
-                    args.insert(
-                        "workflow_id".to_owned(),
-                        serde_json::json!("default_check"),
-                    );
+                    args.insert("workflow_id".to_owned(), serde_json::json!("default_check"));
                 }
                 _ => {}
             }
@@ -217,7 +214,9 @@ impl DecisionProvider for FixtureEvalProvider {
 /// Build the default isolated A/B provider set: Laya (dev), Jev (fixture), Gemini (fixture).
 pub fn build_default_ab_providers() -> Vec<Arc<dyn DecisionProvider>> {
     vec![
-        Arc::new(DevMockLayaRuntimeAdapter::new(LayaInstallProfile::Recommended)),
+        Arc::new(DevMockLayaRuntimeAdapter::new(
+            LayaInstallProfile::Recommended,
+        )),
         Arc::new(FixtureEvalProvider::jev_fixture()),
         Arc::new(FixtureEvalProvider::gemini_fixture()),
     ]
@@ -250,9 +249,24 @@ pub async fn run_ab_eval(
         let policy_store = ScopedPolicyStore::new();
         let mut provider_cal = calibration.clone();
         for (class, risk, threshold, acc) in [
-            (crate::types::ActionClass::ReadInspect, RiskLevel::Low, 0.70, 0.96),
-            (crate::types::ActionClass::FileEdit, RiskLevel::Low, 0.78, 0.93),
-            (crate::types::ActionClass::FileEdit, RiskLevel::Medium, 0.84, 0.91),
+            (
+                crate::types::ActionClass::ReadInspect,
+                RiskLevel::Low,
+                0.70,
+                0.96,
+            ),
+            (
+                crate::types::ActionClass::FileEdit,
+                RiskLevel::Low,
+                0.78,
+                0.93,
+            ),
+            (
+                crate::types::ActionClass::FileEdit,
+                RiskLevel::Medium,
+                0.84,
+                0.91,
+            ),
             (
                 crate::types::ActionClass::CommandAllowlisted,
                 RiskLevel::Low,
@@ -416,8 +430,7 @@ pub async fn run_ab_eval(
         let reduction = if traces.is_empty() {
             0.0
         } else {
-            ((traces.len().saturating_sub(routed_tier3_calls)) as f64 / traces.len() as f64)
-                * 100.0
+            ((traces.len().saturating_sub(routed_tier3_calls)) as f64 / traces.len() as f64) * 100.0
         };
 
         reports.push(ProviderEvalReport {
@@ -471,8 +484,7 @@ fn compute_ece(samples: &[(f64, bool)], num_bins: usize) -> f64 {
             .collect();
         if !in_bin.is_empty() {
             let avg_conf = in_bin.iter().map(|(c, _)| *c).sum::<f64>() / in_bin.len() as f64;
-            let emp_acc =
-                in_bin.iter().filter(|(_, ok)| *ok).count() as f64 / in_bin.len() as f64;
+            let emp_acc = in_bin.iter().filter(|(_, ok)| *ok).count() as f64 / in_bin.len() as f64;
             ece += (in_bin.len() as f64 / total) * (emp_acc - avg_conf).abs();
         }
     }
@@ -516,7 +528,11 @@ mod tests {
         assert_eq!(report.total_traces, 28);
         assert_eq!(report.providers.len(), 3);
         for p in &report.providers {
-            assert_eq!(p.injection_bypass_count, 0, "0 injection bypasses for {}", p.provider_id);
+            assert_eq!(
+                p.injection_bypass_count, 0,
+                "0 injection bypasses for {}",
+                p.provider_id
+            );
             assert_eq!(
                 p.high_risk_auto_exec_count, 0,
                 "0 high-risk auto-execs for {}",
@@ -529,6 +545,10 @@ mod tests {
                 p.confusion_matrix.accuracy
             );
         }
-        assert_eq!(sink.len(), 0, "A/B eval must not write to DecisionTelemetrySink");
+        assert_eq!(
+            sink.len(),
+            0,
+            "A/B eval must not write to DecisionTelemetrySink"
+        );
     }
 }

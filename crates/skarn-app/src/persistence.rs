@@ -15,10 +15,10 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use skarn_core::SkarnError;
 use skarn_settings::Settings;
 use skarn_ui::sidebar::chat::ChatSession;
-use serde::{Deserialize, Serialize};
 
 /// The file name inside the settings directory (ARCHITECTURE.md §8.2).
 pub const WORKSPACE_FILE_NAME: &str = "workspace.json";

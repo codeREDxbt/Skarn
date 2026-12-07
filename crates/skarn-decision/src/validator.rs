@@ -122,12 +122,8 @@ pub fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, ValidationErro
     let raw = Path::new(user);
 
     // Reject Windows drive-relative paths like `C:foo` or verbatim prefixes with escapes.
-    let has_prefix = raw
-        .components()
-        .any(|c| matches!(c, Component::Prefix(_)));
-    let has_root_dir = raw
-        .components()
-        .any(|c| matches!(c, Component::RootDir));
+    let has_prefix = raw.components().any(|c| matches!(c, Component::Prefix(_)));
+    let has_root_dir = raw.components().any(|c| matches!(c, Component::RootDir));
     if has_prefix && !has_root_dir {
         return Err(ValidationError::new(
             "path_escape",
@@ -741,28 +737,29 @@ fn validate_action_arg_types(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), Vec<ValidationError>> {
     let mut errs = Vec::new();
-    let check_str = |k: &str, max_bytes: usize, non_empty: bool, errs: &mut Vec<ValidationError>| {
-        if let Some(v) = args.get(k) {
-            match v.as_str() {
-                Some(s) if non_empty && s.trim().is_empty() => errs.push(ValidationError::new(
-                    "empty_arg",
-                    format!("value.args.{k}"),
-                    format!("`{k}` must not be empty"),
-                )),
-                Some(s) if s.len() > max_bytes => errs.push(ValidationError::new(
-                    "arg_too_large",
-                    format!("value.args.{k}"),
-                    format!("`{k}` exceeds byte cap"),
-                )),
-                Some(_) => {}
-                None => errs.push(ValidationError::new(
-                    "invalid_arg_type",
-                    format!("value.args.{k}"),
-                    format!("`{k}` must be a string"),
-                )),
+    let check_str =
+        |k: &str, max_bytes: usize, non_empty: bool, errs: &mut Vec<ValidationError>| {
+            if let Some(v) = args.get(k) {
+                match v.as_str() {
+                    Some(s) if non_empty && s.trim().is_empty() => errs.push(ValidationError::new(
+                        "empty_arg",
+                        format!("value.args.{k}"),
+                        format!("`{k}` must not be empty"),
+                    )),
+                    Some(s) if s.len() > max_bytes => errs.push(ValidationError::new(
+                        "arg_too_large",
+                        format!("value.args.{k}"),
+                        format!("`{k}` exceeds byte cap"),
+                    )),
+                    Some(_) => {}
+                    None => errs.push(ValidationError::new(
+                        "invalid_arg_type",
+                        format!("value.args.{k}"),
+                        format!("`{k}` must be a string"),
+                    )),
+                }
             }
-        }
-    };
+        };
     let check_u64 = |k: &str, errs: &mut Vec<ValidationError>| {
         if let Some(v) = args.get(k) {
             if v.as_u64().is_none() {

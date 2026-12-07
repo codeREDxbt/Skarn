@@ -64,20 +64,19 @@ use skarn_protocol::{
     AgentParkSummaryDto, AgentPhase, AgentSessionSummaryDto, AgentStateDto, AgentTurnDoneDto,
     ApprovalDto, ApprovalId, ApprovalNeededDto, AttachmentKindDto, CandidateProbabilityDto,
     ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
-    ContextMentionDto, DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto, DecisionPromptDto,
-    DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto, ExecutionTierDto,
-    FrontendEvent, GrantDecisionDto, MessageDto, MessageId, MessageImageAttachmentDto, MessageRole,
-    ModelCategoryDto,
-    ModelDto, ModelHandoffEventDto, ModelHandoffModeDto, ModelsDto, PlanApprovalDto,
-    PlanPhaseDto, PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto,
-    QuestionPromptOptionDto, QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto,
-    RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto,
-    ScopedGrantsChangedDto, SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto,
-    SubagentActivityDto, SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto,
-    SubagentPolicyDto, SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto,
-    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
-    ToolSupportStatusDto, TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto,
-    WorkflowApprovalDto,
+    ContextMentionDto, DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto,
+    DecisionPromptDto, DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto,
+    ExecutionTierDto, FrontendEvent, GrantDecisionDto, MessageDto, MessageId,
+    MessageImageAttachmentDto, MessageRole, ModelCategoryDto, ModelDto, ModelHandoffEventDto,
+    ModelHandoffModeDto, ModelsDto, PlanApprovalDto, PlanPhaseDto, PlanStateDto, ProtocolErrorDto,
+    QuestionCountdownUpdatedDto, QuestionPromptOptionDto, QuestionTimeoutDto,
+    ReasoningCapabilityDto, ReasoningKindDto, RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto,
+    RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto, SessionDto, SessionId,
+    SessionModelHandedOffDto, SkarnStatusDto, SubagentActivityDto, SubagentArtifactDto,
+    SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto, SubagentRunState,
+    TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto, ToolCallStartedDto,
+    ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto, TurnCheckpointFileDto,
+    TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -199,14 +198,14 @@ impl ApiKeySource {
 
     pub(crate) fn set(&self, value: &str) -> Result<(), ProtocolErrorDto> {
         match self {
-            Self::Keyring => skarn_settings::keyring::api_key_set(value).map_err(|err| {
-                ProtocolErrorDto {
+            Self::Keyring => {
+                skarn_settings::keyring::api_key_set(value).map_err(|err| ProtocolErrorDto {
                     code: "keyring_write_failed".into(),
                     message: format!("Could not save API key to secure credential manager: {err}"),
                     retryable: true,
                     ..Default::default()
-                }
-            }),
+                })
+            }
             #[cfg(test)]
             Self::Fixed(_) => Err(ProtocolErrorDto {
                 code: "keyring_write_failed".into(),
@@ -224,14 +223,14 @@ impl ApiKeySource {
 
     pub(crate) fn delete(&self) -> Result<(), ProtocolErrorDto> {
         match self {
-            Self::Keyring => skarn_settings::keyring::api_key_delete().map_err(|err| {
-                ProtocolErrorDto {
+            Self::Keyring => {
+                skarn_settings::keyring::api_key_delete().map_err(|err| ProtocolErrorDto {
                     code: "keyring_delete_failed".into(),
                     message: format!("Could not remove API key from keyring: {err}"),
                     retryable: true,
                     ..Default::default()
-                }
-            }),
+                })
+            }
             #[cfg(test)]
             Self::Fixed(_) => Ok(()),
             #[cfg(test)]
@@ -272,7 +271,10 @@ impl DecisionKeyStore {
         Self::Keyring
     }
 
-    pub(crate) fn get(&self, kind: DecisionProviderKindDto) -> Result<Option<String>, ProtocolErrorDto> {
+    pub(crate) fn get(
+        &self,
+        kind: DecisionProviderKindDto,
+    ) -> Result<Option<String>, ProtocolErrorDto> {
         if kind == DecisionProviderKindDto::Laya {
             return Ok(None);
         }
@@ -293,7 +295,9 @@ impl DecisionKeyStore {
                     Ok(_) => Ok(None),
                     Err(err) => Err(ProtocolErrorDto {
                         code: "keyring_unavailable".into(),
-                        message: format!("Could not read decision provider key from keyring: {err}"),
+                        message: format!(
+                            "Could not read decision provider key from keyring: {err}"
+                        ),
                         retryable: true,
                         ..Default::default()
                     }),
@@ -455,10 +459,7 @@ impl ToolCapabilityCache {
     }
 
     pub(crate) fn configure_cache_path(&self, path: Option<PathBuf>) {
-        *self
-            .cache_path
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = path.clone();
+        *self.cache_path.lock().unwrap_or_else(|p| p.into_inner()) = path.clone();
         let Some(path) = path else {
             return;
         };
@@ -480,11 +481,11 @@ impl ToolCapabilityCache {
             }
             let entry = match record.status {
                 PersistedProbeStatus::Verified => CachedCapabilityEntry::Supported,
-                PersistedProbeStatus::Unsupported => CachedCapabilityEntry::Unsupported(
-                    record.detail.unwrap_or_else(|| {
+                PersistedProbeStatus::Unsupported => {
+                    CachedCapabilityEntry::Unsupported(record.detail.unwrap_or_else(|| {
                         format!("Model '{}' does not support tool calling.", record.model_id)
-                    }),
-                ),
+                    }))
+                }
             };
             map.insert((pid, mid), entry);
         }
@@ -1013,7 +1014,8 @@ impl SessionEngine {
         // into `self.trust` AND expose `pub(crate) fn live_trust(&self) -> Arc<LiveTrustState>`!
         self.trust.set_trusted(trust.is_trusted());
         self.trust.set_global_local_only(trust.global_local_only());
-        self.trust.set_workspace_local_only(trust.workspace_local_only());
+        self.trust
+            .set_workspace_local_only(trust.workspace_local_only());
         *self
             .workspace
             .lock()
@@ -1041,7 +1043,8 @@ impl SessionEngine {
         let telemetry_path = app_data_dir.join("telemetry").join("decisions.jsonl");
         let sink = if self.config.key_source.is_test_override() {
             Arc::new(DecisionTelemetrySink::with_jsonl_path(256, telemetry_path))
-        } else if let Some(default_path) = skarn_decision::telemetry::default_telemetry_jsonl_path() {
+        } else if let Some(default_path) = skarn_decision::telemetry::default_telemetry_jsonl_path()
+        {
             Arc::new(DecisionTelemetrySink::with_jsonl_path(512, default_path))
         } else {
             Arc::new(DecisionTelemetrySink::with_jsonl_path(512, telemetry_path))
@@ -1060,10 +1063,7 @@ impl SessionEngine {
         &self.decision_keys
     }
 
-    pub(crate) fn set_decision_settings(
-        &self,
-        settings: skarn_settings::DecisionProviderSettings,
-    ) {
+    pub(crate) fn set_decision_settings(&self, settings: skarn_settings::DecisionProviderSettings) {
         *self
             .decision_settings
             .lock()
@@ -1173,9 +1173,9 @@ impl SessionEngine {
     ) -> Result<Arc<dyn DecisionProvider>, ProtocolErrorDto> {
         let ds = self.decision_settings();
         match kind {
-            DecisionProviderKindDto::Laya => Ok(Arc::new(DevMockLayaRuntimeAdapter::new(
-                ds.laya_profile,
-            ))),
+            DecisionProviderKindDto::Laya => {
+                Ok(Arc::new(DevMockLayaRuntimeAdapter::new(ds.laya_profile)))
+            }
             DecisionProviderKindDto::Jev => {
                 let key = self
                     .decision_keys
@@ -1243,14 +1243,14 @@ impl SessionEngine {
                     .get(DecisionProviderKindDto::Custom)?
                     .ok_or_else(|| ProtocolErrorDto {
                         code: "missing_decision_provider_key".into(),
-                        message: "Custom decision provider API key is not configured in the OS keyring."
-                            .into(),
+                        message:
+                            "Custom decision provider API key is not configured in the OS keyring."
+                                .into(),
                         retryable: false,
                         ..Default::default()
                     })?;
                 self.register_subagent_redaction_key(&key);
-                if let Err(err) =
-                    skarn_ai::validate_decision_endpoint_url(&ds.custom_endpoint_url)
+                if let Err(err) = skarn_ai::validate_decision_endpoint_url(&ds.custom_endpoint_url)
                 {
                     return Err(ProtocolErrorDto {
                         code: "invalid_decision_provider_config".into(),
@@ -1309,14 +1309,11 @@ impl SessionEngine {
             }
         }
         Arc::new(
-            DecisionOrchestrator::new(
-                skarn_decision::CalibrationTable::default(),
-                providers,
-            )
-            .with_preferences(&DecisionProviderPreference {
-                provider_order: ds.provider_order,
-                workspace_override: ws_order,
-            }),
+            DecisionOrchestrator::new(skarn_decision::CalibrationTable::default(), providers)
+                .with_preferences(&DecisionProviderPreference {
+                    provider_order: ds.provider_order,
+                    workspace_override: ws_order,
+                }),
         )
     }
 
@@ -1429,8 +1426,7 @@ impl SessionEngine {
         *self
             .rules_state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            (Vec::new(), String::new(), None);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (Vec::new(), String::new(), None);
     }
 
     pub(crate) fn rules_in_effect_dto(&self) -> Vec<RuleSourceDto> {
@@ -1585,9 +1581,7 @@ impl SessionEngine {
                     .turn_checkpoints
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.retain(|item| {
-                    !(item.session_id == *session_id && item.turn_id == *turn_id)
-                });
+                guard.retain(|item| !(item.session_id == *session_id && item.turn_id == *turn_id));
                 guard.push(summary.clone());
                 Ok(summary)
             }
@@ -1606,12 +1600,8 @@ impl SessionEngine {
                     .iter()
                     .find(|item| item.session_id == *session_id && item.turn_id == *turn_id)
                     .is_some_and(|item| item.undone);
-                let summary = checkpoint_summary_dto(
-                    session_id,
-                    &manifest,
-                    current_undone,
-                    conflict_dtos,
-                );
+                let summary =
+                    checkpoint_summary_dto(session_id, &manifest, current_undone, conflict_dtos);
                 Err((
                     Some(summary),
                     ProtocolErrorDto {
@@ -1673,7 +1663,10 @@ impl SessionEngine {
             });
         };
         decisions
-            .send((loop_id, skarn_ai::AgentDecision::SetQuestionCountdownPaused(paused)))
+            .send((
+                loop_id,
+                skarn_ai::AgentDecision::SetQuestionCountdownPaused(paused),
+            ))
             .map_err(|_| ProtocolErrorDto {
                 code: "approval_expired".into(),
                 message: "The turn this question belongs to has ended.".into(),
@@ -2057,7 +2050,8 @@ impl SessionEngine {
         let now = skarn_ai::now_millis();
         let active_model = self.active_model_id();
         let branch_name = self.current_workspace_branch();
-        let validated_effort = self.validate_initial_effort(active_model.as_deref(), default_effort.as_deref());
+        let validated_effort =
+            self.validate_initial_effort(active_model.as_deref(), default_effort.as_deref());
         let mut state = store
             .create(
                 session_id.as_str(),
@@ -2310,7 +2304,8 @@ impl SessionEngine {
                     {
                         return Err(ProtocolErrorDto {
                             code: "invalid_task".into(),
-                            message: "Task title must be a single non-empty line under 500 bytes.".into(),
+                            message: "Task title must be a single non-empty line under 500 bytes."
+                                .into(),
                             retryable: false,
                             ..Default::default()
                         });
@@ -2323,13 +2318,11 @@ impl SessionEngine {
                             ..Default::default()
                         });
                     }
-                    let clean_active = active_form
-                        .map(|af| af.trim().to_owned())
-                        .filter(|af| {
-                            !af.is_empty()
-                                && af.len() <= 500
-                                && !af.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
-                        });
+                    let clean_active = active_form.map(|af| af.trim().to_owned()).filter(|af| {
+                        !af.is_empty()
+                            && af.len() <= 500
+                            && !af.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
+                    });
                     let mut next_num = plan.todos.len() + 1;
                     let id = loop {
                         let candidate = format!("todo-{next_num}");
@@ -2515,7 +2508,11 @@ impl SessionEngine {
         session.branch_name = loaded.state.branch_name.clone();
         session.pinned = loaded.state.pinned;
         session.reasoning_effort = loaded.state.reasoning_effort.clone();
-        session.last_error = loaded.state.last_error.as_ref().map(protocol_error_from_session_info);
+        session.last_error = loaded
+            .state
+            .last_error
+            .as_ref()
+            .map(protocol_error_from_session_info);
         session.project_path = loaded.state.project_path.clone();
         session.project_name = loaded.state.project_name.clone();
         session.handoff_events = loaded.state.handoff_events.clone();
@@ -2706,10 +2703,7 @@ impl SessionEngine {
         if let Some(harness) = inner.provider_models.get(provider_id) {
             for custom_id in &harness.custom_models {
                 let trimmed = custom_id.trim();
-                if trimmed.is_empty()
-                    || catalog
-                        .iter()
-                        .any(|m| m.id.eq_ignore_ascii_case(trimmed))
+                if trimmed.is_empty() || catalog.iter().any(|m| m.id.eq_ignore_ascii_case(trimmed))
                 {
                     continue;
                 }
@@ -3117,8 +3111,7 @@ impl SessionEngine {
     ) -> String {
         let key_opt = self.config.key_source.get().ok().flatten();
         let base_url = base_url.to_owned();
-        let allow_network =
-            !self.trust.effective_local_only() || is_loopback_base_url(&base_url);
+        let allow_network = !self.trust.effective_local_only() || is_loopback_base_url(&base_url);
         let Some(api_key) = key_opt.filter(|k| !k.trim().is_empty()) else {
             return skarn_ai::extractive_handoff_summary(conversation, todos);
         };
@@ -3137,8 +3130,7 @@ impl SessionEngine {
             };
             rt.block_on(async move {
                 let mut stream = skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(
-                    &base_url,
-                    &api_key,
+                    &base_url, &api_key,
                 ));
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(12),
@@ -3846,7 +3838,13 @@ impl SessionEngine {
             )
         };
         if let Some(ev) = recorded_handoff {
-            self.persist_and_emit_handoff(&log, &app, &payload.session_id, &ev, Some(request_id.clone()));
+            self.persist_and_emit_handoff(
+                &log,
+                &app,
+                &payload.session_id,
+                &ev,
+                Some(request_id.clone()),
+            );
         }
         let (turn_id, message_id, request, cancel_rx) = conversation;
 
@@ -4337,7 +4335,13 @@ impl SessionEngine {
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
         if let Some(ev) = transition.recorded_event {
-            self.persist_and_emit_handoff(&log, &app, &payload.session_id, &ev, Some(request_id.clone()));
+            self.persist_and_emit_handoff(
+                &log,
+                &app,
+                &payload.session_id,
+                &ev,
+                Some(request_id.clone()),
+            );
         }
         let perm_mode = permission_mode_from_dto(payload.mode);
         let effective_local_only = self.trust.effective_local_only();
@@ -4452,10 +4456,8 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(request_id.clone(), cancel_token);
-        let chat = skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(
-            &self.base_url(),
-            &api_key,
-        ));
+        let chat =
+            skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(&self.base_url(), &api_key));
         let (events_tx, events_rx) = mpsc::unbounded_channel::<skarn_ai::AgentEvent>();
         // The loop spawns on tauri's async runtime; the decision sender
         // stays here (parked in the active map) for `AgentDecision`.
@@ -5091,11 +5093,8 @@ impl SessionEngine {
             store
                 .rewrite_transcript(session_id.as_str(), &entries)
                 .map_err(|error| session_persistence_error(&error))?;
-            session.messages = stored_transcript_with_store(
-                Some(&store),
-                Some(session_id.as_str()),
-                &entries,
-            );
+            session.messages =
+                stored_transcript_with_store(Some(&store), Some(session_id.as_str()), &entries);
             session.durable_entries = session.messages.len();
             session.pending_approval = None;
             session.pending_card = None;
@@ -5682,7 +5681,11 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
             engine.finish_chat(
                 &request_id,
                 &session_id,
-                Some((message_id.clone(), text.clone(), Some(wire_model_id.clone()))),
+                Some((
+                    message_id.clone(),
+                    text.clone(),
+                    Some(wire_model_id.clone()),
+                )),
                 None,
             );
             log.record_session(
@@ -5737,7 +5740,11 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
             let assistant = if text.is_empty() {
                 None
             } else {
-                Some((message_id.clone(), text.clone(), Some(wire_model_id.clone())))
+                Some((
+                    message_id.clone(),
+                    text.clone(),
+                    Some(wire_model_id.clone()),
+                ))
             };
             engine.finish_chat(&request_id, &session_id, assistant, None);
             log.record_session(
@@ -5984,8 +5991,8 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 let (path_or_command, diff_or_input, workflow) = approval_body(&card);
                 let plan = approval_plan(&card);
                 let prompt = approval_prompt(&card);
-                let approval_id_dto = ApprovalId::new(approval_id.to_string())
-                    .expect("uuid string is a valid id");
+                let approval_id_dto =
+                    ApprovalId::new(approval_id.to_string()).expect("uuid string is a valid id");
                 let (action_class_dto, risk_dto) =
                     pending_card_classification(&card, engine.trust.is_trusted());
                 let question_timeout = if matches!(&card, ApprovalCard::Question(_)) {
@@ -6101,8 +6108,8 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 timed_out,
                 paused,
             } => {
-                let approval_id_dto = ApprovalId::new(approval_id.to_string())
-                    .expect("uuid string is a valid id");
+                let approval_id_dto =
+                    ApprovalId::new(approval_id.to_string()).expect("uuid string is a valid id");
                 let timeout = QuestionTimeoutDto {
                     deadline_ms,
                     auto_continue_allowed,
@@ -6223,25 +6230,25 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 } else {
                     "Could not persist tool records; credential store unavailable.".into()
                 };
-                let turn_error = if completed || matches!(report.end, skarn_ai::TurnEnd::StoppedByUser)
-                {
-                    None
-                } else {
-                    Some(ProtocolErrorDto {
-                        code: if !persisted {
-                            "session_persistence_failed".into()
-                        } else {
-                            report
-                                .error_code
-                                .clone()
-                                .unwrap_or_else(|| "agent_turn_failed".into())
-                        },
-                        message: end_message.clone(),
-                        retryable: !persisted || !report.is_auth_error,
-                        is_auth_error: persisted && report.is_auth_error,
-                        http_status: if persisted { report.http_status } else { None },
-                    })
-                };
+                let turn_error =
+                    if completed || matches!(report.end, skarn_ai::TurnEnd::StoppedByUser) {
+                        None
+                    } else {
+                        Some(ProtocolErrorDto {
+                            code: if !persisted {
+                                "session_persistence_failed".into()
+                            } else {
+                                report
+                                    .error_code
+                                    .clone()
+                                    .unwrap_or_else(|| "agent_turn_failed".into())
+                            },
+                            message: end_message.clone(),
+                            retryable: !persisted || !report.is_auth_error,
+                            is_auth_error: persisted && report.is_auth_error,
+                            http_status: if persisted { report.http_status } else { None },
+                        })
+                    };
                 engine.finish_agent(&request_id, &session_id, assistant, turn_error.clone());
                 if final_text.is_empty() && !report.final_message.trim().is_empty() {
                     let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
@@ -6816,8 +6823,9 @@ fn validate_attachments(
                 if att.path.is_none() {
                     return Err(ProtocolErrorDto {
                         code: "invalid_attachment".into(),
-                        message: "File, selection, and symbol attachments require a workspace path."
-                            .into(),
+                        message:
+                            "File, selection, and symbol attachments require a workspace path."
+                                .into(),
                         retryable: false,
                         ..Default::default()
                     });
@@ -7421,8 +7429,9 @@ fn stored_transcript_with_store(
                         (Some(store), Some(sid)) => images
                             .iter()
                             .filter_map(|meta| {
-                                store.load_image_attachment(sid, meta).map(|preview_data_url| {
-                                    MessageImageAttachmentDto {
+                                store
+                                    .load_image_attachment(sid, meta)
+                                    .map(|preview_data_url| MessageImageAttachmentDto {
                                         id: meta.id.clone(),
                                         name: meta.name.clone(),
                                         mime_type: meta.mime_type.clone(),
@@ -7430,8 +7439,7 @@ fn stored_transcript_with_store(
                                         height: meta.height,
                                         size_bytes: meta.size_bytes,
                                         preview_data_url,
-                                    }
-                                })
+                                    })
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -7853,17 +7861,18 @@ pub(crate) fn ensure_tool_capability_ready(
             }
 
             let client = skarn_ai::SkarnClient::new(base_url, api_key);
-            let probe = run_blocking_probe(client.probe_tool_capability(&model.id)).map_err(|err| {
-                ProtocolErrorDto {
-                    code: "model_capability_unknown".into(),
-                    message: format!(
-                        "Could not verify tool-calling capability for model '{}': {err}",
-                        model.id
-                    ),
-                    retryable: true,
-                    ..Default::default()
-                }
-            })?;
+            let probe =
+                run_blocking_probe(client.probe_tool_capability(&model.id)).map_err(|err| {
+                    ProtocolErrorDto {
+                        code: "model_capability_unknown".into(),
+                        message: format!(
+                            "Could not verify tool-calling capability for model '{}': {err}",
+                            model.id
+                        ),
+                        retryable: true,
+                        ..Default::default()
+                    }
+                })?;
 
             match probe {
                 Ok(ToolProbeOutcome::Supported) => {
@@ -8303,7 +8312,10 @@ fn permission_mode_from_dto(mode: AgentModeDto) -> PermissionMode {
     }
 }
 
-fn pending_card_classification(card: &ApprovalCard, trusted: bool) -> (ActionClassDto, RiskLevelDto) {
+fn pending_card_classification(
+    card: &ApprovalCard,
+    trusted: bool,
+) -> (ActionClassDto, RiskLevelDto) {
     match card {
         ApprovalCard::Diff { .. } => (ActionClassDto::FileEdit, RiskLevelDto::Medium),
         ApprovalCard::Delete { .. } => (ActionClassDto::FileDelete, RiskLevelDto::High),
@@ -8447,10 +8459,7 @@ fn decision_trace_dto(
             .provider_id
             .as_deref()
             .map(|p| redact_with_keys(p, keys)),
-        model_id: expl
-            .model_id
-            .as_deref()
-            .map(|m| redact_with_keys(m, keys)),
+        model_id: expl.model_id.as_deref().map(|m| redact_with_keys(m, keys)),
         hop_count: expl.hop_count,
         privacy_blocked_cloud: expl.privacy_blocked_cloud,
         reason_code: redact_with_keys(&expl.reason_code, keys),
@@ -8516,9 +8525,8 @@ fn checkpoint_summary_dto(
 ) -> TurnCheckpointSummaryDto {
     TurnCheckpointSummaryDto {
         session_id: session_id.clone(),
-        turn_id: TurnId::new(manifest.turn_id.clone()).unwrap_or_else(|_| {
-            TurnId::new("turn-unknown").expect("fallback turn id is valid")
-        }),
+        turn_id: TurnId::new(manifest.turn_id.clone())
+            .unwrap_or_else(|_| TurnId::new("turn-unknown").expect("fallback turn id is valid")),
         created_at_ms: manifest.created_at_ms,
         files: manifest
             .files
@@ -9089,11 +9097,7 @@ mod tests {
                 (
                     "create hello.txt",
                     tool_round_sse(
-                        &[(
-                            "c1",
-                            "write_file",
-                            r#"{"path":"hello.txt","content":"hi"}"#,
-                        )],
+                        &[("c1", "write_file", r#"{"path":"hello.txt","content":"hi"}"#)],
                         "calling write_file",
                         0.001,
                     ),
@@ -9110,12 +9114,16 @@ mod tests {
         state
             .dispatch(
                 &app,
-                envelope(&state, send_agent("agent-scratch-1", "sess-scratch-1", "create hello.txt")),
+                envelope(
+                    &state,
+                    send_agent("agent-scratch-1", "sess-scratch-1", "create hello.txt"),
+                ),
             )
             .expect("agent turn runs cleanly in Scratch mode");
-        let events = wait_for(&state, |event| {
-            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "agent-scratch-1")
-        });
+        let events = wait_for(
+            &state,
+            |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "agent-scratch-1"),
+        );
         assert!(events.iter().any(|e| matches!(
             &e.payload,
             FrontendEvent::ToolResult(tr) if tr.is_err && tr.result_summary.contains("no_project_attached")
@@ -9250,8 +9258,7 @@ mod tests {
                 "read_file".into(),
             )))
             .unwrap();
-            tx.send(skarn_ai::AgentEvent::Delta(second.into()))
-                .unwrap();
+            tx.send(skarn_ai::AgentEvent::Delta(second.into())).unwrap();
             tx.send(skarn_ai::AgentEvent::TurnDone(report.clone()))
                 .unwrap();
             drop(tx);
@@ -9373,9 +9380,7 @@ mod tests {
                 "Could not persist tool call; turn stopped.",
             ),
             (
-                skarn_ai::AgentEvent::ToolResult(skarn_ai::ToolResult::success(
-                    "call-1", "result",
-                )),
+                skarn_ai::AgentEvent::ToolResult(skarn_ai::ToolResult::success("call-1", "result")),
                 "Could not persist tool result; turn stopped.",
             ),
         ] {
@@ -11220,9 +11225,7 @@ mod tests {
         // status line — never `0:0-0:0` or an empty range.
         assert!(!prompt.contains("Selection:"));
         assert!(!prompt.contains("Status: has unsaved edits"));
-        assert!(
-            prompt.contains("Active file (workspace-relative): apps/skarn-desktop/src/main.rs")
-        );
+        assert!(prompt.contains("Active file (workspace-relative): apps/skarn-desktop/src/main.rs"));
         assert!(prompt.contains("do not claim to have read a file you have not read in this turn"));
     }
 
@@ -12207,10 +12210,7 @@ mod tests {
         assert!(log.events_after(0).is_empty());
         assert!(engine
             .subagents
-            .decide(
-                approval_id,
-                (approval_id, skarn_ai::AgentDecision::Approve)
-            )
+            .decide(approval_id, (approval_id, skarn_ai::AgentDecision::Approve))
             .is_err());
     }
 
@@ -12830,10 +12830,8 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn temp_settings_file(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "skarn-s3-settings-{label}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("skarn-s3-settings-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("settings dir");
         dir.join("settings.json")
@@ -12988,7 +12986,10 @@ mod tests {
                 _ => None,
             })
             .expect("tool result for dirty write");
-        assert!(dirty_result.is_err, "dirty buffer must reject agent mutation");
+        assert!(
+            dirty_result.is_err,
+            "dirty buffer must reject agent mutation"
+        );
         assert!(
             dirty_result.result_summary.contains("OpenBufferDirty")
                 || dirty_result.result_summary.to_lowercase().contains("dirty"),
@@ -13068,7 +13069,10 @@ mod tests {
         state
             .dispatch(
                 &app,
-                envelope(&state, send_agent("req-risky-1", "sess-trust", "run risky cmd")),
+                envelope(
+                    &state,
+                    send_agent("req-risky-1", "sess-trust", "run risky cmd"),
+                ),
             )
             .expect("send risky turn");
 
@@ -13079,7 +13083,10 @@ mod tests {
             FrontendEvent::ApprovalNeeded(dto) => Some(dto.clone()),
             _ => None,
         });
-        assert_eq!(approval.action_class, Some(skarn_protocol::ActionClassDto::CommandGated));
+        assert_eq!(
+            approval.action_class,
+            Some(skarn_protocol::ActionClassDto::CommandGated)
+        );
         assert_eq!(approval.risk, Some(skarn_protocol::RiskLevelDto::High));
 
         // Revoke trust live mid-turn while the bash approval card is parked.
@@ -13342,13 +13349,13 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "WORKSPACE_AGENTS_SECRET_888\n")
             .expect("workspace AGENTS.md");
         std::fs::create_dir_all(root.join(".skarn")).expect(".skarn dir");
-        std::fs::write(root.join(".skarn").join("rules"), "WORKSPACE_SKARN_RULE_999\n")
-            .expect("workspace .skarn/rules");
+        std::fs::write(
+            root.join(".skarn").join("rules"),
+            "WORKSPACE_SKARN_RULE_999\n",
+        )
+        .expect("workspace .skarn/rules");
 
-        let server = mock_gateway(
-            vec![("rules check", answer_round_sse("ok", 0.001))],
-            true,
-        );
+        let server = mock_gateway(vec![("rules check", answer_round_sse("ok", 0.001))], true);
         let mut settings = gateway_settings(server.uri());
         settings.agent.workspace_trusted = false;
         write_settings_file(&settings_path, &settings);
@@ -13397,7 +13404,9 @@ mod tests {
                 height: None,
             });
         }
-        state.dispatch(&app, envelope(&state, cmd)).expect("send_agent");
+        state
+            .dispatch(&app, envelope(&state, cmd))
+            .expect("send_agent");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
         });
@@ -13553,9 +13562,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|e| match &e.payload {
-                FrontendEvent::ApprovalNeeded(dto)
-                    if dto.approval_id == d_approval.approval_id =>
-                {
+                FrontendEvent::ApprovalNeeded(dto) if dto.approval_id == d_approval.approval_id => {
                     Some(dto.clone())
                 }
                 _ => None,
@@ -13612,7 +13619,10 @@ mod tests {
         let root = temp_workspace("w1-desktop");
         let app_data_dir = temp_workspace("w1-appdata");
         let settings_path = app_data_dir.join("settings.json");
-        let server = mock_gateway(vec![("describe image", answer_round_sse("seen", 0.001))], true);
+        let server = mock_gateway(
+            vec![("describe image", answer_round_sse("seen", 0.001))],
+            true,
+        );
         let settings = gateway_settings(server.uri());
         write_settings_file(&settings_path, &settings);
         let state = desktop_with_settings_path(settings_path);
@@ -13791,7 +13801,8 @@ mod tests {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
         });
 
-        let reqs = tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs =
+            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
         let wire_body = String::from_utf8_lossy(&reqs[0].body);
         assert!(wire_body.contains("data:image/png;base64,iVBORw0KGgo="));
 
@@ -13815,7 +13826,9 @@ mod tests {
             .chat
             .messages
             .iter()
-            .find(|m| m.session_id == sess_a && m.role == MessageRole::User && m.text == "describe image")
+            .find(|m| {
+                m.session_id == sess_a && m.role == MessageRole::User && m.text == "describe image"
+            })
             .expect("user message in bootstrap");
         assert_eq!(user_msg.images.len(), 1);
         assert_eq!(user_msg.images[0].name.as_deref(), Some("clip.png"));
@@ -13924,10 +13937,13 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd1)).expect("turn 1");
-        let events1 = wait_for(&state, |event| {
-            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-1")
-        });
+        state
+            .dispatch(&app, envelope(&state, cmd1))
+            .expect("turn 1");
+        let events1 = wait_for(
+            &state,
+            |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-1"),
+        );
         let done1 = events1
             .into_iter()
             .find_map(|event| match event.payload {
@@ -13957,10 +13973,13 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd2 {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd2)).expect("turn 2");
-        let events2 = wait_for(&state, |event| {
-            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-2")
-        });
+        state
+            .dispatch(&app, envelope(&state, cmd2))
+            .expect("turn 2");
+        let events2 = wait_for(
+            &state,
+            |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-2"),
+        );
         let done2 = events2
             .into_iter()
             .find_map(|event| match event.payload {
@@ -13972,7 +13991,8 @@ mod tests {
             .unwrap();
         assert_eq!(done2.model_id.as_deref(), Some("model-b"));
 
-        let reqs = tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs =
+            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
         assert_eq!(reqs.len(), 2);
         let wire_0: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         let wire_1: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
@@ -14012,13 +14032,19 @@ mod tests {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .and(wiremock::matchers::body_partial_json(serde_json::json!({ "model": "model-a" })))
-                .respond_with(ResponseTemplate::new(400).set_body_string("unknown variant 'enabled'"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({ "model": "model-a" }),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(400).set_body_string("unknown variant 'enabled'"),
+                )
                 .mount(&server)
                 .await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .and(wiremock::matchers::body_partial_json(serde_json::json!({ "model": "model-b" })))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({ "model": "model-b" }),
+                ))
                 .respond_with(
                     ResponseTemplate::new(200)
                         .insert_header("content-type", "text/event-stream")
@@ -14075,10 +14101,13 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut fail_cmd {
             request.model_id = Some("model-a".into());
         }
-        state.dispatch(&app, envelope(&state, fail_cmd)).expect("turn 1");
-        let events_err = wait_for(&state, |event| {
-            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-1")
-        });
+        state
+            .dispatch(&app, envelope(&state, fail_cmd))
+            .expect("turn 1");
+        let events_err = wait_for(
+            &state,
+            |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-1"),
+        );
         let done_err = events_err
             .into_iter()
             .find_map(|event| match event.payload {
@@ -14119,10 +14148,13 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut ok_cmd {
             request.model_id = Some("model-b".into());
         }
-        state.dispatch(&app, envelope(&state, ok_cmd)).expect("turn 2");
-        let events_ok = wait_for(&state, |event| {
-            matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-2")
-        });
+        state
+            .dispatch(&app, envelope(&state, ok_cmd))
+            .expect("turn 2");
+        let events_ok = wait_for(
+            &state,
+            |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-2"),
+        );
         let done_ok = events_ok
             .into_iter()
             .find_map(|event| match event.payload {
@@ -14197,9 +14229,10 @@ mod tests {
                 envelope(&state, send_agent("req-a", sess_a.as_str(), "alpha prompt")),
             )
             .unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-a")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-a"),
+        );
 
         // Switch to Project B -> Project A chat stays preserved on disk
         state
@@ -14226,9 +14259,10 @@ mod tests {
                 envelope(&state, send_agent("req-b", sess_b.as_str(), "beta prompt")),
             )
             .unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-b")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-b"),
+        );
 
         // Clear active project -> Scratch / No Project mode
         state
@@ -14248,12 +14282,16 @@ mod tests {
         state
             .dispatch(
                 &app,
-                envelope(&state, send_agent("req-s", sess_s.as_str(), "scratch prompt")),
+                envelope(
+                    &state,
+                    send_agent("req-s", sess_s.as_str(), "scratch prompt"),
+                ),
             )
             .unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-s")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-s"),
+        );
 
         // Reload fresh DesktopState from same settings_path -> verify all 3 scopes & recent_projects!
         let reloaded = desktop_with_settings_path(settings_path);
@@ -14382,7 +14420,10 @@ mod tests {
             family: "test".into(),
         };
         state.sessions().set_models_and_connection(
-            vec![mk_model("deepseek/deepseek-r1"), mk_model("anthropic/claude-sonnet-4")],
+            vec![
+                mk_model("deepseek/deepseek-r1"),
+                mk_model("anthropic/claude-sonnet-4"),
+            ],
             ConnectionStatus::Connected,
             Some("deepseek/deepseek-r1".into()),
         );
@@ -14410,9 +14451,10 @@ mod tests {
             request.model_id = None;
         }
         state.dispatch(&app, envelope(&state, cmd1)).unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t1")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t1"),
+        );
 
         // Switch model via HandoffSessionModel command
         state
@@ -14434,11 +14476,13 @@ mod tests {
             request.model_id = None;
         }
         state.dispatch(&app, envelope(&state, cmd2)).unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t2")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t2"),
+        );
 
-        let reqs = tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs =
+            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
         assert_eq!(reqs.len(), 2);
         let wire_1 = String::from_utf8_lossy(&reqs[1].body);
         assert!(!wire_1.contains("secret-deep-thought-from-model-a"));
@@ -14455,9 +14499,15 @@ mod tests {
             .find(|s| s.session_id == sess_id)
             .unwrap();
         assert_eq!(sess.handoff_events.len(), 1);
-        assert_eq!(sess.handoff_events[0].mode, skarn_protocol::ModelHandoffModeDto::Carried);
+        assert_eq!(
+            sess.handoff_events[0].mode,
+            skarn_protocol::ModelHandoffModeDto::Carried
+        );
         assert_eq!(sess.handoff_events[0].from_model_id, "deepseek/deepseek-r1");
-        assert_eq!(sess.handoff_events[0].to_model_id, "anthropic/claude-sonnet-4");
+        assert_eq!(
+            sess.handoff_events[0].to_model_id,
+            "anthropic/claude-sonnet-4"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);
@@ -14519,7 +14569,10 @@ mod tests {
             family: "test".into(),
         };
         state.sessions().set_models_and_connection(
-            vec![mk_model("large-model", 128_000), mk_model("small-ctx-model", 256)],
+            vec![
+                mk_model("large-model", 128_000),
+                mk_model("small-ctx-model", 256),
+            ],
             ConnectionStatus::Connected,
             Some("large-model".into()),
         );
@@ -14547,9 +14600,10 @@ mod tests {
             request.model_id = None;
         }
         state.dispatch(&app, envelope(&state, cmd1)).unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-compact-1")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-compact-1"),
+        );
 
         // Switch to small-ctx-model with compact: false -> >75% threshold triggers Compacted handoff!
         state
@@ -14686,9 +14740,10 @@ mod tests {
             },
         };
         state.dispatch(&app, envelope(&state, cmd)).unwrap();
-        wait_for(&state, |e| {
-            matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-mentions-ok")
-        });
+        wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-mentions-ok"),
+        );
 
         // Raw secret must NEVER reach the model wire payload.
         let recorded = tauri::async_runtime::block_on(server.received_requests()).unwrap();
@@ -14735,7 +14790,9 @@ mod tests {
             .expect_err("path traversal in @file mention must fail closed");
         let err_text = format!("{err:?}");
         assert!(
-            err_text.contains("outside") || err_text.contains("traversal") || err_text.contains("refused"),
+            err_text.contains("outside")
+                || err_text.contains("traversal")
+                || err_text.contains("refused"),
             "unexpected traversal error: {err_text}"
         );
     }

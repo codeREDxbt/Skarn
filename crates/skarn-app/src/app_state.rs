@@ -263,12 +263,7 @@ pub enum AppMessage {
     /// [`skarn_ai::TurnEnd`] is additive-in-spirit — §17.3 requires the
     /// abort reason in a toast and neither the receipt nor the summary
     /// carries it.
-    AgentTurnDone(
-        Uuid,
-        ChatReceipt,
-        skarn_ai::AgentSummary,
-        skarn_ai::TurnEnd,
-    ),
+    AgentTurnDone(Uuid, ChatReceipt, skarn_ai::AgentSummary, skarn_ai::TurnEnd),
 
     // File system
     FolderOpened(PathBuf),

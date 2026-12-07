@@ -203,7 +203,9 @@ struct RawModel {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
-pub(crate) fn extract_explicit_tool_capability(value: &serde_json::Value) -> Option<ToolCapability> {
+pub(crate) fn extract_explicit_tool_capability(
+    value: &serde_json::Value,
+) -> Option<ToolCapability> {
     if let Some(cap) = value
         .get("tool_capability")
         .and_then(|v| serde_json::from_value::<ToolCapability>(v.clone()).ok())
@@ -215,14 +217,25 @@ pub(crate) fn extract_explicit_tool_capability(value: &serde_json::Value) -> Opt
             return Some(ToolCapability::from_bool(flag));
         }
     }
-    if let Some(caps) = value.get("capabilities").and_then(serde_json::Value::as_object) {
-        for key in ["tools", "tool_calling", "function_calling", "supports_tools"] {
+    if let Some(caps) = value
+        .get("capabilities")
+        .and_then(serde_json::Value::as_object)
+    {
+        for key in [
+            "tools",
+            "tool_calling",
+            "function_calling",
+            "supports_tools",
+        ] {
             if let Some(flag) = caps.get(key).and_then(serde_json::Value::as_bool) {
                 return Some(ToolCapability::from_bool(flag));
             }
         }
     }
-    if let Some(caps) = value.get("capabilities").and_then(serde_json::Value::as_array) {
+    if let Some(caps) = value
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+    {
         if caps
             .iter()
             .filter_map(serde_json::Value::as_str)
@@ -235,7 +248,10 @@ pub(crate) fn extract_explicit_tool_capability(value: &serde_json::Value) -> Opt
         .get("supported_parameters")
         .and_then(serde_json::Value::as_array)
     {
-        let strings: Vec<&str> = params.iter().filter_map(serde_json::Value::as_str).collect();
+        let strings: Vec<&str> = params
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
         if !strings.is_empty() {
             let has_tools = strings
                 .iter()
@@ -411,9 +427,16 @@ pub fn validate_image_attachment(
         let Some((header, data)) = rest.split_once(',') else {
             return Err("malformed image data URL".to_owned());
         };
-        let header_mime = header.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let header_mime = header
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if header_mime != normalized_mime || !header.to_ascii_lowercase().contains(";base64") {
-            return Err("image data URL header does not match declared base64 MIME type".to_owned());
+            return Err(
+                "image data URL header does not match declared base64 MIME type".to_owned(),
+            );
         }
         data
     } else {
@@ -432,9 +455,7 @@ pub fn validate_image_attachment(
     Ok(ImageAttachment {
         mime_type: normalized_mime,
         data_base64: cleaned,
-        name: name
-            .map(|n| n.trim().to_owned())
-            .filter(|n| !n.is_empty()),
+        name: name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()),
         width,
         height,
         decoded_bytes,
@@ -923,7 +944,10 @@ mod tests {
             vec!["low", "medium", "high", "xhigh"]
         );
         assert_eq!(
-            openrouter_thinking.reasoning_capability.default_level.as_deref(),
+            openrouter_thinking
+                .reasoning_capability
+                .default_level
+                .as_deref(),
             Some("medium")
         );
         assert!(!openrouter_thinking.reasoning_capability.mandatory);
@@ -938,7 +962,10 @@ mod tests {
             openrouter_plain.reasoning_capability.kind,
             crate::reasoning::ReasoningKind::None
         );
-        assert!(openrouter_plain.reasoning_capability.supported_levels.is_empty());
+        assert!(openrouter_plain
+            .reasoning_capability
+            .supported_levels
+            .is_empty());
         assert!(!openrouter_plain.supports_vision);
 
         let deepseek_r1: Model = serde_json::from_value(serde_json::json!({
@@ -989,16 +1016,21 @@ mod tests {
         assert_eq!(normalize_reasoning_effort("default").as_deref(), None);
         assert_eq!(normalize_reasoning_effort("  ").as_deref(), None);
 
-        let req = ChatRequest::new("m", vec![])
-            .with_reasoning_effort(Some("standard".into()));
+        let req = ChatRequest::new("m", vec![]).with_reasoning_effort(Some("standard".into()));
         assert_eq!(req.reasoning_effort.as_deref(), Some("medium"));
     }
 
     #[test]
     fn image_validation_bounds_and_debug_redaction() {
         let valid_b64 = "iVBORw0KGgo="; // 8 decoded bytes
-        let img = validate_image_attachment("image/png", valid_b64, Some("clip.png".into()), Some(10), Some(10))
-            .expect("valid png");
+        let img = validate_image_attachment(
+            "image/png",
+            valid_b64,
+            Some("clip.png".into()),
+            Some(10),
+            Some(10),
+        )
+        .expect("valid png");
         assert_eq!(img.decoded_bytes, 8);
         let debug = format!("{:?}", ChatMessage::user_with_images("look", vec![img]));
         assert!(!debug.contains(valid_b64));

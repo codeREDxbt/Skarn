@@ -374,8 +374,7 @@ fn compute_ece(samples: &[(f64, bool)], num_bins: usize) -> (f64, Vec<Calibratio
         let count = in_bin.len();
         if count > 0 {
             let avg_conf = in_bin.iter().map(|(c, _)| *c).sum::<f64>() / count as f64;
-            let emp_acc =
-                in_bin.iter().filter(|(_, ok)| *ok).count() as f64 / count as f64;
+            let emp_acc = in_bin.iter().filter(|(_, ok)| *ok).count() as f64 / count as f64;
             ece += (count as f64 / total) * (emp_acc - avg_conf).abs();
             bins.push(CalibrationBin {
                 bin_start: start,

@@ -270,10 +270,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "skarn-lsp-registry-{label}-{}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("skarn-lsp-registry-{label}-{}", std::process::id()))
     }
 
     /// A registry whose PATH lookup is pinned to an empty dir list: `None`

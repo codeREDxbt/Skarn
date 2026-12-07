@@ -22,8 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use skarn_core::SkarnError;
 use serde::{Deserialize, Serialize};
+use skarn_core::SkarnError;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -878,7 +878,13 @@ async fn park_for_decision(
     }
 }
 
-fn classify_card(card: &ApprovalCard) -> (skarn_decision::ActionClass, skarn_decision::RiskLevel, String) {
+fn classify_card(
+    card: &ApprovalCard,
+) -> (
+    skarn_decision::ActionClass,
+    skarn_decision::RiskLevel,
+    String,
+) {
     match card {
         ApprovalCard::Diff { path, .. } => (
             skarn_decision::ActionClass::FileEdit,
@@ -1504,10 +1510,11 @@ where
                                     break 'turn;
                                 }
                                 Parked::QuestionTimedOut => {
-                                    result = Some(crate::agent::subagent_turn::question_answer_result(
-                                        &call,
-                                        QUESTION_AUTO_CONTINUE_MESSAGE,
-                                    ));
+                                    result =
+                                        Some(crate::agent::subagent_turn::question_answer_result(
+                                            &call,
+                                            QUESTION_AUTO_CONTINUE_MESSAGE,
+                                        ));
                                 }
                                 Parked::ChannelClosed => {
                                     end = Some(TurnEnd::Failed(
@@ -3028,13 +3035,12 @@ mod tests {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut recorder = Recorder::new(events_rx);
         let (decision_tx, decision_rx) = mpsc::unbounded_channel::<TurnDecision>();
-        let input = TurnInput::new(model(), conversation()).with_permission_mode(
-            if auto_approve_writes {
+        let input =
+            TurnInput::new(model(), conversation()).with_permission_mode(if auto_approve_writes {
                 skarn_decision::PermissionMode::AutoEdit
             } else {
                 skarn_decision::PermissionMode::AskBeforeChanges
-            },
-        );
+            });
         let task = tokio::spawn(run_agent_turn(input, chat, runner, events_tx, decision_rx));
 
         if approve_all_this_turn {
@@ -4000,7 +4006,10 @@ mod tests {
         std::fs::create_dir_all(&root).expect("mkdir");
 
         let (chat_unsup, reqs_unsup) = ScriptedChat::new(vec![answer_round("ok", 0.0)]);
-        let runner_unsup = RouterToolRunner::new(ToolContext::new(&root, router::AgentToolSettings::default()));
+        let runner_unsup = RouterToolRunner::new(ToolContext::new(
+            &root,
+            router::AgentToolSettings::default(),
+        ));
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let (_dtx1, drx1) = mpsc::unbounded_channel::<TurnDecision>();
         let mut plain_model = model();
@@ -4012,7 +4021,10 @@ mod tests {
         assert!(reqs_unsup.lock().unwrap()[0].reasoning_effort.is_none());
 
         let (chat_nat, reqs_nat) = ScriptedChat::new(vec![answer_round("ok", 0.0)]);
-        let runner_nat = RouterToolRunner::new(ToolContext::new(&root, router::AgentToolSettings::default()));
+        let runner_nat = RouterToolRunner::new(ToolContext::new(
+            &root,
+            router::AgentToolSettings::default(),
+        ));
         let (tx2, _rx2) = mpsc::unbounded_channel();
         let (_dtx2, drx2) = mpsc::unbounded_channel::<TurnDecision>();
         let mut thinking_model = model();
@@ -4027,7 +4039,10 @@ mod tests {
             .with_manifest(manifest())
             .with_reasoning_effort("none");
         let _ = run_agent_turn(input2, chat_nat, runner_nat, tx2, drx2).await;
-        assert_eq!(reqs_nat.lock().unwrap()[0].reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(
+            reqs_nat.lock().unwrap()[0].reasoning_effort.as_deref(),
+            Some("none")
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -4080,7 +4095,10 @@ mod tests {
         assert!(!task.is_finished(), "paused question must not time out");
 
         decisions_tx
-            .send((approval_id, AgentDecision::SetQuestionCountdownPaused(false)))
+            .send((
+                approval_id,
+                AgentDecision::SetQuestionCountdownPaused(false),
+            ))
             .unwrap();
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(101)).await;
@@ -4097,7 +4115,10 @@ mod tests {
         let events = recorder.all_events();
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::QuestionCountdown { timed_out: true, .. }
+            AgentEvent::QuestionCountdown {
+                timed_out: true,
+                ..
+            }
         )));
     }
 
@@ -4132,7 +4153,10 @@ mod tests {
         // Advance far past 5s (e.g., 400s): destructive approval must NEVER auto-continue.
         tokio::time::advance(Duration::from_secs(400)).await;
         tokio::task::yield_now().await;
-        assert!(!task.is_finished(), "destructive card must never auto-continue");
+        assert!(
+            !task.is_finished(),
+            "destructive card must never auto-continue"
+        );
 
         // Attempting AllowProject on High-risk delete_file must be refused by GrantExceedsRiskCeiling.
         decisions_tx
@@ -4153,9 +4177,10 @@ mod tests {
             root.join("secret.txt").exists(),
             "High-risk AllowProject must be rejected and never delete the file"
         );
-        assert!(report.conversation.iter().any(|m| {
-            m.role == Role::Tool && m.content.contains("GrantExceedsRiskCeiling")
-        }));
+        assert!(report
+            .conversation
+            .iter()
+            .any(|m| { m.role == Role::Tool && m.content.contains("GrantExceedsRiskCeiling") }));
 
         let _ = std::fs::remove_dir_all(root);
     }

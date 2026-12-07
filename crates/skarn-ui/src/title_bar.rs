@@ -65,12 +65,13 @@ pub fn show(ui: &mut Ui) -> TitleBarOutcome {
                     ui.allocate_exact_size(egui::vec2(MARK_SIZE, MARK_SIZE), egui::Sense::hover());
                 brand::paint_mark(ui.painter(), rect);
                 ui.add_space(TITLE_GAP);
-                let title = egui::RichText::new("Skarn")
-                    .color(color::FG_DEFAULT)
-                    .font(egui::FontId::new(
-                        type_scale::XL,
-                        font::family_sans_semibold(),
-                    ));
+                let title =
+                    egui::RichText::new("Skarn")
+                        .color(color::FG_DEFAULT)
+                        .font(egui::FontId::new(
+                            type_scale::XL,
+                            font::family_sans_semibold(),
+                        ));
                 ui.add(egui::Label::new(title));
                 ui.add_space(space_gutter());
 

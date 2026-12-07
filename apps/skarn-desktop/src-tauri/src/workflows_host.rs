@@ -111,6 +111,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde_json::Value;
 use skarn_ai::{ChatMessage, Model, TurnCaps};
 use skarn_fs::{
     search::{search_in_files, SearchQuery},
@@ -121,7 +122,6 @@ use skarn_workflow::{
     sandbox::{MAX_ARTIFACT_BYTES, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_BYTES},
     Artifact, ArtifactContent, CommandOutput, GitCommit, GrepMatch, Host, HostError, ReportItem,
 };
-use serde_json::Value;
 
 use crate::workflows_process::WorldProcess;
 
@@ -1929,8 +1929,8 @@ fn decode_process_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skarn_ai::Role;
     use serde_json::json;
+    use skarn_ai::Role;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
 
@@ -2259,9 +2259,10 @@ mod tests {
                     Some(v) => std::env::set_var("SKARN_API_KEY", v),
                     None => std::env::remove_var("SKARN_API_KEY"),
                 }
-                match &self.selora { // skarn-v1-migration-compat
+                let prev_legacy = &self.selora; // skarn-v1-migration-compat
+                match prev_legacy {
                     Some(v) => std::env::set_var("SELORA_API_KEY", v), // skarn-v1-migration-compat
-                    None => std::env::remove_var("SELORA_API_KEY"), // skarn-v1-migration-compat
+                    None => std::env::remove_var("SELORA_API_KEY"),    // skarn-v1-migration-compat
                 }
                 match &self.openai {
                     Some(v) => std::env::set_var("OPENAI_API_KEY", v),

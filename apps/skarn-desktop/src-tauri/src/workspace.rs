@@ -522,10 +522,7 @@ impl Workspace {
     /// Saving the local text makes it the disk text, so the conflict is
     /// resolved: the command layer emits `BufferConflictCleared` when this
     /// returns `Some`.
-    pub fn take_conflict(
-        &self,
-        id: &skarn_protocol::BufferId,
-    ) -> Option<BufferConflictClearedDto> {
+    pub fn take_conflict(&self, id: &skarn_protocol::BufferId) -> Option<BufferConflictClearedDto> {
         let buffers = self.buffers_lock();
         let (key, path) = buffers
             .iter()

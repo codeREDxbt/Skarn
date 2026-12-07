@@ -547,9 +547,7 @@ fn spawn_disconnect(handle: &Handle, notify: &Notify, tx: UnboundedSender<AppMes
         if let Err(error) = skarn_settings::keyring::api_key_delete() {
             let _ = tx.send(AppMessage::KeyringError(error));
         }
-        let _ = tx.send(AppMessage::SkarnStatus(
-            skarn_ai::SkarnStatus::Disconnected,
-        ));
+        let _ = tx.send(AppMessage::SkarnStatus(skarn_ai::SkarnStatus::Disconnected));
         notify();
     });
 }
@@ -770,10 +768,8 @@ pub fn spawn_agent(
         brave_api_key: map_brave_key(request.agent.brave_search_api_key.as_deref()),
         local_only: request.agent.local_only,
     };
-    let tools = skarn_ai::RouterToolRunner::new(skarn_ai::ToolContext::new(
-        workspace_root,
-        tool_settings,
-    ));
+    let tools =
+        skarn_ai::RouterToolRunner::new(skarn_ai::ToolContext::new(workspace_root, tool_settings));
     // §17.3 caps from settings.agent; the context window + the 0.20
     // reserve come from the model via spec_defaults (turn.rs:78-96).
     let caps = skarn_ai::TurnCaps {
@@ -797,9 +793,7 @@ pub fn spawn_agent(
                 skarn_ai::AgentEvent::ToolCallStarted(call) => {
                     AppMessage::ToolCallStarted(turn_id, call)
                 }
-                skarn_ai::AgentEvent::ToolResult(result) => {
-                    AppMessage::ToolResult(turn_id, result)
-                }
+                skarn_ai::AgentEvent::ToolResult(result) => AppMessage::ToolResult(turn_id, result),
                 skarn_ai::AgentEvent::ApprovalNeeded { approval_id, card } => {
                     AppMessage::ApprovalNeeded(turn_id, approval_id, card)
                 }
@@ -1069,9 +1063,8 @@ pub fn spawn_dispatcher(
                     // No key → disconnected, no network call: `Connected`
                     // must always mean key present + gateway answered.
                     None => {
-                        let _ = msg_tx.send(AppMessage::SkarnStatus(
-                            skarn_ai::SkarnStatus::Disconnected,
-                        ));
+                        let _ = msg_tx
+                            .send(AppMessage::SkarnStatus(skarn_ai::SkarnStatus::Disconnected));
                         notify();
                     }
                 },

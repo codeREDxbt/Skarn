@@ -249,10 +249,8 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
             .apply_to_model(target_provider_id, &target_base_url, model);
     }
 
-    let active_model = crate::sessions::reconcile_catalog_active_model(
-        engine.active_model_id(),
-        &models,
-    );
+    let active_model =
+        crate::sessions::reconcile_catalog_active_model(engine.active_model_id(), &models);
 
     if let Err(err) = state.persist_skarn_connection(&target_base_url, active_model.clone()) {
         if supplied_new_key {
@@ -308,11 +306,7 @@ pub(crate) async fn connect_api_key_inner<R: tauri::Runtime>(
         None,
     );
     let snapshot = state.bootstrap();
-    log.record(
-        app,
-        FrontendEvent::BootstrapState(Box::new(snapshot)),
-        None,
-    );
+    log.record(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
 
     Ok(ConnectResultDto {
         connected: true,
@@ -364,11 +358,7 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
                 None,
             );
             let snapshot = state.bootstrap();
-            log.record(
-                app,
-                FrontendEvent::BootstrapState(Box::new(snapshot)),
-                None,
-            );
+            log.record(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
             return Err(err);
         }
     };
@@ -391,11 +381,7 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
                 None,
             );
             let snapshot = state.bootstrap();
-            log.record(
-                app,
-                FrontendEvent::BootstrapState(Box::new(snapshot)),
-                None,
-            );
+            log.record(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
             return Err(err);
         }
         Err(cause) => {
@@ -413,11 +399,7 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
                 None,
             );
             let snapshot = state.bootstrap();
-            log.record(
-                app,
-                FrontendEvent::BootstrapState(Box::new(snapshot)),
-                None,
-            );
+            log.record(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
             return Err(err);
         }
     };
@@ -425,19 +407,13 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
     let mut models = models;
     engine.apply_cached_capabilities_to_models(&mut models);
 
-    let active_model = crate::sessions::reconcile_catalog_active_model(
-        engine.active_model_id(),
-        &models,
-    );
+    let active_model =
+        crate::sessions::reconcile_catalog_active_model(engine.active_model_id(), &models);
     let _ = state.persist_skarn_connection(&base_url, active_model.clone());
 
     engine.clear_capability_cache_for(&base_url);
     engine.set_last_connection_error(None);
-    engine.set_models_and_connection(
-        models,
-        ConnectionStatus::Connected,
-        active_model.clone(),
-    );
+    engine.set_models_and_connection(models, ConnectionStatus::Connected, active_model.clone());
     state.sync_discovered_active_model(app, active_model.as_deref());
 
     let model_dtos = engine.models_dto();
@@ -462,11 +438,7 @@ pub(crate) async fn fetch_models_inner<R: tauri::Runtime>(
         None,
     );
     let snapshot = state.bootstrap();
-    log.record(
-        app,
-        FrontendEvent::BootstrapState(Box::new(snapshot)),
-        None,
-    );
+    log.record(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
 
     Ok(model_dtos)
 }
@@ -556,7 +528,10 @@ pub(crate) fn api_key_status(state: &DesktopState) -> ApiKeyStatusDto {
         }
     } else {
         let (keyring_res, keyring_err) = match skarn_settings::keyring::api_key_get() {
-            Ok(Some(key)) => (Some((true, "keyring".to_string(), Some(mask_key(&key)))), None),
+            Ok(Some(key)) => (
+                Some((true, "keyring".to_string(), Some(mask_key(&key)))),
+                None,
+            ),
             Ok(None) => (None, None),
             Err(err) => (None, Some(err.to_string())),
         };
@@ -567,7 +542,8 @@ pub(crate) fn api_key_status(state: &DesktopState) -> ApiKeyStatusDto {
             "SELORA_API_KEY", // skarn-v1-migration-compat
         ) {
             let trimmed = env_key.trim();
-            let label = if var_name == "SELORA_API_KEY" { // skarn-v1-migration-compat
+            let is_legacy_env = var_name == "SELORA_API_KEY"; // skarn-v1-migration-compat
+            let label = if is_legacy_env {
                 "env: SELORA_API_KEY" // skarn-v1-migration-compat
             } else {
                 "env: SKARN_API_KEY"
@@ -882,10 +858,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings_path = dir.path().join("settings.json");
         let key_slot = std::sync::Arc::new(std::sync::Mutex::new(Ok(None)));
-        let state = DesktopState::from_settings_path_with_mutable_key(
-            settings_path,
-            key_slot,
-        );
+        let state = DesktopState::from_settings_path_with_mutable_key(settings_path, key_slot);
         let app = mock_app_handle();
 
         connect_api_key_inner(
@@ -899,7 +872,9 @@ mod tests {
         .expect("initial connect");
 
         // Refresh without mistral: selected model must stay identifiable, NOT silently switch to first/model.
-        let refreshed = fetch_models_inner(&state, &app).await.expect("refresh succeeds");
+        let refreshed = fetch_models_inner(&state, &app)
+            .await
+            .expect("refresh succeeds");
         assert_eq!(refreshed.len(), 1);
         assert_eq!(
             state.sessions().active_model_id().as_deref(),
@@ -926,7 +901,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_key_env_prefers_skarn_over_selora_and_reports_keyring_error() { // skarn-v1-migration-compat
+    async fn api_key_env_prefers_skarn_over_legacy_and_reports_keyring_error() {
+        // skarn-v1-migration-compat
         let dir = tempfile::tempdir().expect("tempdir");
         let settings_path = dir.path().join("settings.json");
         let key_slot = std::sync::Arc::new(std::sync::Mutex::new(Err(ProtocolErrorDto {
@@ -970,9 +946,10 @@ mod tests {
                     Some(v) => std::env::set_var("SKARN_API_KEY", v),
                     None => std::env::remove_var("SKARN_API_KEY"),
                 }
-                match &self.selora { // skarn-v1-migration-compat
+                let prev_legacy = &self.selora; // skarn-v1-migration-compat
+                match prev_legacy {
                     Some(v) => std::env::set_var("SELORA_API_KEY", v), // skarn-v1-migration-compat
-                    None => std::env::remove_var("SELORA_API_KEY"), // skarn-v1-migration-compat
+                    None => std::env::remove_var("SELORA_API_KEY"),    // skarn-v1-migration-compat
                 }
             }
         }

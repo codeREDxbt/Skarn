@@ -29,9 +29,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use skarn_core::SkarnError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use skarn_core::SkarnError;
 use tokio::sync::mpsc;
 
 use super::turn::ChatStream;
@@ -788,7 +788,10 @@ impl AgentSessionStore {
         .map_err(SkarnError::Config)?;
         let dir = self.session_dir(session_id)?.join("attachments");
         fs::create_dir_all(&dir)?;
-        atomic_write(&dir.join(format!("{attachment_id}.b64")), validated.data_base64.as_bytes())
+        atomic_write(
+            &dir.join(format!("{attachment_id}.b64")),
+            validated.data_base64.as_bytes(),
+        )
     }
 
     /// Load and re-validate one persisted image attachment as a `data:` URL.
@@ -1553,14 +1556,19 @@ fn collapse_whitespace_preview(raw: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut cut: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        let mut cut: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
         cut.push_str("...");
         cut
     }
 }
 
 fn push_unique_path(paths: &mut Vec<String>, candidate: &str) {
-    let trimmed = candidate.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    let trimmed = candidate
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
     if trimmed.is_empty() || trimmed.len() > 220 {
         return;
     }
@@ -1584,7 +1592,10 @@ fn extract_paths_from_tool_args(args_json: &str, out: &mut Vec<String>) {
 
 fn extract_paths_from_tool_text(content: &str, out: &mut Vec<String>) {
     for token in content.split_whitespace().take(60) {
-        if (token.contains('/') || token.ends_with(".rs") || token.ends_with(".ts") || token.ends_with(".tsx"))
+        if (token.contains('/')
+            || token.ends_with(".rs")
+            || token.ends_with(".ts")
+            || token.ends_with(".tsx"))
             && !token.starts_with("http")
         {
             push_unique_path(out, token.trim_end_matches([',', '.', ';', ':']));
@@ -2149,16 +2160,17 @@ mod tests {
         assert!(!legacy_state.pinned);
         assert_eq!(legacy_state.branch_name, None);
 
-        let legacy_msg: ChatMessage = serde_json::from_str(
-            r#"{"role":"user","content":"hello plain world"}"#,
-        )
-        .expect("legacy string ChatMessage loads");
+        let legacy_msg: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":"hello plain world"}"#)
+                .expect("legacy string ChatMessage loads");
         assert_eq!(legacy_msg.content, "hello plain world");
         assert!(legacy_msg.images.is_empty());
 
         let root = temp_root();
         let store = AgentSessionStore::new(&root);
-        let _ = store.create("s-img", "img", None, AgentSessionMode::Execute).unwrap();
+        let _ = store
+            .create("s-img", "img", None, AgentSessionMode::Execute)
+            .unwrap();
         store
             .append(
                 "s-img",
@@ -2171,7 +2183,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let raw = fs::read_to_string(store.session_dir("s-img").unwrap().join(TRANSCRIPT_FILE)).unwrap();
+        let raw =
+            fs::read_to_string(store.session_dir("s-img").unwrap().join(TRANSCRIPT_FILE)).unwrap();
         assert!(!raw.contains("iVBORw0KGgo="));
         assert!(raw.contains("[image: image/png,"));
         let _ = fs::remove_dir_all(root);
@@ -2217,13 +2230,9 @@ mod tests {
             updated_at: 1,
         }];
         let mut failing_chat = ScriptedSummaryChat { fail: true };
-        let fallback = build_handoff_summary_with_fallback(
-            Some(&mut failing_chat),
-            "model-a",
-            &conv,
-            &todos,
-        )
-        .await;
+        let fallback =
+            build_handoff_summary_with_fallback(Some(&mut failing_chat), "model-a", &conv, &todos)
+                .await;
         assert!(fallback.contains("## Goal"));
         assert!(fallback.contains("## Key Decisions"));
         assert!(fallback.contains("## Files Touched"));

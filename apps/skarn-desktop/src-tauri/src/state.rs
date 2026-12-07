@@ -1,18 +1,17 @@
 use skarn_protocol::{
     clamp_region_size, ApprovalId, BootstrapState, BufferSnapshotDto, CommandAckDto,
-    CommandResultDto, CoreInstanceId, CustomAuthHeaderModeDto, DecisionCommandReplyDto, DecisionDto,
-    DecisionEvalProviderReportDto, DecisionEvalReportDto, DecisionProviderKindDto,
+    CommandResultDto, CoreInstanceId, CustomAuthHeaderModeDto, DecisionCommandReplyDto,
+    DecisionDto, DecisionEvalProviderReportDto, DecisionEvalReportDto, DecisionProviderKindDto,
     DecisionProviderStatusDto, DecisionProviderTestResultDto, DecisionTelemetryEntryDto,
     EventEnvelope, FileTreeDto, FrontendCommand, FrontendEvent, GeminiTierModeDto,
     GitCommandReplyDto, LayaHardwareProbeDto, LayaLifecycleStateDto, LayaProfileDto,
     LayaSelfTestReportDto, LayaStatusDto, LayoutConstraintsDto, LayoutDto, ModelsDto,
     ProtocolErrorDto, ProviderHarnessConfigDto, RecentProjectDto, RegionId, RequestEnvelope,
     RequestId, SessionId, SettingsPatchDto, SettingsViewDto, SurfaceId, ToastDto, ToastSeverity,
-    WorkflowApprovalNeededDto,
-    WorkflowArtifactDto, WorkflowArtifactEventDto, WorkflowFinishedDto, WorkflowPhaseDto,
-    WorkflowPhaseEventDto, WorkflowReportDto, WorkflowReportEventDto, WorkflowSpecDto,
-    WorkflowStartedDto, WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto, WorkspaceId,
-    PROTOCOL_VERSION,
+    WorkflowApprovalNeededDto, WorkflowArtifactDto, WorkflowArtifactEventDto, WorkflowFinishedDto,
+    WorkflowPhaseDto, WorkflowPhaseEventDto, WorkflowReportDto, WorkflowReportEventDto,
+    WorkflowSpecDto, WorkflowStartedDto, WorkflowStatus, WorkflowStepDto, WorkflowStepEventDto,
+    WorkspaceId, PROTOCOL_VERSION,
 };
 use skarn_settings::LayoutSettings;
 use std::{
@@ -652,15 +651,13 @@ fn workflow_run_history(journal: &skarn_workflow::journal::LoadedJournal) -> Wor
                 ArtifactContent::Markdown(body) => ("markdown".to_owned(), body.clone()),
                 ArtifactContent::File(path) => ("file".to_owned(), path.clone()),
             };
-            history
-                .artifacts
-                .push(skarn_protocol::WorkflowArtifactDto {
-                    id: record.artifact.id.clone(),
-                    title: record.artifact.title.clone().unwrap_or_default(),
-                    kind,
-                    body,
-                    phase: record.phase.clone(),
-                });
+            history.artifacts.push(skarn_protocol::WorkflowArtifactDto {
+                id: record.artifact.id.clone(),
+                title: record.artifact.title.clone().unwrap_or_default(),
+                kind,
+                body,
+                phase: record.phase.clone(),
+            });
         }
     } else if let Some(report) = &terminal {
         history.artifacts = report
@@ -774,9 +771,7 @@ fn workflow_terminal_status(
 /// Discover durable runs for the bootstrap. Corrupt or foreign directories are
 /// omitted: the panel must never offer to resume something the engine cannot
 /// prove it owns.
-fn persisted_workflow_runs(
-    root: &std::path::Path,
-) -> Vec<skarn_protocol::WorkflowPersistedRunDto> {
+fn persisted_workflow_runs(root: &std::path::Path) -> Vec<skarn_protocol::WorkflowPersistedRunDto> {
     let dir = root.join(skarn_workflow::journal::JOURNAL_DIR);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1010,9 +1005,9 @@ fn laya_status_dto(
     let meta = manager.active_metadata();
     let lifecycle = laya_lifecycle_to_dto(&manager.state());
     let hardware = if include_hardware {
-        Some(laya_probe_to_dto(&skarn_decision::LayaHardwareProbe::probe_in(
-            manager.root(),
-        )))
+        Some(laya_probe_to_dto(
+            &skarn_decision::LayaHardwareProbe::probe_in(manager.root()),
+        ))
     } else {
         None
     };
@@ -1035,10 +1030,17 @@ fn build_decision_provider_status_dto(
     include_hardware: bool,
 ) -> DecisionProviderStatusDto {
     let ws_order = sessions.workspace_provider_order();
-    let effective_order = ws_order.clone().unwrap_or_else(|| ds.provider_order.clone());
+    let effective_order = ws_order
+        .clone()
+        .unwrap_or_else(|| ds.provider_order.clone());
     let keys = sessions.decision_keys();
     DecisionProviderStatusDto {
-        laya: laya_status_dto(laya_manager, ds.laya_profile, last_self_test, include_hardware),
+        laya: laya_status_dto(
+            laya_manager,
+            ds.laya_profile,
+            last_self_test,
+            include_hardware,
+        ),
         laya_enabled: ds.laya_enabled,
         jev_enabled: ds.jev_enabled,
         jev_model: ds.jev_model.clone(),
@@ -1146,31 +1148,36 @@ fn settings_view_with_decisions(
     laya_manager: Option<&skarn_decision::LayaLifecycleManager>,
     last_self_test: Option<LayaSelfTestReportDto>,
 ) -> SettingsViewDto {
-    let theme = if settings.ui.theme == "selora-dark" { // skarn-v1-migration-compat
+    let is_legacy_theme = settings.ui.theme == "selora-dark"; // skarn-v1-migration-compat
+    let theme = if is_legacy_theme {
         "skarn-dark".to_owned()
     } else {
         settings.ui.theme.clone()
     };
-    let (jev_key_configured, gemini_key_configured, custom_decision_key_configured, decision_providers) =
-        match (sessions, laya_manager) {
-            (Some(s), Some(laya)) => {
-                let status = build_decision_provider_status_dto(
-                    &settings.decision_providers,
-                    s,
-                    trust,
-                    laya,
-                    last_self_test,
-                    false,
-                );
-                (
-                    status.jev_key_configured,
-                    status.gemini_key_configured,
-                    status.custom_decision_key_configured,
-                    Some(status),
-                )
-            }
-            _ => (false, false, false, None),
-        };
+    let (
+        jev_key_configured,
+        gemini_key_configured,
+        custom_decision_key_configured,
+        decision_providers,
+    ) = match (sessions, laya_manager) {
+        (Some(s), Some(laya)) => {
+            let status = build_decision_provider_status_dto(
+                &settings.decision_providers,
+                s,
+                trust,
+                laya,
+                last_self_test,
+                false,
+            );
+            (
+                status.jev_key_configured,
+                status.gemini_key_configured,
+                status.custom_decision_key_configured,
+                Some(status),
+            )
+        }
+        _ => (false, false, false, None),
+    };
     SettingsViewDto {
         reduced_motion: settings.ui.reduce_motion,
         theme,
@@ -1234,7 +1241,9 @@ fn validate_harness_model_id(raw: &str) -> Result<String, ProtocolErrorDto> {
     if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
         return Err(ProtocolErrorDto {
             code: "invalid_model".into(),
-            message: "Model id must be non-empty, <= 512 characters, and contain no control characters.".into(),
+            message:
+                "Model id must be non-empty, <= 512 characters, and contain no control characters."
+                    .into(),
             retryable: false,
             ..Default::default()
         });
@@ -2548,7 +2557,11 @@ impl DesktopState {
         settings_path: PathBuf,
         legacy_settings_path: Option<PathBuf>,
     ) -> Self {
-        Self::from_settings_path_with_key(settings_path, legacy_settings_path, ApiKeySource::Keyring)
+        Self::from_settings_path_with_key(
+            settings_path,
+            legacy_settings_path,
+            ApiKeySource::Keyring,
+        )
     }
 
     #[cfg(test)]
@@ -2759,25 +2772,24 @@ impl DesktopState {
         });
 
         let grant_store = Arc::clone(&layout_store);
-        let sync_grants_hook: crate::sessions::SyncGrantsHook =
-            Arc::new(move |entries| {
-                let persisted: Vec<skarn_decision::ScopedGrantEntry> = entries
-                    .iter()
-                    .filter(|entry| {
-                        matches!(
-                            entry.decision,
-                            skarn_decision::GrantDecision::AllowProject
-                                | skarn_decision::GrantDecision::DenyProject
-                        ) && !(entry.decision == skarn_decision::GrantDecision::AllowProject
-                            && entry.max_risk >= skarn_decision::RiskLevel::High)
-                    })
-                    .cloned()
-                    .collect();
-                if let Ok(mut current) = grant_store.load_settings() {
-                    current.agent.scoped_grants = persisted;
-                    let _ = grant_store.save_settings(&current);
-                }
-            });
+        let sync_grants_hook: crate::sessions::SyncGrantsHook = Arc::new(move |entries| {
+            let persisted: Vec<skarn_decision::ScopedGrantEntry> = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.decision,
+                        skarn_decision::GrantDecision::AllowProject
+                            | skarn_decision::GrantDecision::DenyProject
+                    ) && !(entry.decision == skarn_decision::GrantDecision::AllowProject
+                        && entry.max_risk >= skarn_decision::RiskLevel::High)
+                })
+                .cloned()
+                .collect();
+            if let Ok(mut current) = grant_store.load_settings() {
+                current.agent.scoped_grants = persisted;
+                let _ = grant_store.save_settings(&current);
+            }
+        });
 
         sessions.configure_desktop(
             Arc::clone(&trust),
@@ -3249,7 +3261,10 @@ impl DesktopState {
             .recent_projects
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let norm_new = path_str.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+        let norm_new = path_str
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .to_ascii_lowercase();
         guard.retain(|entry| {
             entry
                 .path
@@ -3726,23 +3741,24 @@ impl DesktopState {
             None => None,
         };
 
-        let mut settings = self.layout_store.load_settings().map_err(|error| {
-            ProtocolErrorDto {
+        let mut settings = self
+            .layout_store
+            .load_settings()
+            .map_err(|error| ProtocolErrorDto {
                 code: "model_selection_failed".into(),
                 message: format!("Could not load settings while selecting the model: {error}"),
                 retryable: true,
                 ..Default::default()
-            }
-        })?;
+            })?;
         settings.skarn.active_model = canonical.clone();
-        self.layout_store.save_settings(&settings).map_err(|error| {
-            ProtocolErrorDto {
+        self.layout_store
+            .save_settings(&settings)
+            .map_err(|error| ProtocolErrorDto {
                 code: "model_selection_failed".into(),
                 message: format!("Could not save the selected model: {error}"),
                 retryable: true,
                 ..Default::default()
-            }
-        })?;
+            })?;
 
         // Persistence succeeded: update the live fallback and active session
         // before publishing the authoritative bootstrap to either window.
@@ -3751,11 +3767,7 @@ impl DesktopState {
             self.sessions.set_active_session_model(model_id);
         }
         let snapshot = self.bootstrap();
-        self.record_event(
-            app,
-            FrontendEvent::BootstrapState(Box::new(snapshot)),
-            None,
-        );
+        self.record_event(app, FrontendEvent::BootstrapState(Box::new(snapshot)), None);
         Ok(canonical)
     }
 
@@ -3791,10 +3803,8 @@ impl DesktopState {
         active_model: Option<&str>,
     ) {
         if let Some(prefs_path) = &self.preferences_path {
-            let _ = crate::agents_preferences::sync_selected_model_to_path(
-                prefs_path,
-                active_model,
-            );
+            let _ =
+                crate::agents_preferences::sync_selected_model_to_path(prefs_path, active_model);
         }
         crate::agents_preferences::sync_managed_state(app, active_model);
     }
@@ -4724,7 +4734,10 @@ impl DesktopState {
             FrontendCommand::UndoAgentTurn {
                 session_id,
                 turn_id,
-            } => match self.sessions.undo_or_reapply_turn(&session_id, &turn_id, true) {
+            } => match self
+                .sessions
+                .undo_or_reapply_turn(&session_id, &turn_id, true)
+            {
                 Ok(summary) => {
                     self.record_event(
                         app,
@@ -4799,8 +4812,11 @@ impl DesktopState {
                 approval_id,
                 paused,
             } => {
-                self.sessions
-                    .set_question_countdown_paused(&question_request, &approval_id, paused)?;
+                self.sessions.set_question_countdown_paused(
+                    &question_request,
+                    &approval_id,
+                    paused,
+                )?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::ToggleSurface { surface } => {
@@ -4924,13 +4940,13 @@ impl DesktopState {
                     "SELORA_WORKSPACE_ROOT", // skarn-v1-migration-compat
                 )
                 .map(PathBuf::from)
-                    .filter(|path| path.is_dir())
-                    .ok_or_else(|| ProtocolErrorDto {
-                        code: "use_folder_picker".into(),
-                        message: "Choose a folder with the native picker.".into(),
-                        retryable: false,
-                        ..Default::default()
-                    })?;
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| ProtocolErrorDto {
+                    code: "use_folder_picker".into(),
+                    message: "Choose a folder with the native picker.".into(),
+                    retryable: false,
+                    ..Default::default()
+                })?;
                 self.attach_workspace(root).map_err(Self::workspace_error)?;
                 self.publish_hot_exit_restore(app, Some(request_id.clone()));
                 let snapshot = self.bootstrap();
@@ -4941,7 +4957,8 @@ impl DesktopState {
                 );
                 Ok(CommandResultDto::Snapshot(Box::new(snapshot)))
             }
-            FrontendCommand::OpenFolderAt { root } | FrontendCommand::SelectProject { path: root } => {
+            FrontendCommand::OpenFolderAt { root }
+            | FrontendCommand::SelectProject { path: root } => {
                 self.attach_workspace(PathBuf::from(root))
                     .map_err(Self::workspace_error)?;
                 self.publish_hot_exit_restore(app, Some(request_id.clone()));
@@ -5532,7 +5549,8 @@ impl DesktopState {
             }
             FrontendCommand::SetDecisionProviderKey { provider, api_key } => {
                 self.sessions.decision_keys().set(provider, &api_key)?;
-                self.sessions.register_subagent_redaction_key(api_key.trim());
+                self.sessions
+                    .register_subagent_redaction_key(api_key.trim());
                 let status = self.refresh_decision_view_in_memory();
                 self.record_event(
                     app,
@@ -5769,12 +5787,14 @@ impl DesktopState {
                 ))
             }
             FrontendCommand::RollbackLaya => {
-                self.laya_manager.rollback().map_err(|err| ProtocolErrorDto {
-                    code: "laya_rollback_failed".into(),
-                    message: skarn_decision::scrub_secrets(&err.to_string()),
-                    retryable: false,
-                    ..Default::default()
-                })?;
+                self.laya_manager
+                    .rollback()
+                    .map_err(|err| ProtocolErrorDto {
+                        code: "laya_rollback_failed".into(),
+                        message: skarn_decision::scrub_secrets(&err.to_string()),
+                        retryable: false,
+                        ..Default::default()
+                    })?;
                 let provider_status = self.refresh_decision_view_in_memory();
                 let laya_status = provider_status.laya.clone();
                 self.record_event(
@@ -5792,12 +5812,14 @@ impl DesktopState {
                 ))
             }
             FrontendCommand::UninstallLaya => {
-                self.laya_manager.uninstall().map_err(|err| ProtocolErrorDto {
-                    code: "laya_uninstall_failed".into(),
-                    message: skarn_decision::scrub_secrets(&err.to_string()),
-                    retryable: true,
-                    ..Default::default()
-                })?;
+                self.laya_manager
+                    .uninstall()
+                    .map_err(|err| ProtocolErrorDto {
+                        code: "laya_uninstall_failed".into(),
+                        message: skarn_decision::scrub_secrets(&err.to_string()),
+                        retryable: true,
+                        ..Default::default()
+                    })?;
                 *self
                     .laya_last_self_test
                     .lock()
@@ -5850,8 +5872,9 @@ impl DesktopState {
                 ))
             }
             FrontendCommand::RunDecisionEval { include_live_cloud } => {
-                const GOLDEN_TRACES_JSON: &str =
-                    include_str!("../../../../crates/skarn-decision/tests/fixtures/golden_traces.json");
+                const GOLDEN_TRACES_JSON: &str = include_str!(
+                    "../../../../crates/skarn-decision/tests/fixtures/golden_traces.json"
+                );
                 let traces: Vec<skarn_decision::GoldenTrace> =
                     serde_json::from_str(GOLDEN_TRACES_JSON).map_err(|err| ProtocolErrorDto {
                         code: "decision_eval_failed".into(),
@@ -5887,7 +5910,8 @@ impl DesktopState {
                         }
                     }
                 }
-                let eval_root = std::env::temp_dir().join(format!("skarn-ab-eval-{}", Uuid::new_v4()));
+                let eval_root =
+                    std::env::temp_dir().join(format!("skarn-ab-eval-{}", Uuid::new_v4()));
                 std::fs::create_dir_all(&eval_root).map_err(|err| ProtocolErrorDto {
                     code: "decision_eval_failed".into(),
                     message: format!("Could not create isolated eval workspace: {err}"),
@@ -5952,14 +5976,15 @@ impl DesktopState {
                         cleaned.push(id);
                     }
                 }
-                let mut settings = self.layout_store.load_settings().map_err(|error| {
-                    ProtocolErrorDto {
-                        code: "settings_load_failed".into(),
-                        message: format!("Failed to load settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
-                    }
-                })?;
+                let mut settings =
+                    self.layout_store
+                        .load_settings()
+                        .map_err(|error| ProtocolErrorDto {
+                            code: "settings_load_failed".into(),
+                            message: format!("Failed to load settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        })?;
                 let entry = settings
                     .skarn
                     .provider_models
@@ -5967,19 +5992,18 @@ impl DesktopState {
                     .or_default();
                 entry.enabled_models = cleaned;
                 if entry.enabled_models.is_empty() && entry.custom_models.is_empty() {
-                    settings
-                        .skarn
-                        .provider_models
-                        .retain(|_, cfg| !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty());
+                    settings.skarn.provider_models.retain(|_, cfg| {
+                        !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty()
+                    });
                 }
-                self.layout_store.save_settings(&settings).map_err(|error| {
-                    ProtocolErrorDto {
+                self.layout_store
+                    .save_settings(&settings)
+                    .map_err(|error| ProtocolErrorDto {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
                         ..Default::default()
-                    }
-                })?;
+                    })?;
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);
@@ -5992,14 +6016,15 @@ impl DesktopState {
             } => {
                 let provider_id = normalize_provider_harness_id(&provider_id)?;
                 let model_id = validate_harness_model_id(&model_id)?;
-                let mut settings = self.layout_store.load_settings().map_err(|error| {
-                    ProtocolErrorDto {
-                        code: "settings_load_failed".into(),
-                        message: format!("Failed to load settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
-                    }
-                })?;
+                let mut settings =
+                    self.layout_store
+                        .load_settings()
+                        .map_err(|error| ProtocolErrorDto {
+                            code: "settings_load_failed".into(),
+                            message: format!("Failed to load settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        })?;
                 let entry = settings
                     .skarn
                     .provider_models
@@ -6020,14 +6045,14 @@ impl DesktopState {
                 {
                     entry.enabled_models.push(model_id);
                 }
-                self.layout_store.save_settings(&settings).map_err(|error| {
-                    ProtocolErrorDto {
+                self.layout_store
+                    .save_settings(&settings)
+                    .map_err(|error| ProtocolErrorDto {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
                         ..Default::default()
-                    }
-                })?;
+                    })?;
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);
@@ -6040,14 +6065,15 @@ impl DesktopState {
             } => {
                 let provider_id = normalize_provider_harness_id(&provider_id)?;
                 let model_id = validate_harness_model_id(&model_id)?;
-                let mut settings = self.layout_store.load_settings().map_err(|error| {
-                    ProtocolErrorDto {
-                        code: "settings_load_failed".into(),
-                        message: format!("Failed to load settings: {error}"),
-                        retryable: true,
-                        ..Default::default()
-                    }
-                })?;
+                let mut settings =
+                    self.layout_store
+                        .load_settings()
+                        .map_err(|error| ProtocolErrorDto {
+                            code: "settings_load_failed".into(),
+                            message: format!("Failed to load settings: {error}"),
+                            retryable: true,
+                            ..Default::default()
+                        })?;
                 if let Some(entry) = settings.skarn.provider_models.get_mut(&provider_id) {
                     entry
                         .custom_models
@@ -6056,18 +6082,17 @@ impl DesktopState {
                         .enabled_models
                         .retain(|existing| !existing.eq_ignore_ascii_case(&model_id));
                 }
-                settings
-                    .skarn
-                    .provider_models
-                    .retain(|_, cfg| !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty());
-                self.layout_store.save_settings(&settings).map_err(|error| {
-                    ProtocolErrorDto {
+                settings.skarn.provider_models.retain(|_, cfg| {
+                    !cfg.enabled_models.is_empty() || !cfg.custom_models.is_empty()
+                });
+                self.layout_store
+                    .save_settings(&settings)
+                    .map_err(|error| ProtocolErrorDto {
                         code: "settings_save_failed".into(),
                         message: format!("Failed to save settings: {error}"),
                         retryable: true,
                         ..Default::default()
-                    }
-                })?;
+                    })?;
                 self.sessions
                     .set_provider_models(settings.skarn.provider_models.clone());
                 self.sync_decision_settings_view(&settings);
@@ -6575,10 +6600,7 @@ impl DesktopState {
     fn apply_toggle(&self, surface: SurfaceId) -> LayoutDto {
         let mut layout = self.layout.lock().expect("layout lock");
         match surface {
-            SurfaceId::Files
-            | SurfaceId::Search
-            | SurfaceId::Git
-            | SurfaceId::Workflows => {
+            SurfaceId::Files | SurfaceId::Search | SurfaceId::Git | SurfaceId::Workflows => {
                 if layout.primary_sidebar_open && layout.activity_view == surface {
                     // Open and already showing this view -> close the sidebar.
                     layout.primary_sidebar_open = false;
@@ -6867,10 +6889,7 @@ mod tests {
 
         // Bottom-dock surfaces, from the default (closed, bottom_view =
         // Terminal): the same three cases.
-        for surface in [
-            SurfaceId::Problems,
-            SurfaceId::Terminal,
-        ] {
+        for surface in [SurfaceId::Problems, SurfaceId::Terminal] {
             let state = DesktopState::with_settings(skarn_settings::Settings::default());
             let step = |state: &DesktopState, expect_open: bool, note: &str| {
                 state
@@ -7712,10 +7731,8 @@ mod tests {
             "https://github.com/codeREDxbt/Skarn"
         );
         assert_eq!(
-            validate_external_url(
-                "https://api.github.com/repos/codeREDxbt/Skarn/releases/latest"
-            )
-            .expect("the Releases API link is allowlisted"),
+            validate_external_url("https://api.github.com/repos/codeREDxbt/Skarn/releases/latest")
+                .expect("the Releases API link is allowlisted"),
             "https://api.github.com/repos/codeREDxbt/Skarn/releases/latest"
         );
 
@@ -13036,7 +13053,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_reconciles_preferences_and_syncs_chat_agent_and_workflow_fallback_without_frontend_call() {
+    fn startup_reconciles_preferences_and_syncs_chat_agent_and_workflow_fallback_without_frontend_call(
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings_path = dir.path().join("settings.json");
         let prefs_path = dir.path().join("agent-preferences.json");
@@ -13087,7 +13105,8 @@ mod tests {
     }
 
     #[test]
-    fn theme_migration_accepts_selora_dark_alias_and_normalizes_to_skarn_dark() { // skarn-v1-migration-compat
+    fn theme_migration_accepts_legacy_dark_alias_and_normalizes_to_skarn_dark() {
+        // skarn-v1-migration-compat
         let app = mock_app_handle();
         let path = temp_settings_path("theme-migration-alias");
         let _ = std::fs::remove_file(&path);
@@ -13309,7 +13328,10 @@ mod tests {
 
         // Eval MUST remain isolated from live DecisionTelemetrySink.
         let telemetry_reply = state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::GetDecisionTelemetry))
+            .dispatch_result(
+                &app,
+                envelope(&state, FrontendCommand::GetDecisionTelemetry),
+            )
             .expect("get telemetry");
         let CommandResultDto::Decision(DecisionCommandReplyDto::Telemetry(entries)) =
             telemetry_reply
@@ -13416,10 +13438,7 @@ mod tests {
                     &state,
                     FrontendCommand::SetProviderEnabledModels {
                         provider_id: "custom".into(),
-                        model_ids: vec![
-                            "z-ai/glm-5.3-flash".into(),
-                            "acme/custom-agent-v1".into(),
-                        ],
+                        model_ids: vec!["z-ai/glm-5.3-flash".into(), "acme/custom-agent-v1".into()],
                     },
                 ),
             )
@@ -13490,7 +13509,9 @@ mod tests {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .and(body_partial_json(serde_json::json!({ "model": "acme/probe-ok" })))
+                .and(body_partial_json(
+                    serde_json::json!({ "model": "acme/probe-ok" }),
+                ))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "choices": [{
                         "message": {
@@ -13512,7 +13533,9 @@ mod tests {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .and(body_partial_json(serde_json::json!({ "model": "acme/probe-no-tools" })))
+                .and(body_partial_json(
+                    serde_json::json!({ "model": "acme/probe-no-tools" }),
+                ))
                 .respond_with(
                     ResponseTemplate::new(400)
                         .set_body_string("This model does not support tool calling"),
@@ -13637,7 +13660,9 @@ mod tests {
         );
 
         // 4. local_only blocks probing remote cloud endpoints.
-        restarted.sessions().set_base_url("https://api.openai.com/v1".into());
+        restarted
+            .sessions()
+            .set_base_url("https://api.openai.com/v1".into());
         restarted
             .dispatch(
                 &app,
@@ -13688,11 +13713,12 @@ mod tests {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
-                .and(body_partial_json(serde_json::json!({ "model": "acme/chat-404" })))
-                .respond_with(
-                    ResponseTemplate::new(404)
-                        .set_body_string(r#"{"status":404,"title":"Not Found","detail":"404 page not found"}"#),
-                )
+                .and(body_partial_json(
+                    serde_json::json!({ "model": "acme/chat-404" }),
+                ))
+                .respond_with(ResponseTemplate::new(404).set_body_string(
+                    r#"{"status":404,"title":"Not Found","detail":"404 page not found"}"#,
+                ))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -13746,7 +13772,8 @@ mod tests {
         );
 
         let cache_path = temp.path().join("tool-capability-cache.json");
-        let cache_raw = std::fs::read_to_string(&cache_path).expect("tool-capability-cache.json exists");
+        let cache_raw =
+            std::fs::read_to_string(&cache_path).expect("tool-capability-cache.json exists");
         assert!(cache_raw.contains("acme/chat-404"));
         assert!(cache_raw.to_ascii_lowercase().contains("unsupported"));
 
@@ -13834,9 +13861,8 @@ mod tests {
 
         let boot = state.bootstrap();
         assert!(
-            boot.available_skills
-                .iter()
-                .any(|s| s.name == "check-skill" && s.description.as_deref() == Some("Verify skill discovery")),
+            boot.available_skills.iter().any(|s| s.name == "check-skill"
+                && s.description.as_deref() == Some("Verify skill discovery")),
             "BootstrapState.available_skills should surface workspace skills"
         );
 
@@ -13855,12 +13881,12 @@ mod tests {
         match ws_res {
             CommandResultDto::Mentions(result) => {
                 assert!(result.has_workspace);
-                assert!(result
-                    .items
-                    .iter()
-                    .any(|item| item.path == "src/bridge.rs"));
+                assert!(result.items.iter().any(|item| item.path == "src/bridge.rs"));
                 assert!(
-                    !result.items.iter().any(|item| item.path.contains("ignored.log")),
+                    !result
+                        .items
+                        .iter()
+                        .any(|item| item.path.contains("ignored.log")),
                     ".gitignore entries must stay excluded"
                 );
             }

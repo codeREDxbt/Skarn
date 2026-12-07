@@ -265,8 +265,7 @@ pub async fn download_installer(
     let mut written: u64 = 0;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| SkarnError::Net(format!("download aborted: {error}")))?;
+        let chunk = chunk.map_err(|error| SkarnError::Net(format!("download aborted: {error}")))?;
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
         written += chunk.len() as u64;
@@ -476,7 +475,9 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_updater_makes_zero_network_calls() {
-        const { assert!(!UPDATES_ENABLED); }
+        const {
+            assert!(!UPDATES_ENABLED);
+        }
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(wiremock::ResponseTemplate::new(200))

@@ -818,7 +818,8 @@ pub(crate) fn checked_run_dir(
         source,
     })?;
     let mut dir = root.clone();
-    for name in [".selora", "workflow-runs", run_id.as_str()] { // skarn-v1-migration-compat
+    let segments = [".selora", "workflow-runs", run_id.as_str()]; // skarn-v1-migration-compat
+    for name in segments {
         dir.push(name);
         if create && !dir.exists() {
             fs::create_dir(&dir).map_err(|source| JournalError::CreateDir {

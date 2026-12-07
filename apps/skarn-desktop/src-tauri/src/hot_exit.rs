@@ -23,8 +23,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use skarn_protocol::Selection;
 use serde::{Deserialize, Serialize};
+use skarn_protocol::Selection;
 
 /// Version of the snapshot file format. A file with another version is
 /// ignored by [`restore`] instead of being half-read.

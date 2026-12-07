@@ -145,9 +145,11 @@ impl TurnCheckpointStore {
         let path = self.blob_path(sha256)?;
         match std::fs::read(&path) {
             Ok(bytes) => Ok(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(CheckpointError::MissingBlob {
-                sha256: sha256.to_owned(),
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(CheckpointError::MissingBlob {
+                    sha256: sha256.to_owned(),
+                })
+            }
             Err(e) => Err(CheckpointError::Io(e)),
         }
     }
@@ -285,11 +287,12 @@ impl TurnCheckpointStore {
             }
 
             let before_bytes = if file.existed_before {
-                let sha = file.before_sha256.as_deref().ok_or_else(|| {
-                    CheckpointError::MissingBlob {
-                        sha256: "missing-before-sha256".to_owned(),
-                    }
-                })?;
+                let sha =
+                    file.before_sha256
+                        .as_deref()
+                        .ok_or_else(|| CheckpointError::MissingBlob {
+                            sha256: "missing-before-sha256".to_owned(),
+                        })?;
                 Some(self.load_blob(sha)?)
             } else {
                 None
@@ -370,11 +373,12 @@ impl TurnCheckpointStore {
             }
 
             let after_bytes = if file.existed_after {
-                let sha = file.after_sha256.as_deref().ok_or_else(|| {
-                    CheckpointError::MissingBlob {
-                        sha256: "missing-after-sha256".to_owned(),
-                    }
-                })?;
+                let sha =
+                    file.after_sha256
+                        .as_deref()
+                        .ok_or_else(|| CheckpointError::MissingBlob {
+                            sha256: "missing-after-sha256".to_owned(),
+                        })?;
                 Some(self.load_blob(sha)?)
             } else {
                 None

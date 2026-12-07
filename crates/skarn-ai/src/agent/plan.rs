@@ -554,10 +554,9 @@ mod tests {
         assert!(render_todos(&todos).contains("[blocked] Wait on dependency"));
 
         // Legacy persisted TodoItem without active_form / updated_at loads cleanly.
-        let legacy: Vec<TodoItem> = serde_json::from_str(
-            r#"[{"id":"todo-1","title":"Old item","status":"pending"}]"#,
-        )
-        .expect("legacy todo deserializes");
+        let legacy: Vec<TodoItem> =
+            serde_json::from_str(r#"[{"id":"todo-1","title":"Old item","status":"pending"}]"#)
+                .expect("legacy todo deserializes");
         assert_eq!(legacy[0].active_form, None);
         assert_eq!(legacy[0].updated_at, 0);
     }

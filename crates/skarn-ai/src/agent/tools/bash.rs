@@ -597,7 +597,8 @@ mod tests {
     }
 
     #[test]
-    fn s17_5_env_stripping_excludes_skarn_and_selora_secrets() { // skarn-v1-migration-compat
+    fn s17_5_env_stripping_excludes_skarn_and_legacy_secrets() {
+        // skarn-v1-migration-compat
         // Both SKARN_* and legacy SELORA_* secrets live in this process's env… // skarn-v1-migration-compat
         std::env::set_var("SKARN_API_KEY", "sk-live-skarn-do-not-leak");
         std::env::set_var("SKARN_TEST_SECRET", "skarn-app-secret");
@@ -611,7 +612,9 @@ mod tests {
             );
         }
         assert!(
-            !child_env.iter().any(|(k, _)| k == "SKARN_API_KEY" || k == "SELORA_API_KEY"), // skarn-v1-migration-compat
+            !child_env
+                .iter()
+                .any(|(k, _)| k == "SKARN_API_KEY" || k == "SELORA_API_KEY"), // skarn-v1-migration-compat
             "the gateway key leaked into the bash child env"
         );
         if cfg!(windows) {

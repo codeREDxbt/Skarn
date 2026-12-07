@@ -115,7 +115,9 @@ impl DecisionTelemetryRecord {
             provider_id: expl.provider_id.as_deref().map(scrub_secrets),
             model_id: expl.model_id.as_deref().map(scrub_secrets),
             decision_type,
-            confidence_bucket: expl.raw_confidence.and_then(ConfidenceBucket::from_confidence),
+            confidence_bucket: expl
+                .raw_confidence
+                .and_then(ConfidenceBucket::from_confidence),
             latency_ms: expl.latency_ms,
             validation_outcome,
             approval_outcome,
@@ -228,7 +230,10 @@ impl DecisionTelemetrySink {
     }
 
     pub fn clear(&self) {
-        self.buffer.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 
@@ -266,7 +271,8 @@ mod tests {
     fn telemetry_sink_scrubs_secrets_and_rotates_jsonl() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("decisions.jsonl");
-        let sink = DecisionTelemetrySink::with_jsonl_path(4, path.clone()).with_max_file_bytes(1024);
+        let sink =
+            DecisionTelemetrySink::with_jsonl_path(4, path.clone()).with_max_file_bytes(1024);
 
         for i in 0..20 {
             sink.record(DecisionTelemetryRecord {
@@ -291,7 +297,10 @@ mod tests {
         assert!(!serialized.contains("AIzaSy"));
         assert!(!serialized.contains("sk-secret"));
         assert!(path.exists());
-        assert!(path.with_extension("1.jsonl").exists(), "expected rotated jsonl");
+        assert!(
+            path.with_extension("1.jsonl").exists(),
+            "expected rotated jsonl"
+        );
         let disk_text = std::fs::read_to_string(&path).unwrap();
         assert!(!disk_text.contains("AIzaSy"));
         assert!(!disk_text.contains("sk-secret"));

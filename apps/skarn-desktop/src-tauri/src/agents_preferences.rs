@@ -413,7 +413,9 @@ mod tests {
             save_to_path(&prefs_path, &prefs).expect("repeated atomic preference save");
         }
         assert_eq!(
-            load_from_path(&prefs_path).expect("load saved prefs").selected_model,
+            load_from_path(&prefs_path)
+                .expect("load saved prefs")
+                .selected_model,
             "provider/model-4"
         );
 
@@ -458,7 +460,9 @@ mod tests {
         // Case 1: legacy settings.skarn.active_model migrates into agent-preferences.json.
         let mut legacy = skarn_settings::Settings::default();
         legacy.skarn.active_model = Some("legacy/active-model".into());
-        legacy.save_to(&settings_path).expect("save legacy settings");
+        legacy
+            .save_to(&settings_path)
+            .expect("save legacy settings");
 
         let reconciled =
             reconcile_startup_at(&settings_path, &mut legacy, &prefs_path).expect("reconcile 1");

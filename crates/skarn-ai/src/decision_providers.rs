@@ -52,7 +52,9 @@ pub enum CustomAuthHeaderMode {
 pub fn validate_decision_endpoint_url(raw: &str) -> Result<reqwest::Url, ProviderError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ProviderError::unavailable("decision provider endpoint URL is empty"));
+        return Err(ProviderError::unavailable(
+            "decision provider endpoint URL is empty",
+        ));
     }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| ProviderError::unavailable(format!("invalid endpoint URL: {e}")))?;
@@ -133,12 +135,12 @@ fn build_choice_criteria(request: &DecisionRequest) -> BTreeMap<String, String> 
         criteria.insert(opt.id.clone(), opt.label.clone());
     }
     for act in &request.trusted_frame.allowed_actions {
-        criteria.entry(act.action_id.clone()).or_insert_with(|| {
-            match &act.target_path {
+        criteria
+            .entry(act.action_id.clone())
+            .or_insert_with(|| match &act.target_path {
                 Some(path) => format!("Execute {} on {}", act.action_id, path),
                 None => format!("Execute {}", act.action_id),
-            }
-        });
+            });
     }
     if criteria.is_empty() {
         criteria.insert("allow".to_owned(), "Allow requested operation".to_owned());
@@ -147,7 +149,10 @@ fn build_choice_criteria(request: &DecisionRequest) -> BTreeMap<String, String> 
     criteria
 }
 
-fn build_questions_payload(request: &DecisionRequest, primitive: WirePrimitive) -> serde_json::Value {
+fn build_questions_payload(
+    request: &DecisionRequest,
+    primitive: WirePrimitive,
+) -> serde_json::Value {
     match primitive {
         WirePrimitive::Noul => serde_json::json!({
             "decision": {
@@ -423,19 +428,21 @@ fn map_http_status_error(
     let scrubbed = scrub_provider_msg(body, api_key);
     let snippet: String = scrubbed.chars().take(240).collect();
     match status.as_u16() {
-        400 | 413 | 415 | 422 => {
-            ProviderError::invalid_output(format!("{provider_label} rejected request (HTTP {status}): {snippet}"))
-        }
-        401 | 403 => {
-            ProviderError::unavailable(format!("{provider_label} authentication failed (HTTP {status})"))
-        }
-        429 => {
-            ProviderError::unavailable(format!("{provider_label} rate-limited (HTTP 429): {snippet}"))
-        }
-        _ if status.is_server_error() => {
-            ProviderError::unavailable(format!("{provider_label} server error (HTTP {status}): {snippet}"))
-        }
-        _ => ProviderError::transport(format!("{provider_label} unexpected HTTP {status}: {snippet}")),
+        400 | 413 | 415 | 422 => ProviderError::invalid_output(format!(
+            "{provider_label} rejected request (HTTP {status}): {snippet}"
+        )),
+        401 | 403 => ProviderError::unavailable(format!(
+            "{provider_label} authentication failed (HTTP {status})"
+        )),
+        429 => ProviderError::unavailable(format!(
+            "{provider_label} rate-limited (HTTP 429): {snippet}"
+        )),
+        _ if status.is_server_error() => ProviderError::unavailable(format!(
+            "{provider_label} server error (HTTP {status}): {snippet}"
+        )),
+        _ => ProviderError::transport(format!(
+            "{provider_label} unexpected HTTP {status}: {snippet}"
+        )),
     }
 }
 
@@ -523,7 +530,10 @@ impl JevDecisionProvider {
         }
     }
 
-    pub async fn test_connection(&self, cancel: &DecisionCancelToken) -> Result<DecisionResult, ProviderError> {
+    pub async fn test_connection(
+        &self,
+        cancel: &DecisionCancelToken,
+    ) -> Result<DecisionResult, ProviderError> {
         let probe = DecisionRequest {
             request_id: "jev-connection-probe".to_owned(),
             task_type: "probe.noul".to_owned(),
@@ -571,7 +581,9 @@ impl DecisionProvider for JevDecisionProvider {
         }
         let key = self.config.api_key.trim();
         if key.is_empty() {
-            return Err(ProviderError::unavailable("TypeSafe Jev API key is not configured"));
+            return Err(ProviderError::unavailable(
+                "TypeSafe Jev API key is not configured",
+            ));
         }
         let endpoint = self.resolve_endpoint()?;
         let model = if self.config.model.trim().is_empty() {
@@ -634,14 +646,7 @@ impl DecisionProvider for JevDecisionProvider {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         normalize_answer_into_result(
-            &self.id,
-            model,
-            request,
-            primitive,
-            answer_val,
-            latency_ms,
-            usage,
-            key,
+            &self.id, model, request, primitive, answer_val, latency_ms, usage, key,
         )
     }
 }
@@ -739,7 +744,10 @@ impl GeminiDecisionsProvider {
         }
     }
 
-    pub async fn test_connection(&self, cancel: &DecisionCancelToken) -> Result<DecisionResult, ProviderError> {
+    pub async fn test_connection(
+        &self,
+        cancel: &DecisionCancelToken,
+    ) -> Result<DecisionResult, ProviderError> {
         let probe = DecisionRequest {
             request_id: "gemini-connection-probe".to_owned(),
             task_type: "probe.noul".to_owned(),
@@ -842,7 +850,12 @@ impl DecisionProvider for GeminiDecisionsProvider {
             res = body_fut => res.map_err(|e| ProviderError::transport(scrub_provider_msg(&e.to_string(), key)))?,
         };
         if !status.is_success() {
-            return Err(map_http_status_error("Gemini Decisions", status, &body, key));
+            return Err(map_http_status_error(
+                "Gemini Decisions",
+                status,
+                &body,
+                key,
+            ));
         }
 
         let parsed: GeminiDecisionsResponse = serde_json::from_str(&body).map_err(|e| {
@@ -864,14 +877,7 @@ impl DecisionProvider for GeminiDecisionsProvider {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         normalize_answer_into_result(
-            &self.id,
-            model,
-            request,
-            primitive,
-            answer_val,
-            latency_ms,
-            usage,
-            key,
+            &self.id, model, request, primitive, answer_val, latency_ms, usage, key,
         )
     }
 }
@@ -941,7 +947,10 @@ impl CustomDecisionProvider {
         Ok(s.to_owned())
     }
 
-    pub async fn test_connection(&self, cancel: &DecisionCancelToken) -> Result<DecisionResult, ProviderError> {
+    pub async fn test_connection(
+        &self,
+        cancel: &DecisionCancelToken,
+    ) -> Result<DecisionResult, ProviderError> {
         let probe = DecisionRequest {
             request_id: "custom-connection-probe".to_owned(),
             task_type: "probe.noul".to_owned(),
@@ -1051,14 +1060,7 @@ impl DecisionProvider for CustomDecisionProvider {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         normalize_answer_into_result(
-            &self.id,
-            model,
-            request,
-            primitive,
-            answer_val,
-            latency_ms,
-            usage,
-            key,
+            &self.id, model, request, primitive, answer_val, latency_ms, usage, key,
         )
     }
 }
@@ -1096,8 +1098,8 @@ impl LayaDownloader for ReqwestLayaDownloader {
         if cancel.is_cancelled() {
             return Err(LayaError::Cancelled);
         }
-        let parsed = validate_decision_endpoint_url(url)
-            .map_err(|e| LayaError::download(e.to_string()))?;
+        let parsed =
+            validate_decision_endpoint_url(url).map_err(|e| LayaError::download(e.to_string()))?;
 
         if let Some(parent) = staging_part_path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -1238,7 +1240,10 @@ mod tests {
         // 1. Noul 200
         Mock::given(method("POST"))
             .and(path("/v1/systemone"))
-            .and(header("authorization", format!("Bearer {secret_key}").as_str()))
+            .and(header(
+                "authorization",
+                format!("Bearer {secret_key}").as_str(),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "answers": { "decision": { "noul": 0.91, "confidence": 0.91 } },
                 "usage": { "input_tokens": 120, "output_tokens": 8 }
@@ -1348,8 +1353,14 @@ mod tests {
                 .await
                 .expect_err("http error must fail");
             let msg = err.to_string();
-            assert!(!msg.contains(secret_key), "secret leaked in {code} error: {msg}");
-            assert!(!msg.contains("Bearer jev-"), "bearer leaked in {code} error: {msg}");
+            assert!(
+                !msg.contains(secret_key),
+                "secret leaked in {code} error: {msg}"
+            );
+            assert!(
+                !msg.contains("Bearer jev-"),
+                "bearer leaked in {code} error: {msg}"
+            );
         }
 
         // 7. Cancellation
@@ -1359,7 +1370,9 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_secs(5))
-                    .set_body_json(serde_json::json!({ "answers": { "decision": { "noul": 0.9 } } })),
+                    .set_body_json(
+                        serde_json::json!({ "answers": { "decision": { "noul": 0.9 } } }),
+                    ),
             )
             .mount(&slow_server)
             .await;
@@ -1453,9 +1466,10 @@ mod tests {
         // 3. Error scrubbing on x-goog-api-key & AIza*
         Mock::given(method("POST"))
             .and(path("/v1beta/decisions"))
-            .respond_with(ResponseTemplate::new(401).set_body_string(format!(
-                "invalid x-goog-api-key: {api_key}"
-            )))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_string(format!("invalid x-goog-api-key: {api_key}")),
+            )
             .up_to_n_times(1)
             .mount(&paid_server)
             .await;
@@ -1478,7 +1492,10 @@ mod tests {
             auth_header_mode: CustomAuthHeaderMode::Bearer,
             api_key: "secret-12345".to_owned(),
         });
-        let err = insecure.decide(&req, &cancel).await.expect_err("must reject remote http");
+        let err = insecure
+            .decide(&req, &cancel)
+            .await
+            .expect_err("must reject remote http");
         assert!(matches!(err, ProviderError::Unavailable(_)));
 
         let chat_url = CustomDecisionProvider::new(CustomDecisionConfig {
@@ -1562,8 +1579,9 @@ mod tests {
             deadline_ms: 4000,
         };
 
-        let orch = DecisionOrchestrator::new(CalibrationTable::default(), vec![jev, gemini, custom])
-            .with_provider_order(vec!["jev".into(), "gemini".into(), "custom".into()]);
+        let orch =
+            DecisionOrchestrator::new(CalibrationTable::default(), vec![jev, gemini, custom])
+                .with_provider_order(vec!["jev".into(), "gemini".into(), "custom".into()]);
         let store = ScopedPolicyStore::new();
         let cancel = DecisionCancelToken::new();
 

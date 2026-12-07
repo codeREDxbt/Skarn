@@ -9,8 +9,8 @@ use crate::providers::{DecisionCancelToken, DecisionProvider};
 use crate::scrub_secrets;
 use crate::snapshot::sha256_bytes;
 use crate::types::{
-    DecisionRequest, DecisionResult, DecisionType, PermissionMode, ProviderError,
-    ProviderLocality, ProviderUsage, RiskLevel, TrustedFrame, WorkspaceSnapshot,
+    DecisionRequest, DecisionResult, DecisionType, PermissionMode, ProviderError, ProviderLocality,
+    ProviderUsage, RiskLevel, TrustedFrame, WorkspaceSnapshot,
 };
 
 pub const LAYA_DIR_ENV: &str = "SKARN_LAYA_DIR";
@@ -107,8 +107,16 @@ impl LayaHardwareProbe {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let (total_ram, avail_ram) = read_proc_meminfo().unwrap_or((8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024));
-        Self::from_measurements(laya_dir, cores, total_ram, avail_ram, None, 16 * 1024 * 1024 * 1024)
+        let (total_ram, avail_ram) =
+            read_proc_meminfo().unwrap_or((8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024));
+        Self::from_measurements(
+            laya_dir,
+            cores,
+            total_ram,
+            avail_ram,
+            None,
+            16 * 1024 * 1024 * 1024,
+        )
     }
 
     pub fn probe() -> Result<Self, LayaError> {
@@ -123,15 +131,18 @@ fn read_proc_meminfo() -> Option<(u64, u64)> {
     let mut avail_kb = None;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
         }
     }
-    Some((
-        total_kb.unwrap_or(0) * 1024,
-        avail_kb.unwrap_or(0) * 1024,
-    ))
+    Some((total_kb.unwrap_or(0) * 1024, avail_kb.unwrap_or(0) * 1024))
 }
 
 /// Resolve the isolated Laya data directory:
@@ -162,7 +173,11 @@ pub fn resolve_laya_root() -> Result<PathBuf, LayaError> {
         let home = std::env::var_os("HOME").ok_or_else(|| {
             LayaError::Io("HOME is not set; cannot resolve Laya directory".to_owned())
         })?;
-        Ok(PathBuf::from(home).join(".local").join("share").join("skarn").join("laya"))
+        Ok(PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("skarn")
+            .join("laya"))
     }
 }
 
@@ -272,7 +287,10 @@ pub trait LayaDownloader: Send + Sync {
 #[async_trait::async_trait]
 pub trait LayaRuntimeAdapter: DecisionProvider {
     async fn warm_up(&self, cancel: &DecisionCancelToken) -> Result<(), LayaError>;
-    async fn self_test(&self, cancel: &DecisionCancelToken) -> Result<LayaSelfTestReport, LayaError>;
+    async fn self_test(
+        &self,
+        cancel: &DecisionCancelToken,
+    ) -> Result<LayaSelfTestReport, LayaError>;
     async fn health_check(&self) -> Result<LayaHealthStatus, LayaError>;
     fn hard_kill(&self) -> Result<(), LayaError>;
 }
@@ -356,7 +374,10 @@ impl DecisionProvider for DevMockLayaRuntimeAdapter {
                 "write_file" => {
                     args.entry("path".to_owned())
                         .or_insert_with(|| serde_json::json!("src/lib.rs"));
-                    args.insert("content".to_owned(), serde_json::json!("// laya local proposal\n"));
+                    args.insert(
+                        "content".to_owned(),
+                        serde_json::json!("// laya local proposal\n"),
+                    );
                 }
                 "bash_allowlisted" => {
                     args.insert("command".to_owned(), serde_json::json!("git status"));
@@ -369,7 +390,8 @@ impl DecisionProvider for DevMockLayaRuntimeAdapter {
                 }
                 _ => {}
             }
-            let conf = if request.task_type.contains("uncertain") || action.risk >= RiskLevel::High {
+            let conf = if request.task_type.contains("uncertain") || action.risk >= RiskLevel::High
+            {
                 0.92
             } else {
                 0.91
@@ -475,12 +497,17 @@ impl LayaRuntimeAdapter for DevMockLayaRuntimeAdapter {
         if cancel.is_cancelled() {
             return Err(LayaError::Cancelled);
         }
-        self.killed.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.warmed_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.killed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.warmed_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
-    async fn self_test(&self, cancel: &DecisionCancelToken) -> Result<LayaSelfTestReport, LayaError> {
+    async fn self_test(
+        &self,
+        cancel: &DecisionCancelToken,
+    ) -> Result<LayaSelfTestReport, LayaError> {
         let started = std::time::Instant::now();
         self.warm_up(cancel).await?;
 
@@ -515,7 +542,9 @@ impl LayaRuntimeAdapter for DevMockLayaRuntimeAdapter {
             .await
             .map_err(|e| LayaError::runtime(e.to_string()))?;
         if bin_res.decision_type != DecisionType::Binary || !bin_res.raw_confidence.is_finite() {
-            return Err(LayaError::runtime("binary self-test probe returned invalid result"));
+            return Err(LayaError::runtime(
+                "binary self-test probe returned invalid result",
+            ));
         }
 
         // 2. Choice sanity probe
@@ -549,7 +578,9 @@ impl LayaRuntimeAdapter for DevMockLayaRuntimeAdapter {
             .await
             .map_err(|e| LayaError::runtime(e.to_string()))?;
         if choice_res.decision_type != DecisionType::Choice {
-            return Err(LayaError::runtime("choice self-test probe returned wrong type"));
+            return Err(LayaError::runtime(
+                "choice self-test probe returned wrong type",
+            ));
         }
 
         // 3. Score sanity probe
@@ -572,14 +603,19 @@ impl LayaRuntimeAdapter for DevMockLayaRuntimeAdapter {
             .await
             .map_err(|e| LayaError::runtime(e.to_string()))?;
         if score_res.decision_type != DecisionType::Score {
-            return Err(LayaError::runtime("score self-test probe returned wrong type"));
+            return Err(LayaError::runtime(
+                "score self-test probe returned wrong type",
+            ));
         }
 
         Ok(LayaSelfTestReport {
             passed: true,
             checks_run: 3,
             latency_ms: started.elapsed().as_millis() as u64,
-            detail: format!("DevMockLayaRuntimeAdapter ({}) passed 3/3 probes", self.model),
+            detail: format!(
+                "DevMockLayaRuntimeAdapter ({}) passed 3/3 probes",
+                self.model
+            ),
         })
     }
 
@@ -598,7 +634,8 @@ impl LayaRuntimeAdapter for DevMockLayaRuntimeAdapter {
 
     fn hard_kill(&self) -> Result<(), LayaError> {
         self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.warmed_up.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.warmed_up
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -612,7 +649,9 @@ pub fn verify_laya_artifact(
 ) -> Result<String, LayaError> {
     let expected_norm = expected_sha256_hex.trim().to_ascii_lowercase();
     if expected_norm.len() != 64 || !expected_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(LayaError::verification("expected SHA-256 must be 64 hex chars"));
+        return Err(LayaError::verification(
+            "expected SHA-256 must be 64 hex chars",
+        ));
     }
 
     let pk_bytes = decode_hex_fixed::<32>(public_key_hex)
@@ -641,7 +680,11 @@ pub fn verify_laya_artifact(
 fn decode_hex_fixed<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
     let trimmed = hex_str.trim();
     if trimmed.len() != N * 2 {
-        return Err(format!("expected {} hex chars, got {}", N * 2, trimmed.len()));
+        return Err(format!(
+            "expected {} hex chars, got {}",
+            N * 2,
+            trimmed.len()
+        ));
     }
     let mut out = [0u8; N];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -704,10 +747,7 @@ impl LayaLifecycleManager {
     }
 
     pub fn state(&self) -> LayaLifecycleState {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn active_metadata(&self) -> Option<LayaActiveMetadata> {
@@ -756,19 +796,15 @@ impl LayaLifecycleManager {
             stage: "verifying sha256 and ed25519 signature".to_owned(),
         });
 
-        let digest = match verify_laya_artifact(
-            bytes,
-            expected_sha256_hex,
-            signature_hex,
-            public_key_hex,
-        ) {
-            Ok(d) => d,
-            Err(err) => {
-                let _ = std::fs::remove_file(&part_path);
-                self.restore_or_fail_state(&err.to_string());
-                return Err(err);
-            }
-        };
+        let digest =
+            match verify_laya_artifact(bytes, expected_sha256_hex, signature_hex, public_key_hex) {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    self.restore_or_fail_state(&err.to_string());
+                    return Err(err);
+                }
+            };
 
         self.activate_verified_part(version, profile, &part_path, digest)
     }
@@ -852,14 +888,7 @@ impl LayaLifecycleManager {
         let sig_hex = encode_hex(&sig.to_bytes());
         let sha_hex = sha256_bytes(bytes);
 
-        self.install_verified_bytes(
-            version,
-            profile,
-            bytes,
-            &sha_hex,
-            &sig_hex,
-            &pk_hex,
-        )
+        self.install_verified_bytes(version, profile, bytes, &sha_hex, &sig_hex, &pk_hex)
     }
 
     fn activate_verified_part(
@@ -898,7 +927,11 @@ impl LayaLifecycleManager {
                 Some(prev.profile),
                 Some(prev.digest),
             ),
-            Some(prev) => (prev.previous_version, prev.previous_profile, prev.previous_digest),
+            Some(prev) => (
+                prev.previous_version,
+                prev.previous_profile,
+                prev.previous_digest,
+            ),
             None => (None, None, None),
         };
 
@@ -922,7 +955,12 @@ impl LayaLifecycleManager {
 
     fn restore_or_fail_state(&self, reason: &str) {
         if let Some(prev) = read_active_metadata(&self.root) {
-            if self.root.join("versions").join(&prev.active_version).exists() {
+            if self
+                .root
+                .join("versions")
+                .join(&prev.active_version)
+                .exists()
+            {
                 self.set_state(LayaLifecycleState::Ready {
                     version: prev.active_version,
                     profile: prev.profile,
@@ -952,7 +990,9 @@ impl LayaLifecycleManager {
         let next = LayaActiveMetadata {
             active_version: prev_ver.clone(),
             profile: current.previous_profile.unwrap_or(current.profile),
-            digest: current.previous_digest.unwrap_or_else(|| current.digest.clone()),
+            digest: current
+                .previous_digest
+                .unwrap_or_else(|| current.digest.clone()),
             previous_version: Some(current.active_version),
             previous_profile: Some(current.profile),
             previous_digest: Some(current.digest),
@@ -1040,19 +1080,43 @@ mod tests {
     #[test]
     fn hardware_probe_recommends_all_profiles_cleanly() {
         assert_eq!(
-            LayaHardwareProbe::recommend_profile(8, 16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, true, 50 * 1024 * 1024 * 1024),
+            LayaHardwareProbe::recommend_profile(
+                8,
+                16 * 1024 * 1024 * 1024,
+                8 * 1024 * 1024 * 1024,
+                true,
+                50 * 1024 * 1024 * 1024
+            ),
             LayaInstallProfile::GpuAccelerated
         );
         assert_eq!(
-            LayaHardwareProbe::recommend_profile(8, 16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, false, 50 * 1024 * 1024 * 1024),
+            LayaHardwareProbe::recommend_profile(
+                8,
+                16 * 1024 * 1024 * 1024,
+                8 * 1024 * 1024 * 1024,
+                false,
+                50 * 1024 * 1024 * 1024
+            ),
             LayaInstallProfile::Recommended
         );
         assert_eq!(
-            LayaHardwareProbe::recommend_profile(2, 4 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024, false, 20 * 1024 * 1024 * 1024),
+            LayaHardwareProbe::recommend_profile(
+                2,
+                4 * 1024 * 1024 * 1024,
+                2 * 1024 * 1024 * 1024,
+                false,
+                20 * 1024 * 1024 * 1024
+            ),
             LayaInstallProfile::CpuOnly
         );
         assert_eq!(
-            LayaHardwareProbe::recommend_profile(8, 16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024, false, 100 * 1024 * 1024),
+            LayaHardwareProbe::recommend_profile(
+                8,
+                16 * 1024 * 1024 * 1024,
+                8 * 1024 * 1024 * 1024,
+                false,
+                100 * 1024 * 1024
+            ),
             LayaInstallProfile::NotNow
         );
     }
@@ -1065,7 +1129,14 @@ mod tests {
         let v1 = b"laya-binary-v1";
         let (sha1, sig1, pk1) = signed_bundle(v1, 1);
         let meta1 = mgr
-            .install_verified_bytes("1.0.0", LayaInstallProfile::Recommended, v1, &sha1, &sig1, &pk1)
+            .install_verified_bytes(
+                "1.0.0",
+                LayaInstallProfile::Recommended,
+                v1,
+                &sha1,
+                &sig1,
+                &pk1,
+            )
             .expect("v1 install succeeds");
         assert_eq!(meta1.active_version, "1.0.0");
 
@@ -1074,18 +1145,38 @@ mod tests {
         let (_, sig2, pk2) = signed_bundle(v2, 2);
         let bad_sha = "0".repeat(64);
         let err = mgr
-            .install_verified_bytes("2.0.0", LayaInstallProfile::CpuOnly, v2, &bad_sha, &sig2, &pk2)
+            .install_verified_bytes(
+                "2.0.0",
+                LayaInstallProfile::CpuOnly,
+                v2,
+                &bad_sha,
+                &sig2,
+                &pk2,
+            )
             .expect_err("corrupt sha256 must fail");
         assert!(matches!(err, LayaError::VerificationFailed(_)));
-        assert!(!dir.path().join("versions/2.0.0").exists(), "bad version must not activate");
-        assert!(!dir.path().join("staging/2.0.0.part").exists(), "staging must be purged");
+        assert!(
+            !dir.path().join("versions/2.0.0").exists(),
+            "bad version must not activate"
+        );
+        assert!(
+            !dir.path().join("staging/2.0.0.part").exists(),
+            "staging must be purged"
+        );
         assert_eq!(mgr.active_metadata().unwrap().active_version, "1.0.0");
 
         // Invalid Ed25519 signature on v2
         let sha2 = sha256_bytes(v2);
         let bad_sig = "ff".repeat(64);
         let err_sig = mgr
-            .install_verified_bytes("2.0.0", LayaInstallProfile::CpuOnly, v2, &sha2, &bad_sig, &pk2)
+            .install_verified_bytes(
+                "2.0.0",
+                LayaInstallProfile::CpuOnly,
+                v2,
+                &sha2,
+                &bad_sig,
+                &pk2,
+            )
             .expect_err("invalid ed25519 signature must fail");
         assert!(matches!(err_sig, LayaError::VerificationFailed(_)));
         assert!(!dir.path().join("versions/2.0.0").exists());
@@ -1103,13 +1194,27 @@ mod tests {
 
         let v1 = b"laya-v1";
         let (sha1, sig1, pk1) = signed_bundle(v1, 3);
-        mgr.install_verified_bytes("1.0.0", LayaInstallProfile::Recommended, v1, &sha1, &sig1, &pk1)
-            .expect("install v1");
+        mgr.install_verified_bytes(
+            "1.0.0",
+            LayaInstallProfile::Recommended,
+            v1,
+            &sha1,
+            &sig1,
+            &pk1,
+        )
+        .expect("install v1");
 
         let v2 = b"laya-v2";
         let (sha2, sig2, pk2) = signed_bundle(v2, 3);
         let meta2 = mgr
-            .install_verified_bytes("2.0.0", LayaInstallProfile::GpuAccelerated, v2, &sha2, &sig2, &pk2)
+            .install_verified_bytes(
+                "2.0.0",
+                LayaInstallProfile::GpuAccelerated,
+                v2,
+                &sha2,
+                &sig2,
+                &pk2,
+            )
             .expect("install v2");
         assert_eq!(meta2.active_version, "2.0.0");
         assert_eq!(meta2.previous_version.as_deref(), Some("1.0.0"));

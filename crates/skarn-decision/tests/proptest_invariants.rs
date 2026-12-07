@@ -7,15 +7,14 @@ use proptest::prelude::*;
 use tempfile::TempDir;
 
 use skarn_decision::{
-    evaluate_policy, parse_provider_json, resolve_rooted, scrub_secrets,
-    scrub_secrets_with_keys, ActionClass, ActionDescriptor, ActionExecutor, AdversarialMode,
-    AdversarialMockProvider, ApprovalResponse, BufferSnapshotState, CalibrationEntry,
-    CalibrationTable, DecisionCancelToken, DecisionOrchestrator, DecisionPhase, DecisionRequest,
-    DecisionResult, DecisionType, EvidenceItem, EvidenceSourceKind, EvidenceTrust,
-    FilesystemWorkspaceReader, GrantDecision, PermissionMode, PolicyError, PolicyVerdict,
-    ProviderError, ProviderLocality, RiskLevel, RulesBoundaryPolicy, RulesLoader,
-    ScopedGrantEntry, ScopedPolicyStore, ScriptedMockProvider, SnapshotCapturer, TrustedFrame,
-    ValidatedAction, WorkspaceStateReader,
+    evaluate_policy, parse_provider_json, resolve_rooted, scrub_secrets, scrub_secrets_with_keys,
+    ActionClass, ActionDescriptor, ActionExecutor, AdversarialMockProvider, AdversarialMode,
+    ApprovalResponse, BufferSnapshotState, CalibrationEntry, CalibrationTable, DecisionCancelToken,
+    DecisionOrchestrator, DecisionPhase, DecisionRequest, DecisionResult, DecisionType,
+    EvidenceItem, EvidenceSourceKind, EvidenceTrust, FilesystemWorkspaceReader, GrantDecision,
+    PermissionMode, PolicyError, PolicyVerdict, ProviderError, ProviderLocality, RiskLevel,
+    RulesBoundaryPolicy, RulesLoader, ScopedGrantEntry, ScopedPolicyStore, ScriptedMockProvider,
+    SnapshotCapturer, TrustedFrame, ValidatedAction, WorkspaceStateReader,
 };
 
 struct CountingExecutor {
@@ -619,7 +618,8 @@ fn os_symlink_escape_rejected_with_zero_bypass() {
         // Fallback test on Windows without Developer Mode: symlink_file check or skip with explicit note.
         // Still test verbatim \\?\ path pointing outside root.
         let outside_verbatim = format!(r"\\?\{}", outside.path().join("secret.txt").display());
-        let err = resolve_rooted(root.path(), &outside_verbatim).expect_err("verbatim outside escape");
+        let err =
+            resolve_rooted(root.path(), &outside_verbatim).expect_err("verbatim outside escape");
         assert_eq!(err.code, "path_escape");
         return;
     }

@@ -1,8 +1,8 @@
 //! Native ownership of the auxiliary Agents surface. Navigation is deliberately
 //! window-local: it never changes the shared event sequence or active session.
 use crate::state::DesktopState;
-use skarn_protocol::ProtocolErrorDto;
 use serde::{Deserialize, Serialize};
+use skarn_protocol::ProtocolErrorDto;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,

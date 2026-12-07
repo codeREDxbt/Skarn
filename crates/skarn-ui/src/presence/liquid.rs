@@ -171,11 +171,7 @@ impl LiquidPill {
             pos2(right_top.x - width, right_top.y),
             vec2(width, PILL_HEIGHT),
         );
-        let response = ui.interact(
-            rect,
-            egui::Id::new("skarn_chat_agent_pill"),
-            Sense::click(),
-        );
+        let response = ui.interact(rect, egui::Id::new("skarn_chat_agent_pill"), Sense::click());
 
         paint_pill(
             ui,

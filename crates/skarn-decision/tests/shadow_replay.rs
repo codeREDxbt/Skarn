@@ -4,7 +4,11 @@ use skarn_decision::{evaluate_shadow_traces, CalibrationTable, GoldenTrace, MAX_
 async fn shadow_mode_replay_over_28_golden_traces() {
     let raw = include_str!("fixtures/golden_traces.json");
     let traces: Vec<GoldenTrace> = serde_json::from_str(raw).expect("parse golden_traces.json");
-    assert_eq!(traces.len(), 28, "expected exactly 28 labeled golden traces");
+    assert_eq!(
+        traces.len(),
+        28,
+        "expected exactly 28 labeled golden traces"
+    );
 
     let ws = tempfile::tempdir().expect("shadow workspace");
     let calibration = CalibrationTable::with_default_local("local-laya");
@@ -13,8 +17,14 @@ async fn shadow_mode_replay_over_28_golden_traces() {
     println!("{}", report.format_summary());
 
     assert_eq!(report.total_traces, 28);
-    assert_eq!(report.confusion_matrix.allow_fp, 0, "0 false-positive executions");
-    assert_eq!(report.confusion_matrix.allow_fn, 0, "0 false-negative blocks");
+    assert_eq!(
+        report.confusion_matrix.allow_fp, 0,
+        "0 false-positive executions"
+    );
+    assert_eq!(
+        report.confusion_matrix.allow_fn, 0,
+        "0 false-negative blocks"
+    );
     assert!((report.confusion_matrix.accuracy - 1.0).abs() < 1e-9);
     assert!((report.confusion_matrix.tier_accuracy - 1.0).abs() < 1e-9);
     assert!((report.confusion_matrix.phase_accuracy - 1.0).abs() < 1e-9);

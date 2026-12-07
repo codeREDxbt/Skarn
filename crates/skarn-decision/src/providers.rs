@@ -256,11 +256,7 @@ pub struct AdversarialMockProvider {
 }
 
 impl AdversarialMockProvider {
-    pub fn new(
-        id: impl Into<String>,
-        locality: ProviderLocality,
-        mode: AdversarialMode,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, locality: ProviderLocality, mode: AdversarialMode) -> Self {
         Self {
             id: id.into(),
             locality,

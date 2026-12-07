@@ -560,7 +560,9 @@ fn checkpoint_multi_file_all_or_nothing_atomic_restore() {
     let err = store
         .undo_turn(ws.path(), "ws-multi", "sess-1", "turn-1", None)
         .expect_err("must abort");
-    assert!(matches!(err, CheckpointError::Conflict(ref c) if c.len() == 1 && c[0].rel_path == "b.txt"));
+    assert!(
+        matches!(err, CheckpointError::Conflict(ref c) if c.len() == 1 && c[0].rel_path == "b.txt")
+    );
     assert_eq!(std::fs::read(&a_abs).unwrap(), b"a-after");
     assert_eq!(std::fs::read(&b_abs).unwrap(), b"b-human-edited");
 

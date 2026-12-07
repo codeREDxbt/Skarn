@@ -859,8 +859,7 @@ mod tests {
         bridge.bind_buffer(shell_path, id.clone());
 
         // A server speaks `file:///C:/...`; decoding must land on `file`.
-        let server_path =
-            skarn_lsp::uri_to_path(&skarn_lsp::path_to_uri(&file)).expect("decodes");
+        let server_path = skarn_lsp::uri_to_path(&skarn_lsp::path_to_uri(&file)).expect("decodes");
         assert_eq!(server_path, file, "server URI decodes to the plain path");
 
         let emitted = Arc::new(Mutex::new(Vec::new()));

@@ -9,8 +9,8 @@
 //! Nothing is downloaded until the user answers the startup prompt (or presses
 //! Install in the About dialog); the check itself is one GitHub API GET.
 
-use skarn_protocol::ProtocolErrorDto;
 use serde::Serialize;
+use skarn_protocol::ProtocolErrorDto;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::Emitter;
@@ -257,7 +257,9 @@ mod tests {
 
     #[tokio::test]
     async fn check_and_install_update_are_disabled_with_zero_network_calls() {
-        const { assert!(!UPDATES_ENABLED); }
+        const {
+            assert!(!UPDATES_ENABLED);
+        }
         let check_err = check_for_update()
             .await
             .expect_err("check_for_update must return disabled status");

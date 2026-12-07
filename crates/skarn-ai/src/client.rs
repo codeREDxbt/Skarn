@@ -4,20 +4,21 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use skarn_core::SkarnError;
 use serde::Deserialize;
+use skarn_core::SkarnError;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::chat_types::{ToolCall, ToolSpec};
-use crate::reasoning::{
-    anthropic_thinking_budget, apply_provider_reasoning_policy, extract_explicit_reasoning_capability,
-    extract_explicit_vision_support, gemini_thinking_budget, get_cached_ollama_show,
-    infer_reasoning_capability, infer_vision_support, is_valid_openai_reasoning_effort,
-    normalize_reasoning_effort, ollama_root_url, parse_ollama_show_response, put_cached_ollama_show,
-    resolve_effort_for_capability, ProviderKind, ReasoningKind,
-};
 use crate::model_catalog::{apply_catalog_resolution, classify_model_category};
+use crate::reasoning::{
+    anthropic_thinking_budget, apply_provider_reasoning_policy,
+    extract_explicit_reasoning_capability, extract_explicit_vision_support, gemini_thinking_budget,
+    get_cached_ollama_show, infer_reasoning_capability, infer_vision_support,
+    is_valid_openai_reasoning_effort, normalize_reasoning_effort, ollama_root_url,
+    parse_ollama_show_response, put_cached_ollama_show, resolve_effort_for_capability,
+    ProviderKind, ReasoningKind,
+};
 use crate::types::{
     extract_explicit_tool_capability, scrub_image_data_urls, ChatEvent, ChatMessage, ChatReceipt,
     ChatRequest, Model, ModelCategory, SkarnStatus, ToolCapability, ToolSupportStatus,
@@ -124,8 +125,8 @@ impl PayloadAdaptation {
         let base_lower = base_url.trim().to_ascii_lowercase();
         let leaf = crate::reasoning::model_leaf(&req.model);
         let provider = ProviderKind::detect(base_url, &req.model);
-        let is_ollama_native_chat =
-            provider == ProviderKind::Ollama && base_lower.trim_end_matches('/').ends_with("/api/chat");
+        let is_ollama_native_chat = provider == ProviderKind::Ollama
+            && base_lower.trim_end_matches('/').ends_with("/api/chat");
 
         let mut cap = if provider == ProviderKind::Ollama {
             get_cached_ollama_show(base_url, &req.model)
@@ -156,8 +157,8 @@ impl PayloadAdaptation {
         let is_glm = provider == ProviderKind::Glm;
         let is_kimi_thinking =
             leaf.starts_with("kimi-k2-thinking") || leaf.starts_with("kimi-k2.5");
-        let is_openai_reasoning = provider == ProviderKind::OpenAi
-            && cap.kind == ReasoningKind::Levels;
+        let is_openai_reasoning =
+            provider == ProviderKind::OpenAi && cap.kind == ReasoningKind::Levels;
 
         let active_effort = resolved_effort
             .as_deref()
@@ -165,28 +166,23 @@ impl PayloadAdaptation {
 
         let include_openrouter_reasoning =
             resolved_effort.is_some() && provider == ProviderKind::OpenRouter;
-        let include_thinking_toggle =
-            resolved_effort.is_some() && (is_deepseek || is_glm);
+        let include_thinking_toggle = resolved_effort.is_some() && (is_deepseek || is_glm);
         let include_anthropic_budget = provider == ProviderKind::Anthropic
             && cap.kind == ReasoningKind::Budget
             && active_effort;
 
-        let include_gemini_thinking_budget = if provider == ProviderKind::GeminiNative
-            && cap.kind == ReasoningKind::Budget
-        {
-            resolved_effort
-                .as_deref()
-                .map(gemini_thinking_budget)
-        } else {
-            None
-        };
-        let include_gemini_thinking_level = if provider == ProviderKind::GeminiNative
-            && cap.kind == ReasoningKind::Levels
-        {
-            resolved_effort.clone().filter(|e| e != "none")
-        } else {
-            None
-        };
+        let include_gemini_thinking_budget =
+            if provider == ProviderKind::GeminiNative && cap.kind == ReasoningKind::Budget {
+                resolved_effort.as_deref().map(gemini_thinking_budget)
+            } else {
+                None
+            };
+        let include_gemini_thinking_level =
+            if provider == ProviderKind::GeminiNative && cap.kind == ReasoningKind::Levels {
+                resolved_effort.clone().filter(|e| e != "none")
+            } else {
+                None
+            };
 
         let include_ollama_think = if is_ollama_native_chat {
             resolved_effort.as_deref().map(|eff| {
@@ -246,9 +242,7 @@ impl PayloadAdaptation {
         let effort_matches = match (&req.reasoning_effort, &self.resolved_effort) {
             (None, None) => !self.include_reasoning_effort,
             (Some(raw), Some(res)) => {
-                self.include_reasoning_effort
-                    && raw == res
-                    && is_valid_openai_reasoning_effort(res)
+                self.include_reasoning_effort && raw == res && is_valid_openai_reasoning_effort(res)
             }
             _ => false,
         };
@@ -367,7 +361,10 @@ fn strip_tag_blocks_ci(input: &str, tag: &str) -> String {
         let abs_start = cursor + rel_start;
         let tag_end_offset = abs_start + open_lower.len();
         let next_byte = input.as_bytes().get(tag_end_offset).copied();
-        if !matches!(next_byte, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n')) {
+        if !matches!(
+            next_byte,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n')
+        ) {
             out.push_str(&input[cursor..tag_end_offset]);
             cursor = tag_end_offset;
             continue;
@@ -610,7 +607,8 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
                                     "content".into(),
                                     serde_json::Value::String(src_msg.content.clone()),
                                 );
-                                msg_obj.insert("images".into(), serde_json::Value::Array(raw_images));
+                                msg_obj
+                                    .insert("images".into(), serde_json::Value::Array(raw_images));
                             }
                             _ => {}
                         }
@@ -632,7 +630,10 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
                         .unwrap_or("")
                         .to_owned();
                     let (thought, visible) = split_leading_think_blocks(&existing);
-                    msg_obj.insert("reasoning_content".into(), serde_json::Value::String(thought));
+                    msg_obj.insert(
+                        "reasoning_content".into(),
+                        serde_json::Value::String(thought),
+                    );
                     msg_obj.insert("content".into(), serde_json::Value::String(visible));
                 }
             }
@@ -643,7 +644,11 @@ fn build_chat_payload(req: &ChatRequest, adapt: &PayloadAdaptation) -> serde_jso
 
 fn extract_stream_error_message(val: &serde_json::Value) -> Option<&str> {
     val.get("error")
-        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+        .and_then(|e| {
+            e.get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| e.as_str())
+        })
         .or_else(|| val.get("detail").and_then(|d| d.as_str()))
 }
 
@@ -1006,7 +1011,10 @@ impl SkarnClient {
                     .send();
                 match tokio::time::timeout(STATUS_TIMEOUT, req_fut).await {
                     Ok(Ok(resp)) if resp.status().is_success() => {
-                        match self.read_json::<serde_json::Value>(resp, "ollama show").await {
+                        match self
+                            .read_json::<serde_json::Value>(resp, "ollama show")
+                            .await
+                        {
                             Ok(val) => {
                                 let parsed = parse_ollama_show_response(&model.id, &val);
                                 put_cached_ollama_show(&self.base_url, &model.id, parsed.clone());
@@ -1269,7 +1277,8 @@ impl SkarnClient {
                             let delta = first_choice.and_then(|choice| choice.delta.as_ref());
 
                             let reasoning_owned = delta.and_then(ChunkDelta::reasoning_text);
-                            let reasoning_opt = reasoning_owned.as_deref().filter(|s| !s.is_empty());
+                            let reasoning_opt =
+                                reasoning_owned.as_deref().filter(|s| !s.is_empty());
 
                             let content_opt = delta
                                 .and_then(|d| d.content.as_deref())
@@ -1400,9 +1409,7 @@ impl SkarnClient {
                 "ghost completion",
                 Some(model),
                 self.request_timeout,
-                || {
-                    self.http.post(&url).bearer_auth(&self.api_key).json(&body)
-                },
+                || self.http.post(&url).bearer_auth(&self.api_key).json(&body),
             )
             .await?;
         let reply: CompletionResponse = self.read_json(response, "ghost completion").await?;
@@ -1429,10 +1436,7 @@ impl SkarnClient {
     /// regardless of what the caller left in it. Tool arguments stay raw
     /// JSON strings — the router (Phase 5b) parses them against the
     /// schema, never this layer.
-    pub async fn complete_chat(
-        &self,
-        req: ChatRequest,
-    ) -> Result<Option<ChatMessage>, SkarnError> {
+    pub async fn complete_chat(&self, req: ChatRequest) -> Result<Option<ChatMessage>, SkarnError> {
         let url = self.chat_completions_url();
         let mut body = req.with_stream(false);
         body.reasoning_effort = body
@@ -2477,7 +2481,10 @@ mod tests {
         let err = client.stream_chat(chat_request(), tx).await.unwrap_err();
         let message = err.to_string();
 
-        assert!(message.contains("Function 'internal-id'"), "provider body: {message}");
+        assert!(
+            message.contains("Function 'internal-id'"),
+            "provider body: {message}"
+        );
         assert!(
             message.contains("not available on this provider account"),
             "account guidance: {message}"
@@ -3434,7 +3441,10 @@ mod tests {
             .find(|m| m.id == "acme/custom-unlisted-chat")
             .unwrap();
         assert_eq!(unverified.tool_capability, ToolCapability::Unknown);
-        assert_eq!(unverified.tool_support_status, ToolSupportStatus::Unverified);
+        assert_eq!(
+            unverified.tool_support_status,
+            ToolSupportStatus::Unverified
+        );
         assert_eq!(unverified.model_category, ModelCategory::Chat);
         assert!(!unverified.supports_tools());
         assert!(unverified.is_available());
@@ -3457,7 +3467,11 @@ mod tests {
             stream: false,
             ..chat_request()
         };
-        let err_410 = client_410.complete_chat(req_410).await.unwrap_err().to_string();
+        let err_410 = client_410
+            .complete_chat(req_410)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err_410.contains("410") || err_410.contains("retired"));
         assert!(err_410.contains("meta/muse-glimmer-30b"));
         assert!(!err_410.contains(secret));
@@ -3465,9 +3479,11 @@ mod tests {
         let server_400 = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(
-                "This model does not support tool calling or function_calling",
-            ))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(
+                    "This model does not support tool calling or function_calling",
+                ),
+            )
             .mount(&server_400)
             .await;
         let client_400 = SkarnClient::new(&format!("{}/v1", server_400.uri()), secret);
@@ -3484,7 +3500,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(
-                ResponseTemplate::new(404).set_body_string("Function abc-123: Not found for account"),
+                ResponseTemplate::new(404)
+                    .set_body_string("Function abc-123: Not found for account"),
             )
             .mount(&server_404)
             .await;
@@ -3573,7 +3590,9 @@ mod tests {
         let server_fallback = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .and(body_partial_json(serde_json::json!({ "reasoning_effort": "medium" })))
+            .and(body_partial_json(
+                serde_json::json!({ "reasoning_effort": "medium" }),
+            ))
             .respond_with(
                 ResponseTemplate::new(400)
                     .set_body_string("Unrecognized request argument: reasoning_effort"),
@@ -3586,7 +3605,10 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse_body(&[content_chunk("recovered"), finish_chunk("stop")])),
+                    .set_body_string(sse_body(&[
+                        content_chunk("recovered"),
+                        finish_chunk("stop"),
+                    ])),
             )
             .expect(1)
             .mount(&server_fallback)
@@ -3632,7 +3654,10 @@ mod tests {
             .expect("stream with finish_reason completes without [DONE]");
         assert_eq!(receipt.completion_tokens, 3); // "plan step" (9) + "done" (4) = 13 chars -> 13/4 = 3
         let events = drain(&mut rx);
-        assert_eq!(deltas(&events), ["<think>", "plan step", "</think>\n\n", "done"]);
+        assert_eq!(
+            deltas(&events),
+            ["<think>", "plan step", "</think>\n\n", "done"]
+        );
         assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
     }
 
@@ -3662,13 +3687,19 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let req = ChatRequest::new("anthropic/claude-sonnet-4", vec![ChatMessage::user("hi")])
             .with_reasoning_effort(Some("max".into()));
-        client.stream_chat(req, tx).await.expect("openrouter stream succeeds");
+        client
+            .stream_chat(req, tx)
+            .await
+            .expect("openrouter stream succeeds");
 
         let recorded = server.received_requests().await.unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
         assert!(wire.get("reasoning_effort").is_none());
         let events = drain(&mut rx);
-        assert_eq!(deltas(&events), ["<think>", "trace", "</think>\n\n", "answer"]);
+        assert_eq!(
+            deltas(&events),
+            ["<think>", "trace", "</think>\n\n", "answer"]
+        );
     }
 
     #[tokio::test]
@@ -3690,7 +3721,8 @@ mod tests {
             .await;
 
         let client = SkarnClient::new(&format!("{}/v1", server.uri()), "ds-key");
-        let mut assistant_with_tools = ChatMessage::assistant("<think>step 1</think>\n\ncalling tool");
+        let mut assistant_with_tools =
+            ChatMessage::assistant("<think>step 1</think>\n\ncalling tool");
         assistant_with_tools.tool_calls = Some(vec![ToolCall {
             id: "call_1".into(),
             name: "read_file".into(),
@@ -3706,7 +3738,10 @@ mod tests {
         )
         .with_reasoning_effort(Some("standard".into()));
         let (tx, _rx) = mpsc::unbounded_channel();
-        client.stream_chat(req, tx).await.expect("deepseek stream succeeds");
+        client
+            .stream_chat(req, tx)
+            .await
+            .expect("deepseek stream succeeds");
 
         let recorded = server.received_requests().await.unwrap();
         let wire: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
@@ -3721,12 +3756,9 @@ mod tests {
         let o3_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({
-                        "choices": [{ "message": { "role": "assistant", "content": "hi" } }]
-                    })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "hi" } }]
+            })))
             .expect(1)
             .mount(&o3_server)
             .await;
@@ -3773,7 +3805,10 @@ mod tests {
             .await;
 
         let fb_client = SkarnClient::new(&format!("{}/v1", fb_server.uri()), "sk-test");
-        let outcome = fb_client.probe_tool_capability("custom-reasoning-model").await.unwrap();
+        let outcome = fb_client
+            .probe_tool_capability("custom-reasoning-model")
+            .await
+            .unwrap();
         assert_eq!(outcome, ToolProbeOutcome::Supported);
     }
 
@@ -3810,7 +3845,10 @@ mod tests {
             .await;
 
         let client = SkarnClient::new(&format!("{}/v1", server.uri()), "sk-test");
-        let outcome = client.probe_tool_capability("thinking-model").await.unwrap();
+        let outcome = client
+            .probe_tool_capability("thinking-model")
+            .await
+            .unwrap();
         assert_eq!(outcome, ToolProbeOutcome::Supported);
     }
 
@@ -3830,16 +3868,25 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-secret");
+        let client = SkarnClient::new(
+            &format!("{}/api.anthropic.com/v1", server.uri()),
+            "ant-secret",
+        );
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let req_on = ChatRequest::new("claude-sonnet-4", vec![ChatMessage::user("hi")])
             .with_reasoning_effort(Some("max".into()));
-        client.stream_chat(req_on, tx1).await.expect("anthropic thinking succeeds");
+        client
+            .stream_chat(req_on, tx1)
+            .await
+            .expect("anthropic thinking succeeds");
 
         let (tx2, _rx2) = mpsc::unbounded_channel();
         let req_off = ChatRequest::new("claude-sonnet-4", vec![ChatMessage::user("hi")])
             .with_reasoning_effort(Some("none".into()));
-        client.stream_chat(req_off, tx2).await.expect("anthropic off succeeds");
+        client
+            .stream_chat(req_off, tx2)
+            .await
+            .expect("anthropic off succeeds");
 
         let recs = server.received_requests().await.unwrap();
         let on_wire: serde_json::Value = serde_json::from_slice(&recs[0].body).unwrap();
@@ -3874,9 +3921,15 @@ mod tests {
             .mount(&or_server)
             .await;
 
-        let or_client = SkarnClient::new(&format!("{}/openrouter.ai/api/v1", or_server.uri()), "or-key");
+        let or_client = SkarnClient::new(
+            &format!("{}/openrouter.ai/api/v1", or_server.uri()),
+            "or-key",
+        );
         let or_models = or_client.list_models().await.expect("openrouter models");
-        assert_eq!(or_models[0].reasoning_capability.kind, ReasoningKind::Levels);
+        assert_eq!(
+            or_models[0].reasoning_capability.kind,
+            ReasoningKind::Levels
+        );
         assert_eq!(
             or_models[0].reasoning_capability.supported_levels,
             vec!["low", "medium", "high", "xhigh", "max"]
@@ -3908,7 +3961,9 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/ollama/api/show"))
-            .and(body_partial_json(serde_json::json!({ "model": "gpt-oss:20b" })))
+            .and(body_partial_json(
+                serde_json::json!({ "model": "gpt-oss:20b" }),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "capabilities": ["completion", "tools", "thinking", "vision"],
                 "thinking": {
@@ -3921,7 +3976,9 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/ollama/api/show"))
-            .and(body_partial_json(serde_json::json!({ "model": "qwen3:8b" })))
+            .and(body_partial_json(
+                serde_json::json!({ "model": "qwen3:8b" }),
+            ))
             .respond_with(ResponseTemplate::new(404))
             .expect(2) // Uncached 404 gracefully falls back to qwen3 family inference
             .mount(&ol_server)
@@ -3931,7 +3988,10 @@ mod tests {
         let first = ol_client.list_models().await.expect("ollama first");
         let gpt_oss = first.iter().find(|m| m.id == "gpt-oss:20b").unwrap();
         assert_eq!(gpt_oss.reasoning_capability.kind, ReasoningKind::Levels);
-        assert_eq!(gpt_oss.reasoning_capability.supported_levels, vec!["low", "medium", "high"]);
+        assert_eq!(
+            gpt_oss.reasoning_capability.supported_levels,
+            vec!["low", "medium", "high"]
+        );
         assert!(gpt_oss.supports_vision);
         assert_eq!(gpt_oss.tool_capability, ToolCapability::Supported);
 
@@ -3971,7 +4031,8 @@ mod tests {
             .unwrap();
 
         // Anthropic: opus-4-6 sends xhigh, omits minimal/none; 3.7 sends thinking budget when on and omits when none
-        let anthropic = SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
+        let anthropic =
+            SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
         anthropic
             .complete_chat(
                 ChatRequest::new("claude-opus-4-6", vec![ChatMessage::user("hi")])
@@ -4107,7 +4168,8 @@ mod tests {
             .unwrap();
 
         // Anthropic
-        let anthropic = SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
+        let anthropic =
+            SkarnClient::new(&format!("{}/api.anthropic.com/v1", server.uri()), "ant-key");
         anthropic
             .complete_chat(ChatRequest::new("claude-sonnet-4", vec![msg.clone()]))
             .await
@@ -4173,7 +4235,8 @@ mod tests {
 
     #[tokio::test]
     async fn nemotron_and_toggle_reasoning_never_serialize_enabled_on_openai_compatible_wire() {
-        let cap = crate::reasoning::infer_reasoning_capability("nvidia/nemotron-3.5-super-vl-120b-a12b");
+        let cap =
+            crate::reasoning::infer_reasoning_capability("nvidia/nemotron-3.5-super-vl-120b-a12b");
         assert_eq!(cap.kind, crate::reasoning::ReasoningKind::Levels);
         assert_eq!(cap.supported_levels, vec!["none", "low", "high"]);
         assert_eq!(cap.default_level.as_deref(), Some("high"));
@@ -4187,7 +4250,13 @@ mod tests {
             .await;
 
         let nim_client = SkarnClient::new(&format!("{}/v1", server.uri()), "nv-key");
-        for effort in [None, Some("none"), Some("low"), Some("high"), Some("enabled")] {
+        for effort in [
+            None,
+            Some("none"),
+            Some("low"),
+            Some("high"),
+            Some("enabled"),
+        ] {
             let mut req = ChatRequest::new(
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 vec![ChatMessage::user("hi")],

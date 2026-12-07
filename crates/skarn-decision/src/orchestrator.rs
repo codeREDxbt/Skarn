@@ -14,7 +14,9 @@ use crate::types::{
     DecisionResult, DecisionType, ExecutionTier, ProviderError, ProviderLocality, ProviderUsage,
     RiskLevel, RoutingExplanation, ValidationError,
 };
-use crate::validator::{validate_decision_result, ActionRegistry, ValidatedAction, ValidatedDecision};
+use crate::validator::{
+    validate_decision_result, ActionRegistry, ValidatedAction, ValidatedDecision,
+};
 
 pub const MAX_DECISION_HOPS: u8 = 2;
 pub const TIER1_DEADLINE_MS: u64 = 250;
@@ -199,7 +201,8 @@ impl DecisionOrchestrator {
                              validation_errors: Vec<ValidationError>,
                              drift_reason: Option<DriftReason>,
                              execution_output: Option<String>,
-                             executed: bool| -> DecisionOutcome {
+                             executed: bool|
+         -> DecisionOutcome {
             let scrubbed_errors = validation_errors
                 .into_iter()
                 .map(|e| ValidationError::new(e.code, e.field, e.message))
@@ -264,11 +267,12 @@ impl DecisionOrchestrator {
         // Tier 1 deterministic fast-path check
         let is_tier1 = request.task_type.starts_with("tier1")
             || tier1_proposal.is_some()
-                && request
-                    .trusted_frame
-                    .allowed_actions
-                    .iter()
-                    .all(|a| matches!(a.action_class, ActionClass::ReadInspect | ActionClass::CommandAllowlisted));
+                && request.trusted_frame.allowed_actions.iter().all(|a| {
+                    matches!(
+                        a.action_class,
+                        ActionClass::ReadInspect | ActionClass::CommandAllowlisted
+                    )
+                });
 
         let (validated, used_tier2_provider, verdict) = if is_tier1 {
             candidate_tiers.push(ExecutionTier::Tier1Deterministic);

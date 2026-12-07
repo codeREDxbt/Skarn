@@ -214,8 +214,7 @@ fn classify_from_raw_metadata(meta: &Value) -> Option<ModelCategory> {
     for key in ["model_type", "pipeline_tag", "type"] {
         if let Some(val) = meta.get(key).and_then(Value::as_str) {
             let v = val.trim().to_ascii_lowercase();
-            if v == "embedding" || v == "embeddings" || v == "feature-extraction" || v == "rerank"
-            {
+            if v == "embedding" || v == "embeddings" || v == "feature-extraction" || v == "rerank" {
                 return Some(ModelCategory::Embedding);
             }
             if v == "moderation" || v == "safety" {
@@ -479,12 +478,18 @@ mod tests {
             ("nemoguard", ModelCategory::Safety),
             ("meta/llama-guard-3-8b", ModelCategory::Safety),
             ("omni-moderation-latest", ModelCategory::Safety),
-            ("nvidia/riva-translate-4b-instruct", ModelCategory::Translation),
+            (
+                "nvidia/riva-translate-4b-instruct",
+                ModelCategory::Translation,
+            ),
             ("riva-translate", ModelCategory::Translation),
             ("openai/whisper-large-v3", ModelCategory::Media),
             ("gpt-4o-mini-tts", ModelCategory::Media),
             ("nvidia/parakeet-ctc-1.1b-asr", ModelCategory::Media),
-            ("stabilityai/stable-diffusion-xl-base-1.0", ModelCategory::Media),
+            (
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                ModelCategory::Media,
+            ),
             ("d-wave/ising-calibration", ModelCategory::Other),
             ("ising-calibration", ModelCategory::Other),
             ("nvidia/ai-synthetic-video-detector", ModelCategory::Media),
@@ -579,7 +584,10 @@ mod tests {
             None,
         );
         assert_eq!(res_unsup.model_category, ModelCategory::Chat);
-        assert_eq!(res_unsup.tool_support_status, ToolSupportStatus::Unsupported);
+        assert_eq!(
+            res_unsup.tool_support_status,
+            ToolSupportStatus::Unsupported
+        );
 
         // Explicit Supported from Ollama /api/show verifies an otherwise unlisted custom model.
         let res_sup = resolve_catalog_capability(

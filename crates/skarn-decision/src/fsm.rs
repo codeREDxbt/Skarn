@@ -52,7 +52,10 @@ pub fn is_allowed_transition(from: DecisionPhase, to: DecisionPhase) -> bool {
     use DecisionPhase::*;
     match from {
         Snapshotted => matches!(to, Routed | Cancelled | Rejected),
-        Routed => matches!(to, Inferred | SchemaValidated | Escalated | Cancelled | Rejected),
+        Routed => matches!(
+            to,
+            Inferred | SchemaValidated | Escalated | Cancelled | Rejected
+        ),
         Inferred => matches!(to, SchemaValidated | Escalated | Cancelled | Rejected),
         SchemaValidated => matches!(to, PolicyEvaluated | Rejected | Escalated | Cancelled),
         PolicyEvaluated => matches!(

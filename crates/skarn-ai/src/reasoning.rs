@@ -139,7 +139,11 @@ impl ProviderKind {
 
 pub(crate) fn model_leaf(model_id: &str) -> String {
     let lower = model_id.trim().to_ascii_lowercase();
-    lower.rsplit('/').next().unwrap_or(lower.as_str()).to_owned()
+    lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(lower.as_str())
+        .to_owned()
 }
 
 fn is_known_openai_family(leaf: &str) -> bool {
@@ -630,7 +634,12 @@ pub fn extract_explicit_reasoning_capability(value: &Value) -> Option<ReasoningC
     }
 
     if let Some(caps) = value.get("capabilities").and_then(Value::as_object) {
-        for key in ["reasoning", "thinking", "reasoning_effort", "supports_reasoning"] {
+        for key in [
+            "reasoning",
+            "thinking",
+            "reasoning_effort",
+            "supports_reasoning",
+        ] {
             if let Some(flag) = caps.get(key).and_then(Value::as_bool) {
                 if !flag {
                     return Some(ReasoningCapability::none());
@@ -690,13 +699,12 @@ pub fn extract_explicit_reasoning_capability(value: &Value) -> Option<ReasoningC
                 }
                 return Some(cap);
             }
-            let kind = if supports_max_tokens == Some(true)
-                && !strings.contains(&"reasoning_effort")
-            {
-                ReasoningKind::Budget
-            } else {
-                ReasoningKind::Levels
-            };
+            let kind =
+                if supports_max_tokens == Some(true) && !strings.contains(&"reasoning_effort") {
+                    ReasoningKind::Budget
+                } else {
+                    ReasoningKind::Levels
+                };
             let mand = mandatory.unwrap_or(false);
             let mut supported = levels(&["low", "medium", "high"]);
             if !mand {
@@ -866,7 +874,9 @@ pub fn parse_ollama_show_response(model_id: &str, value: &Value) -> CachedOllama
         } else if !cap_strs.is_empty() {
             supports_tools = Some(false);
         }
-        if cap_strs.iter().any(|c| c == "embedding" || c == "embeddings")
+        if cap_strs
+            .iter()
+            .any(|c| c == "embedding" || c == "embeddings")
             && !cap_strs
                 .iter()
                 .any(|c| c == "completion" || c == "chat" || c == "tools")
@@ -1008,7 +1018,10 @@ mod tests {
 
         let gemini4 = infer_reasoning_capability("gemini-4-pro");
         assert_eq!(gemini4.kind, ReasoningKind::Levels);
-        assert_eq!(gemini4.supported_levels, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            gemini4.supported_levels,
+            vec!["low", "medium", "high", "xhigh"]
+        );
         assert!(resolve_effort_for_capability(Some("minimal"), &gemini4).is_none());
         assert_eq!(
             resolve_effort_for_capability(Some("xhigh"), &gemini4).as_deref(),

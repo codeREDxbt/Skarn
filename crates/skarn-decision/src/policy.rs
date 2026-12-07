@@ -4,7 +4,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::snapshot::sha256_bytes;
-use crate::types::{ActionClass, PermissionMode, RiskLevel, RuleScope, RuleSource, WorkspaceSnapshot};
+use crate::types::{
+    ActionClass, PermissionMode, RiskLevel, RuleScope, RuleSource, WorkspaceSnapshot,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationEntry {
@@ -39,7 +41,12 @@ impl CalibrationTable {
             (ActionClass::FileEdit, RiskLevel::Low, 0.78, 0.93),
             (ActionClass::FileEdit, RiskLevel::Medium, 0.84, 0.91),
             (ActionClass::CommandAllowlisted, RiskLevel::Low, 0.85, 0.95),
-            (ActionClass::CommandAllowlisted, RiskLevel::Medium, 0.88, 0.92),
+            (
+                ActionClass::CommandAllowlisted,
+                RiskLevel::Medium,
+                0.88,
+                0.92,
+            ),
         ] {
             table.insert(CalibrationEntry {
                 provider_id: provider_id.to_owned(),
@@ -261,7 +268,10 @@ pub fn evaluate_policy(
     }
 
     if mode == PermissionMode::ReadOnly
-        && !matches!(action_class, ActionClass::ReadInspect | ActionClass::Question)
+        && !matches!(
+            action_class,
+            ActionClass::ReadInspect | ActionClass::Question
+        )
     {
         return PolicyVerdict::Reject {
             reason_code: "readonly_forbids_mutation".to_owned(),

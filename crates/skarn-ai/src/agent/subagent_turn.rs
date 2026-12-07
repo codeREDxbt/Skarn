@@ -618,9 +618,8 @@ mod tests {
             _events: mpsc::UnboundedSender<ChatEvent>,
         ) -> ChatRoundFuture<'_> {
             Box::pin(async {
-                std::future::pending::<Result<crate::types::ChatReceipt, skarn_core::SkarnError>>(
-                )
-                .await
+                std::future::pending::<Result<crate::types::ChatReceipt, skarn_core::SkarnError>>()
+                    .await
             })
         }
     }

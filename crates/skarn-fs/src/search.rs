@@ -2168,7 +2168,8 @@ mod tests {
     }
 
     #[test]
-    fn rg_key_env_vars_strip_both_skarn_and_selora_keys() { // skarn-v1-migration-compat
+    fn rg_key_env_vars_strip_both_skarn_and_legacy_keys() {
+        // skarn-v1-migration-compat
         assert!(KEY_ENV_VARS.contains(&"SKARN_API_KEY"));
         assert!(KEY_ENV_VARS.contains(&"SELORA_API_KEY")); // skarn-v1-migration-compat
         assert!(KEY_ENV_VARS.contains(&"OPENAI_API_KEY"));

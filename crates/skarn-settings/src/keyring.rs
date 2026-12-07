@@ -52,8 +52,12 @@ pub(crate) enum CredentialError {
 
 pub(crate) trait CredentialStore {
     fn get_password(&self, service: &str, user: &str) -> Result<String, CredentialError>;
-    fn set_password(&self, service: &str, user: &str, password: &str)
-        -> Result<(), CredentialError>;
+    fn set_password(
+        &self,
+        service: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<(), CredentialError>;
     fn delete_credential(&self, service: &str, user: &str) -> Result<(), CredentialError>;
 }
 
@@ -176,11 +180,7 @@ fn fallback_delete(user: &str) -> Result<(), SkarnError> {
     }
 }
 
-fn find_fallback_in(
-    user: &str,
-    new_dir: Option<&Path>,
-    old_dir: Option<&Path>,
-) -> Option<String> {
+fn find_fallback_in(user: &str, new_dir: Option<&Path>, old_dir: Option<&Path>) -> Option<String> {
     new_dir
         .and_then(|dir| fallback_read_in(dir, user))
         .or_else(|| old_dir.and_then(|dir| fallback_read_in(dir, user)))
@@ -229,13 +229,15 @@ pub(crate) fn migrate_and_get_in(
 
     match store.get_password(old_service, user) {
         Ok(old_key) if !old_key.trim().is_empty() => {
-            store.set_password(new_service, user, &old_key).map_err(|err| {
-                let msg = match err {
-                    CredentialError::NoEntry => "no entry after write".to_string(),
-                    CredentialError::Other(m) => m,
-                };
-                SkarnError::Config(format!("keyring migration write failed: {msg}"))
-            })?;
+            store
+                .set_password(new_service, user, &old_key)
+                .map_err(|err| {
+                    let msg = match err {
+                        CredentialError::NoEntry => "no entry after write".to_string(),
+                        CredentialError::Other(m) => m,
+                    };
+                    SkarnError::Config(format!("keyring migration write failed: {msg}"))
+                })?;
             let read_back = store.get_password(new_service, user).map_err(|err| {
                 let msg = match err {
                     CredentialError::NoEntry => "missing after write".to_string(),
@@ -723,14 +725,23 @@ mod tests {
         .expect("migration succeeds");
 
         assert_eq!(got.as_deref(), Some("sk-legacy-secret"));
-        assert_eq!(store.get(SERVICE, ENTRY).as_deref(), Some("sk-legacy-secret"));
+        assert_eq!(
+            store.get(SERVICE, ENTRY).as_deref(),
+            Some("sk-legacy-secret")
+        );
         assert_eq!(
             store.get(LEGACY_SERVICE, ENTRY),
             None,
             "legacy service entry must be deleted after verified write"
         );
-        assert!(!new_dir.join(".api_key").exists(), "new fallback must be deleted");
-        assert!(!old_dir.join(".api_key").exists(), "old fallback must be deleted");
+        assert!(
+            !new_dir.join(".api_key").exists(),
+            "new fallback must be deleted"
+        );
+        assert!(
+            !old_dir.join(".api_key").exists(),
+            "old fallback must be deleted"
+        );
 
         let _ = std::fs::remove_dir_all(&new_dir);
         let _ = std::fs::remove_dir_all(&old_dir);
@@ -745,42 +756,34 @@ mod tests {
         let old_dir = fallback_dir("keyring-abort-old");
         fallback_write_in(&old_dir, ENTRY, "sk-fallback-keep").expect("write fallback");
 
-        let err = migrate_and_get_in(
-            &store,
-            SERVICE,
-            LEGACY_SERVICE,
-            ENTRY,
-            None,
-            Some(&old_dir),
-        )
-        .expect_err("write failure must abort");
+        let err = migrate_and_get_in(&store, SERVICE, LEGACY_SERVICE, ENTRY, None, Some(&old_dir))
+            .expect_err("write failure must abort");
         assert!(matches!(err, SkarnError::Config(ref m) if m.contains("vault locked")));
         assert_eq!(
             store.get(LEGACY_SERVICE, ENTRY).as_deref(),
             Some("sk-legacy-keep"),
             "legacy entry must stay intact on write failure"
         );
-        assert!(old_dir.join(".api_key").is_file(), "fallback must stay intact");
+        assert!(
+            old_dir.join(".api_key").is_file(),
+            "fallback must stay intact"
+        );
 
         // Case 2: read-back mismatch aborts without deleting old_service or fallback.
         *store.set_error.lock().unwrap() = None;
         *store.read_back_override.lock().unwrap() = Some("sk-corrupted".into());
         let _ = store.delete_credential(SERVICE, ENTRY);
-        let err = migrate_and_get_in(
-            &store,
-            SERVICE,
-            LEGACY_SERVICE,
-            ENTRY,
-            None,
-            Some(&old_dir),
-        );
+        let err = migrate_and_get_in(&store, SERVICE, LEGACY_SERVICE, ENTRY, None, Some(&old_dir));
         assert!(err.is_err());
         assert_eq!(
             store.get(LEGACY_SERVICE, ENTRY).as_deref(),
             Some("sk-legacy-keep"),
             "legacy entry must stay intact on verify mismatch"
         );
-        assert!(old_dir.join(".api_key").is_file(), "fallback must stay intact");
+        assert!(
+            old_dir.join(".api_key").is_file(),
+            "fallback must stay intact"
+        );
 
         let _ = std::fs::remove_dir_all(&old_dir);
     }
@@ -827,12 +830,17 @@ mod tests {
             Some("jev-secret-123".to_owned())
         );
         delete_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("del jev");
-        assert_eq!(get_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("get"), None);
+        assert_eq!(
+            get_keyring_only_in(&store, SERVICE, JEV_ENTRY).expect("get"),
+            None
+        );
 
         *store.set_error.lock().unwrap() = Some("credential manager locked".to_owned());
         let err = set_keyring_only_in(&store, SERVICE, GEMINI_DECISIONS_ENTRY, "AIzaTestKey123456")
             .expect_err("locked keyring must fail explicitly without disk fallback");
-        assert!(matches!(err, SkarnError::Config(ref m) if m.contains("credential manager locked")));
+        assert!(
+            matches!(err, SkarnError::Config(ref m) if m.contains("credential manager locked"))
+        );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1752,13 +1752,19 @@ pub struct LayoutDto {
     pub bottom_dock_height_px: f32,
     #[serde(default = "default_bottom_dock_open")]
     pub bottom_dock_open: bool,
-    #[serde(default = "default_bottom_view", deserialize_with = "deserialize_bottom_view")]
+    #[serde(
+        default = "default_bottom_view",
+        deserialize_with = "deserialize_bottom_view"
+    )]
     pub bottom_view: SurfaceId,
     #[serde(default = "default_editor_splits")]
     pub editor_splits: u8,
     /// The activity bar's active view (§5.1 — brief §6's "active activity
     /// view"). `bottom_view` above covers the bottom dock's active view.
-    #[serde(default = "default_activity_view", deserialize_with = "deserialize_activity_view")]
+    #[serde(
+        default = "default_activity_view",
+        deserialize_with = "deserialize_activity_view"
+    )]
     pub activity_view: SurfaceId,
     /// Rust-owned sidebar open state (§5.1 — a collapsed sidebar must
     /// restore; `Ctrl+B` toggling needs it).
@@ -5570,7 +5576,10 @@ mod tests {
         ] {
             let encoded = serde_json::to_string(&mode).unwrap();
             assert_eq!(encoded, wire);
-            assert_eq!(serde_json::from_str::<AgentModeDto>(&encoded).unwrap(), mode);
+            assert_eq!(
+                serde_json::from_str::<AgentModeDto>(&encoded).unwrap(),
+                mode
+            );
         }
 
         assert_command_wire(
@@ -5814,10 +5823,9 @@ mod tests {
 
     #[test]
     fn card_m1_model_metadata_and_harness_command_wire_contracts() {
-        let legacy: ModelDto = serde_json::from_str(
-            r#"{"id":"legacy","display_name":"Legacy","available":true}"#,
-        )
-        .unwrap();
+        let legacy: ModelDto =
+            serde_json::from_str(r#"{"id":"legacy","display_name":"Legacy","available":true}"#)
+                .unwrap();
         assert_eq!(legacy.tool_support_status, ToolSupportStatusDto::Unverified);
         assert_eq!(legacy.model_category, ModelCategoryDto::Chat);
         assert_eq!(legacy.context_window, None);
@@ -5834,7 +5842,10 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(modern.tool_support_status, ToolSupportStatusDto::Unsupported);
+        assert_eq!(
+            modern.tool_support_status,
+            ToolSupportStatusDto::Unsupported
+        );
         assert_eq!(modern.model_category, ModelCategoryDto::Embedding);
         assert_eq!(modern.context_window, Some(512));
 

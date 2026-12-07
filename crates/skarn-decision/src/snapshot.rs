@@ -193,10 +193,11 @@ impl SnapshotCapturer {
         let mut document_versions = BTreeMap::new();
 
         for raw_path in target_paths {
-            let resolved = resolve_rooted(&root, raw_path).map_err(|e| DriftReason::PathInvalid {
-                path: (*raw_path).to_owned(),
-                reason: e.message,
-            })?;
+            let resolved =
+                resolve_rooted(&root, raw_path).map_err(|e| DriftReason::PathInvalid {
+                    path: (*raw_path).to_owned(),
+                    reason: e.message,
+                })?;
             let rel = rel_display(&root, &resolved);
             let bytes = reader
                 .read_disk_file(&rel)
@@ -269,10 +270,11 @@ impl SnapshotRechecker {
             to_check.insert(key.clone());
         }
         for raw_path in target_paths {
-            let resolved = resolve_rooted(&root, raw_path).map_err(|e| DriftReason::PathInvalid {
-                path: (*raw_path).to_owned(),
-                reason: e.message,
-            })?;
+            let resolved =
+                resolve_rooted(&root, raw_path).map_err(|e| DriftReason::PathInvalid {
+                    path: (*raw_path).to_owned(),
+                    reason: e.message,
+                })?;
             to_check.insert(rel_display(&root, &resolved));
         }
 
@@ -283,12 +285,14 @@ impl SnapshotRechecker {
                 reason: e.message,
             })?;
 
-            let expected = snapshot.document_versions.get(&rel).ok_or_else(|| {
-                DriftReason::PathInvalid {
-                    path: rel.clone(),
-                    reason: "target path was not covered by snapshot".to_owned(),
-                }
-            })?;
+            let expected =
+                snapshot
+                    .document_versions
+                    .get(&rel)
+                    .ok_or_else(|| DriftReason::PathInvalid {
+                        path: rel.clone(),
+                        reason: "target path was not covered by snapshot".to_owned(),
+                    })?;
 
             let live_buf = reader.buffer_state(&rel);
             let live_dirty = live_buf.as_ref().is_some_and(|b| b.dirty);

@@ -33,8 +33,8 @@ use lsp_types::{
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
     VersionedTextDocumentIdentifier, WorkDoneProgressParams,
 };
-use skarn_core::SkarnError;
 use serde_json::{json, Value};
+use skarn_core::SkarnError;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Child;
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -1211,8 +1211,7 @@ mod tests {
     async fn windows_cmd_script_is_spawned_through_cmd_exe() {
         use tokio::io::AsyncReadExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("skarn-lsp-client-cmd-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skarn-lsp-client-cmd-{}", std::process::id()));
         let spaced = dir.join("dir with space");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&spaced).expect("mkdir");

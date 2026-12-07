@@ -418,7 +418,13 @@ impl ToolContext {
             std::mem::take(&mut *guard)
         };
         store
-            .record_turn(ws_id, sess_id, turn_id, super::session::now_millis(), &changes)
+            .record_turn(
+                ws_id,
+                sess_id,
+                turn_id,
+                super::session::now_millis(),
+                &changes,
+            )
             .ok()
     }
 
@@ -934,10 +940,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
             call.name.clone(),
             RiskLevel::Low,
             DecisionPhase::Cancelled,
-            build_tier1_explanation(
-                "cancelled_before_routing",
-                vec![DecisionPhase::Cancelled],
-            ),
+            build_tier1_explanation("cancelled_before_routing", vec![DecisionPhase::Cancelled]),
         ));
         return Ok(ToolOutcome::Ready(ToolResult::error(
             &call.id,
@@ -1698,8 +1701,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                     ),
                 ));
                 Ok(ToolOutcome::Ready(res))
-            } else if !ctx.workspace_reader.workspace_trusted() || !ctx.settings.workspace_trusted
-            {
+            } else if !ctx.workspace_reader.workspace_trusted() || !ctx.settings.workspace_trusted {
                 ctx.push_trace(ToolDecisionTrace::simple(
                     call.id.clone(),
                     "bash_gated",
@@ -2102,10 +2104,7 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             call.name.clone(),
             RiskLevel::High,
             DecisionPhase::Cancelled,
-            build_tier1_explanation(
-                "cancelled_before_execution",
-                vec![DecisionPhase::Cancelled],
-            ),
+            build_tier1_explanation("cancelled_before_execution", vec![DecisionPhase::Cancelled]),
         ));
         return ToolResult::error(
             &call.id,
@@ -3928,7 +3927,10 @@ mod tests {
         {
             ToolOutcome::Ready(result) => {
                 assert!(!result.ok);
-                assert!(result.policy_blocked, "read-only write must set policy_blocked");
+                assert!(
+                    result.policy_blocked,
+                    "read-only write must set policy_blocked"
+                );
             }
             other => panic!("expected policy-blocked Ready, got {other:?}"),
         }
@@ -3958,7 +3960,12 @@ mod tests {
                 ..AgentToolSettings::default()
             },
         );
-        match execute_tool(&trusted_ctx, call("read_file", r#"{"path":"../escape.txt"}"#)).await {
+        match execute_tool(
+            &trusted_ctx,
+            call("read_file", r#"{"path":"../escape.txt"}"#),
+        )
+        .await
+        {
             ToolOutcome::Ready(result) => {
                 assert!(!result.ok);
                 assert!(
@@ -3991,8 +3998,14 @@ mod tests {
         assert!(!scratch_ctx.has_workspace);
 
         for (tool_name, args) in [
-            ("write_file", r#"{"path":"main.rs","content":"fn main() {}"}"#),
-            ("edit_file", r#"{"path":"main.rs","old_str":"a","new_str":"b"}"#),
+            (
+                "write_file",
+                r#"{"path":"main.rs","content":"fn main() {}"}"#,
+            ),
+            (
+                "edit_file",
+                r#"{"path":"main.rs","old_str":"a","new_str":"b"}"#,
+            ),
             ("delete_file", r#"{"path":"main.rs"}"#),
             ("bash", r#"{"command":"git status"}"#),
             ("read_file", r#"{"path":"main.rs"}"#),

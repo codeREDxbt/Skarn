@@ -34,16 +34,15 @@ pub use laya::{
     LayaSelfTestReport,
 };
 pub use orchestrator::{
-    ActionExecutor, ApprovalResponse, DecisionOrchestrator, DecisionOutcome,
-    MAX_DECISION_HOPS, TIER1_DEADLINE_MS, TIER2_CLOUD_MAX_DEADLINE_MS, TIER2_MAX_DEADLINE_MS,
+    ActionExecutor, ApprovalResponse, DecisionOrchestrator, DecisionOutcome, MAX_DECISION_HOPS,
+    TIER1_DEADLINE_MS, TIER2_CLOUD_MAX_DEADLINE_MS, TIER2_MAX_DEADLINE_MS,
 };
 pub use policy::{
-    evaluate_policy, CalibrationEntry, CalibrationTable, GrantDecision, PolicyError,
-    PolicyVerdict, RulesBoundaryPolicy, RulesLoadResult, RulesLoader, ScopedGrantEntry,
-    ScopedPolicyStore,
+    evaluate_policy, CalibrationEntry, CalibrationTable, GrantDecision, PolicyError, PolicyVerdict,
+    RulesBoundaryPolicy, RulesLoadResult, RulesLoader, ScopedGrantEntry, ScopedPolicyStore,
 };
 pub use providers::{
-    parse_provider_json, AdversarialMode, AdversarialMockProvider, DecisionCancelToken,
+    parse_provider_json, AdversarialMockProvider, AdversarialMode, DecisionCancelToken,
     DecisionProvider, DeterministicRuleProvider, ScriptedMockProvider,
 };
 pub use shadow::{
@@ -65,8 +64,8 @@ pub use types::{
     RuleScope, RuleSource, SnapshotId, TrustedFrame, ValidationError, WorkspaceSnapshot,
 };
 pub use validator::{
-    canonical_root, de_verbatim, is_secret_path, is_within, rel_display, resolve_rooted,
-    same_path, ActionRegistry, ActionSpec, ValidatedAction, ValidatedDecision,
+    canonical_root, de_verbatim, is_secret_path, is_within, rel_display, resolve_rooted, same_path,
+    ActionRegistry, ActionSpec, ValidatedAction, ValidatedDecision,
 };
 
 const REDACTED: &str = "[REDACTED]";
@@ -241,7 +240,10 @@ fn redact_header_or_kv(input: &str, key_lower: &str) -> String {
                 }
                 let mut end = sep;
                 while end < bytes.len()
-                    && !matches!(bytes[end], b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b'}')
+                    && !matches!(
+                        bytes[end],
+                        b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b'}'
+                    )
                 {
                     end += 1;
                 }
