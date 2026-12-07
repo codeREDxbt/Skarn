@@ -58,12 +58,19 @@ AppPublisher=codeREDxbt
 AppPublisherURL={#RepoUrl}
 AppSupportURL={#RepoUrl}/issues
 DefaultDirName={localappdata}\Programs\{#LegacyAppDirName}
+DefaultGroupName=Skarn
+UsePreviousAppDir=yes
+UsePreviousGroup=yes
+AllowNoIcons=yes
+DirExistsWarning=auto
 ; Per-user install: no admin prompt (RELEASE.md section 2.1).
 PrivilegesRequired=lowest
-; Welcome, Install, Finish - no unnecessary pages (RELEASE.md section 2.2).
-DisableDirPage=yes
-DisableProgramGroupPage=yes
-DisableReadyPage=yes
+; Let the user select the installation path, Start Menu location, and review before installing.
+DisableDirPage=no
+DisableProgramGroupPage=no
+DisableReadyPage=no
+AlwaysShowDirOnReadyPage=yes
+AlwaysShowGroupOnReadyPage=yes
 WizardStyle=modern
 ; In-app updates run this setup with /SILENT /CLOSEAPPLICATIONS while Skarn
 ; may still be writing its settings. Close the running instance before
@@ -120,8 +127,13 @@ Source: "{#MyTargetDir}\vcomp140.dll"; DestDir: "{app}"; Flags: ignoreversion sk
 ; time so an offline local build still works.
 Source: "{#MyTargetDir}\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
 [Icons]
-Name: "{userappdata}\Microsoft\Windows\Start Menu\Programs\Skarn.lnk"; Filename: "{app}\skarn-desktop.exe"; IconFilename: "{app}\skarn.ico"; Comment: "Skarn"
+Name: "{group}\Skarn"; Filename: "{app}\skarn-desktop.exe"; IconFilename: "{app}\skarn.ico"; Comment: "Skarn"
+Name: "{group}\{cm:UninstallProgram,Skarn}"; Filename: "{uninstallexe}"
+Name: "{userdesktop}\Skarn"; Filename: "{app}\skarn-desktop.exe"; IconFilename: "{app}\skarn.ico"; Comment: "Skarn"; Tasks: desktopicon
 
 [Run]
 ; Do not offer to launch into a missing WebView2 runtime; the post-install
