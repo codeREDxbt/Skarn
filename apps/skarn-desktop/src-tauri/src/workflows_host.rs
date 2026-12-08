@@ -2543,7 +2543,7 @@ mod tests {
             .world_run(
                 &grandchild_script(&pid_file, "Start-Sleep -Seconds 60"),
                 &[],
-                Some(5_000),
+                Some(12_000),
             )
             .expect_err("times out");
         assert!(

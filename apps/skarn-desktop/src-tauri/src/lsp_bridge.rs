@@ -93,7 +93,7 @@ struct Shared {
 /// it, but language servers speak the plain form: every path this bridge
 /// stores, compares or sends through the manager is normalized so keys match
 /// the URIs a server echoes back. Other platforms are unchanged.
-fn plain_path(path: &Path) -> PathBuf {
+fn strip_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.as_os_str().to_string_lossy();
@@ -105,6 +105,40 @@ fn plain_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Normalize to a plain canonical path: strip Windows verbatim `\\?\` /
+/// `\\?\UNC\` prefixes and canonicalize the deepest existing ancestor for
+/// absolute paths so 8.3 short names (such as `RUNNER~1` on CI) and
+/// canonicalized workspace roots key identically in every bridge map.
+fn plain_path(path: &Path) -> PathBuf {
+    let plain = strip_verbatim(path);
+    if !plain.is_absolute() {
+        return plain;
+    }
+    let mut probe = plain.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(canon) => {
+                let mut resolved = strip_verbatim(&canon);
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match probe.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    if !probe.pop() {
+                        return plain;
+                    }
+                }
+                None => return plain,
+            },
+            Err(_) => return plain,
+        }
+    }
 }
 
 /// The LSP manager plus the bookkeeping the protocol needs.
@@ -1365,5 +1399,37 @@ mod tests {
             "a closed bridge reports nothing"
         );
         assert!(bridge.server_states().is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn aliased_root_matches_canonical_workspace_diagnostics() {
+        let holder = tempfile::tempdir().expect("holder");
+        let real_ws = holder.path().join("real-workspace");
+        std::fs::create_dir_all(&real_ws).expect("mkdir");
+        let alias_ws = holder.path().join("alias-workspace");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias_ws)
+            .arg(&real_ws)
+            .output()
+            .expect("spawn cmd");
+        if !status.status.success() {
+            eprintln!("skipping: cannot create junctions on this host");
+            return;
+        }
+
+        let canonical = std::fs::canonicalize(&real_ws).expect("canonical");
+        let (emit, _) = capture();
+        let bridge =
+            LspBridge::start_with_config(canonical, emit, quiet_config(LspServerPaths::default()));
+        // Inject diagnostics for a not-yet-created file using the uncanonicalized alias path.
+        bridge.inject_diagnostics(
+            alias_ws.join("src").join("main.rs"),
+            vec![diagnostic(1, 0, LspSeverity::Error)],
+        );
+        let snapshot = bridge.diagnostics();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].path.as_str(), "src/main.rs");
     }
 }
