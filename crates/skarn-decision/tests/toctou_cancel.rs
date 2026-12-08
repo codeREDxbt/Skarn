@@ -636,3 +636,74 @@ fn checkpoint_bounded_retention_gc_prunes_beyond_50_turns_and_byte_cap() {
     let remaining = small_store.list_workspace_turns("ws-bytes").expect("list");
     assert!(remaining.len() < 10);
 }
+
+#[test]
+#[cfg(windows)]
+fn aliased_workspace_root_preserves_rel_display_and_checkpoint_undo() {
+    let holder = tempfile::tempdir().expect("holder");
+    let real_ws = holder.path().join("real-workspace");
+    let outside = tempfile::tempdir().expect("outside");
+    let ckpt_dir = tempfile::tempdir().expect("ckpt");
+    std::fs::create_dir_all(&real_ws).expect("mkdir");
+    std::fs::write(real_ws.join("b.txt"), b"b-human-edited").expect("write b");
+    std::fs::write(outside.path().join("secret.txt"), b"secret").expect("write secret");
+
+    let alias_ws = holder.path().join("alias-workspace");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias_ws)
+        .arg(&real_ws)
+        .output()
+        .expect("spawn cmd");
+    if !status.status.success() {
+        eprintln!("skipping: cannot create junctions on this host");
+        return;
+    }
+    let inner_link = real_ws.join("escape-link");
+    let inner_status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&inner_link)
+        .arg(outside.path())
+        .output()
+        .expect("spawn cmd");
+    if !inner_status.status.success() {
+        eprintln!("skipping: cannot create junctions on this host");
+        return;
+    }
+
+    let resolved = skarn_decision::resolve_rooted(&alias_ws, "b.txt").expect("in-workspace");
+    assert_eq!(skarn_decision::rel_display(&alias_ws, &resolved), "b.txt");
+    let abs_resolved =
+        skarn_decision::resolve_rooted(&alias_ws, &alias_ws.join("b.txt").to_string_lossy())
+            .expect("abs inside aliased root");
+    assert_eq!(
+        skarn_decision::rel_display(&alias_ws, &abs_resolved),
+        "b.txt"
+    );
+    assert!(skarn_decision::same_path(&alias_ws, &real_ws));
+
+    let store = TurnCheckpointStore::new(ckpt_dir.path());
+    store
+        .record_turn(
+            "ws-alias",
+            "sess-1",
+            "turn-1",
+            1_000,
+            &[TurnFileChange {
+                rel_path: "b.txt".to_owned(),
+                before_bytes: Some(b"b-before".to_vec()),
+                after_bytes: Some(b"b-after".to_vec()),
+            }],
+        )
+        .expect("record");
+    let err = store
+        .undo_turn(&alias_ws, "ws-alias", "sess-1", "turn-1", None)
+        .expect_err("conflict preflight must report workspace-relative path");
+    assert!(
+        matches!(err, CheckpointError::Conflict(ref c) if c.len() == 1 && c[0].rel_path == "b.txt")
+    );
+
+    let escape = skarn_decision::resolve_rooted(&alias_ws, "escape-link/secret.txt")
+        .expect_err("inner link escape through aliased root");
+    assert_eq!(escape.code, "symlink_escape");
+}

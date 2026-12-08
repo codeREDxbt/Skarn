@@ -57,14 +57,22 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    is_within(a, b) && is_within(b, a)
+    if is_within(a, b) && is_within(b, a) {
+        return true;
+    }
+    let ca = canonical_root(a);
+    let cb = canonical_root(b);
+    is_within(&ca, &cb) && is_within(&cb, &ca)
 }
 
 pub fn rel_display(root: &Path, path: &Path) -> String {
     let plain = de_verbatim(path);
     let root_plain = de_verbatim(root);
-    let rel = plain
-        .strip_prefix(&root_plain)
+    let stripped = plain.strip_prefix(&root_plain).ok().or_else(|| {
+        let canon_root = canonical_root(root);
+        plain.strip_prefix(&canon_root).ok()
+    });
+    let rel = stripped
         .unwrap_or(&plain)
         .to_string_lossy()
         .replace('\\', "/");
@@ -155,7 +163,7 @@ pub fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, ValidationErro
         }
     }
 
-    if !is_within(&canon_root, &norm) {
+    if !is_within(root, &norm) && !is_within(&canon_root, &norm) {
         return Err(ValidationError::new(
             "path_escape",
             "path",
