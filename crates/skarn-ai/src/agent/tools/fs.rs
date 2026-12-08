@@ -1534,14 +1534,14 @@ mod tests {
         touch(&root, "src/main.rs", "fn main() {}\n");
         let resolved = resolve_rooted(&root, "src/main.rs").expect("inside root");
         assert!(resolved.is_file());
-        assert!(is_within(&root, &resolved));
+        assert!(is_within(&canonical_root(&root), &resolved));
     }
 
     #[test]
     fn s17_2_dot_resolves_to_the_root_itself() {
         let root = temp_root("path-dot");
         let resolved = resolve_rooted(&root, ".").expect("root");
-        assert!(is_within(&root, &resolved));
+        assert!(is_within(&canonical_root(&root), &resolved));
     }
 
     #[test]
