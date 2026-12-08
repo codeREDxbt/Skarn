@@ -213,7 +213,11 @@ pub(crate) fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, String>
     }
 
     // Containment check #1: lexical (catches traversal and absolute escape).
-    if !is_within(root, &norm) {
+    // Accept either the caller-supplied root or its canonical form so callers
+    // passing a non-canonical workspace root (for example a Windows 8.3 short
+    // path or symlinked temp directory) still match canonicalized paths inside it.
+    let canon_root = canonical_root(root);
+    if !is_within(root, &norm) && !is_within(&canon_root, &norm) {
         return Err(escape());
     }
 
@@ -229,7 +233,7 @@ pub(crate) fn resolve_rooted(root: &Path, user: &str) -> Result<PathBuf, String>
                 for part in tail.iter().rev() {
                     resolved.push(part);
                 }
-                if !is_within(root, &resolved) {
+                if !is_within(&canon_root, &resolved) {
                     return Err(format!(
                         "path `{user}` resolves through a link outside the workspace root"
                     ));
@@ -278,6 +282,12 @@ fn is_within(root: &Path, candidate: &Path) -> bool {
     }
 }
 
+/// Resolve `root` to its canonical path when it exists on disk so symlink/8.3
+/// short-name aliases on the workspace root itself do not break containment.
+fn canonical_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 /// Case-insensitive-on-Windows path equality (verbatim prefixes
 /// stripped) — the "is this the workspace root itself?" refusal check.
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -302,8 +312,13 @@ pub(crate) fn de_verbatim(path: &Path) -> PathBuf {
 /// (forward slashes, verbatim prefix stripped).
 pub(crate) fn rel_display(root: &Path, path: &Path) -> String {
     let plain = de_verbatim(path);
-    let rel = plain
-        .strip_prefix(de_verbatim(root))
+    let plain_root = de_verbatim(root);
+    let stripped = plain.strip_prefix(&plain_root).ok().or_else(|| {
+        let canon = std::fs::canonicalize(root).ok()?;
+        let plain_canon = de_verbatim(&canon);
+        plain.strip_prefix(&plain_canon).ok()
+    });
+    let rel = stripped
         .unwrap_or(&plain)
         .to_string_lossy()
         .replace('\\', "/");
@@ -692,7 +707,7 @@ pub(crate) fn plan_write(
 ) -> Result<(String, String), String> {
     let resolved = resolve_rooted(root, path)?;
     reject_secret(root, &resolved)?;
-    if same_path(&resolved, root) {
+    if same_path(&resolved, &canonical_root(root)) {
         return Err("refusing to operate on the workspace root itself".to_owned());
     }
     if resolved.is_dir() {
@@ -751,7 +766,7 @@ pub(crate) fn plan_edit(
 ) -> Result<(String, String), String> {
     let resolved = resolve_rooted(root, path)?;
     reject_secret(root, &resolved)?;
-    if same_path(&resolved, root) {
+    if same_path(&resolved, &canonical_root(root)) {
         return Err("refusing to operate on the workspace root itself".to_owned());
     }
     if !resolved.is_file() {
@@ -1012,7 +1027,7 @@ pub(crate) fn apply_delete_cas(
         }
     };
     let rel = rel_display(root, &resolved);
-    if same_path(&resolved, root) {
+    if same_path(&resolved, &canonical_root(root)) {
         return CasMutationResult {
             tool_result: ToolResult::policy_blocked(
                 id,
@@ -1616,6 +1631,54 @@ mod tests {
         }
         let err = resolve_rooted(&root, "escape.rs").expect_err("symlink escape");
         assert!(err.contains("outside the workspace root"), "got: {err}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn s17_2_non_canonical_workspace_root_alias_resolves_and_keeps_guardrails() {
+        let holder = temp_root("path-root-alias");
+        let real_ws = holder.join("real-workspace");
+        let outside = temp_root("path-root-alias-outside");
+        touch(&real_ws, "src/main.rs", "fn main() {}\n");
+        touch(&outside, "secret.txt", "secrets");
+
+        let alias_ws = holder.join("alias-workspace");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias_ws)
+            .arg(&real_ws)
+            .output()
+            .expect("spawn cmd");
+        if !status.status.success() {
+            eprintln!("skipping: cannot create junctions on this host");
+            return;
+        }
+        let inner_link = real_ws.join("escape-link");
+        let inner_status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&inner_link)
+            .arg(&outside)
+            .output()
+            .expect("spawn cmd");
+        if !inner_status.status.success() {
+            eprintln!("skipping: cannot create junctions on this host");
+            return;
+        }
+
+        // Uncanonicalized workspace root alias (junction / 8.3 short-path analog):
+        // in-workspace files resolve and display relative to the workspace root,
+        // deleting `.` is still refused, and inner links pointing outside still fail.
+        let resolved = resolve_rooted(&alias_ws, "src/main.rs").expect("in-workspace file");
+        assert_eq!(rel_display(&alias_ws, &resolved), "src/main.rs");
+        assert!(read(&alias_ws, "src/main.rs").ok);
+        let del_root = apply_delete(&alias_ws, "call_root", ".");
+        assert!(del_root.policy_blocked);
+        let escape = resolve_rooted(&alias_ws, "escape-link/secret.txt")
+            .expect_err("inner link escape through aliased root");
+        assert!(
+            escape.contains("outside the workspace root"),
+            "got: {escape}"
+        );
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub const MAX_SCANNED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Wall-clock budget for one search. The engine returns partial results when
 /// it expires, so a search can never hold the workspace lock for minutes.
-pub const SEARCH_DEADLINE: Duration = Duration::from_secs(10);
+pub const SEARCH_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The longest single line the built-in scanner buffers. This is a
 /// memory-safety guard, not a file-size limit: files of any size are
@@ -492,6 +492,7 @@ fn run_rg_source(
         .arg("--")
         .arg(source)
         .arg(root)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -571,13 +572,14 @@ fn run_rg_source(
     drop(killer); // release the watchdog; the child is already reaped
     let _ = watchdog.join();
     let stderr = stderr_reader.join().unwrap_or_default();
-    if cancel.is_cancelled() || Instant::now() >= deadline {
+    if cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
+    let timed_out = Instant::now() >= deadline;
     // rg exits 1 for "no matches" (a normal outcome); anything other than
     // 0/1 is a real failure to surface (no silent fallback — PLAN.md §8).
     // A deliberate kill after a cap (hits, bytes, deadline) is not a failure.
-    if !capped && !status.success() && status.code() != Some(1) {
+    if !capped && !timed_out && !status.success() && status.code() != Some(1) {
         return Err(SearchError::Rg(format!(
             "exit {}: {}",
             status

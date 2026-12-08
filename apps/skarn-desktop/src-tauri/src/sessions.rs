@@ -13557,7 +13557,12 @@ mod tests {
 
         // 2. Destructive delete_file NEVER carries auto_continue question_timeout & rejects AllowProject.
         let d_approval = wait_for_new_approval(&state, Some(q_approval.approval_id.as_str()));
-        let d_events = state.events_after(0);
+        let d_events = wait_for(&state, |event| {
+            matches!(
+                &event.payload,
+                FrontendEvent::ApprovalNeeded(dto) if dto.approval_id == d_approval.approval_id
+            )
+        });
         let d_card = d_events
             .iter()
             .rev()

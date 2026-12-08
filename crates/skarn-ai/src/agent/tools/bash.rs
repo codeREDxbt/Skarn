@@ -700,7 +700,7 @@ mod tests {
         )
         .await;
         assert!(result.ok, "{}", result.content);
-        let plain = de_verbatim(&root).to_string_lossy().to_string();
+        let plain = de_verbatim(&ctx.root).to_string_lossy().to_string();
         let sub = format!("{}\\sub", plain);
         assert!(
             result.content.contains(&sub),
