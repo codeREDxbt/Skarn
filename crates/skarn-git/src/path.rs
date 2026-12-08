@@ -13,10 +13,13 @@ use crate::GitError;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Strip the `\\?\` extended-length prefix Windows APIs can produce, so
-/// user-visible paths and git's workdir compare equal.
+/// Strip the `\\?\` / `\\?\UNC\` extended-length prefix Windows APIs can
+/// produce, so user-visible paths and git's workdir compare equal.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
     let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
     PathBuf::from(stripped)
 }
@@ -48,8 +51,7 @@ pub(crate) fn checked_relative(workdir: &Path, path: &Path) -> Result<PathBuf, G
         original.clone()
     };
     let clean = clean_relative(&raw, path)?;
-    let abs = workdir.join(&clean);
-    verify_canonical(workdir, &abs, path)?;
+    verify_canonical(workdir, &clean, path)?;
     Ok(clean)
 }
 
@@ -59,13 +61,53 @@ fn escape(path: &Path) -> GitError {
     }
 }
 
+/// Canonicalize the deepest existing ancestor of an absolute `path` and rejoin
+/// any non-existent tail so Windows 8.3 short-path aliases (`RUNNER~1`) and
+/// symlinked parent directories compare identically to `workdir`.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let plain = normalize(path);
+    if !plain.is_absolute() {
+        return plain;
+    }
+    let mut probe = plain.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&probe) {
+            Ok(canon) => {
+                let mut resolved = normalize(&canon);
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match probe.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    if !probe.pop() {
+                        return plain;
+                    }
+                }
+                None => return plain,
+            },
+            Err(_) => return plain,
+        }
+    }
+}
+
 /// Strip a work directory prefix from an absolute path. Windows folds case
 /// and both separator styles; the sibling guard ("repo" vs "repository") is
 /// the component-count boundary, and the remainder keeps its original case.
+/// Falls back to canonicalized existing prefixes when callers pass an alias
+/// (such as a Windows 8.3 short path) that differs from git's workdir.
 fn relative_to(workdir: &Path, absolute: &Path) -> Option<PathBuf> {
-    let workdir = normalize(workdir);
-    let absolute = normalize(absolute);
-    if let Ok(rest) = absolute.strip_prefix(&workdir) {
+    if let Some(rest) = strip_workdir_components(&normalize(workdir), &normalize(absolute)) {
+        return Some(rest);
+    }
+    strip_workdir_components(&canonical_prefix(workdir), &canonical_prefix(absolute))
+}
+
+fn strip_workdir_components(workdir: &Path, absolute: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = absolute.strip_prefix(workdir) {
         if !rest.as_os_str().is_empty() {
             return Some(rest.to_path_buf());
         }
@@ -120,15 +162,15 @@ fn clean_relative(rel: &Path, original: &Path) -> Result<PathBuf, GitError> {
     Ok(forward_slashes(&out))
 }
 
-/// Canonicalize the deepest existing ancestor of `abs` and require it to stay
-/// under the canonical work tree. A path whose parents do not exist yet is
-/// accepted on the lexical check alone (there is nothing to traverse).
-fn verify_canonical(workdir: &Path, abs: &Path, original: &Path) -> Result<(), GitError> {
+/// Canonicalize the deepest existing ancestor of `workdir/clean` and require
+/// it to stay under the canonical work tree. A path whose parents do not exist
+/// yet is accepted on the lexical check alone (there is nothing to traverse).
+fn verify_canonical(workdir: &Path, clean: &Path, original: &Path) -> Result<(), GitError> {
     let workdir_canon = fs::canonicalize(workdir)
         .map(|path| normalize(&path))
         .unwrap_or_else(|_| normalize(workdir));
     let workdir_folded = fold(&workdir_canon);
-    let mut probe = normalize(abs);
+    let mut probe = workdir_canon.join(clean);
     loop {
         if !is_within(&workdir_folded, &fold(&probe)) && fold(&probe) != workdir_folded {
             // Walked above the work tree without finding an existing entry:
@@ -195,5 +237,52 @@ mod tests {
         } else {
             assert_eq!(folded, "C:/Repo/Src/A.RS");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn aliased_workdir_resolves_in_tree_and_rejects_escapes() {
+        let holder = tempfile::tempdir().expect("holder");
+        let real_ws = holder.path().join("real-repo");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::create_dir_all(&real_ws).expect("mkdir");
+        fs::write(real_ws.join("a.txt"), "ok").expect("write a");
+        fs::write(outside.path().join("secret.txt"), "secret").expect("write secret");
+
+        let alias_ws = holder.path().join("alias-repo");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias_ws)
+            .arg(&real_ws)
+            .output()
+            .expect("spawn cmd");
+        if !status.status.success() {
+            eprintln!("skipping: cannot create junctions on this host");
+            return;
+        }
+        let inner_link = real_ws.join("escape-link");
+        let inner_status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&inner_link)
+            .arg(outside.path())
+            .output()
+            .expect("spawn cmd");
+        if !inner_status.status.success() {
+            eprintln!("skipping: cannot create junctions on this host");
+            return;
+        }
+
+        let canon_ws = normalize(&fs::canonicalize(&real_ws).expect("canonical"));
+        assert_eq!(
+            checked_relative(&canon_ws, &alias_ws.join("a.txt")).unwrap(),
+            PathBuf::from("a.txt")
+        );
+        assert_eq!(
+            checked_relative(&canon_ws, &alias_ws.join("new/nested.txt")).unwrap(),
+            PathBuf::from("new/nested.txt")
+        );
+        assert!(checked_relative(&canon_ws, &alias_ws.join(".git/config")).is_err());
+        assert!(checked_relative(&canon_ws, &alias_ws.join("escape-link/secret.txt")).is_err());
+        assert!(checked_relative(&alias_ws, Path::new("escape-link/secret.txt")).is_err());
     }
 }

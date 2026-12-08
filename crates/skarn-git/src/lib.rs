@@ -455,6 +455,14 @@ mod tests {
         fs::write(path, text).expect("write");
     }
 
+    /// Canonical root matching what `GitRepo::open` normalizes on disk
+    /// (resolving symlinks and Windows 8.3 short paths such as `RUNNER~1`).
+    fn canonical_dir(dir: &tempfile::TempDir) -> PathBuf {
+        fs::canonicalize(dir.path())
+            .map(|p| path::normalize(&p))
+            .unwrap_or_else(|_| dir.path().to_path_buf())
+    }
+
     /// Commit everything currently in the workdir (helper for setup).
     fn commit_all(repo: &GitRepo, message: &str) -> git2::Oid {
         let status = repo.status().expect("status");
@@ -488,7 +496,7 @@ mod tests {
         assert!(!entry.is_staged());
         assert_eq!(entry.letter(), '?');
         // The abs path is the workdir join — the key the file tree matches on.
-        assert_eq!(entry.abs_path, dir.path().join("notes.txt"));
+        assert_eq!(entry.abs_path, canonical_dir(&dir).join("notes.txt"));
     }
 
     #[test]
@@ -844,11 +852,12 @@ mod tests {
     fn open_discovers_the_repo_from_a_subdirectory_and_rejects_non_repos() {
         let (dir, repo) = init_repo();
         write(&dir, "sub/nested.txt", "x");
-        assert_eq!(repo.workdir(), dir.path());
+        let expected = canonical_dir(&dir);
+        assert_eq!(repo.workdir(), expected);
 
         // Opening from deep inside finds the same workdir.
         let nested = GitRepo::open(&dir.path().join("sub")).expect("discover");
-        assert_eq!(nested.workdir(), dir.path());
+        assert_eq!(nested.workdir(), expected);
         let status = nested.status().expect("status");
         assert_eq!(find_entry(&status, "sub/nested.txt").letter(), '?');
 
@@ -1220,7 +1229,10 @@ mod tests {
         // The status snapshot reports the conflict as its own list: a stage-0
         // free path is not a normal `entries` row, so the panel needs it here.
         let conflicted = repo.status().expect("status");
-        assert_eq!(conflicted.conflicts, vec![dir.path().join("conflict.txt")]);
+        assert_eq!(
+            conflicted.conflicts,
+            vec![canonical_dir(&dir).join("conflict.txt")]
+        );
         assert!(conflicted.entries.is_empty());
         assert!(conflicted.is_dirty());
         assert_eq!(conflicted.changed_count(), 1);
