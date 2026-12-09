@@ -44,7 +44,7 @@ futures-util = "0.3"
 # hands the file to the OS. A pure-Rust digest keeps the Windows build
 # free of native crypto dependencies.
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # LSP client types (skarn-lsp): PLAN.md §4.5 — thin client, no tower-lsp.
 lsp-types = "0.97"
 # Git bindings (skarn-git): PLAN.md §4.6 — vendored libgit2 so Windows
