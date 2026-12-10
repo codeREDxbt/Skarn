@@ -44,7 +44,7 @@ impl NavigationState {
 
 #[derive(Default)]
 pub struct AgentsWindowState {
-    opening: tokio::sync::Mutex<()>,
+    opening: Mutex<()>,
     navigation: Mutex<NavigationState>,
     geometry: Mutex<Option<Geometry>>,
     main_closing: AtomicBool,
@@ -137,12 +137,43 @@ async fn navigation_target(
     })
 }
 
-fn focus(window: &tauri::WebviewWindow) -> Result<(), ProtocolErrorDto> {
+fn focus<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Result<(), ProtocolErrorDto> {
     window
         .unminimize()
         .and_then(|_| window.show())
         .and_then(|_| window.set_focus())
         .map_err(|cause| error("window_failed", cause.to_string()))
+}
+
+pub fn ensure_agents_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<tauri::WebviewWindow<R>, ProtocolErrorDto> {
+    if app
+        .try_state::<crate::window_lifecycle::WindowLifecycleState>()
+        .is_some_and(|wl| wl.is_explicit_quit())
+    {
+        return Err(error("app_closing", "Skarn is shutting down."));
+    }
+    let lifecycle = app.state::<AgentsWindowState>();
+    let agents = {
+        let _opening = lifecycle.opening.lock().unwrap_or_else(|p| p.into_inner());
+        match app.get_webview_window(LABEL) {
+            Some(agents) => agents,
+            None => {
+                {
+                    let mut navigation = lifecycle
+                        .navigation
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    navigation.ready = false;
+                    navigation.pending = None;
+                }
+                build_window(app)?
+            }
+        }
+    };
+    focus(&agents)?;
+    Ok(agents)
 }
 
 #[tauri::command]
@@ -156,36 +187,43 @@ pub async fn open_agents_window(
     workspace_id: Option<String>,
 ) -> Result<(), ProtocolErrorDto> {
     authorize(&window)?;
-    let target = navigation_target(&state, session_id, child_id, workspace_id).await?;
-    let _opening = lifecycle.opening.lock().await;
-    if lifecycle.main_closing.load(Ordering::SeqCst) {
-        return Err(error("app_closing", "The editor is closing."));
+    if app
+        .try_state::<crate::window_lifecycle::WindowLifecycleState>()
+        .is_some_and(|wl| wl.is_explicit_quit())
+    {
+        return Err(error("app_closing", "Skarn is shutting down."));
     }
-    let agents = match app.get_webview_window(LABEL) {
-        Some(agents) => {
-            let mut navigation = lifecycle
-                .navigation
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(target) = navigation.accept(target) {
-                app.emit_to(LABEL, "skarn://agents-navigate", &target)
-                    .map_err(|cause| error("navigation_failed", cause.to_string()))?;
-            }
-            agents
-        }
-        None => {
-            {
+    let target = navigation_target(&state, session_id, child_id, workspace_id).await?;
+    let agents = {
+        let _opening = lifecycle.opening.lock().unwrap_or_else(|p| p.into_inner());
+        match app.get_webview_window(LABEL) {
+            Some(agents) => {
                 let mut navigation = lifecycle
                     .navigation
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                navigation.ready = false;
-                navigation.pending = Some(target);
+                if let Some(target) = navigation.accept(target) {
+                    app.emit_to(LABEL, "skarn://agents-navigate", &target)
+                        .map_err(|cause| error("navigation_failed", cause.to_string()))?;
+                }
+                agents
             }
-            build_window(&app)?
+            None => {
+                {
+                    let mut navigation = lifecycle
+                        .navigation
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    navigation.ready = false;
+                    navigation.pending = Some(target);
+                }
+                build_window(&app)?
+            }
         }
     };
-    focus(&agents)
+    focus(&agents)?;
+    state.record_surface_focus(&app, crate::window_lifecycle::AppSurface::Agents);
+    Ok(())
 }
 
 #[tauri::command]
@@ -210,12 +248,12 @@ pub fn agents_window_ready(
 pub fn focus_editor_window(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopState>,
 ) -> Result<(), ProtocolErrorDto> {
     authorize(&window)?;
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| error("window_missing", "The editor window is unavailable."))?;
-    focus(&main)
+    crate::window_lifecycle::ensure_editor_window(&app)?;
+    state.record_surface_focus(&app, crate::window_lifecycle::AppSurface::Editor);
+    Ok(())
 }
 
 #[tauri::command]
@@ -228,12 +266,22 @@ pub async fn show_session_in_main_window(
 ) -> Result<(), ProtocolErrorDto> {
     authorize(&window)?;
     let target = navigation_target(&state, Some(session_id), None, workspace_id).await?;
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| error("window_missing", "The editor window is unavailable."))?;
-    app.emit_to("main", "skarn://main-session-navigate", &target)
-        .map_err(|cause| error("navigation_failed", cause.to_string()))?;
-    focus(&main)
+    if let Some(main) = app.get_webview_window("main") {
+        app.emit_to("main", "skarn://main-session-navigate", &target)
+            .map_err(|cause| error("navigation_failed", cause.to_string()))?;
+        focus(&main)?;
+    } else {
+        if let Some(ref sid) = target.session_id {
+            if let Ok(parsed) = skarn_protocol::SessionId::new(sid.clone()) {
+                let _ = state.switch_session_for_window(&app, &parsed);
+            }
+        }
+        let main = crate::window_lifecycle::ensure_editor_window(&app)?;
+        let _ = app.emit_to("main", "skarn://main-session-navigate", &target);
+        focus(&main)?;
+    }
+    state.record_surface_focus(&app, crate::window_lifecycle::AppSurface::Editor);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -297,7 +345,9 @@ fn geometry_path() -> Option<std::path::PathBuf> {
         .map(|dir| dir.join("agents-window.json"))
 }
 
-fn build_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, ProtocolErrorDto> {
+fn build_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<tauri::WebviewWindow<R>, ProtocolErrorDto> {
     let saved = geometry_path()
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Geometry>(&bytes).ok());
@@ -401,7 +451,7 @@ fn build_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, Protocol
 
 /// Keep the last normal bounds while maximized/minimized. Persist only on
 /// close, never on each resize and never in the editor's workspace layout.
-pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
     if window.label() != LABEL {
         return;
     }
@@ -424,7 +474,7 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     }
 }
 
-fn capture_geometry(window: &tauri::Window) {
+fn capture_geometry<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let lifecycle = window.state::<AgentsWindowState>();
     let mut saved = lifecycle.geometry.lock().unwrap_or_else(|p| p.into_inner());
     let maximized = window.is_maximized().unwrap_or(false);
@@ -451,7 +501,7 @@ fn capture_geometry(window: &tauri::Window) {
     }
 }
 
-fn persist_geometry(app: &tauri::AppHandle) {
+fn persist_geometry<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let geometry = *app
         .state::<AgentsWindowState>()
         .geometry
@@ -467,11 +517,11 @@ fn persist_geometry(app: &tauri::AppHandle) {
     }
 }
 
-pub fn close_for_main_shutdown(app: &tauri::AppHandle) {
+#[cfg_attr(test, allow(dead_code))]
+pub fn persist_geometry_if_open<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(agents) = app.get_webview_window(LABEL) {
         capture_geometry(&agents.as_ref().window());
         persist_geometry(app);
-        let _ = agents.destroy();
     }
 }
 

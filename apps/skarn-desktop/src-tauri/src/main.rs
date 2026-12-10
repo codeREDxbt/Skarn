@@ -16,6 +16,7 @@ mod sessions;
 mod state;
 mod terminal;
 mod updates;
+mod window_lifecycle;
 mod workflow_broker;
 mod workflow_command;
 mod workflows_host;
@@ -27,7 +28,9 @@ use tauri::Manager;
 /// Native Save / Discard / Cancel prompt for the close path. Lives in the
 /// shell (not the WebView) so the prompt still appears while the editor is
 /// dirty and no IPC is allowed to run.
-fn prompt_close_choice(dirty: &[skarn_protocol::BufferSnapshotDto]) -> state::CloseChoice {
+pub(crate) fn prompt_close_choice(
+    dirty: &[skarn_protocol::BufferSnapshotDto],
+) -> state::CloseChoice {
     const MAX_LISTED: usize = 8;
     let mut description = format!(
         "{} unsaved {}:\n\n",
@@ -162,12 +165,20 @@ fn main() {
         // on an associated text file) hands its argv to this one and exits.
         // Without it, both processes race for the same WebView2 profile and one
         // dies during setup with a blank/frozen window.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let cli_override =
+                window_lifecycle::parse_cli_surface_override(argv.iter().skip(1));
+            let editor_open = app.get_webview_window(window_lifecycle::EDITOR_LABEL).is_some();
+            let agents_open = app.get_webview_window(window_lifecycle::AGENTS_LABEL).is_some();
+            let desktop = app.state::<state::DesktopState>();
+            let target = window_lifecycle::resolve_single_instance_surface(
+                cli_override,
+                editor_open,
+                agents_open,
+                desktop.startup_mode(),
+                &desktop.last_active_surface(),
+            );
+            let _ = window_lifecycle::open_surface_window(app, target);
         }))
         // About-dialog links leave through `FrontendCommand::OpenExternal`
         // (state.rs), which allowlists the host and calls this plugin's
@@ -182,51 +193,109 @@ fn main() {
         .manage(state)
         .manage(agents_preferences::AgentPreferencesState::default())
         .manage(agents_window::AgentsWindowState::default())
-        // §3.3 (docs/ui/PHASE_Z2_ARCHITECTURE.md): the close path runs in Rust
-        // on `CloseRequested` — an IPC command cannot be guaranteed to flush
-        // during webview teardown (WebView2 `beforeunload` is unreliable), so
-        // the process that owns the files does the writes. Dirty buffers get a
-        // native Save / Discard / Cancel prompt; cancel and failed saves call
-        // `prevent_close`, so edits are never silently lost. The layout save
-        // stays best-effort after the close is allowed.
+        .manage(window_lifecycle::WindowLifecycleState::default())
+        // Peer window lifecycle:
+        // - Closing the editor window prompts on dirty buffers and never closes
+        //   the Agents window.
+        // - Closing the Agents window never affects the editor window.
+        // - The process only exits when the last open surface closes AND
+        //   `keep_running_in_tray == false`.
         .on_window_event(|window, event| {
             agents_window::on_window_event(window, event);
-            if window.label() != "main" {
-                return;
+            if let tauri::WindowEvent::Focused(true) = event {
+                let app_state = window.app_handle().state::<state::DesktopState>();
+                match window.label() {
+                    window_lifecycle::EDITOR_LABEL => {
+                        app_state.record_surface_focus(
+                            window.app_handle(),
+                            window_lifecycle::AppSurface::Editor,
+                        );
+                    }
+                    window_lifecycle::AGENTS_LABEL => {
+                        app_state.record_surface_focus(
+                            window.app_handle(),
+                            window_lifecycle::AppSurface::Agents,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && window.label() == window_lifecycle::EDITOR_LABEL
+            {
+                window
+                    .state::<agents_window::AgentsWindowState>()
+                    .cancel_main_close();
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let lifecycle = window.state::<agents_window::AgentsWindowState>();
-                if !lifecycle.begin_main_close() {
-                    api.prevent_close();
-                    return;
-                }
-                let app_state = window.app_handle().state::<state::DesktopState>();
-                match app_state.handle_close_request(prompt_close_choice) {
-                    state::CloseOutcome::Close { .. } => {
-                        // Best effort: the layout must never block a close.
-                        let _ = app_state.persist_layout();
-                        // The app is going away: stop every ConPTY session and
-                        // its process tree now rather than leaving them to the
-                        // OS handle close.
-                        app_state.shutdown_terminals();
-                        agents_window::close_for_main_shutdown(window.app_handle());
-                        window.app_handle().exit(0);
+                match window.label() {
+                    window_lifecycle::EDITOR_LABEL => {
+                        let lifecycle = window.state::<agents_window::AgentsWindowState>();
+                        if !lifecycle.begin_main_close() {
+                            api.prevent_close();
+                            return;
+                        }
+                        let app_state = window.app_handle().state::<state::DesktopState>();
+                        match app_state.handle_close_request(prompt_close_choice) {
+                            state::CloseOutcome::Close { .. } => {
+                                // Best effort: the layout must never block a close.
+                                let _ = app_state.persist_layout();
+                                // Editor owns interactive ConPTY sessions.
+                                app_state.shutdown_terminals();
+                                let agents_open = window
+                                    .app_handle()
+                                    .get_webview_window(window_lifecycle::AGENTS_LABEL)
+                                    .is_some();
+                                if window_lifecycle::should_exit_on_window_close(
+                                    window_lifecycle::AppSurface::Editor,
+                                    true,
+                                    agents_open,
+                                    app_state.keep_running_in_tray(),
+                                ) {
+                                    window
+                                        .state::<window_lifecycle::WindowLifecycleState>()
+                                        .set_explicit_quit(true);
+                                    window.app_handle().exit(0);
+                                }
+                            }
+                            state::CloseOutcome::Stay => {
+                                lifecycle.cancel_main_close();
+                                api.prevent_close();
+                            }
+                            state::CloseOutcome::SaveFailed { saved, message } => {
+                                lifecycle.cancel_main_close();
+                                api.prevent_close();
+                                let _ = rfd::MessageDialog::new()
+                                    .set_title("Could not save")
+                                    .set_description(format!(
+                                        "{message}\n\n{saved} buffer(s) were already saved. The window stays open."
+                                    ))
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
+                        }
                     }
-                    state::CloseOutcome::Stay => {
-                        lifecycle.cancel_main_close();
-                        api.prevent_close();
+                    window_lifecycle::AGENTS_LABEL => {
+                        let app_state = window.app_handle().state::<state::DesktopState>();
+                        let editor_open = window
+                            .app_handle()
+                            .get_webview_window(window_lifecycle::EDITOR_LABEL)
+                            .is_some();
+                        if window_lifecycle::should_exit_on_window_close(
+                            window_lifecycle::AppSurface::Agents,
+                            editor_open,
+                            true,
+                            app_state.keep_running_in_tray(),
+                        ) {
+                            let _ = app_state.persist_layout();
+                            app_state.shutdown_terminals();
+                            window
+                                .state::<window_lifecycle::WindowLifecycleState>()
+                                .set_explicit_quit(true);
+                            window.app_handle().exit(0);
+                        }
                     }
-                    state::CloseOutcome::SaveFailed { saved, message } => {
-                        lifecycle.cancel_main_close();
-                        api.prevent_close();
-                        let _ = rfd::MessageDialog::new()
-                            .set_title("Could not save")
-                            .set_description(format!(
-                                "{message}\n\n{saved} buffer(s) were already saved. The window stays open."
-                            ))
-                            .set_buttons(rfd::MessageButtons::Ok)
-                            .show();
-                    }
+                    _ => {}
                 }
             }
         })
@@ -242,31 +311,27 @@ fn main() {
                     }
                 }
             }
-            #[cfg(debug_assertions)]
-            let webview_url = tauri::WebviewUrl::default();
-            #[cfg(not(debug_assertions))]
-            let webview_url = tauri::WebviewUrl::App("index.html".into());
 
-            let window = tauri::WebviewWindowBuilder::new(app, "main", webview_url)
-                .title("Skarn")
-                .inner_size(1440.0, 900.0)
-                .min_inner_size(960.0, 640.0)
-                .center()
-                // §6.3: the builder is authoritative for this manually created
-                // window — tauri.conf.json mirrors it for the same reason the
-                // existing code duplicates title/size in both places.
-                .decorations(false)
-                .visible(true)
-                .skip_taskbar(false)
-                .devtools(true)
-                .on_navigation(security::allow_shell_navigation)
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                .build()?;
+            let desktop = app.state::<state::DesktopState>().inner().clone();
+            if desktop.keep_running_in_tray() {
+                if let Err(err) = window_lifecycle::sync_tray_icon(app.handle(), true) {
+                    log_boot(&format!("tray icon initialization failed: {}", err.message));
+                }
+            }
 
-            log_boot("Window built successfully!");
-            let _ = window.show();
-            let _ = window.set_focus();
-            log_boot("Window shown & focused!");
+            let cli_override =
+                window_lifecycle::parse_cli_surface_override(std::env::args().skip(1));
+            let launch_surface = window_lifecycle::resolve_launch_surface(
+                desktop.startup_mode(),
+                &desktop.last_active_surface(),
+                cli_override,
+            );
+            window_lifecycle::open_surface_window(app.handle(), launch_surface)
+                .map_err(|err| std::io::Error::other(err.message))?;
+            log_boot(&format!(
+                "Initial surface '{}' built & focused!",
+                launch_surface.as_str()
+            ));
 
             // Phase Z3: the boot connection probe — read the keyring key,
             // probe the gateway (`list_models`), and announce the catalog
@@ -274,7 +339,6 @@ fn main() {
             // dock's model picker data path). A missing key or an
             // unreachable gateway is a silent `Disconnected` (the egui
             // boot's precedent).
-            let desktop = app.state::<state::DesktopState>().inner().clone();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 desktop.run_boot_probe(handle).await;
@@ -322,14 +386,29 @@ fn main() {
             updates::check_for_update,
             updates::install_update
         ])
-        .run(tauri::generate_context!())
-        .map_err(|error| {
-            // No window and no IPC left to report through: write the rotating
-            // log and exit non-zero instead of panicking out of `main`.
-            crash_log::record_fatal(&format!("The desktop shell stopped: {error}"));
-            std::process::exit(1);
-        })
-        .ok();
+        .build(tauri::generate_context!())
+        .map_or_else(
+            |error| {
+                // No window and no IPC left to report through: write the rotating
+                // log and exit non-zero instead of panicking out of `main`.
+                crash_log::record_fatal(&format!("The desktop shell stopped: {error}"));
+                std::process::exit(1);
+            },
+            |app| {
+                app.run(|app_handle, event| {
+                    if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                        let lifecycle = app_handle.state::<window_lifecycle::WindowLifecycleState>();
+                        let desktop = app_handle.state::<state::DesktopState>();
+                        if code.is_none()
+                            && !lifecycle.is_explicit_quit()
+                            && desktop.keep_running_in_tray()
+                        {
+                            api.prevent_exit();
+                        }
+                    }
+                });
+            },
+        );
 }
 
 #[cfg(test)]

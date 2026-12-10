@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use skarn_core::SkarnError;
+pub use skarn_protocol::StartupMode;
 
 /// The schema version of `settings.json` (ARCHITECTURE.md §8.1).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -176,6 +177,18 @@ pub struct Settings {
     /// Pass H1: Most recently opened project folders (newest first).
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
+
+    /// Phase 1A: Boot startup surface preference (`editor_split` default).
+    #[serde(default)]
+    pub startup_mode: StartupMode,
+
+    /// Phase 1A: Most recently focused peer window surface (`"editor"` | `"agents"`).
+    #[serde(default = "skarn_protocol::default_last_active_surface")]
+    pub last_active_surface: String,
+
+    /// Phase 1A: Keep the shared Rust core alive in the system tray when the last window closes.
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
 }
 
 /// Maximum number of recent project entries retained in `settings.json`.
@@ -717,6 +730,9 @@ impl Default for Settings {
             agent: Box::new(AgentSettings::default()),
             decision_providers: DecisionProviderSettings::default(),
             recent_projects: Vec::new(),
+            startup_mode: StartupMode::default(),
+            last_active_surface: skarn_protocol::default_last_active_surface(),
+            keep_running_in_tray: false,
         }
     }
 }
@@ -2085,6 +2101,44 @@ pub(crate) mod tests {
 
         let reloaded = Settings::load_from(&path).expect("reload");
         assert_eq!(reloaded.skarn.provider_models, loaded.skarn.provider_models);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_mode_serde_round_trip_and_legacy_settings_defaults() {
+        assert_eq!(StartupMode::default(), StartupMode::EditorSplit);
+        for (variant, expected_json) in [
+            (StartupMode::AgentsStandalone, r#""agents_standalone""#),
+            (StartupMode::EditorSplit, r#""editor_split""#),
+            (StartupMode::RestoreLast, r#""restore_last""#),
+        ] {
+            let serialized = serde_json::to_string(&variant).expect("serialize StartupMode");
+            assert_eq!(serialized, expected_json);
+            let parsed: StartupMode =
+                serde_json::from_str(&serialized).expect("deserialize StartupMode");
+            assert_eq!(parsed, variant);
+        }
+
+        let dir = temp_settings_dir("startup-mode-legacy-defaults");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(&path, br#"{"_v":1,"editor":{"font_size":16}}"#).expect("write legacy");
+
+        let mut loaded = Settings::load_from(&path).expect("load legacy settings.json");
+        assert_eq!(loaded.startup_mode, StartupMode::EditorSplit);
+        assert_eq!(loaded.last_active_surface, "editor");
+        assert!(!loaded.keep_running_in_tray);
+
+        loaded.startup_mode = StartupMode::AgentsStandalone;
+        loaded.last_active_surface = "agents".into();
+        loaded.keep_running_in_tray = true;
+        loaded.save_to(&path).expect("save updated settings");
+
+        let reloaded = Settings::load_from(&path).expect("reload updated settings");
+        assert_eq!(reloaded.startup_mode, StartupMode::AgentsStandalone);
+        assert_eq!(reloaded.last_active_surface, "agents");
+        assert!(reloaded.keep_running_in_tray);
 
         let _ = std::fs::remove_dir_all(dir);
     }

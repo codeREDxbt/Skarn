@@ -616,6 +616,31 @@ fn default_git_log_limit() -> u32 {
     50
 }
 
+/// Boot startup surface preference for the desktop shell.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    /// Boot directly into the Standalone Agents Window without spawning the Code Editor.
+    AgentsStandalone,
+    /// Boot into the Code Editor.
+    #[default]
+    EditorSplit,
+    /// Reopen whichever surface (`editor` or `agents`) was last focused.
+    RestoreLast,
+}
+
+pub fn default_last_active_surface() -> String {
+    "editor".to_owned()
+}
+
+pub fn normalize_surface_name(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("agents") {
+        "agents".to_owned()
+    } else {
+        "editor".to_owned()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum FrontendCommand {
@@ -1025,6 +1050,21 @@ pub enum FrontendCommand {
         query: String,
         #[serde(default)]
         limit: Option<u32>,
+    },
+    /// Create or focus the Code Editor peer window on demand, optionally switching workspace and opening a file.
+    OpenEditorWindow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+    },
+    /// Persist the preferred boot surface (`agents_standalone`, `editor_split`, `restore_last`).
+    SetStartupMode {
+        mode: StartupMode,
+    },
+    /// Persist whether closing the last window keeps the core alive in the system tray.
+    SetKeepRunningInTray {
+        enabled: bool,
     },
 }
 
@@ -2038,6 +2078,15 @@ pub struct BootstrapState {
     /// Discovered workspace and global skills for composer `@` / `/` discovery.
     #[serde(default)]
     pub available_skills: Vec<SkillSourceDto>,
+    /// Phase 1A: Preferred boot surface (`agents_standalone` | `editor_split` | `restore_last`).
+    #[serde(default)]
+    pub startup_mode: StartupMode,
+    /// Phase 1A: Most recently focused surface (`"editor"` | `"agents"`).
+    #[serde(default = "default_last_active_surface")]
+    pub last_active_surface: String,
+    /// Phase 1A: Whether closing the last open window keeps the core alive in the system tray.
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -3659,6 +3708,9 @@ mod tests {
             active_project_path: None,
             recent_projects: vec![],
             available_skills: vec![],
+            startup_mode: StartupMode::EditorSplit,
+            last_active_surface: default_last_active_surface(),
+            keep_running_in_tray: false,
         }
     }
     #[test]
@@ -5957,5 +6009,76 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.images.is_empty());
+    }
+
+    #[test]
+    fn phase1a_startup_mode_and_window_commands_round_trip() {
+        assert_eq!(StartupMode::default(), StartupMode::EditorSplit);
+        for (mode, wire) in [
+            (StartupMode::AgentsStandalone, r#""agents_standalone""#),
+            (StartupMode::EditorSplit, r#""editor_split""#),
+            (StartupMode::RestoreLast, r#""restore_last""#),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<StartupMode>(wire).unwrap(), mode);
+        }
+
+        let open_editor = FrontendCommand::OpenEditorWindow {
+            project_path: Some("E:/repo".into()),
+            file_path: Some("src/main.rs".into()),
+        };
+        let open_json = serde_json::to_string(&open_editor).unwrap();
+        assert_eq!(
+            open_json,
+            r#"{"type":"open_editor_window","payload":{"project_path":"E:/repo","file_path":"src/main.rs"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&open_json).unwrap(),
+            open_editor
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(
+                r#"{"type":"open_editor_window","payload":{}}"#
+            )
+            .unwrap(),
+            FrontendCommand::OpenEditorWindow {
+                project_path: None,
+                file_path: None,
+            }
+        );
+
+        let set_mode = FrontendCommand::SetStartupMode {
+            mode: StartupMode::RestoreLast,
+        };
+        let mode_json = serde_json::to_string(&set_mode).unwrap();
+        assert_eq!(
+            mode_json,
+            r#"{"type":"set_startup_mode","payload":{"mode":"restore_last"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&mode_json).unwrap(),
+            set_mode
+        );
+
+        let set_tray = FrontendCommand::SetKeepRunningInTray { enabled: true };
+        let tray_json = serde_json::to_string(&set_tray).unwrap();
+        assert_eq!(
+            tray_json,
+            r#"{"type":"set_keep_running_in_tray","payload":{"enabled":true}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&tray_json).unwrap(),
+            set_tray
+        );
+
+        let mut boot_val = serde_json::to_value(sample()).unwrap();
+        let obj = boot_val.as_object_mut().unwrap();
+        obj.remove("startup_mode");
+        obj.remove("last_active_surface");
+        obj.remove("keep_running_in_tray");
+        let parsed_boot: BootstrapState = serde_json::from_value(boot_val).unwrap();
+        assert_eq!(parsed_boot.startup_mode, StartupMode::EditorSplit);
+        assert_eq!(parsed_boot.last_active_surface, "editor");
+        assert!(!parsed_boot.keep_running_in_tray);
     }
 }

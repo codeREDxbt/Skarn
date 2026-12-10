@@ -16,7 +16,7 @@ use skarn_protocol::{
 use skarn_settings::LayoutSettings;
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -2417,6 +2417,26 @@ pub enum CloseOutcome {
     SaveFailed { saved: usize, message: String },
 }
 
+fn resolve_editor_open_file_path(workspace_root: Option<&Path>, raw_file: &str) -> String {
+    let candidate = Path::new(raw_file);
+    if candidate.is_absolute() {
+        if let Some(root) = workspace_root {
+            if let Ok(rel) = candidate.strip_prefix(root) {
+                return rel.to_string_lossy().into_owned();
+            }
+            if let (Ok(canon_file), Ok(canon_root)) = (
+                std::fs::canonicalize(candidate),
+                std::fs::canonicalize(root),
+            ) {
+                if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
+                    return rel.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    raw_file.to_owned()
+}
+
 #[derive(Clone)]
 pub struct DesktopState {
     log: Arc<EventLog>,
@@ -2490,6 +2510,16 @@ pub struct DesktopState {
     laya_last_self_test: Arc<Mutex<Option<LayaSelfTestReportDto>>>,
     /// Pass H1: recently opened project folders (mirrored with `settings.json`).
     recent_projects: Arc<Mutex<Vec<RecentProjectDto>>>,
+    /// Phase 1A: boot startup mode (`agents_standalone` | `editor_split` | `restore_last`).
+    startup_mode: Arc<Mutex<skarn_protocol::StartupMode>>,
+    /// Phase 1A: last focused surface (`"editor"` | `"agents"`).
+    last_active_surface: Arc<Mutex<String>>,
+    /// Phase 1A: whether closing the last open window keeps the core alive in the system tray.
+    keep_running_in_tray: Arc<Mutex<bool>>,
+    /// Serializes read-modify-write operations on `settings.json` across commands and focus events.
+    settings_io_lock: Arc<Mutex<()>>,
+    /// False for `with_settings` no-IO unit tests so background focus tracking never touches `%APPDATA%`.
+    persist_settings: bool,
 }
 
 /// How [`DesktopState::launch_workflow`] should open the durable run.
@@ -2611,6 +2641,7 @@ impl DesktopState {
             key_source,
             hot_exit_dir,
             preferences_path,
+            true,
         );
         if let Some(error) = load_error {
             state.log.push(
@@ -2651,6 +2682,7 @@ impl DesktopState {
             ApiKeySource::Fixed(Some("sk-gw-desktop-test-key".into())),
             test_hot_exit_dir(),
             None,
+            false,
         )
     }
 
@@ -2663,6 +2695,7 @@ impl DesktopState {
             ApiKeySource::Fixed(None),
             test_hot_exit_dir(),
             None,
+            false,
         )
     }
 
@@ -2672,6 +2705,7 @@ impl DesktopState {
         key_source: ApiKeySource,
         hot_exit_dir: PathBuf,
         preferences_path: Option<PathBuf>,
+        persist_settings: bool,
     ) -> Self {
         let core_instance_id =
             CoreInstanceId::new(Uuid::new_v4().to_string()).expect("uuid is valid");
@@ -2843,7 +2877,140 @@ impl DesktopState {
                     })
                     .collect(),
             )),
+            startup_mode: Arc::new(Mutex::new(settings.startup_mode)),
+            last_active_surface: Arc::new(Mutex::new(skarn_protocol::normalize_surface_name(
+                &settings.last_active_surface,
+            ))),
+            keep_running_in_tray: Arc::new(Mutex::new(settings.keep_running_in_tray)),
+            settings_io_lock: Arc::new(Mutex::new(())),
+            persist_settings,
         }
+    }
+
+    pub fn startup_mode(&self) -> skarn_protocol::StartupMode {
+        *self
+            .startup_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn last_active_surface(&self) -> String {
+        self.last_active_surface
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn keep_running_in_tray(&self) -> bool {
+        *self
+            .keep_running_in_tray
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn update_persisted_settings<F>(&self, mutate: F) -> Result<(), ProtocolErrorDto>
+    where
+        F: FnOnce(&mut skarn_settings::Settings) -> Result<(), ProtocolErrorDto>,
+    {
+        if !self.persist_settings {
+            return Ok(());
+        }
+        let _io = self
+            .settings_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self
+            .layout_store
+            .load_settings()
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_load_failed".into(),
+                message: format!("Failed to load settings: {error}"),
+                retryable: true,
+                ..Default::default()
+            })?;
+        mutate(&mut settings)?;
+        self.layout_store
+            .save_settings(&settings)
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_save_failed".into(),
+                message: format!("Failed to save settings: {error}"),
+                retryable: true,
+                ..Default::default()
+            })
+    }
+
+    /// Update `last_active_surface` in memory immediately and persist to `settings.json`
+    /// off the event-loop thread when `persist_settings` is enabled.
+    pub fn record_surface_focus<R: tauri::Runtime>(
+        &self,
+        _app: &tauri::AppHandle<R>,
+        surface: crate::window_lifecycle::AppSurface,
+    ) {
+        let target = surface.as_str().to_owned();
+        {
+            let mut guard = self
+                .last_active_surface
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard == target {
+                return;
+            }
+            *guard = target;
+        }
+        if !self.persist_settings {
+            return;
+        }
+        let store = Arc::clone(&self.layout_store);
+        let io_lock = Arc::clone(&self.settings_io_lock);
+        let latest = Arc::clone(&self.last_active_surface);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _io = io_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let desired = latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Ok(mut settings) = store.load_settings() {
+                if settings.last_active_surface != desired {
+                    settings.last_active_surface = desired;
+                    let _ = store.save_settings(&settings);
+                }
+            }
+        });
+    }
+
+    /// Synchronously update and persist `last_active_surface`, returning `true` if changed.
+    fn set_last_active_surface_sync(
+        &self,
+        surface: crate::window_lifecycle::AppSurface,
+    ) -> Result<bool, ProtocolErrorDto> {
+        let target = surface.as_str().to_owned();
+        {
+            let mut guard = self
+                .last_active_surface
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard == target {
+                return Ok(false);
+            }
+            *guard = target.clone();
+        }
+        self.update_persisted_settings(|settings| {
+            settings.last_active_surface = target;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn switch_session_for_window<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        session_id: &SessionId,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.sessions.switch_session(session_id)?;
+        self.publish_chat_bootstrap(app, None);
+        Ok(())
     }
 
     fn current_laya_self_test(&self) -> Option<LayaSelfTestReportDto> {
@@ -3741,6 +3908,10 @@ impl DesktopState {
             None => None,
         };
 
+        let _settings_io = self
+            .settings_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut settings = self
             .layout_store
             .load_settings()
@@ -3959,6 +4130,10 @@ impl DesktopState {
             None => None,
         };
 
+        let _settings_io = self
+            .settings_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut settings = self
             .layout_store
             .load_settings()
@@ -4152,6 +4327,7 @@ impl DesktopState {
                 retryable: true,
                 ..Default::default()
             })?;
+        drop(_settings_io);
 
         self.sessions
             .set_decision_settings(settings.decision_providers.clone());
@@ -4315,6 +4491,9 @@ impl DesktopState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
             available_skills,
+            startup_mode: self.startup_mode(),
+            last_active_surface: self.last_active_surface(),
+            keep_running_in_tray: self.keep_running_in_tray(),
         }
     }
     pub(crate) fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -5421,6 +5600,104 @@ impl DesktopState {
                 // The settings mutation emits its own full bootstrap snapshot;
                 // the command reply is only an ack.
                 self.apply_settings_update(app, patch, Some(request_id))?;
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::SetStartupMode { mode } => {
+                self.update_persisted_settings(|settings| {
+                    settings.startup_mode = mode;
+                    Ok(())
+                })?;
+                *self
+                    .startup_mode
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    app,
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::SetKeepRunningInTray { enabled } => {
+                self.update_persisted_settings(|settings| {
+                    settings.keep_running_in_tray = enabled;
+                    Ok(())
+                })?;
+                *self
+                    .keep_running_in_tray
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+                crate::window_lifecycle::sync_tray_icon(app, enabled)?;
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    app,
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::OpenEditorWindow {
+                project_path,
+                file_path,
+            } => {
+                let mut workspace_changed = false;
+                if let Some(raw_project) = project_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    let requested = PathBuf::from(raw_project);
+                    let requested_canon =
+                        std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+                    let already_open = self
+                        .workspace_root_path()
+                        .is_some_and(|current| current == requested_canon || current == requested);
+                    if !already_open {
+                        self.attach_workspace(requested)
+                            .map_err(Self::workspace_error)?;
+                        self.publish_hot_exit_restore(app, Some(request_id.clone()));
+                        workspace_changed = true;
+                    }
+                }
+                if let Some(raw_file) = file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    let rel_file = resolve_editor_open_file_path(
+                        self.workspace_root_path().as_deref(),
+                        raw_file,
+                    );
+                    let buffer = self.with_workspace(|workspace| workspace.open_file(&rel_file))?;
+                    if !buffer.dirty {
+                        self.hot_exit_record_buffer_digest(&buffer);
+                    }
+                    self.set_active_buffer(&buffer.buffer_id);
+                    self.record_event(
+                        app,
+                        FrontendEvent::BufferSnapshot(buffer.clone()),
+                        Some(request_id.clone()),
+                    );
+                    if let Some(root) = self.workspace_root_path() {
+                        let absolute = root.join(buffer.path.as_str());
+                        self.with_lsp(app, |bridge| {
+                            bridge.bind_buffer(absolute.clone(), buffer.buffer_id.clone());
+                            bridge.open(absolute, buffer.text.clone());
+                        });
+                    }
+                }
+                let surface_changed =
+                    self.set_last_active_surface_sync(crate::window_lifecycle::AppSurface::Editor)?;
+                if workspace_changed || surface_changed {
+                    let snapshot = self.bootstrap();
+                    self.record_event(
+                        app,
+                        FrontendEvent::BootstrapState(Box::new(snapshot)),
+                        Some(request_id),
+                    );
+                }
+                crate::window_lifecycle::ensure_editor_window(app)?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             // Phase 8 wave 2: dispatch only. The workflow commands carry
@@ -13892,5 +14169,133 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn set_startup_mode_and_keep_running_in_tray_persist_and_project_on_bootstrap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let state = DesktopState::from_settings_path(settings_path.clone());
+        let app = mock_app_handle();
+
+        let initial = state.bootstrap();
+        assert_eq!(
+            initial.startup_mode,
+            skarn_protocol::StartupMode::EditorSplit
+        );
+        assert_eq!(initial.last_active_surface, "editor");
+        assert!(!initial.keep_running_in_tray);
+
+        let after_mode = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetStartupMode {
+                        mode: skarn_protocol::StartupMode::AgentsStandalone,
+                    },
+                ),
+            )
+            .expect("SetStartupMode succeeds");
+        assert_eq!(
+            after_mode.startup_mode,
+            skarn_protocol::StartupMode::AgentsStandalone
+        );
+
+        let persisted = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
+        assert_eq!(
+            persisted.startup_mode,
+            skarn_protocol::StartupMode::AgentsStandalone
+        );
+        assert!(matches!(
+            state.events_after(0).last().map(|e| &e.payload),
+            Some(FrontendEvent::BootstrapState(snap))
+                if snap.startup_mode == skarn_protocol::StartupMode::AgentsStandalone
+        ));
+
+        let after_tray = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetKeepRunningInTray { enabled: true },
+                ),
+            )
+            .expect("SetKeepRunningInTray(true) succeeds");
+        assert!(after_tray.keep_running_in_tray);
+        let persisted = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
+        assert!(persisted.keep_running_in_tray);
+        assert_eq!(
+            persisted.startup_mode,
+            skarn_protocol::StartupMode::AgentsStandalone
+        );
+
+        let seq_before_disable = state.log.snapshot_sequence();
+        let after_disable = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SetKeepRunningInTray { enabled: false },
+                ),
+            )
+            .expect("SetKeepRunningInTray(false) succeeds");
+        assert!(!after_disable.keep_running_in_tray);
+        let persisted = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
+        assert!(!persisted.keep_running_in_tray);
+        assert!(matches!(
+            state.events_after(seq_before_disable).last().map(|e| &e.payload),
+            Some(FrontendEvent::BootstrapState(snap)) if !snap.keep_running_in_tray
+        ));
+
+        // Verify relaunching DesktopState from disk restores the persisted values.
+        let reloaded = DesktopState::from_settings_path(settings_path);
+        let reloaded_boot = reloaded.bootstrap();
+        assert_eq!(
+            reloaded_boot.startup_mode,
+            skarn_protocol::StartupMode::AgentsStandalone
+        );
+        assert!(!reloaded_boot.keep_running_in_tray);
+    }
+
+    #[test]
+    fn open_editor_window_switches_workspace_opens_file_and_updates_surface() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let project_dir = dir.path().join("repo");
+        std::fs::create_dir_all(project_dir.join("src")).expect("mkdir src");
+        std::fs::write(project_dir.join("src/lib.rs"), "pub fn ready() {}\n").expect("write");
+
+        let state = DesktopState::from_settings_path(settings_path.clone());
+        let app = mock_app_handle();
+        state.record_surface_focus(&app, crate::window_lifecycle::AppSurface::Agents);
+        assert_eq!(state.bootstrap().last_active_surface, "agents");
+
+        let boot = state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::OpenEditorWindow {
+                        project_path: Some(project_dir.to_string_lossy().into_owned()),
+                        file_path: Some("src/lib.rs".into()),
+                    },
+                ),
+            )
+            .expect("OpenEditorWindow succeeds");
+
+        assert_eq!(boot.last_active_surface, "editor");
+        assert!(boot.workspace.root.is_some());
+        assert_eq!(boot.buffers.len(), 1);
+        assert_eq!(boot.buffers[0].path.as_str(), "src/lib.rs");
+        assert_eq!(
+            boot.active_buffer_id.as_ref(),
+            Some(&boot.buffers[0].buffer_id)
+        );
+        assert!(app
+            .get_webview_window(crate::window_lifecycle::EDITOR_LABEL)
+            .is_some());
+        let persisted = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
+        assert_eq!(persisted.last_active_surface, "editor");
     }
 }
