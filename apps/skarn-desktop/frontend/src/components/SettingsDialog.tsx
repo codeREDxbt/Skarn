@@ -82,7 +82,7 @@ export function SettingsDialog({ open, bootstrap, onClose, onOpenConnect }: Sett
               </h2>
             </div>
             <p className="cheatsheet-subtitle">
-              Providers, trust boundaries, editor preferences, theme, and keyboard shortcuts.
+              General startup, providers, trust boundaries, editor preferences, theme, and keyboard shortcuts.
             </p>
           </div>
           <div className="cheatsheet-header-actions">

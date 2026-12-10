@@ -185,10 +185,24 @@ export function AgentsChangesView({
     <section aria-label="Conflicts">
       <h3>Conflicts <span className="tabular-nums">{conflicts.length}</span></h3>
       {conflicts.length === 0 ? <p className="agents-context-muted">No conflicts</p> : conflicts.map((path) => (
-        <button type="button" className="agents-change-row" key={path} aria-label={path} onClick={() => setSelection({ path, baseline: 'working_tree' })}>
-          <span className="agents-change-status-badge is-conflict">!</span>
-          <span className="agents-change-filename">{path.split('/').pop() ?? path}</span>
-        </button>
+        <div className="agents-change-row-wrap" key={path}>
+          <button type="button" className="agents-change-row" aria-label={path} onClick={() => setSelection({ path, baseline: 'working_tree' })}>
+            <span className="agents-change-status-badge is-conflict">!</span>
+            <span className="agents-change-filename">{path.split('/').pop() ?? path}</span>
+          </button>
+          <button
+            type="button"
+            className="agents-change-open-btn"
+            aria-label={`Open ${path} in Editor`}
+            title="Open in Editor"
+            onClick={() => {
+              setActionError(null);
+              void openAgentFileInEditor(path, bootstrap).catch((error: unknown) => setActionError(String(error)));
+            }}
+          >
+            <ExternalLink size={12} aria-hidden="true" />
+          </button>
+        </div>
       ))}
     </section>
     <section aria-label="Unsaved buffers">

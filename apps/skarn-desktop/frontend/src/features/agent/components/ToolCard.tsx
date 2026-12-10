@@ -25,7 +25,11 @@ import {
   CountdownClockGlyph,
   Copy,
   Columns,
+  Eye,
+  ExternalLink,
 } from '../../../components/icons';
+import { getFrontendSurface } from '../../../app/surface';
+import { openEditorWindow } from '../../../app/app-store';
 import type { AgentToolCall } from '../types';
 import { agentStore, type WorkflowToolCall } from '../agent-store';
 import { WorkflowCard } from './WorkflowCard';
@@ -203,6 +207,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
     density === 'verbose' || tool.status === 'needs_approval' || Boolean(tool.decisionPrompt),
   );
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
+  const isAgentsSurface = getFrontendSurface().kind === 'agents';
   const [pathCopied, setPathCopied] = useState(false);
   const [runningElapsed, setRunningElapsed] = useState<number>(0);
 
@@ -384,7 +389,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
             <span className="tool-name">{tool.toolName}</span>
           </button>
 
-          {/* Target Path Chip with Copy Button */}
+          {/* Target Path Chip with Copy & Agents Surface Actions */}
           {targetInfo && (
             <span
               className={`tool-target-chip ${
@@ -393,6 +398,38 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
               title={targetInfo.path}
             >
               <span className="target-chip-text">{targetInfo.path}</span>
+              {isAgentsSurface && !targetInfo.isCommand && (
+                <>
+                  <button
+                    type="button"
+                    className="target-chip-action-btn"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      window.dispatchEvent(
+                        new CustomEvent('skarn:preview-agent-file', {
+                          detail: { path: targetInfo.path },
+                        }),
+                      );
+                    }}
+                    title="Inspect file inline"
+                    aria-label={`Inspect ${targetInfo.path} inline`}
+                  >
+                    <Eye size={10} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="target-chip-action-btn"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void openEditorWindow({ filePath: targetInfo.path });
+                    }}
+                    title="Open in Editor"
+                    aria-label={`Open ${targetInfo.path} in Editor`}
+                  >
+                    <ExternalLink size={10} aria-hidden="true" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className={`target-chip-copy-btn ${pathCopied ? 'is-copied' : ''}`}

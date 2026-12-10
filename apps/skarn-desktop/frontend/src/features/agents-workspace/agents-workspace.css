@@ -181,6 +181,26 @@
   border: 1px solid var(--agents-border-subtle);
 }
 
+.agents-workspace .agents-workspace__header button.agents-workspace__header-editor {
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--grid-major);
+  box-shadow: var(--elev-key);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agents-workspace .agents-workspace__header button.agents-workspace__header-editor:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--grid-intersect);
+  box-shadow: var(--elev-key-hover);
+}
+
+.agents-workspace .agents-workspace__header button.agents-workspace__header-editor:active:not(:disabled) {
+  background: var(--surface-active);
+  box-shadow: var(--elev-key-active);
+}
+
 .agents-workspace .titlebar-window-controls {
   align-self: stretch;
   margin-left: var(--space-1);

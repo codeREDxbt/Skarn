@@ -1655,9 +1655,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           onClose={() => setActiveMenu(null)}
           onRefreshModels={handleRefreshModels}
           onManageProviderModels={() => {
-            window.dispatchEvent(
-              new CustomEvent(surface === 'main' ? 'skarn:open-settings' : 'skarn:open-connect'),
-            );
+            window.dispatchEvent(new CustomEvent('skarn:open-settings'));
             setActiveMenu(null);
           }}
           returnFocusRef={modelTriggerRef}

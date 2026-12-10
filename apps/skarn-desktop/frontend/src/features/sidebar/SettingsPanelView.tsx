@@ -5,10 +5,13 @@ import {
   updateSettings,
   restartLsp,
   revokeScopedGrant,
+  setKeepRunningInTray,
+  setStartupMode,
   type ActionClassDto,
   type BootstrapState,
   type EnvelopeContext,
   type SettingsPatch,
+  type StartupMode,
 } from '../../bridge/bridge';
 import { Icon } from '../../components/Icon';
 import { buildCommandList, commandCategory, validateKeymapConflicts } from '../keymap/commands';
@@ -31,9 +34,32 @@ import { DecisionProvidersSection } from './DecisionProvidersSection';
 export interface SettingsPanelViewProps {
   bootstrap: BootstrapState;
   onOpenConnect?: () => void;
+  initialTab?: SettingsTab;
 }
 
-type SettingsTab = 'providers' | 'editor' | 'appearance' | 'keybindings';
+type SettingsTab = 'general' | 'providers' | 'editor' | 'appearance' | 'keybindings';
+
+const STARTUP_SURFACE_OPTIONS: Array<{
+  mode: StartupMode;
+  label: string;
+  caption: string;
+}> = [
+  {
+    mode: 'agents_standalone',
+    label: 'Agents Window',
+    caption: 'Opens the dedicated Agents Workspace on launch without spawning the Code Editor.',
+  },
+  {
+    mode: 'editor_split',
+    label: 'Code Editor',
+    caption: 'Opens the full Code Editor workbench on launch.',
+  },
+  {
+    mode: 'restore_last',
+    label: 'Restore Last',
+    caption: 'Reopens whichever surface (Agents Window or Code Editor) you focused last.',
+  },
+];
 
 interface KeybindingEntry {
   id: string;
@@ -71,14 +97,22 @@ function formatError(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-export const SettingsPanelView: FC<SettingsPanelViewProps> = ({ bootstrap, onOpenConnect }) => {
+export const SettingsPanelView: FC<SettingsPanelViewProps> = ({
+  bootstrap,
+  onOpenConnect,
+  initialTab = 'providers',
+}) => {
   const localPreferences = useSyncExternalStore(localEditorPreferences.subscribe, localEditorPreferences.getSnapshot);
   const agentSnapshot = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const settings = bootstrap.settings;
   const isConnected = bootstrap.connection === 'connected';
   const harnessCardRef = useRef<HTMLDivElement>(null);
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [startupMode, setStartupModeState] = useState<StartupMode>(bootstrap.startup_mode ?? 'editor_split');
+  const [keepRunningInTray, setKeepRunningInTrayState] = useState<boolean>(
+    bootstrap.keep_running_in_tray ?? false,
+  );
   const [keybindQuery, setKeybindQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -94,6 +128,11 @@ export const SettingsPanelView: FC<SettingsPanelViewProps> = ({ bootstrap, onOpe
 
   // The backend event is the source of truth: after a save (or an external
   // settings change) the fields show the persisted value, not a stale draft.
+  useEffect(() => {
+    setStartupModeState(bootstrap.startup_mode ?? 'editor_split');
+    setKeepRunningInTrayState(bootstrap.keep_running_in_tray ?? false);
+  }, [bootstrap.startup_mode, bootstrap.keep_running_in_tray]);
+
   useEffect(() => {
     setFontSizeDraft(String(settings.editor_font_size));
     setTabSizeDraft(String(settings.editor_tab_size));
@@ -126,6 +165,34 @@ export const SettingsPanelView: FC<SettingsPanelViewProps> = ({ bootstrap, onOpe
     setSaving(true);
     void updateSettings(patch, context)
       .catch((cause: unknown) => setSettingsError(formatError(cause)))
+      .finally(() => setSaving(false));
+  };
+
+  const handleStartupModeChange = (mode: StartupMode): void => {
+    const previous = startupMode;
+    setSettingsError(null);
+    setFieldError(null);
+    setStartupModeState(mode);
+    setSaving(true);
+    void setStartupMode(mode, context)
+      .catch((cause: unknown) => {
+        setStartupModeState(previous);
+        setSettingsError(formatError(cause));
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const handleTrayToggle = (enabled: boolean): void => {
+    const previous = keepRunningInTray;
+    setSettingsError(null);
+    setFieldError(null);
+    setKeepRunningInTrayState(enabled);
+    setSaving(true);
+    void setKeepRunningInTray(enabled, context)
+      .catch((cause: unknown) => {
+        setKeepRunningInTrayState(previous);
+        setSettingsError(formatError(cause));
+      })
       .finally(() => setSaving(false));
   };
 
@@ -249,6 +316,15 @@ const restartServer = (language: string): void => {
       <nav className="settings-nav-tabs" aria-label="Settings Categories">
         <button
           type="button"
+          className={`settings-tab-btn ${activeTab === 'general' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('general')}
+          title="General, Startup & System Tray"
+        >
+          <Icon name="agents-window" size={14} />
+          <span>General</span>
+        </button>
+        <button
+          type="button"
           className={`settings-tab-btn ${activeTab === 'providers' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('providers')}
           title="Trust & Providers"
@@ -340,6 +416,83 @@ const restartServer = (language: string): void => {
             {fieldError}
           </p>
         ) : null}
+
+        {/* Tab 0: General (Startup Surface & System Tray) */}
+        {activeTab === 'general' && (
+          <div className="settings-section-content">
+            <div className="settings-card" data-testid="startup-surface-card">
+              <div className="settings-card-header">
+                <span className="settings-card-title" id="settings-startup-surface-label">
+                  Startup Surface
+                </span>
+                <span className="settings-status-pill is-connected">
+                  {STARTUP_SURFACE_OPTIONS.find((option) => option.mode === startupMode)?.label ??
+                    'Code Editor'}
+                </span>
+              </div>
+              <div
+                className="settings-segmented-track"
+                role="group"
+                aria-labelledby="settings-startup-surface-label"
+                aria-describedby="settings-startup-surface-hint"
+              >
+                {STARTUP_SURFACE_OPTIONS.map((option) => {
+                  const selected = startupMode === option.mode;
+                  return (
+                    <button
+                      key={option.mode}
+                      type="button"
+                      className={`settings-segmented-btn${selected ? ' is-active' : ''}`}
+                      aria-pressed={selected}
+                      disabled={saving}
+                      onClick={() => handleStartupModeChange(option.mode)}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p id="settings-startup-surface-hint" className="settings-card-hint">
+                {STARTUP_SURFACE_OPTIONS.find((option) => option.mode === startupMode)?.caption}
+              </p>
+            </div>
+
+            <div className="settings-card" data-testid="tray-persistence-card">
+              <div className="settings-card-header">
+                <span className="settings-card-title">System Tray &amp; Background Core</span>
+                <span
+                  className={`settings-status-pill ${
+                    keepRunningInTray ? 'is-connected' : 'is-disconnected'
+                  }`}
+                >
+                  {keepRunningInTray ? 'Enabled' : 'Disabled'}
+                </span>
+              </div>
+              <div className="settings-row">
+                <div className="settings-row-stack">
+                  <label className="settings-label" htmlFor="settings-keep-running-in-tray">
+                    Keep Skarn running in system tray
+                  </label>
+                  <span id="settings-keep-running-in-tray-hint" className="settings-card-hint">
+                    Closing the last open window keeps the core and system tray icon active for instant relaunch.
+                  </span>
+                </div>
+                <label className="settings-switch">
+                  <input
+                    id="settings-keep-running-in-tray"
+                    type="checkbox"
+                    checked={keepRunningInTray}
+                    disabled={saving}
+                    aria-busy={saving}
+                    aria-describedby="settings-keep-running-in-tray-hint"
+                    onChange={(e) => handleTrayToggle(e.target.checked)}
+                  />
+                  <span className="switch-slider" />
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Tab 1: Providers */}
       {activeTab === 'providers' && (

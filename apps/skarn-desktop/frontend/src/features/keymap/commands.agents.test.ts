@@ -22,6 +22,9 @@ describe('Agents command scope', () => {
     expect(ids).toContain('skarn.agentsShowFiles');
     expect(ids).toContain('skarn.agentsShowChanges');
     expect(ids).toContain('skarn.agentsReturnEditor');
+    expect(ids).toContain('skarn.openEditorWindow');
+    expect(ids).toContain('skarn.openAgentsWindow');
+    expect(ids).toContain('skarn.showSettings');
     expect(ids).not.toContain('skarn.fileSave');
     expect(ids).not.toContain('skarn.toggleAgentDock');
     expect(ids).not.toContain('skarn.toggleBottomDock');

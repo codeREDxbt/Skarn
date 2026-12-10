@@ -2200,13 +2200,16 @@
   font-size: 12px;
 }
 
-.agent-tool-card.is-quiet-inline .target-chip-copy-btn {
+.agent-tool-card.is-quiet-inline .target-chip-copy-btn,
+.agent-tool-card.is-quiet-inline .target-chip-action-btn {
   opacity: 0;
   pointer-events: none;
 }
 
 .agent-tool-card.is-quiet-inline:hover .target-chip-copy-btn,
-.agent-tool-card.is-quiet-inline:focus-within .target-chip-copy-btn {
+.agent-tool-card.is-quiet-inline:focus-within .target-chip-copy-btn,
+.agent-tool-card.is-quiet-inline:hover .target-chip-action-btn,
+.agent-tool-card.is-quiet-inline:focus-within .target-chip-action-btn {
   opacity: 1;
   pointer-events: auto;
 }
@@ -2349,7 +2352,8 @@
   white-space: nowrap;
 }
 
-.target-chip-copy-btn {
+.target-chip-copy-btn,
+.target-chip-action-btn {
   display: flex;
   align-items: center;
   background: transparent;
@@ -2360,12 +2364,14 @@
   border-radius: var(--radius-2);
 }
 
-.target-chip-copy-btn:hover {
+.target-chip-copy-btn:hover,
+.target-chip-action-btn:hover {
   color: var(--fg-bright);
   background: var(--surface-hover);
 }
 
-.target-chip-copy-btn:focus-visible {
+.target-chip-copy-btn:focus-visible,
+.target-chip-action-btn:focus-visible {
   outline: var(--border-focus);
   outline-offset: 1px;
 }

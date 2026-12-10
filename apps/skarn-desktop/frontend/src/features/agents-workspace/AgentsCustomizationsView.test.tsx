@@ -139,4 +139,13 @@ describe('AgentsCustomizationsView', () => {
     expect((screen.getByLabelText('Instructions') as HTMLTextAreaElement).value).toBe('My draft.');
     expect(screen.queryByText('Instructions saved for subsequent requests.')).toBeNull();
   });
+
+  it('renders cleanly in standalone Agents mode without Editor state and keeps Settings accessible', () => {
+    const onOpenSettings = vi.fn();
+    render(<AgentsCustomizationsView onOpenSettings={onOpenSettings} />);
+    expect(screen.getByRole('heading', { name: 'Customizations' })).toBeTruthy();
+    expect(screen.getByText('Synced')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+  });
 });

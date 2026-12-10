@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BootstrapState } from '../../bridge/bridge';
 
 const mocked = vi.hoisted(() => ({
-  read: vi.fn(), diff: vi.fn(), open: vi.fn(async () => undefined), focus: vi.fn(async () => undefined),
+  read: vi.fn(), diff: vi.fn(), openEditor: vi.fn(async () => undefined),
   refresh: vi.fn(async () => undefined), reveal: vi.fn(async () => undefined), pending: false,
   toggleTask: vi.fn(async () => true), addTask: vi.fn(async () => true),
   clearDone: vi.fn(async () => true), clearAll: vi.fn(async () => true),
@@ -23,8 +23,8 @@ const mocked = vi.hoisted(() => ({
   ],
 }));
 vi.mock('../../bridge/bridge', () => ({
-  agentsReadFilePreview: mocked.read, agentsReadGitDiff: mocked.diff, openFile: mocked.open,
-  focusEditorWindow: mocked.focus, refreshTree: mocked.refresh, revealInExplorer: mocked.reveal,
+  agentsReadFilePreview: mocked.read, agentsReadGitDiff: mocked.diff,
+  openEditorWindow: mocked.openEditor, refreshTree: mocked.refresh, revealInExplorer: mocked.reveal,
 }));
 vi.mock('../agent/agent-store', () => ({ agentStore: {
   subscribe: () => () => {},
@@ -71,15 +71,18 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('Agents workspace context', () => {
-  it('previews real tree files without opening; only explicit open focuses main editor', async () => {
+  it('previews real tree files without opening; only explicit open dispatches open_editor_window', async () => {
     render(<AgentsContextPane bootstrap={bootstrap()} />);
     fireEvent.click(screen.getByRole('treeitem', { name: 'a.ts' }));
     await screen.findByText('text a.ts');
-    expect(mocked.open).not.toHaveBeenCalled();
+    expect(mocked.openEditor).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Open in Editor' }));
-    await waitFor(() => expect(mocked.focus).toHaveBeenCalledOnce());
-    expect(mocked.open).toHaveBeenCalledWith('a.ts', { core_instance_id: 'core', workspace_id: 'workspace', session_id: null });
-    expect(mocked.open.mock.invocationCallOrder[0]).toBeLessThan(mocked.focus.mock.invocationCallOrder[0]);
+    await waitFor(() =>
+      expect(mocked.openEditor).toHaveBeenCalledWith(
+        { projectPath: 'C:/project', filePath: 'a.ts' },
+        { core_instance_id: 'core', workspace_id: 'workspace', session_id: null },
+      ),
+    );
   });
 
   it('uses authoritative dirty buffer text and hides it while local edits await acknowledgement', () => {
@@ -116,7 +119,7 @@ describe('Agents workspace context', () => {
     await screen.findByText('diff working_tree');
     expect(mocked.diff).toHaveBeenLastCalledWith('workspace', 'a.ts', 'working_tree');
     expect(screen.getByRole('region', { name: 'Conflicts' }).textContent).toContain('b.ts');
-    expect(mocked.open).not.toHaveBeenCalled();
+    expect(mocked.openEditor).not.toHaveBeenCalled();
   });
 
   it('attaches file with current session and workspace identity', async () => {
@@ -156,14 +159,13 @@ describe('Agents workspace context', () => {
     expect(screen.getByRole('status').textContent).toContain('partial');
   });
 
-  it('reports binary previews and does not focus main when opening fails', async () => {
+  it('reports binary previews and surfaces errors when open_editor_window fails', async () => {
     mocked.read.mockResolvedValueOnce({ ...preview('workspace', 'a.ts', ''), text: null, binary: true });
-    mocked.open.mockRejectedValueOnce(new Error('Workspace changed'));
+    mocked.openEditor.mockRejectedValueOnce(new Error('Workspace changed'));
     render(<AgentsFilePreview bootstrap={bootstrap()} path="a.ts" />);
     await screen.findByText('Binary or non-UTF-8 file. Open in Editor to inspect.');
     fireEvent.click(screen.getByRole('button', { name: 'Open in Editor' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Workspace changed');
-    expect(mocked.focus).not.toHaveBeenCalled();
   });
 
   it('discards late diffs after selecting a different baseline', async () => {
@@ -191,7 +193,12 @@ describe('Agents workspace context', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Changes/ }));
     expect(screen.getByRole('region', { name: 'Session touched files' }).textContent).toContain('+5');
     fireEvent.click(screen.getAllByRole('button', { name: 'Open a.ts in Editor' })[0]!);
-    await waitFor(() => expect(mocked.open).toHaveBeenCalledWith('a.ts', expect.objectContaining({ workspace_id: 'workspace' })));
+    await waitFor(() =>
+      expect(mocked.openEditor).toHaveBeenCalledWith(
+        { projectPath: 'C:/project', filePath: 'a.ts' },
+        expect.objectContaining({ workspace_id: 'workspace' }),
+      ),
+    );
 
     // Tasks tab shows full interactive board & dispatches toggle/add/clear_completed/clear_all
     fireEvent.click(screen.getByRole('tab', { name: /Tasks/ }));

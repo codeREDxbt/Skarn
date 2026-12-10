@@ -3126,3 +3126,78 @@ button.git-section-header {
 .settings-order-state.is-blocked {
   color: var(--warn);
 }
+
+/* Concentric Startup Surface Segmented Selector (Studio v3) */
+.settings-segmented-track {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  background: var(--ink-well);
+  border: 1px solid var(--grid-major);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--elev-well);
+}
+
+.settings-segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-sans);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    border-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out),
+    box-shadow var(--dur-hover) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.settings-segmented-btn:hover:not(:disabled) {
+  color: var(--fg-default);
+  background: var(--surface-hover);
+}
+
+.settings-segmented-btn:active:not(:disabled) {
+  transform: translateY(var(--press-travel));
+}
+
+.settings-segmented-btn.is-active {
+  color: var(--fg-bright);
+  background: var(--surface-3);
+  border-color: var(--grid-intersect);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--elev-key);
+}
+
+.settings-segmented-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: -1px;
+}
+
+.settings-segmented-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.settings-row-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-right: var(--space-3);
+}
+
+@media (max-width: 520px) {
+  .settings-segmented-track {
+    grid-template-columns: 1fr;
+  }
+}

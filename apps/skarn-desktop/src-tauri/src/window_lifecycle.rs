@@ -152,6 +152,17 @@ pub fn focus_webview_window<R: tauri::Runtime>(
         .map_err(|cause| lifecycle_error("window_failed", cause.to_string()))
 }
 
+/// Resolve the application icon for windows and the system tray, preferring
+/// the runtime resource icon and falling back to the embedded PNG asset.
+pub fn resolve_app_icon<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<tauri::image::Image<'static>> {
+    app.default_window_icon()
+        .cloned()
+        .map(tauri::image::Image::to_owned)
+        .or_else(|| tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")).ok())
+}
+
 /// Create or focus the Code Editor peer window (`"main"`).
 pub fn ensure_editor_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -183,7 +194,7 @@ pub fn ensure_editor_window<R: tauri::Runtime>(
     #[cfg(not(debug_assertions))]
     let webview_url = tauri::WebviewUrl::App("index.html".into());
 
-    let window = tauri::WebviewWindowBuilder::new(app, EDITOR_LABEL, webview_url)
+    let mut builder = tauri::WebviewWindowBuilder::new(app, EDITOR_LABEL, webview_url)
         .title("Skarn")
         .inner_size(1440.0, 900.0)
         .min_inner_size(960.0, 640.0)
@@ -193,7 +204,13 @@ pub fn ensure_editor_window<R: tauri::Runtime>(
         .skip_taskbar(false)
         .devtools(true)
         .on_navigation(crate::security::allow_shell_navigation)
-        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    if let Some(icon) = resolve_app_icon(app) {
+        builder = builder
+            .icon(icon)
+            .map_err(|cause| lifecycle_error("window_failed", cause.to_string()))?;
+    }
+    let window = builder
         .build()
         .map_err(|cause| lifecycle_error("window_failed", cause.to_string()))?;
 
@@ -327,7 +344,7 @@ pub fn sync_tray_icon<R: tauri::Runtime>(
                 let _ = open_surface_window(app, target);
             });
 
-        if let Some(icon) = app.default_window_icon().cloned() {
+        if let Some(icon) = resolve_app_icon(app) {
             builder = builder.icon(icon);
         }
 
@@ -486,5 +503,23 @@ mod tests {
             ),
             AppSurface::Editor
         );
+    }
+
+    #[test]
+    fn bundled_png_icons_decode_cleanly_for_windows_and_tray() {
+        let icon_32 = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+            .expect("32x32.png decodes via image-png");
+        assert_eq!((icon_32.width(), icon_32.height()), (32, 32));
+
+        let icon_128 = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
+            .expect("128x128.png decodes via image-png");
+        assert_eq!((icon_128.width(), icon_128.height()), (128, 128));
+
+        let icon_main = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+            .expect("icon.png decodes via image-png");
+        assert_eq!((icon_main.width(), icon_main.height()), (256, 256));
+
+        let app = tauri::test::mock_app();
+        assert!(resolve_app_icon(app.handle()).is_some());
     }
 }

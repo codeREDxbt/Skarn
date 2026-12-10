@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["custom-protocol", "devtools", "tray-icon"] }
+tauri = { version = "2", features = ["custom-protocol", "devtools", "tray-icon", "image-png"] }
 # A second launch must focus the running window instead of competing for the
 # one WebView2 user-data profile (which fails setup with 0x8007139F).
 tauri-plugin-single-instance = "2"

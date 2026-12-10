@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  agentsReadFilePreview, focusEditorWindow, openFile,
+  agentsReadFilePreview, openEditorWindow,
   type BootstrapState,
 } from '../../bridge/bridge';
 import { agentStore } from '../agent/agent-store';
@@ -23,8 +23,13 @@ export async function openAgentFileInEditor(path: string, bootstrap: BootstrapSt
     workspace_id: bootstrap.workspace.id,
     session_id: null,
   };
-  await openFile(path, context);
-  await focusEditorWindow();
+  await openEditorWindow(
+    {
+      projectPath: bootstrap.active_project_path ?? bootstrap.workspace.root ?? null,
+      filePath: path,
+    },
+    context,
+  );
 }
 
 export function AgentsFilePreview({ bootstrap, path }: { bootstrap: BootstrapState; path: string | null }) {

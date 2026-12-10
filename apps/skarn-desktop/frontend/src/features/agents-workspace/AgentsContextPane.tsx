@@ -471,7 +471,7 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
             </>
           )}
         </div>
-      ) : !bootstrap.workspace.root ? <div className="agents-context-empty">Open a workspace in the Editor window.</div>
+      ) : !bootstrap.workspace.root ? <div className="agents-context-empty">No project selected. Open a folder or pick a project to browse files and changes.</div>
         : tab === 'changes' ? <AgentsChangesView key={workspaceId} bootstrap={bootstrap} sessionMessages={rulesSnapshot.messages} />
         : <>
           <div ref={treeRef} className="agents-context-tree" role="tree" aria-label="Workspace files">

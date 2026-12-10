@@ -25,6 +25,7 @@ export type AgentsCommand =
 
 export type CommandId =
   | 'skarn.openAgentsWindow'
+  | 'skarn.openEditorWindow'
   | 'skarn.agentsToggleNavigation' | 'skarn.agentsToggleContext'
   | 'skarn.agentsShowFiles' | 'skarn.agentsShowChanges'
   | 'skarn.agentsReturnEditor' | 'skarn.agentsNewSession'
@@ -68,6 +69,7 @@ export function normalizeCommandId(id: string): CommandId | string {
 
 export type CommandAction =
   | { kind: 'open-agents-window' }
+  | { kind: 'open-editor-window' }
   | { kind: 'agents-command'; command: AgentsCommand }
   | { kind: 'toggle-surface'; surface: SurfaceId }
   | { kind: 'toggle-live-browser' }
@@ -125,6 +127,7 @@ type CommandEntry = {
 
 const COMMANDS: CommandEntry[] = [
   { id: 'skarn.openAgentsWindow', title: 'Open Agents Window', action: { kind: 'open-agents-window' }, fixedBinding: 'Ctrl+Shift+Alt+A', rebindable: null },
+  { id: 'skarn.openEditorWindow', title: 'Open Code Editor Window', action: { kind: 'open-editor-window' }, fixedBinding: null, rebindable: null },
   { id: 'skarn.agentsToggleNavigation', title: 'Agents: Toggle Navigation', action: { kind: 'agents-command', command: 'toggle-navigation' }, fixedBinding: 'Ctrl+B', rebindable: null, scope: 'agents' },
   { id: 'skarn.agentsToggleContext', title: 'Agents: Toggle Context', action: { kind: 'agents-command', command: 'toggle-context' }, fixedBinding: 'Ctrl+Alt+B', rebindable: null, scope: 'agents' },
   { id: 'skarn.agentsShowFiles', title: 'Agents: Show Files', action: { kind: 'agents-command', command: 'show-files' }, fixedBinding: null, rebindable: null, scope: 'agents' },
@@ -208,6 +211,7 @@ export const COMMAND_CATEGORY_ORDER: CommandCategory[] = [
 
 const COMMAND_CATEGORIES: Record<CommandId, CommandCategory> = {
   'skarn.openAgentsWindow': 'Agent Tools',
+  'skarn.openEditorWindow': 'View & Layout',
   'skarn.agentsToggleNavigation': 'View & Layout',
   'skarn.agentsToggleContext': 'View & Layout',
   'skarn.agentsShowFiles': 'Agent Tools',
@@ -382,6 +386,7 @@ export function filterCommands(commands: CommandSpec[], query: string): CommandS
 
 export type CommandDeps = {
   openAgentsWindow?: () => void;
+  openEditorWindow?: () => void;
   agentsCommand?: (command: AgentsCommand) => void;
   toggleAgentThreadHistory?: () => void;
   toggleLiveBrowser?: () => void;
@@ -418,6 +423,10 @@ export function runCommandAction(id: CommandId | string, deps: CommandDeps): voi
     case 'open-agents-window':
       if (deps.openAgentsWindow) deps.openAgentsWindow();
       else void openActiveAgentsWindow();
+      return;
+    case 'open-editor-window':
+      if (deps.openEditorWindow) deps.openEditorWindow();
+      else void openActiveEditorWindow();
       return;
     case 'agents-command':
       deps.agentsCommand?.(action.command);
@@ -487,8 +496,16 @@ export function runCommandAction(id: CommandId | string, deps: CommandDeps): voi
 function commandInScope(entry: CommandEntry, scope: CommandScope): boolean {
   if (entry.scope) return entry.scope === scope;
   if (scope === 'editor') return true;
-  return ['skarn.openAgentsWindow', 'skarn.openCommandPalette', 'skarn.editCommandPalette',
-    'skarn.fileOpenFolder', 'skarn.fileCloseWindow', 'skarn.helpDocumentation'].includes(entry.id);
+  return [
+    'skarn.openAgentsWindow',
+    'skarn.openEditorWindow',
+    'skarn.showSettings',
+    'skarn.openCommandPalette',
+    'skarn.editCommandPalette',
+    'skarn.fileOpenFolder',
+    'skarn.fileCloseWindow',
+    'skarn.helpDocumentation',
+  ].includes(entry.id);
 }
 
 /** Open the current parent/child selection without changing the editor sidebar. */
@@ -505,6 +522,16 @@ export async function openActiveAgentsWindow(): Promise<void> {
     });
   } catch (error) {
     toastStore.pushLocal('error', `Could not open Agents window: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Open or focus the Code Editor window with the active workspace project path. */
+export async function openActiveEditorWindow(): Promise<void> {
+  try {
+    const { openEditorWindow } = await import('../../app/app-store');
+    await openEditorWindow();
+  } catch (error) {
+    toastStore.pushLocal('error', `Could not open Code Editor window: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

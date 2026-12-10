@@ -9,6 +9,7 @@ describe('AgentsAutomationsView', () => {
   it('renders the real empty workflow state without inventing automations', () => {
     render(<AgentsAutomationsView />);
     expect(screen.getByRole('heading', { name: 'Automations' })).toBeTruthy();
+    expect(screen.getByText('0 runs')).toBeTruthy();
     expect(screen.getByTestId('workflows-empty').textContent).toContain('No workflow runs');
     expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
   });

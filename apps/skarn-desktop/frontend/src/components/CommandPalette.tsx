@@ -36,6 +36,7 @@ const COMMAND_CATEGORIES: Record<string, CategoryMeta> = {
   'skarn.showTerminal': { id: 'view', label: 'View & Layout' },
   'skarn.showDecisions': { id: 'agent', label: 'Agent Tools' },
   'skarn.saveLayout': { id: 'view', label: 'View & Layout' },
+  'skarn.openEditorWindow': { id: 'view', label: 'View & Layout' },
 };
 
 const COMMAND_ICONS: Record<string, IconName> = {
@@ -52,6 +53,7 @@ const COMMAND_ICONS: Record<string, IconName> = {
   'skarn.showDecisions': 'decisions-tree',
   'skarn.saveLayout': 'verified-check',
   'skarn.openAgentsWindow': 'agents-window',
+  'skarn.openEditorWindow': 'code-editor',
   'skarn.openCheatSheet': 'rules-scroll',
 };
 

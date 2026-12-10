@@ -4,10 +4,11 @@ import { SkarnMark } from '../../components/SkarnMark';
 import {
   ArrowLeft2,
   ArrowRight2,
-  Code2,
+  CodeEditorGlyph,
   FolderOpen,
   GitBranch,
   Search,
+  Setting2,
   SidebarLeft,
   SidebarRight,
   TerminalPromptGlyph,
@@ -33,7 +34,9 @@ export type AgentsWorkspaceHeaderProps = {
   onToggleTerminal?: () => void;
   onOpenPalette: () => void;
   onOpenFolder: () => void;
-  onReturnEditor: () => void;
+  onOpenSettings?: () => void;
+  onOpenEditor?: () => void;
+  onReturnEditor?: () => void;
 };
 
 const DENSITY_OPTIONS: Array<{ value: TranscriptDensity; label: string }> = [
@@ -100,13 +103,18 @@ export function AgentsWorkspaceHeader(props: AgentsWorkspaceHeaderProps) {
       <kbd className="agents-workspace__header-kbd" aria-hidden="true">Ctrl+J</kbd>
     </button>
     <button type="button" onClick={props.onOpenPalette} title="Command Palette (Ctrl+Shift+P)" aria-label="Open Command Palette"><Search size={15} aria-hidden="true" /></button>
+    {props.onOpenSettings && (
+      <button type="button" className="agents-workspace__header-settings" onClick={props.onOpenSettings} title="Settings (Ctrl+,)" aria-label="Open Settings">
+        <Setting2 size={14} aria-hidden="true" />
+      </button>
+    )}
     <button type="button" className="agents-workspace__header-context" onClick={props.onToggleContext} aria-expanded={props.contextOpen} aria-controls="agents-workspace-context" title="Toggle context (Ctrl+Alt+B)">
       <SidebarRight size={14} aria-hidden="true" />
       <span>Context</span>
     </button>
-    <button type="button" className="agents-workspace__header-editor" onClick={props.onReturnEditor} title="Return to main editor window" aria-label="Main window">
-      <Code2 size={14} aria-hidden="true" />
-      <span>Main window</span>
+    <button type="button" className="agents-workspace__header-editor" onClick={() => (props.onOpenEditor ?? props.onReturnEditor)?.()} title="Open Code Editor window" aria-label="Open Editor">
+      <CodeEditorGlyph size={14} aria-hidden="true" />
+      <span>Open Editor</span>
     </button>
     <WindowControls />
   </header>;

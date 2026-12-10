@@ -8,12 +8,16 @@
 // state and re-run the bootstrap flow. Z1's reload-bootstrap-on-any-event
 // behavior is gone.
 import {
+  focusEditorWindow,
   getApiKeyStatus,
   getBootstrapState,
   getEventsAfter,
   getAgentsSnapshot,
   listenProtocolEvent,
   markFrontendReady,
+  openEditorWindow as bridgeOpenEditorWindow,
+  setKeepRunningInTray as bridgeSetKeepRunningInTray,
+  setStartupMode as bridgeSetStartupMode,
   validateEvent,
   type BootstrapState,
   type BufferSnapshot,
@@ -22,6 +26,7 @@ import {
   type EnvelopeContext,
   type EventEnvelope,
   type HoverResult,
+  type StartupMode,
 } from '../bridge/bridge';
 import { layoutStore } from '../features/layout/layout-store';
 import { toastStore } from '../features/toasts/toast-store';
@@ -229,6 +234,68 @@ export function startApp(): Promise<void> {
 /** The Reconnect button on the error screen. */
 export async function retryBootstrap(): Promise<void> {
   await runBootstrapFlow();
+}
+
+/** Open or focus the Code Editor peer window on demand. */
+export async function openEditorWindow(target: {
+  projectPath?: string | null;
+  filePath?: string | null;
+} = {}): Promise<void> {
+  const ctx = currentEnvelopeContext();
+  if (!ctx) {
+    await focusEditorWindow();
+    return;
+  }
+  const projectPath =
+    target.projectPath !== undefined
+      ? target.projectPath
+      : (state.bootstrap?.active_project_path ?? state.bootstrap?.workspace.root ?? null);
+  await bridgeOpenEditorWindow(
+    {
+      projectPath,
+      filePath: target.filePath ?? null,
+    },
+    ctx,
+  );
+  if (state.bootstrap && state.bootstrap.last_active_surface !== 'editor') {
+    state = {
+      ...state,
+      bootstrap: { ...state.bootstrap, last_active_surface: 'editor' },
+    };
+    notify();
+  }
+}
+
+/** Persist the preferred boot startup surface (`agents_standalone` | `editor_split` | `restore_last`). */
+export async function setStartupMode(mode: StartupMode): Promise<void> {
+  const ctx = currentEnvelopeContext();
+  if (!ctx) {
+    throw new Error('Core connection is not ready.');
+  }
+  await bridgeSetStartupMode(mode, ctx);
+  if (state.bootstrap && state.bootstrap.startup_mode !== mode) {
+    state = {
+      ...state,
+      bootstrap: { ...state.bootstrap, startup_mode: mode },
+    };
+    notify();
+  }
+}
+
+/** Persist whether closing the last window keeps Skarn alive in the system tray. */
+export async function setKeepRunningInTray(enabled: boolean): Promise<void> {
+  const ctx = currentEnvelopeContext();
+  if (!ctx) {
+    throw new Error('Core connection is not ready.');
+  }
+  await bridgeSetKeepRunningInTray(enabled, ctx);
+  if (state.bootstrap && state.bootstrap.keep_running_in_tray !== enabled) {
+    state = {
+      ...state,
+      bootstrap: { ...state.bootstrap, keep_running_in_tray: enabled },
+    };
+    notify();
+  }
 }
 
 /** Refresh the bootstrap snapshot (e.g. after API key connect/disconnect). */

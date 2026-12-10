@@ -73,6 +73,9 @@ export function makeBootstrap(overrides: Partial<BootstrapState> = {}): Bootstra
     diagnostics: [],
     lsp_servers: [],
     feature_flags: { agent: false, git: false, search: false, editor: false, later_slices: [] },
+    startup_mode: 'editor_split',
+    last_active_surface: 'editor',
+    keep_running_in_tray: false,
     ...overrides,
   };
 }

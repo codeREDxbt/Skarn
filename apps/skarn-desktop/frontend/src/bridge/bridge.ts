@@ -350,6 +350,8 @@ export type LspServerState = {
   error?: string | null;
 };
 
+export type StartupMode = 'agents_standalone' | 'editor_split' | 'restore_last';
+
 export type BootstrapState = {
   protocol_version: number;
   core_instance_id: Id;
@@ -407,6 +409,12 @@ export type BootstrapState = {
   recent_projects?: RecentProjectDto[];
   /** Discovered workspace and global skills for composer `@` / `/` discovery. */
   available_skills?: SkillSourceDto[];
+  /** Phase 1A: Preferred boot surface (`agents_standalone` | `editor_split` | `restore_last`). */
+  startup_mode: StartupMode;
+  /** Phase 1A: Most recently focused surface (`"editor"` | `"agents"`). */
+  last_active_surface: 'editor' | 'agents';
+  /** Phase 1A: Whether closing the last open window keeps the core alive in the system tray. */
+  keep_running_in_tray: boolean;
 };
 
 /** One durable agent session in the resume picker (`.selora/agent-sessions`). */ // skarn-v1-migration-compat
@@ -1374,7 +1382,11 @@ export type FrontendCommand =
   | { type: 'handoff_session_model'; payload: { session_id: Id; target_model_id: string; compact?: boolean } }
   | { type: 'search_mentions'; payload: { query: string; limit?: number } }
   | { type: 'open_external'; payload: { url: string } }
-  | { type: 'open_logs' };
+  | { type: 'open_logs' }
+  // Phase 1A — Peer window lifecycle, startup surface & system tray persistence.
+  | { type: 'open_editor_window'; payload: { project_path?: string | null; file_path?: string | null } }
+  | { type: 'set_startup_mode'; payload: { mode: StartupMode } }
+  | { type: 'set_keep_running_in_tray'; payload: { enabled: boolean } };
 
 export type RequestEnvelope = {
   protocol_version: number;
@@ -1623,6 +1635,39 @@ export const openAgentsWindow = (target: {
 });
 
 export const focusEditorWindow = (): Promise<void> => invoke<void>('focus_editor_window');
+
+export const openEditorWindow = (
+  target: { projectPath?: string | null; filePath?: string | null } = {},
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    {
+      type: 'open_editor_window',
+      payload: {
+        project_path: target.projectPath ?? null,
+        file_path: target.filePath ?? null,
+      },
+    },
+    { ...ctx, session_id: null },
+  );
+
+export const setStartupMode = (
+  mode: StartupMode,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'set_startup_mode', payload: { mode } },
+    { ...ctx, session_id: null },
+  );
+
+export const setKeepRunningInTray = (
+  enabled: boolean,
+  ctx: EnvelopeContext,
+): Promise<unknown> =>
+  dispatchZ2Command(
+    { type: 'set_keep_running_in_tray', payload: { enabled } },
+    { ...ctx, session_id: null },
+  );
 
 export const agentsWindowReady = (): Promise<AgentsNavigationTarget | null> =>
   invoke<AgentsNavigationTarget | null>('agents_window_ready');

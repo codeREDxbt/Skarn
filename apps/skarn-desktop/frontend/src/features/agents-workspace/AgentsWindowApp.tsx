@@ -2,8 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AppRuntime } from '../../app/providers';
 import { currentEnvelopeContext, getAppSnapshot, retryBootstrap, subscribeApp } from '../../app/app-store';
-import { agentsWindowReady, focusEditorWindow, openExternal, openFolderAt, pickFolder, subscribeAgentsNavigation, type AgentsNavigationTarget } from '../../bridge/bridge';
+import { agentsWindowReady, focusEditorWindow, openEditorWindow, openExternal, openFolderAt, pickFolder, subscribeAgentsNavigation, type AgentsNavigationTarget } from '../../bridge/bridge';
 import { CommandPalette } from '../../components/CommandPalette';
+import { SettingsDialog } from '../../components/SettingsDialog';
 import { ToastViewport } from '../../components/ToastViewport';
 import { agentStore } from '../agent/agent-store';
 import { buildCommandList, runCommandAction, type AgentsCommand, type CommandId } from '../keymap/commands';
@@ -67,6 +68,7 @@ function AgentsWindowInner() {
   const agent = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const ui = useSyncExternalStore(agentsWorkspaceStore.subscribe, agentsWorkspaceStore.getSnapshot);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [requestedTab, setRequestedTab] = useState<{ tab: AgentsContextTab } | null>(null);
@@ -167,8 +169,17 @@ function AgentsWindowInner() {
       if (path) await openFolderAt(path, context);
     } catch (error) { reportError('Could not open folder', error); }
   }, []);
-  const returnEditor = useCallback(() => {
-    void focusEditorWindow().catch((error) => reportError('Could not focus editor window', error));
+  const openEditor = useCallback(() => {
+    const context = currentEnvelopeContext();
+    const bootstrapSnapshot = getAppSnapshot().bootstrap;
+    const projectPath = bootstrapSnapshot?.active_project_path ?? bootstrapSnapshot?.workspace.root ?? null;
+    if (!context) {
+      void focusEditorWindow().catch((error) => reportError('Could not open editor window', error));
+      return;
+    }
+    void openEditorWindow({ projectPath }, context).catch((error) =>
+      reportError('Could not open editor window', error),
+    );
   }, []);
   const cycleSession = useCallback((delta: 1 | -1) => {
     const snapshot = agentStore.getSnapshot();
@@ -192,7 +203,7 @@ function AgentsWindowInner() {
       case 'toggle-context': agentsWorkspaceStore.toggleContext(); return;
       case 'show-files': agentsWorkspaceStore.setContextTab('files'); setRequestedTab({ tab: 'files' }); return;
       case 'show-changes': agentsWorkspaceStore.setContextTab('changes'); setRequestedTab({ tab: 'changes' }); return;
-      case 'return-editor': returnEditor(); return;
+      case 'return-editor': openEditor(); return;
       case 'new-session':
         void agentStore.requestNewSession().then((created) => { if (created) navigate('conversation'); });
         return;
@@ -201,11 +212,14 @@ function AgentsWindowInner() {
       case 'cycle-density': agentsWorkspaceStore.cycleTranscriptDensity(); return;
       case 'toggle-terminal': agentsWorkspaceStore.toggleTerminal(); return;
     }
-  }, [cycleSession, navigate, returnEditor]);
+  }, [cycleSession, navigate, openEditor]);
   const onCommand = useCallback((id: CommandId) => {
     runCommandAction(id, {
       layout: () => null, toggle: () => undefined, saveLayout: () => undefined,
-      openPalette: () => setPaletteOpen(true), agentsCommand,
+      openPalette: () => setPaletteOpen(true),
+      openSettings: () => setSettingsOpen(true),
+      openEditorWindow: openEditor,
+      agentsCommand,
       openFolder: () => void openFolder(),
        closeWindow: () => { if (isNativeFrontend()) void getCurrentWindow().close().catch((error) => reportError('Could not close window', error)); },
       openDocumentation: () => {
@@ -213,13 +227,18 @@ function AgentsWindowInner() {
         if (context) void openExternal('https://github.com/codeREDxbt/Skarn/tree/main/docs', context).catch((error) => reportError('Could not open documentation', error));
       },
     });
-  }, [agentsCommand, openFolder]);
+  }, [agentsCommand, openEditor, openFolder]);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
-  useShortcuts({ settings, enabled: ready && !connectOpen, paletteOpen, onCommand, onClosePalette: closePalette, scope: 'agents' });
+  useShortcuts({ settings, enabled: ready && !connectOpen && !settingsOpen, paletteOpen, onCommand, onClosePalette: closePalette, scope: 'agents' });
   useEffect(() => {
     const connect = () => setConnectOpen(true);
+    const openSettings = () => setSettingsOpen(true);
     window.addEventListener('skarn:open-connect', connect);
-    return () => window.removeEventListener('skarn:open-connect', connect);
+    window.addEventListener('skarn:open-settings', openSettings);
+    return () => {
+      window.removeEventListener('skarn:open-connect', connect);
+      window.removeEventListener('skarn:open-settings', openSettings);
+    };
   }, []);
 
   if (app.phase === 'error') return <main className="boot-screen" role="alert"><p>{app.error ?? 'Bootstrap failed'}</p><button type="button" onClick={() => void retryBootstrap()}>Reconnect</button></main>;
@@ -240,17 +259,18 @@ function AgentsWindowInner() {
         onSetDensity={(density) => agentsWorkspaceStore.setTranscriptDensity(density)}
         onCycleDensity={() => agentsWorkspaceStore.cycleTranscriptDensity()}
         onToggleTerminal={() => agentsWorkspaceStore.toggleTerminal()}
-        onOpenPalette={() => setPaletteOpen(true)} onOpenFolder={() => void openFolder()} onReturnEditor={returnEditor} />}
+        onOpenPalette={() => setPaletteOpen(true)} onOpenFolder={() => void openFolder()} onOpenSettings={() => setSettingsOpen(true)} onOpenEditor={openEditor} onReturnEditor={openEditor} />}
       navigation={<AgentsNavigationRail page={ui.page} onNavigate={navigate} onSelectSession={(id) => navigate('conversation', id)} />}
       conversation={<Suspense fallback={<p className="agents-workspace__empty">Loading…</p>}>
         {ui.page === 'conversation' ? <AgentConversationSurface bootstrap={bootstrap} presentation="agents" />
           : ui.page === 'automations' ? <AgentsAutomationsView />
-          : <AgentsCustomizationsView bootstrap={bootstrap} onOpenConnect={() => setConnectOpen(true)} />}
+          : <AgentsCustomizationsView bootstrap={bootstrap} onOpenConnect={() => setConnectOpen(true)} onOpenSettings={() => setSettingsOpen(true)} />}
       </Suspense>}
       context={<Suspense fallback={null}><AgentsContextPane bootstrap={bootstrap} requestedTab={requestedTab} /></Suspense>}
       terminal={<Suspense fallback={<p className="agents-workspace__empty">Loading terminal…</p>}><TerminalPanel /></Suspense>}
     />
     <CommandPalette open={paletteOpen} commands={commands} onRun={onCommand} onClose={closePalette} />
+    <SettingsDialog open={settingsOpen} bootstrap={bootstrap} onClose={() => setSettingsOpen(false)} onOpenConnect={() => setConnectOpen(true)} />
     {connectOpen && <Suspense fallback={null}><ConnectModal open onClose={() => setConnectOpen(false)} bootstrap={bootstrap} /></Suspense>}
     <ToastViewport />
   </>;

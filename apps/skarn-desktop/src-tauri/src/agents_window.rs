@@ -415,7 +415,7 @@ fn build_window<R: tauri::Runtime>(
     #[cfg(not(debug_assertions))]
     let url = tauri::WebviewUrl::App("index.html?surface=agents".into());
 
-    let agents = tauri::WebviewWindowBuilder::new(app, LABEL, url)
+    let mut builder = tauri::WebviewWindowBuilder::new(app, LABEL, url)
         .title("Skarn Agents")
         .inner_size(geometry.width, geometry.height)
         .min_inner_size(
@@ -437,7 +437,13 @@ fn build_window<R: tauri::Runtime>(
                     .unwrap_or_else(|p| p.into_inner())
                     .ready = false;
             }
-        })
+        });
+    if let Some(icon) = crate::window_lifecycle::resolve_app_icon(app) {
+        builder = builder
+            .icon(icon)
+            .map_err(|cause| error("window_failed", cause.to_string()))?;
+    }
+    let agents = builder
         .build()
         .map_err(|cause| error("window_failed", cause.to_string()))?;
     agents
