@@ -574,16 +574,56 @@ jobs:
           }
 
       - name: Draft GitHub release
-        uses: softprops/action-gh-release@v2.2.0
-        with:
-          name: Skarn v${{ steps.version.outputs.VERSION }}
-          tag_name: ${{ github.ref_name }}
-          files: |
-            installer/output/Skarn-Setup-${{ steps.version.outputs.VERSION }}.exe
-            installer/output/Skarn-Setup-${{ steps.version.outputs.VERSION }}.exe.sha256
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          draft: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
+
+          $tag = $env:GITHUB_REF_NAME
+          $title = "Skarn $tag"
+          $outputDir = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
+          $assets = @(
+            (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe"),
+            (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe.sha256")
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "Expected release asset not found on disk: $asset"
+            }
+          }
+
+          $ErrorActionPreference = 'Continue'
+          $viewOut = (& gh release view $tag --json isDraft,name 2>&1 | Out-String).Trim()
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          if ($viewExit -eq 0) {
+            $existing = $viewOut | ConvertFrom-Json
+            if (-not $existing.isDraft) {
+              throw "Release $tag is already published; refusing to modify a published release."
+            }
+            "Existing draft release '$($existing.name)' found for $tag; updating assets."
+          }
+          elseif ($viewOut -match 'release not found') {
+            "Creating draft release '$title' for $tag at $env:GITHUB_SHA..."
+            & gh release create $tag --draft --title $title --target $env:GITHUB_SHA --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE."
+            }
+          }
+          else {
+            throw "gh release view failed with exit code ${viewExit}: $viewOut"
+          }
+
+          & gh release upload $tag @assets --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release upload failed with exit code $LASTEXITCODE."
+          }
 
       # The draft (not CI logs) is what the owner downloads. Prove it holds
       # exactly the expected two assets, that it is still a draft, and that a
