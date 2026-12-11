@@ -3,6 +3,22 @@
 All notable changes to Skarn are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/) and semantic versioning.
 
+## [1.0.1] - 2026-12-11
+
+### Added
+
+- **Standalone Peer Agents Window**: Decoupled the Agents Window (`?surface=agents`) from the Code Editor window lifecycle so closing the Editor no longer terminates the Agents window, with 1-click **Open Editor** and **Open in Editor** launch across headers, diffs, and file previews.
+- **Startup Surface & Tray Persistence**: Added configurable **Startup Surface** (`Agents Window`, `Code Editor`, `Restore Last`), `--agents` and `--editor` CLI launch flags, and optional **Keep Skarn running in system tray** persistence.
+- **Claude Code-Style Context Window Indicator**: Added `ContextWindowUsageDto` backend telemetry projection (actual provider token counts, post-compaction resets, and mid-session model switch recalculation) plus a Studio v3 radial ring indicator and breakdown popover with 1-click **Compact context** in the composer footer.
+- **Anti-Slop Smooth Streaming Engine**: Added adaptive `requestAnimationFrame` token smoothing, block-memoized Markdown rendering with balanced unclosed 3/4-backtick fences, and non-hijacking sticky-bottom auto-scroll with **Jump to latest** across Editor and Agents surfaces.
+- **Bundled Desktop & Tray PNG Icons**: Added crisp `32x32.png`, `128x128.png`, and `icon.png` desktop/tray icon assets alongside `icon.ico`.
+
+### Changed
+
+- **Left-Rail Project Switcher & Sessions Header**: Fixed narrow-sidebar clipping by portaling and viewport-clamping `ProjectSwitcherPopover` (`>= 8px` edge inset, upward auto-flip) and separating the `Sessions` + truncated branch badge row from the full-width project selector.
+- **Studio v3 Subview Polish**: Polished layout, mineral tokens, concentric radii, and standalone behavior across the `Customizations` and `Automations` views.
+- **Release Workflow**: Migrated GitHub release asset uploads in CI to native `gh release` CLI commands.
+
 ## [1.0.0] - 2026-11-26
 
 ### Changed

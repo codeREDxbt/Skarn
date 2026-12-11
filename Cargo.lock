@@ -5922,7 +5922,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skarn-ai"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5942,7 +5942,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "eframe",
  "egui",
@@ -5964,7 +5964,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ropey",
  "thiserror 2.0.21",
@@ -5973,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-decision"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "ed25519-dalek",
@@ -5989,7 +5989,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "git2",
  "portable-pty",
@@ -6019,7 +6019,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-editor"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "skarn-core",
@@ -6039,7 +6039,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-fs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ignore",
  "nucleo-matcher",
@@ -6048,7 +6048,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-git"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "git2",
  "tempfile",
@@ -6057,7 +6057,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-lsp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "lsp-types",
  "serde",
@@ -6069,7 +6069,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-protocol"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6078,7 +6078,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-settings"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "keyring",
@@ -6092,14 +6092,14 @@ dependencies = [
 
 [[package]]
 name = "skarn-tokens"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "skarn-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "nucleo-matcher",
