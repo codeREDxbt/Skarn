@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { ChevronRight } from '../../../components/icons';
 import type { ChatMessage, SubagentInfo } from '../types';
-import { MarkdownMessage } from './MarkdownMessage';
+import { StreamingMarkdown } from './StreamingMarkdown';
 import { PET_WORLD_LABEL, PetWorldBadge, petWorldFor } from './SubagentPets';
 import { ToolCard } from './ToolCard';
 import './subagent-session-view.css';
@@ -145,8 +145,10 @@ export function SubagentSessionView({ child, parentTitle, onBack }: SubagentSess
                   )}
                   {message.content.trim() !== '' && (
                     <div className="assistant-content-wrap">
-                      <MarkdownMessage content={message.content} />
-                      {message.status === 'streaming' && <span className="streaming-caret" aria-hidden="true" />}
+                      <StreamingMarkdown
+                        content={message.content}
+                        isStreaming={message.status === 'streaming'}
+                      />
                     </div>
                   )}
                 </div>

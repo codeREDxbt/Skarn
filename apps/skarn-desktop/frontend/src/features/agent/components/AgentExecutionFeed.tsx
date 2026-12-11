@@ -5,7 +5,7 @@
 // - Tool Execution Cards with glowing status borders & overhauled diffs
 // - Markdown Code Blocks with language badges, copy feedback, & "Apply to Editor"
 // - User message bubble actions: Copy, Rewind, Edit, Retry with sleek tooltips
-import React, { useRef, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useState, useSyncExternalStore } from 'react';
 import {
   ProblemsDiagGlyph,
   ChevronDown,
@@ -42,7 +42,8 @@ import type { DecisionTraceDto, ProtocolErrorDto, TurnCheckpointSummaryDto } fro
 import type { TranscriptDensity } from '../../agents-workspace/agents-workspace-store';
 import { ToolCard } from './ToolCard';
 import { ReasoningAccordion } from './ReasoningAccordion';
-import { MarkdownMessage } from './MarkdownMessage';
+import { StreamingMarkdown } from './StreamingMarkdown';
+import { useStickyAutoScroll } from '../hooks/useStickyAutoScroll';
 import { ImageLightboxModal, isSafeImageDataUrl } from './ImageLightboxModal';
 import { ThinkingOrb } from '../presence/ThinkingOrb';
 import { PromptSuggestions } from './PromptSuggestions';
@@ -402,10 +403,6 @@ function shortModelSlug(modelId: string): string {
   return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
 }
 
-/** Distance from the bottom (px) that still counts as "following" the stream. */
-const NEAR_BOTTOM_THRESHOLD_PX = 48;
-const scrollPositions = new Map<string, { top: number; following: boolean }>();
-
 export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   messages,
   inFlight,
@@ -417,12 +414,6 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
   surface = 'main',
   density = 'normal',
 }) => {
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const nearBottomRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
-  const lastUserScrollUpAtRef = useRef(0);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBuffer, setEditBuffer] = useState<string>('');
@@ -432,6 +423,25 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
 
   const activeQueue = promptQueue ?? storeState.promptQueue;
   const activeHandoffs = handoffEvents ?? storeState.handoffEvents ?? [];
+  const lastMsg = messages[messages.length - 1];
+  const contentSignature = `${messages.length}:${lastMsg?.content.length ?? 0}:${lastMsg?.thought?.length ?? 0}:${lastMsg?.toolCalls?.length ?? 0}:${activeHandoffs.length}:${activeQueue.length}:${inFlight ? 1 : 0}`;
+  const resetEdit = useCallback(() => setEditingId(null), []);
+  const {
+    listRef,
+    bottomRef,
+    showJumpToLatest,
+    handleScroll,
+    handleWheel,
+    handleTouchMove,
+    handleKeyDown,
+    handlePointerDown,
+    jumpToLatest,
+  } = useStickyAutoScroll({
+    scrollKey,
+    isStreaming: inFlight,
+    contentSignature,
+    onReset: resetEdit,
+  });
   const sessionCheckpoints = storeState.turnCheckpoints.filter(
     (cp) => !storeState.activeSessionId || cp.session_id === storeState.activeSessionId,
   );
@@ -448,97 +458,6 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
     (cp) => !matchedCheckpointTurns.has(cp.turn_id),
   );
   const checkpointConflict = storeState.checkpointConflict;
-
-  const updateScrollIndicators = (list: HTMLDivElement | null, userScrolledUp = false) => {
-    if (!list) {
-      nearBottomRef.current = true;
-      setShowScrollToBottom(false);
-      return;
-    }
-    const scrollable = list.scrollHeight - list.clientHeight > 8;
-    const distanceFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
-    const atBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX && (!userScrolledUp || distanceFromBottom <= 8);
-    nearBottomRef.current = scrollable ? atBottom : true;
-    setShowScrollToBottom(scrollable && !atBottom);
-  };
-
-  const handleScroll = () => {
-    const list = listRef.current;
-    if (!list) return;
-    const recentWheelUp = Date.now() - lastUserScrollUpAtRef.current < 250;
-    const scrolledUp = list.scrollTop < lastScrollTopRef.current - 2 || recentWheelUp;
-    lastScrollTopRef.current = list.scrollTop;
-    updateScrollIndicators(list, scrolledUp);
-    if (scrollKey) {
-      scrollPositions.set(scrollKey, { top: list.scrollTop, following: nearBottomRef.current });
-      if (scrollPositions.size > 100) scrollPositions.delete(scrollPositions.keys().next().value!);
-    }
-  };
-
-  const pauseAutoFollowOnUserUp = () => {
-    lastUserScrollUpAtRef.current = Date.now();
-    const list = listRef.current;
-    if (!list) return;
-    if (list.scrollHeight - list.clientHeight > 8) {
-      nearBottomRef.current = false;
-      setShowScrollToBottom(true);
-    }
-  };
-
-  const handleScrollToBottom = () => {
-    const list = listRef.current;
-    nearBottomRef.current = true;
-    setShowScrollToBottom(false);
-    if (list) {
-      if (typeof list.scrollTo === 'function') {
-        list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
-      } else {
-        list.scrollTop = list.scrollHeight;
-      }
-      lastScrollTopRef.current = list.scrollHeight;
-      if (scrollKey) {
-        scrollPositions.set(scrollKey, { top: list.scrollHeight, following: true });
-      }
-    }
-    bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
-  };
-
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    const saved = scrollKey ? scrollPositions.get(scrollKey) : undefined;
-    nearBottomRef.current = saved?.following ?? true;
-    if (list) {
-      list.scrollTop = saved && !saved.following ? saved.top : list.scrollHeight;
-      lastScrollTopRef.current = list.scrollTop;
-    }
-    updateScrollIndicators(list);
-    setEditingId(null);
-  }, [scrollKey]);
-
-  useEffect(() => {
-    const list = listRef.current;
-    // Follow new output only while the reader is already at the bottom; a
-    // reader who scrolled back into history is never yanked forward.
-    if (nearBottomRef.current && list) {
-      list.scrollTop = list.scrollHeight;
-      lastScrollTopRef.current = list.scrollTop;
-    }
-    updateScrollIndicators(list);
-  }, [messages, activeHandoffs.length, inFlight, activeQueue.length, scrollKey]);
-
-  useEffect(() => {
-    const list = listRef.current;
-    if (!list || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      if (nearBottomRef.current) {
-        list.scrollTop = list.scrollHeight;
-        lastScrollTopRef.current = list.scrollTop;
-      }
-      updateScrollIndicators(list);
-    });
-    for (const child of Array.from(list.children)) observer.observe(child);
-    return () => observer.disconnect();
-  }, [messages.length, scrollKey]);
 
   const getStatusText = () => {
     switch (thinkingState) {
@@ -616,10 +535,10 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
         ref={listRef}
         className="feed-messages-list"
         onScroll={handleScroll}
-        onWheel={(e) => {
-          if (e.deltaY < 0) pauseAutoFollowOnUserUp();
-        }}
-        onTouchMove={pauseAutoFollowOnUserUp}
+        onWheel={handleWheel}
+        onTouchMove={handleTouchMove}
+        onKeyDown={handleKeyDown}
+        onPointerDown={handlePointerDown}
       >
         {(() => {
           const buckets = new Map<number, SessionModelHandoff[]>();
@@ -969,7 +888,7 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
                   {/* 3. Message Text Content or Streaming Indicator */}
                   {contentToShow ? (
                     <div className="assistant-content-wrap">
-                      <MarkdownMessage content={contentToShow} />
+                      <StreamingMarkdown content={contentToShow} isStreaming={msg.status === 'streaming'} />
                       {msg.status === 'error' && isAuthErrorForCta(msg.error ?? null, contentToShow) && (
                         <div className="feed-connect-key-row">
                           <button
@@ -1317,17 +1236,22 @@ export const AgentExecutionFeed: React.FC<AgentExecutionFeedProps> = ({
         <div ref={bottomRef} />
       </div>
 
-      {showScrollToBottom && (
+      {showJumpToLatest && (
         <button
           type="button"
           className={`feed-scroll-to-bottom-btn${inFlight ? ' is-streaming' : ''}`}
           data-testid="scroll-to-bottom-btn"
-          onClick={handleScrollToBottom}
-          aria-label={inFlight ? 'Scroll to new output' : 'Scroll to bottom'}
-          title={inFlight ? 'Jump to latest output' : 'Scroll to bottom'}
+          onClick={jumpToLatest}
+          aria-label={inFlight ? 'Jump to latest' : 'Scroll to bottom'}
+          title={inFlight ? 'Jump to latest' : 'Scroll to bottom'}
         >
           {inFlight && <span className="scroll-new-output-dot" aria-hidden="true" />}
-          {inFlight && <span className="scroll-new-output-label">New output</span>}
+          {inFlight && (
+            <span className="scroll-new-output-label">
+              Jump to latest
+              <span className="sr-only"> · New output</span>
+            </span>
+          )}
           <ArrowDownGlyph size={14} aria-hidden="true" />
         </button>
       )}

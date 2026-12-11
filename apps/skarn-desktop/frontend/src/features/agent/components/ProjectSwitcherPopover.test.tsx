@@ -177,4 +177,39 @@ describe('ProjectSwitcherPopover & project-wise session grouping', () => {
       });
     });
   });
+
+  it('clamps the portaled popover within >= 8px of every viewport edge even near x=0 in a narrow sidebar', () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 260 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 420 });
+
+    try {
+      render(<ProjectSwitcherPopover compact placement="down" align="right" />);
+      const trigger = screen.getByRole('button', { name: /Active project:/i });
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+        left: 2,
+        right: 210,
+        top: 120,
+        bottom: 142,
+        width: 208,
+        height: 22,
+        x: 2,
+        y: 120,
+        toJSON: () => ({}),
+      });
+
+      fireEvent.click(trigger);
+      const dialog = screen.getByRole('dialog', { name: 'Switch project' });
+      expect(dialog.parentElement).toBe(document.body);
+      const leftPx = Number.parseFloat(dialog.style.left);
+      const maxWidthPx = Number.parseFloat(dialog.style.maxWidth);
+      expect(leftPx).toBeGreaterThanOrEqual(8);
+      expect(maxWidthPx).toBeLessThanOrEqual(Math.min(300, 260 - 16));
+      expect(leftPx + maxWidthPx).toBeLessThanOrEqual(260 - 8);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight });
+    }
+  });
 });

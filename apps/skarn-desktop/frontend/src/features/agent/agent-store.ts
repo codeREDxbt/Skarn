@@ -76,6 +76,7 @@ import {
   type ChatCompletedPayload,
   type ChatTodoDto,
   type ContextMentionDto,
+  type ContextWindowUsageDto,
   type DecisionTraceDto,
   type EditorContextDto,
   type EnvelopeContext,
@@ -160,6 +161,10 @@ export type AgentState = {
   handoffEvents: SessionModelHandoff[];
   /** Pass H1: Per-session handoff history keyed by session id. */
   handoffEventsBySession: Record<string, SessionModelHandoff[]>;
+  /** Active session projected context window telemetry. */
+  contextUsage: ContextWindowUsageDto | null;
+  /** Per-session projected context window telemetry keyed by session id. */
+  contextUsageBySession: Record<string, ContextWindowUsageDto | null>;
   modelSettings: ModelSettings;
   streamingActivityLevel: number;
   promptHistory: string[];
@@ -474,6 +479,8 @@ let state: AgentState = {
   recentProjects: [],
   handoffEvents: [],
   handoffEventsBySession: {},
+  contextUsage: null,
+  contextUsageBySession: {},
   modelSettings: loadStoredSettings(),
   streamingActivityLevel: 0,
   promptHistory: [
@@ -1288,6 +1295,7 @@ function selectSessionView(sessionId: string, clearChildSelection = false) {
     reasoningEffort: nextEffort,
     lastError: view?.lastError ?? session?.lastError ?? null,
     handoffEvents: view?.handoffEvents ?? state.handoffEventsBySession[sessionId] ?? [],
+    contextUsage: state.contextUsageBySession[sessionId] ?? session?.contextUsage ?? null,
     sessionTraces: state.tracesBySession[sessionId] ?? [],
   };
 }
@@ -1667,6 +1675,7 @@ export const agentStore = {
           session.handoff_events,
           state.handoffEventsBySession[session.session_id],
         ),
+        contextUsage: session.context_usage ?? null,
         isRunning: Boolean(session.active_request_id),
       })), pinnedSessionIds: [...nextPinned], transcripts: {}, todosBySession: {}, subagents: [], activeSubagentId: null };
       for (const session of snapshot.sessions) {
@@ -1696,6 +1705,7 @@ export const agentStore = {
           }
           return message;
         };
+        let liveContextUsage: ContextWindowUsageDto | null = session.context_usage ?? null;
         let metrics: AgentMetrics = { totalTokens: 0, costUsd: 0, activeToolsCount: 0, approvedCount: 0, deniedCount: 0, latencyMs: 0 };
         for (const { event } of timeline) {
           const payload = event.payload;
@@ -1762,6 +1772,7 @@ export const agentStore = {
               }
               if (stopped) (message as CancelledChatMessage).cancelled = true;
               terminalRequests.add(done.request_id);
+              if (done.context_usage) liveContextUsage = done.context_usage;
               metrics = { totalTokens: done.total_tokens, costUsd: done.cost_usd, activeToolsCount: done.num_tools,
                 approvedCount: done.approved, deniedCount: done.denied, latencyMs: 0 };
               break;
@@ -1801,7 +1812,12 @@ export const agentStore = {
         state = { ...state, activeSessionId: session.session_id, messages: visibleMessages,
           todos, plan, planPhase, inFlight, thinkingState, metrics,
           streamingActivityLevel: session.active_request_id ? 0.5 : 0, promptQueue,
-          permissionMode, lastError, handoffEvents: sessionHandoffs };
+          permissionMode, lastError, handoffEvents: sessionHandoffs,
+          contextUsage: liveContextUsage,
+          contextUsageBySession: {
+            ...state.contextUsageBySession,
+            [session.session_id]: liveContextUsage,
+          } };
         state = {
           ...state,
           transcripts: { ...state.transcripts, [session.session_id]: visibleMessages },
@@ -1952,6 +1968,7 @@ export const agentStore = {
     // transcript after a reload — never invent a synthetic session.
     const nextPinned = new Set(state.pinnedSessionIds);
     const handoffEventsBySession: Record<string, SessionModelHandoff[]> = {};
+    const contextUsageBySession: Record<string, ContextWindowUsageDto | null> = {};
     const sessions: AgentSession[] = bootstrap.chat.sessions.map((session) => {
       if (session.pinned === true) nextPinned.add(session.session_id);
       else if (session.pinned === false) nextPinned.delete(session.session_id);
@@ -1960,6 +1977,11 @@ export const agentStore = {
         state.handoffEventsBySession[session.session_id],
       );
       handoffEventsBySession[session.session_id] = mergedHandoffs;
+      const usage =
+        session.context_usage !== undefined
+          ? (session.context_usage ?? null)
+          : (state.contextUsageBySession[session.session_id] ?? null);
+      contextUsageBySession[session.session_id] = usage;
       return {
         id: session.session_id,
         title: session.title,
@@ -1975,6 +1997,7 @@ export const agentStore = {
         projectPath: session.project_path ?? null,
         projectName: session.project_name ?? null,
         handoffEvents: mergedHandoffs,
+        contextUsage: usage,
         isRunning: session.active,
       };
     });
@@ -2375,6 +2398,8 @@ export const agentStore = {
       todosBySession,
       handoffEventsBySession,
       handoffEvents: handoffEventsBySession[activeSessionId] ?? [],
+      contextUsageBySession,
+      contextUsage: contextUsageBySession[activeSessionId] ?? null,
       messages: transcripts[activeSessionId] ?? [],
       resumableSessions,
       subagents,
@@ -2523,6 +2548,8 @@ export const agentStore = {
       recentProjects: [],
       handoffEvents: [],
       handoffEventsBySession: {},
+      contextUsage: null,
+      contextUsageBySession: {},
       sessionBusy: false,
       sessionError: null,
       resumableSessions: [],
@@ -3153,6 +3180,7 @@ export const agentStore = {
     const { [sessionId]: _removedTranscript, ...transcripts } = state.transcripts;
     const { [sessionId]: _removedTodos, ...todosBySession } = state.todosBySession;
     const { [sessionId]: _removedHandoffs, ...handoffEventsBySession } = state.handoffEventsBySession;
+    const { [sessionId]: _removedUsage, ...contextUsageBySession } = state.contextUsageBySession;
     // Children belong to their parent session: deleting the parent deletes
     // only their byte-for-byte child ledger, never a parent transcript entry.
     const subagents = state.subagents.filter((child) => child.parentSessionId !== sessionId);
@@ -3170,6 +3198,8 @@ export const agentStore = {
       todosBySession,
       handoffEventsBySession,
       handoffEvents: handoffEventsBySession[nextActive] ?? [],
+      contextUsageBySession,
+      contextUsage: contextUsageBySession[nextActive] ?? null,
       subagents,
       unreadSubagentCount: countUnreadSubagents(subagents),
       activeSubagentId,
@@ -3326,9 +3356,35 @@ export const agentStore = {
     const nextResolved = resolvedEffortForState(state.reasoningEffort, nextSnapshot);
     const sessionId = state.activeSessionId;
 
+    const matchedModel = state.availableModels.find((m) => m.id === model);
+    const nextWindow = matchedModel?.context_window;
+    const existingUsage = sessionId
+      ? (state.contextUsageBySession[sessionId] ?? state.contextUsage)
+      : state.contextUsage;
+    const updatedUsage =
+      existingUsage && typeof nextWindow === 'number' && nextWindow > 0
+        ? { ...existingUsage, context_window: nextWindow }
+        : existingUsage;
+
     // Apply optimistically in both native and non-native modes so the trigger
     // chip and reasoning control update immediately and resist stale events.
-    state = { ...nextSnapshot, reasoningEffort: nextResolved };
+    state = {
+      ...nextSnapshot,
+      reasoningEffort: nextResolved,
+      ...(updatedUsage
+        ? {
+            contextUsage: updatedUsage,
+            ...(sessionId
+              ? {
+                  contextUsageBySession: {
+                    ...state.contextUsageBySession,
+                    [sessionId]: updatedUsage,
+                  },
+                }
+              : {}),
+          }
+        : {}),
+    };
     notify();
 
     if (isNativeFrontend()) {
@@ -4464,6 +4520,12 @@ export const agentStore = {
         });
     if (targetId) dismissedSessionErrors.delete(targetId);
 
+    const nextContextUsage = payload.context_usage
+      ?? (targetId ? (state.contextUsageBySession[targetId] ?? state.contextUsage) : state.contextUsage);
+    const nextContextUsageBySession = targetId && payload.context_usage
+      ? { ...state.contextUsageBySession, [targetId]: payload.context_usage }
+      : state.contextUsageBySession;
+
     // Todos are not rewritten here: the plan stays exactly what the backend
     // last stored. A turn ending is not a todo status change, and a child
     // that outlives the parent turn keeps its own backend-reported state.
@@ -4471,9 +4533,17 @@ export const agentStore = {
       ...state,
       inFlight: false,
       lastError: nextLastError,
-      sessions: targetId ? updateSessionLastError(targetId, nextLastError) : state.sessions,
+      sessions: targetId
+        ? updateSessionLastError(targetId, nextLastError).map((s) =>
+            s.id === targetId && payload.context_usage
+              ? { ...s, contextUsage: payload.context_usage }
+              : s,
+          )
+        : state.sessions,
       thinkingState: 'breathing',
       streamingActivityLevel: 0,
+      contextUsageBySession: nextContextUsageBySession,
+      contextUsage: !targetId || targetId === state.activeSessionId ? nextContextUsage : state.contextUsage,
       metrics: {
         ...state.metrics,
         totalTokens: payload.total_tokens,
@@ -4964,13 +5034,29 @@ export const agentStore = {
     if (view) {
       sessionViews.set(sessionId, { ...view, handoffEvents: nextList });
     }
+    const nextUsage = payload.context_usage ?? state.contextUsageBySession[sessionId] ?? null;
     state = {
       ...state,
       handoffEventsBySession: { ...state.handoffEventsBySession, [sessionId]: nextList },
       handoffEvents: sessionId === state.activeSessionId ? nextList : state.handoffEvents,
+      ...(payload.context_usage
+        ? {
+            contextUsageBySession: {
+              ...state.contextUsageBySession,
+              [sessionId]: payload.context_usage,
+            },
+            contextUsage:
+              sessionId === state.activeSessionId ? payload.context_usage : state.contextUsage,
+          }
+        : {}),
       sessions: state.sessions.map((session) =>
         session.id === sessionId
-          ? { ...session, modelId: payload.handoff.to_model_id, handoffEvents: nextList }
+          ? {
+              ...session,
+              modelId: payload.handoff.to_model_id,
+              handoffEvents: nextList,
+              ...(nextUsage ? { contextUsage: nextUsage } : {}),
+            }
           : session,
       ),
     };
@@ -5037,9 +5123,32 @@ export const agentStore = {
             ...state,
             handoffEventsBySession: { ...state.handoffEventsBySession, [sessionId]: nextList },
             handoffEvents: sessionId === state.activeSessionId ? nextList : state.handoffEvents,
+            ...(matched.context_usage
+              ? {
+                  contextUsageBySession: {
+                    ...state.contextUsageBySession,
+                    [sessionId]: matched.context_usage,
+                  },
+                  contextUsage:
+                    sessionId === state.activeSessionId
+                      ? matched.context_usage
+                      : state.contextUsage,
+                }
+              : {}),
           };
           notify();
           return matched.handoff_events[matched.handoff_events.length - 1] ?? null;
+        } else if (matched?.context_usage) {
+          state = {
+            ...state,
+            contextUsageBySession: {
+              ...state.contextUsageBySession,
+              [sessionId]: matched.context_usage,
+            },
+            contextUsage:
+              sessionId === state.activeSessionId ? matched.context_usage : state.contextUsage,
+          };
+          notify();
         }
       }
       // If an event didn't already append during await (e.g. unit test mock), record locally.

@@ -840,6 +840,7 @@ mod tests {
             request_id: Uuid::new_v4(),
             model: "authoritative-model".to_owned(),
             prompt_tokens: 10,
+            cache_read_tokens: 0,
             completion_tokens: 5,
             cost_usd: 0.0,
             duration_ms: 1,

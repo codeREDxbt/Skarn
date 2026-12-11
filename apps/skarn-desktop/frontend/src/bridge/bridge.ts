@@ -220,9 +220,20 @@ export type ModelHandoffEventDto = {
   summary?: string | null;
 };
 
+export type ContextWindowUsageDto = {
+  used_tokens: number;
+  context_window: number;
+  compaction_threshold_ratio: number;
+  system_and_tools_tokens: number;
+  messages_tokens: number;
+  attachments_tokens: number;
+  is_estimated: boolean;
+};
+
 export type SessionModelHandedOffDto = {
   session_id: Id;
   handoff: ModelHandoffEventDto;
+  context_usage?: ContextWindowUsageDto | null;
 };
 
 export type SessionDto = {
@@ -243,6 +254,7 @@ export type SessionDto = {
   project_path?: string | null;
   project_name?: string | null;
   handoff_events?: ModelHandoffEventDto[];
+  context_usage?: ContextWindowUsageDto | null;
 };
 export type ChatSession = SessionDto;
 export type MessageImageAttachmentDto = {
@@ -952,6 +964,7 @@ export type AgentTurnDonePayload = {
   end_message: string;
   model_id?: string;
   error?: ProtocolErrorDto | null;
+  context_usage?: ContextWindowUsageDto | null;
 };
 export type AgentTurnDoneDto = AgentTurnDonePayload;
 
@@ -1115,6 +1128,7 @@ export type AgentSessionLiveDto = {
   project_path?: string | null;
   project_name?: string | null;
   handoff_events?: ModelHandoffEventDto[];
+  context_usage?: ContextWindowUsageDto | null;
 };
 
 export type AgentsSnapshotDto = {

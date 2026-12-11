@@ -5,6 +5,7 @@ import { CodeBlock } from './CodeBlock';
 export type MarkdownMessageProps = {
   content: string;
   className?: string;
+  showStreamingCaret?: boolean;
 };
 
 type Block =
@@ -172,7 +173,7 @@ type ListMarker = {
   content: string;
 };
 
-function parseListMarker(line: string): ListMarker | null {
+export function parseListMarker(line: string): ListMarker | null {
   if (HR_RE.test(line)) return null;
   const ul = line.match(UNORDERED_LIST_RE);
   if (ul) {
@@ -504,109 +505,152 @@ function renderFormattedInline(text: string): React.ReactNode {
   return nodes.length > 0 ? nodes : text;
 }
 
-function renderListSegment(segment: ListSegment, key: React.Key): React.ReactNode {
+const STREAMING_CARET_NODE = <span className="streaming-caret" aria-hidden="true" />;
+
+function renderListSegment(
+  segment: ListSegment,
+  key: React.Key,
+  showCaret = false,
+): React.ReactNode {
   const Tag = segment.ordered ? 'ol' : 'ul';
+  const lastItemIdx = segment.items.length - 1;
   return (
     <Tag
       key={key}
       className={`message-list ${segment.ordered ? 'message-list-ordered tabular-nums' : 'message-list-unordered'}`}
       start={segment.ordered && segment.start !== 1 ? segment.start : undefined}
     >
-      {segment.items.map((item, idx) => (
-        <li key={idx} className="message-list-item">
-          <span className="message-list-item-text">{renderFormattedInline(item.text)}</span>
-          {item.children.map((child, childIdx) => renderListSegment(child, `${idx}-${childIdx}`))}
-        </li>
-      ))}
+      {segment.items.map((item, idx) => {
+        const isLastItem = showCaret && idx === lastItemIdx;
+        const hasChildren = item.children.length > 0;
+        const lastChildIdx = item.children.length - 1;
+        return (
+          <li key={idx} className="message-list-item">
+            <span className="message-list-item-text">
+              {renderFormattedInline(item.text)}
+              {isLastItem && !hasChildren && STREAMING_CARET_NODE}
+            </span>
+            {item.children.map((child, childIdx) =>
+              renderListSegment(
+                child,
+                `${idx}-${childIdx}`,
+                isLastItem && childIdx === lastChildIdx,
+              ),
+            )}
+          </li>
+        );
+      })}
     </Tag>
   );
 }
 
-function renderTextSegments(segments: readonly TextSegment[]): React.ReactNode {
+function renderTextSegments(
+  segments: readonly TextSegment[],
+  showCaret = false,
+): React.ReactNode {
+  const lastIdx = segments.length - 1;
   return segments.map((seg, segIdx) => {
+    const isLast = showCaret && segIdx === lastIdx;
     switch (seg.type) {
       case 'heading': {
         const Tag = (`h${seg.level}`) as 'h1' | 'h2' | 'h3';
         return (
           <Tag key={segIdx} className={`message-heading message-heading-${seg.level}`}>
             {renderFormattedInline(seg.text)}
+            {isLast && STREAMING_CARET_NODE}
           </Tag>
         );
       }
       case 'hr':
-        return <hr key={segIdx} className="message-hr" />;
+        return (
+          <React.Fragment key={segIdx}>
+            <hr className="message-hr" />
+            {isLast && STREAMING_CARET_NODE}
+          </React.Fragment>
+        );
       case 'blockquote':
         return (
           <blockquote key={segIdx} className="message-blockquote">
-            {renderTextSegments(seg.segments)}
+            {renderTextSegments(seg.segments, isLast)}
           </blockquote>
         );
       case 'list':
-        return renderListSegment(seg, segIdx);
+        return renderListSegment(seg, segIdx, isLast);
       case 'table':
         return (
-          <div key={segIdx} className="message-table-wrap">
-            <table className="message-table tabular-nums">
-              <thead>
-                <tr>
-                  {seg.headers.map((header, colIdx) => {
-                    const align = seg.alignments[colIdx];
-                    return (
-                      <th
-                        key={colIdx}
-                        style={align ? { textAlign: align } : undefined}
-                      >
-                        {renderFormattedInline(header)}
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody>
-                {seg.rows.map((row, rowIdx) => (
-                  <tr key={rowIdx}>
-                    {row.map((cell, colIdx) => {
+          <React.Fragment key={segIdx}>
+            <div className="message-table-wrap">
+              <table className="message-table tabular-nums">
+                <thead>
+                  <tr>
+                    {seg.headers.map((header, colIdx) => {
                       const align = seg.alignments[colIdx];
                       return (
-                        <td
+                        <th
                           key={colIdx}
                           style={align ? { textAlign: align } : undefined}
                         >
-                          {renderFormattedInline(cell)}
-                        </td>
+                          {renderFormattedInline(header)}
+                        </th>
                       );
                     })}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {seg.rows.map((row, rowIdx) => (
+                    <tr key={rowIdx}>
+                      {row.map((cell, colIdx) => {
+                        const align = seg.alignments[colIdx];
+                        return (
+                          <td
+                            key={colIdx}
+                            style={align ? { textAlign: align } : undefined}
+                          >
+                            {renderFormattedInline(cell)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {isLast && STREAMING_CARET_NODE}
+          </React.Fragment>
         );
       case 'paragraph':
       default:
         return (
           <p key={segIdx} className="message-paragraph">
             {renderFormattedInline(seg.text)}
+            {isLast && STREAMING_CARET_NODE}
           </p>
         );
     }
   });
 }
 
-export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, className = '' }) => {
+export const MarkdownBlockNodes: React.FC<{
+  content: string;
+  showStreamingCaret?: boolean;
+}> = ({ content, showStreamingCaret = false }) => {
   const blocks = parseBlocks(content);
+  const lastBlockIdx = blocks.length - 1;
 
   return (
-    <div className={`message-text-content ${className}`}>
+    <>
       {blocks.map((block, idx) => {
+        const isLast = showStreamingCaret && idx === lastBlockIdx;
         if (block.type === 'code') {
           return (
-            <CodeBlock
-              key={idx}
-              code={block.code}
-              language={block.language}
-              title={block.title}
-            />
+            <React.Fragment key={idx}>
+              <CodeBlock
+                code={block.code}
+                language={block.language}
+                title={block.title}
+              />
+              {isLast && STREAMING_CARET_NODE}
+            </React.Fragment>
           );
         }
 
@@ -615,12 +659,25 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, class
           return (
             <p key={idx} className="message-paragraph">
               {renderFormattedInline(block.content)}
+              {isLast && STREAMING_CARET_NODE}
             </p>
           );
         }
 
-        return <React.Fragment key={idx}>{renderTextSegments(segments)}</React.Fragment>;
+        return <React.Fragment key={idx}>{renderTextSegments(segments, isLast)}</React.Fragment>;
       })}
+    </>
+  );
+};
+
+export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({
+  content,
+  className = '',
+  showStreamingCaret = false,
+}) => {
+  return (
+    <div className={`message-text-content ${className}`}>
+      <MarkdownBlockNodes content={content} showStreamingCaret={showStreamingCaret} />
     </div>
   );
 };

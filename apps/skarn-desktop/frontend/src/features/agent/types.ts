@@ -6,6 +6,7 @@ import type {
   AgentDecisionPrompt,
   AgentDecisionResolution,
   ContextMentionDto,
+  ContextWindowUsageDto,
   DecisionTraceDto,
   ModelHandoffEventDto,
   ProtocolErrorDto,
@@ -252,6 +253,7 @@ export type AgentSession = {
   projectPath?: string | null;
   projectName?: string | null;
   handoffEvents?: SessionModelHandoff[];
+  contextUsage?: ContextWindowUsageDto | null;
 };
 
 /**

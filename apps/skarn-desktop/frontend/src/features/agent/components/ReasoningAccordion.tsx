@@ -7,6 +7,7 @@
 // - Step-by-step thinking breakdown with bullet checkpoints
 // - Copy reasoning trace action with tooltip & checkmark transition
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useSmoothStreamText } from '../hooks/useSmoothStreamText';
 import {
   BrainCircuit,
   ChevronDown,
@@ -154,7 +155,11 @@ export const ReasoningAccordion: React.FC<ReasoningAccordionProps> = ({
     return () => clearInterval(interval);
   }, [isStreaming, durationSeconds]);
 
-  const steps = useMemo(() => extractReasoningSteps(thought, isStreaming), [thought, isStreaming]);
+  const smoothedThought = useSmoothStreamText(thought, isStreaming);
+  const steps = useMemo(
+    () => extractReasoningSteps(smoothedThought, isStreaming),
+    [smoothedThought, isStreaming],
+  );
 
   const handleToggle = () => {
     const nextState = !isExpanded;
@@ -314,7 +319,7 @@ export const ReasoningAccordion: React.FC<ReasoningAccordionProps> = ({
             ) : (
               /* Raw Monospace Thought Trace */
               <div className="reasoning-raw-trace-box">
-                <pre className="reasoning-raw-pre">{thought}</pre>
+                <pre className="reasoning-raw-pre">{smoothedThought}</pre>
               </div>
             )}
           </div>

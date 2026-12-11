@@ -1838,6 +1838,14 @@ fn build_receipt(
         .as_ref()
         .and_then(|usage| usage.prompt_tokens)
         .unwrap_or((prompt_chars / 4) as u32);
+    let cache_read_tokens = usage
+        .as_ref()
+        .and_then(|usage| {
+            usage
+                .cache_read_tokens
+                .or_else(|| usage.prompt_tokens_details.as_ref()?.cached_tokens)
+        })
+        .unwrap_or(0);
     let completion_tokens = usage
         .as_ref()
         .and_then(|usage| usage.completion_tokens)
@@ -1848,6 +1856,7 @@ fn build_receipt(
         request_id,
         model: req.model.clone(),
         prompt_tokens,
+        cache_read_tokens,
         completion_tokens,
         cost_usd,
         duration_ms: started.elapsed().as_millis() as u32,
@@ -2107,11 +2116,21 @@ struct FragmentFunction {
 
 /// Usage block on the final chunk. Absent → chars/4 estimate (RISKS.md §3).
 #[derive(Debug, Clone, Deserialize)]
+struct UsageDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct Usage {
-    #[serde(default)]
+    #[serde(default, alias = "input_tokens")]
     prompt_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "output_tokens")]
     completion_tokens: Option<u32>,
+    #[serde(default, alias = "cache_read_input_tokens")]
+    cache_read_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens_details: Option<UsageDetails>,
     #[serde(default, alias = "cost")]
     cost_usd: Option<f64>,
 }

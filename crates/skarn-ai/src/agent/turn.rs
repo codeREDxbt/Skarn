@@ -31,7 +31,8 @@ use super::router::{self, ToolContext, ToolOutcome};
 use super::{plan, AgentDecision, ApprovalCard, ApprovalId};
 use crate::chat_types::{ToolCall, ToolCallAccumulator, ToolResult, ToolSpec};
 use crate::types::{
-    compute_cost_usd, ChatEvent, ChatMessage, ChatReceipt, ChatRequest, Model, ToolCapability,
+    compute_cost_usd, ChatEvent, ChatMessage, ChatReceipt, ChatRequest, LatestRoundUsage, Model,
+    ToolCapability,
 };
 
 // ---------------------------------------------------------------------------
@@ -290,6 +291,8 @@ pub struct AgentTurnReport {
     pub is_auth_error: bool,
     /// HTTP status code when the turn failed on an HTTP error response.
     pub http_status: Option<u16>,
+    /// Latest provider token usage observed on the final round of this turn.
+    pub latest_usage: Option<LatestRoundUsage>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,6 +1111,7 @@ where
     let end: Option<TurnEnd>;
     let mut ui_gone = false;
     let mut error_code: Option<String> = None;
+    let mut latest_usage: Option<LatestRoundUsage> = None;
     let mut is_auth_error = false;
     let mut http_status: Option<u16> = None;
 
@@ -1146,6 +1150,7 @@ where
             error_code: Some(code.to_owned()),
             is_auth_error: false,
             http_status: None,
+            latest_usage: None,
         };
         let _ = emit(&events, AgentEvent::TurnDone(report.clone()));
         return report;
@@ -1178,6 +1183,7 @@ where
                         Ok(outcome) => {
                             conversation = outcome.conversation;
                             estimated = estimate_conversation_tokens(&conversation);
+                            latest_usage = None;
                             let _ = emit(&events, AgentEvent::Compacted(outcome.cursor));
                         }
                         Err(error) => {
@@ -1286,6 +1292,12 @@ where
         // --- bookkeeping from the receipt --------------------------------
         turn.iterations += 1;
         turn.tokens += u64::from(receipt.prompt_tokens) + u64::from(receipt.completion_tokens);
+        latest_usage = Some(LatestRoundUsage {
+            input_tokens: u64::from(receipt.prompt_tokens),
+            cache_read_tokens: u64::from(receipt.cache_read_tokens),
+            output_tokens: u64::from(receipt.completion_tokens),
+            is_estimated: receipt.estimated,
+        });
         let round_cost = if receipt.cost_usd > 0.0 {
             receipt.cost_usd
         } else {
@@ -1732,6 +1744,7 @@ where
         error_code,
         is_auth_error,
         http_status,
+        latest_usage,
     };
     let _ = emit(&events, AgentEvent::TurnDone(report.clone()));
     report
@@ -1820,6 +1833,7 @@ mod tests {
             request_id: Uuid::new_v4(),
             model: TEST_MODEL.into(),
             prompt_tokens,
+            cache_read_tokens: 0,
             completion_tokens,
             cost_usd,
             duration_ms: 1,

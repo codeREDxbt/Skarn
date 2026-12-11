@@ -1141,13 +1141,53 @@ pub struct ModelHandoffEventDto {
     pub summary: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub const DEFAULT_COMPACTION_THRESHOLD_RATIO: f32 = 0.85;
+
+fn default_compaction_threshold_ratio() -> f32 {
+    DEFAULT_COMPACTION_THRESHOLD_RATIO
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextWindowUsageDto {
+    #[serde(default)]
+    pub used_tokens: u64,
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default = "default_compaction_threshold_ratio")]
+    pub compaction_threshold_ratio: f32,
+    #[serde(default)]
+    pub system_and_tools_tokens: u64,
+    #[serde(default)]
+    pub messages_tokens: u64,
+    #[serde(default)]
+    pub attachments_tokens: u64,
+    #[serde(default)]
+    pub is_estimated: bool,
+}
+
+impl Default for ContextWindowUsageDto {
+    fn default() -> Self {
+        Self {
+            used_tokens: 0,
+            context_window: 0,
+            compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
+            system_and_tools_tokens: 0,
+            messages_tokens: 0,
+            attachments_tokens: 0,
+            is_estimated: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionModelHandedOffDto {
     pub session_id: SessionId,
     pub handoff: ModelHandoffEventDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextWindowUsageDto>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionDto {
     pub session_id: SessionId,
     pub title: String,
@@ -1186,6 +1226,9 @@ pub struct SessionDto {
     /// Pass H1: Durable mid-session model handoff boundaries recorded for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoff_events: Vec<ModelHandoffEventDto>,
+    /// Projected active context window usage telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextWindowUsageDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,7 +1461,7 @@ pub struct ModelDto {
     #[serde(default)]
     pub supports_vision: bool,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatStateDto {
     pub sessions: Vec<SessionDto>,
     pub messages: Vec<MessageDto>,
@@ -1484,6 +1527,9 @@ pub struct AgentSessionLiveDto {
     /// Pass H1: Durable mid-session model handoff boundaries recorded for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoff_events: Vec<ModelHandoffEventDto>,
+    /// Projected active context window usage telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextWindowUsageDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2788,6 +2834,8 @@ pub struct AgentTurnDoneDto {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ProtocolErrorDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextWindowUsageDto>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentEventDto {
@@ -3639,6 +3687,7 @@ mod tests {
                     project_path: None,
                     project_name: None,
                     handoff_events: vec![],
+                    context_usage: None,
                 }],
                 messages: vec![],
                 active_session_id: None,
@@ -4481,6 +4530,7 @@ mod tests {
                 end_message: "agent turn complete".into(),
                 model_id: None,
                 error: None,
+                context_usage: None,
             }))
             .unwrap(),
             r#"{"type":"agent_turn_done","payload":{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","total_tokens":12400,"cost_usd":0.041,"num_tools":6,"approved":3,"denied":1,"completed":true,"end_message":"agent turn complete"}}"#
@@ -6080,5 +6130,27 @@ mod tests {
         assert_eq!(parsed_boot.startup_mode, StartupMode::EditorSplit);
         assert_eq!(parsed_boot.last_active_surface, "editor");
         assert!(!parsed_boot.keep_running_in_tray);
+    }
+
+    #[test]
+    fn context_window_usage_dto_defaults_and_round_trips() {
+        let legacy: ContextWindowUsageDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.used_tokens, 0);
+        assert_eq!(legacy.context_window, 0);
+        assert!((legacy.compaction_threshold_ratio - 0.85).abs() < f32::EPSILON);
+        assert!(!legacy.is_estimated);
+
+        let full = ContextWindowUsageDto {
+            used_tokens: 68_400,
+            context_window: 200_000,
+            compaction_threshold_ratio: 0.85,
+            system_and_tools_tokens: 4_200,
+            messages_tokens: 61_000,
+            attachments_tokens: 3_200,
+            is_estimated: false,
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: ContextWindowUsageDto = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }

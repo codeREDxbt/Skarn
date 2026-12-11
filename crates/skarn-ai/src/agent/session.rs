@@ -52,6 +52,8 @@ pub const SESSION_SCHEMA: u32 = 1;
 
 /// Compaction fires at this fraction of the context budget (Â§19.5: ~80%).
 pub const COMPACTION_THRESHOLD: f64 = 0.80;
+/// UI / telemetry context window compaction alert ratio (auto-compacts at 85%).
+pub const CONTEXT_COMPACTION_THRESHOLD_RATIO: f32 = 0.85;
 /// The default number of recent messages carried after the summary.
 pub const COMPACTION_KEEP_LAST: usize = 6;
 /// Upper bound for the generated summary, in characters.
@@ -358,6 +360,9 @@ pub struct AgentSessionState {
     /// Pass H1: Durable mid-session model handoff boundaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoff_events: Vec<ModelHandoffEvent>,
+    /// Latest provider token usage observed on the session's most recent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_usage: Option<crate::types::LatestRoundUsage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -631,6 +636,7 @@ impl AgentSessionStore {
             project_path: self.project_path.clone(),
             project_name: self.project_name.clone(),
             handoff_events: Vec::new(),
+            latest_usage: None,
         };
         self.save_state(&state)?;
         self.save_todos(session_id, &[])?;
@@ -1232,6 +1238,79 @@ pub struct CompactionOutcome {
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub cursor: CompactionCursor,
+}
+
+/// Input to the context-window telemetry projection helper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextWindowProjectionInput<'a> {
+    pub context_window: u64,
+    pub compaction_threshold_ratio: f32,
+    pub system_and_tools_tokens: u64,
+    pub messages: &'a [ChatMessage],
+    pub attachments_tokens: u64,
+    pub compacted_summary_tokens: u64,
+    pub latest_usage: Option<crate::types::LatestRoundUsage>,
+}
+
+/// Pure projected context window usage breakdown for UI telemetry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextWindowUsage {
+    pub used_tokens: u64,
+    pub context_window: u64,
+    pub compaction_threshold_ratio: f32,
+    pub system_and_tools_tokens: u64,
+    pub messages_tokens: u64,
+    pub attachments_tokens: u64,
+    pub is_estimated: bool,
+}
+
+/// Project context-window usage from actual latest provider token counts when
+/// available, or deterministic post-compaction estimation otherwise.
+pub fn project_context_window_usage(input: ContextWindowProjectionInput<'_>) -> ContextWindowUsage {
+    let est_messages = super::turn::estimate_conversation_tokens(input.messages)
+        .saturating_add(input.compacted_summary_tokens);
+    let est_system = input.system_and_tools_tokens;
+    let est_attachments = input.attachments_tokens;
+    let est_total = est_system
+        .saturating_add(est_messages)
+        .saturating_add(est_attachments);
+
+    let (used_tokens, system_and_tools_tokens, messages_tokens, attachments_tokens, is_estimated) =
+        match input.latest_usage {
+            Some(usage) if !usage.is_estimated => {
+                let provider_total = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.output_tokens);
+                if provider_total == 0 {
+                    (est_total, est_system, est_messages, est_attachments, true)
+                } else {
+                    let attachments = est_attachments.min(provider_total);
+                    let remaining = provider_total.saturating_sub(attachments);
+                    let sys = est_system.min(remaining);
+                    let msgs = remaining.saturating_sub(sys);
+                    (provider_total, sys, msgs, attachments, false)
+                }
+            }
+            _ => (est_total, est_system, est_messages, est_attachments, true),
+        };
+
+    let ratio =
+        if input.compaction_threshold_ratio.is_finite() && input.compaction_threshold_ratio > 0.0 {
+            input.compaction_threshold_ratio
+        } else {
+            CONTEXT_COMPACTION_THRESHOLD_RATIO
+        };
+
+    ContextWindowUsage {
+        used_tokens,
+        context_window: input.context_window,
+        compaction_threshold_ratio: ratio,
+        system_and_tools_tokens,
+        messages_tokens,
+        attachments_tokens,
+        is_estimated,
+    }
 }
 
 /// True when `estimated_tokens` has reached ~80% of `budget_tokens`.
@@ -2004,6 +2083,7 @@ mod tests {
                         request_id: Uuid::nil(),
                         model: "m".into(),
                         prompt_tokens: 10,
+                        cache_read_tokens: 0,
                         completion_tokens: 10,
                         cost_usd: 0.0,
                         duration_ms: 1,
@@ -2262,6 +2342,7 @@ mod tests {
                     request_id: Uuid::nil(),
                     model: "m".into(),
                     prompt_tokens: 1,
+                    cache_read_tokens: 0,
                     completion_tokens: 1,
                     cost_usd: 0.0,
                     duration_ms: 1,
@@ -2269,5 +2350,71 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn context_window_usage_projects_provider_tokens_post_compaction_and_model_switch() {
+        let messages = vec![
+            ChatMessage::user("x".repeat(4_000)),
+            ChatMessage::assistant("y".repeat(4_000)),
+        ];
+        // 1. Pre-compaction: actual provider counts win over chars/4 estimate.
+        let pre = project_context_window_usage(ContextWindowProjectionInput {
+            context_window: 200_000,
+            compaction_threshold_ratio: CONTEXT_COMPACTION_THRESHOLD_RATIO,
+            system_and_tools_tokens: 1_200,
+            messages: &messages,
+            attachments_tokens: 300,
+            compacted_summary_tokens: 0,
+            latest_usage: Some(crate::types::LatestRoundUsage {
+                input_tokens: 40_000,
+                cache_read_tokens: 10_000,
+                output_tokens: 2_500,
+                is_estimated: false,
+            }),
+        });
+        assert_eq!(pre.used_tokens, 52_500);
+        assert_eq!(pre.context_window, 200_000);
+        assert!(!pre.is_estimated);
+        assert_eq!(pre.system_and_tools_tokens, 1_200);
+        assert_eq!(pre.attachments_tokens, 300);
+        assert_eq!(pre.messages_tokens, 51_000);
+        assert!((pre.compaction_threshold_ratio - 0.85).abs() < f32::EPSILON);
+
+        // 2. Post-compaction reset: latest_usage cleared, tail compacted cleanly.
+        let compacted_tail = vec![ChatMessage::user("continue")];
+        let post = project_context_window_usage(ContextWindowProjectionInput {
+            context_window: 200_000,
+            compaction_threshold_ratio: CONTEXT_COMPACTION_THRESHOLD_RATIO,
+            system_and_tools_tokens: 1_200,
+            messages: &compacted_tail,
+            attachments_tokens: 0,
+            compacted_summary_tokens: 250,
+            latest_usage: None,
+        });
+        assert!(post.is_estimated);
+        assert!(post.used_tokens < pre.used_tokens);
+        assert_eq!(post.messages_tokens, 2 + 250);
+        assert_eq!(post.used_tokens, 1_200 + 252);
+
+        // 3. Mid-session model switch recalculates against the new context_window.
+        let switched = project_context_window_usage(ContextWindowProjectionInput {
+            context_window: 32_000,
+            compaction_threshold_ratio: CONTEXT_COMPACTION_THRESHOLD_RATIO,
+            system_and_tools_tokens: 1_200,
+            messages: &messages,
+            attachments_tokens: 300,
+            compacted_summary_tokens: 0,
+            latest_usage: Some(crate::types::LatestRoundUsage {
+                input_tokens: 20_000,
+                cache_read_tokens: 0,
+                output_tokens: 1_000,
+                is_estimated: false,
+            }),
+        });
+        assert_eq!(switched.used_tokens, 21_000);
+        assert_eq!(switched.context_window, 32_000);
+        let ratio = switched.used_tokens as f32 / switched.context_window as f32;
+        assert!(ratio > 0.65 && ratio < 0.66);
     }
 }

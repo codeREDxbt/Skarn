@@ -46,6 +46,7 @@ import {
   ToggleOnGlyph,
 } from '../../../components/icons';
 import { VoiceBeam } from '../presence/VoiceBeam';
+import { ContextWindowIndicator } from './ContextWindowIndicator';
 import {
   ALLOWED_IMAGE_MIMES,
   MAX_IMAGE_BYTES,
@@ -54,6 +55,7 @@ import {
   type AllowedImageMime,
   type AttachmentDto,
   type ContextMentionDto,
+  type ContextWindowUsageDto,
   type FileTreeNode,
   type MentionSearchResultDto,
 } from '../../../bridge/bridge';
@@ -1418,6 +1420,30 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   );
   const fullModelLabel = rawMatchedModel?.id || selectedModelId || displayModelName;
   const composerModelLabel = isNarrowDock ? shortModelSlug(displayModelName) : displayModelName;
+  const activeContextWindow =
+    storeState.contextUsage && storeState.contextUsage.context_window > 0
+      ? storeState.contextUsage.context_window
+      : (rawMatchedModel?.context_window ?? 0);
+  const effectiveContextUsage: ContextWindowUsageDto | null =
+    storeState.contextUsage && storeState.contextUsage.context_window > 0
+      ? {
+          ...storeState.contextUsage,
+          context_window:
+            rawMatchedModel?.context_window && rawMatchedModel.context_window > 0
+              ? rawMatchedModel.context_window
+              : storeState.contextUsage.context_window,
+        }
+      : activeContextWindow > 0
+      ? {
+          used_tokens: estimatedSessionTokens,
+          context_window: activeContextWindow,
+          compaction_threshold_ratio: 0.85,
+          system_and_tools_tokens: Math.min(estimatedSessionTokens, 1200),
+          messages_tokens: Math.max(0, estimatedSessionTokens - Math.min(estimatedSessionTokens, 1200)),
+          attachments_tokens: images.length * 256,
+          is_estimated: true,
+        }
+      : null;
 
   return (
     <div
@@ -2038,6 +2064,15 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                 {wordCount}w
               </span>
             )}
+
+            {/* Claude Code-style Context Window telemetry ring & popover */}
+            <ContextWindowIndicator
+              usage={effectiveContextUsage}
+              modelLabel={fullModelLabel}
+              inFlight={inFlight}
+              compactDisabled={!hasExistingTurns}
+              onCompact={() => agentStore.compactActiveSession()}
+            />
 
             {/* Permission Mode pill immediately left of Send / Stop */}
             <button

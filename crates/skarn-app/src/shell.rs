@@ -3890,6 +3890,7 @@ mod tests {
                     request_id: stale,
                     model: "test-model".into(),
                     prompt_tokens: 0,
+                    cache_read_tokens: 0,
                     completion_tokens: 999,
                     cost_usd: 9.99,
                     duration_ms: 1,

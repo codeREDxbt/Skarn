@@ -675,6 +675,7 @@ mod tests {
                 request_id: Uuid::nil(),
                 model: ModelId::from("test-model"),
                 prompt_tokens: 1,
+                cache_read_tokens: 0,
                 completion_tokens: 1,
                 cost_usd: 0.0,
                 duration_ms: 1,

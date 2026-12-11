@@ -42,6 +42,19 @@
   padding: 0 7px;
 }
 
+.project-switcher.is-full-width {
+  display: flex;
+  width: 100%;
+}
+
+.project-switcher.is-full-width .project-switcher-trigger,
+.project-switcher.is-compact.is-full-width .project-switcher-trigger {
+  width: 100%;
+  max-width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+}
+
 .project-switcher-trigger:hover {
   background: var(--ink-mid);
   border-color: var(--grid-major);
@@ -95,12 +108,13 @@
   color: var(--fg-default);
 }
 
-/* --- Floating Popover ---------------------------------------------------- */
+/* --- Floating Popover (Portaled, viewport-clamped) ----------------------- */
 
 .project-switcher-popover {
-  position: absolute;
-  z-index: 140;
-  width: min(320px, calc(100vw - 24px));
+  position: fixed;
+  z-index: 420;
+  width: min(300px, calc(100vw - 16px));
+  max-width: min(300px, calc(100vw - 16px));
   background: var(--surface-floating);
   border: var(--border-hairline);
   border-radius: var(--radius-md);
@@ -109,23 +123,9 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-sizing: border-box;
-}
-
-.project-switcher-popover.is-placement-down {
-  top: calc(100% + 6px);
-}
-
-.project-switcher-popover.is-placement-up {
-  bottom: calc(100% + 6px);
-}
-
-.project-switcher-popover.is-align-left {
-  left: 0;
-}
-
-.project-switcher-popover.is-align-right {
-  right: 0;
 }
 
 .project-switcher-search-box {

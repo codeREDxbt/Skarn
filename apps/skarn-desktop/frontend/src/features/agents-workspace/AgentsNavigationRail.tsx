@@ -131,15 +131,15 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
       </nav>
       <div className="agents-navigation-heading-row">
         <h2 className="agents-navigation-heading">Sessions</h2>
-        <div className="agents-nav-project-slot">
-          <ProjectSwitcherPopover compact placement="down" align="right" />
-          {activeRow?.branchName && (
-            <span className="agents-nav-workspace-branch" title={`Branch: ${activeRow.branchName}`}>
-              <GitBranch size={10} aria-hidden="true" />
-              <span>{activeRow.branchName}</span>
-            </span>
-          )}
-        </div>
+        {activeRow?.branchName && (
+          <span className="agents-nav-workspace-branch" title={activeRow.branchName}>
+            <GitBranch size={10} aria-hidden="true" />
+            <span className="agents-nav-workspace-branch-label">{activeRow.branchName}</span>
+          </span>
+        )}
+      </div>
+      <div className="agents-nav-project-row">
+        <ProjectSwitcherPopover compact placement="down" align="left" className="is-full-width" />
       </div>
       <label className="agents-navigation-search">
         <span className="sr-only">Search sessions</span>

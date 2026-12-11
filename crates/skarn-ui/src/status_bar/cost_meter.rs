@@ -228,6 +228,7 @@ mod tests {
             request_id: Default::default(),
             model: model.to_owned(),
             prompt_tokens: 1000,
+            cache_read_tokens: 0,
             completion_tokens: 2000,
             cost_usd,
             duration_ms: 0,

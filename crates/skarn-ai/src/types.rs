@@ -791,12 +791,26 @@ pub struct ChatReceipt {
     pub request_id: Uuid,
     pub model: ModelId,
     pub prompt_tokens: u32,
+    #[serde(default)]
+    pub cache_read_tokens: u32,
     pub completion_tokens: u32,
     pub cost_usd: f64,
     pub duration_ms: u32,
     /// `true` when the gateway did not return usage and the token counts are
     /// the chars/4 estimate (RISKS.md §3).
     pub estimated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LatestRoundUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub is_estimated: bool,
 }
 
 /// Gateway connection state for the status bar.

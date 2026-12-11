@@ -29,6 +29,7 @@ pub mod turn;
 // Re-exports of the Phase 5 surfaces (5c/5d consume these): the router
 // (5b), the loop (5c), the bash abort handle. The shared types' shapes
 // are unchanged from the prep commit — these are additive.
+pub use crate::types::LatestRoundUsage;
 pub use plan::{
     new_store, PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanStore, TodoItem, TodoStatus,
 };
@@ -39,13 +40,15 @@ pub use router::{
 pub use session::{
     bound_summary, build_handoff_summary_with_fallback, compact_conversation,
     compacted_conversation, extractive_handoff_summary, handoff_summary_request, now_millis,
-    should_compact, should_compact_for_handoff, summary_request, transcript_conversation,
-    AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary, CompactionCursor,
-    CompactionError, CompactionOutcome, LoadedAgentSession, ModelHandoffEvent, ModelHandoffMode,
-    ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo, TranscriptContextMention,
-    TranscriptEntry, TranscriptImageAttachment, TranscriptLoad, AGENT_SESSIONS_DIR,
-    COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE,
-    TODOS_FILE, TRANSCRIPT_FILE,
+    project_context_window_usage, should_compact, should_compact_for_handoff, summary_request,
+    transcript_conversation, AgentSessionMode, AgentSessionState, AgentSessionStore,
+    AgentSessionSummary, CompactionCursor, CompactionError, CompactionOutcome,
+    ContextWindowProjectionInput, ContextWindowUsage, LoadedAgentSession, ModelHandoffEvent,
+    ModelHandoffMode, ParkSummary, ParkedCard, PlanState, PlanStatus, SessionErrorInfo,
+    TranscriptContextMention, TranscriptEntry, TranscriptImageAttachment, TranscriptLoad,
+    AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
+    CONTEXT_COMPACTION_THRESHOLD_RATIO, MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE,
+    TRANSCRIPT_FILE,
 };
 #[allow(unused_imports)]
 pub use subagent::{

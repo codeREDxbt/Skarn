@@ -698,6 +698,7 @@ fn synthesize_receipt(
         request_id: turn_id,
         model: model.to_owned(),
         prompt_tokens: 0,
+        cache_read_tokens: 0,
         completion_tokens: summary.tokens.min(u64::from(u32::MAX)) as u32,
         cost_usd: summary.cost_usd,
         duration_ms: elapsed.as_millis().min(u128::from(u32::MAX)) as u32,

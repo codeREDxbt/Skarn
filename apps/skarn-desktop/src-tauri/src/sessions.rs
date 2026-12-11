@@ -64,19 +64,19 @@ use skarn_protocol::{
     AgentParkSummaryDto, AgentPhase, AgentSessionSummaryDto, AgentStateDto, AgentTurnDoneDto,
     ApprovalDto, ApprovalId, ApprovalNeededDto, AttachmentKindDto, CandidateProbabilityDto,
     ChatCompletedDto, ChatDeltaDto, ChatFailedDto, ChatRequestDto, ChatStateDto, ConnectionStatus,
-    ContextMentionDto, DecisionDto, DecisionEvidenceSummaryDto, DecisionPhaseDto,
-    DecisionPromptDto, DecisionProviderKindDto, DecisionTraceDto, DecisionValidationErrorDto,
-    ExecutionTierDto, FrontendEvent, GrantDecisionDto, MessageDto, MessageId,
-    MessageImageAttachmentDto, MessageRole, ModelCategoryDto, ModelDto, ModelHandoffEventDto,
-    ModelHandoffModeDto, ModelsDto, PlanApprovalDto, PlanPhaseDto, PlanStateDto, ProtocolErrorDto,
-    QuestionCountdownUpdatedDto, QuestionPromptOptionDto, QuestionTimeoutDto,
-    ReasoningCapabilityDto, ReasoningKindDto, RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto,
-    RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto, SessionDto, SessionId,
-    SessionModelHandedOffDto, SkarnStatusDto, SubagentActivityDto, SubagentArtifactDto,
-    SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto, SubagentRunState,
-    TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto, ToolCallStartedDto,
-    ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto, TurnCheckpointFileDto,
-    TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    ContextMentionDto, ContextWindowUsageDto, DecisionDto, DecisionEvidenceSummaryDto,
+    DecisionPhaseDto, DecisionPromptDto, DecisionProviderKindDto, DecisionTraceDto,
+    DecisionValidationErrorDto, ExecutionTierDto, FrontendEvent, GrantDecisionDto, MessageDto,
+    MessageId, MessageImageAttachmentDto, MessageRole, ModelCategoryDto, ModelDto,
+    ModelHandoffEventDto, ModelHandoffModeDto, ModelsDto, PlanApprovalDto, PlanPhaseDto,
+    PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto, QuestionPromptOptionDto,
+    QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto, RequestId, RiskLevelDto,
+    RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto,
+    SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto, SubagentActivityDto,
+    SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
+    SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
+    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto,
+    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -773,6 +773,8 @@ struct ChatSession {
     handoff_bridge_summary: Option<String>,
     /// Pass H1: Number of transcript messages superseded by `handoff_bridge_summary`.
     handoff_bridge_after_len: usize,
+    /// Latest provider token usage observed on the session's most recent turn.
+    latest_usage: Option<skarn_ai::LatestRoundUsage>,
 }
 
 #[derive(Clone, Debug)]
@@ -814,6 +816,7 @@ impl ChatSession {
             pending_handoff: None,
             handoff_bridge_summary: None,
             handoff_bridge_after_len: 0,
+            latest_usage: None,
         }
     }
 }
@@ -1991,6 +1994,7 @@ impl SessionEngine {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(session) = inner.sessions.get_mut(session_id) {
                 session.compaction = cursor;
+                session.latest_usage = None;
                 session.updated_at = skarn_ai::now_millis();
             }
         }
@@ -2516,6 +2520,7 @@ impl SessionEngine {
         session.project_path = loaded.state.project_path.clone();
         session.project_name = loaded.state.project_name.clone();
         session.handoff_events = loaded.state.handoff_events.clone();
+        session.latest_usage = loaded.state.latest_usage;
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -2827,6 +2832,127 @@ impl SessionEngine {
             .clone()
     }
 
+    fn resolve_context_window_locked(&self, inner: &EngineInner, model_id: Option<&str>) -> u64 {
+        let candidate = model_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                inner
+                    .active_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            });
+        let Some(id) = candidate else {
+            return 0;
+        };
+        let catalog = self.build_discovered_catalog(inner);
+        if let Some(found) = catalog.iter().find(|model| {
+            model.id == id
+                || model.id.eq_ignore_ascii_case(id)
+                || model.display_name.eq_ignore_ascii_case(id)
+        }) {
+            if let Some(cw) = found.context_window {
+                return u64::from(cw);
+            }
+        }
+        u64::from(skarn_ai::known_context_window(id).unwrap_or(0))
+    }
+
+    fn project_session_context_usage_locked(
+        &self,
+        inner: &EngineInner,
+        session: &ChatSession,
+        rules_chars: usize,
+    ) -> ContextWindowUsageDto {
+        let context_window = self.resolve_context_window_locked(inner, session.model.as_deref());
+        let start = if session.handoff_bridge_summary.is_some()
+            && session.handoff_bridge_after_len <= session.messages.len()
+        {
+            session.handoff_bridge_after_len
+        } else if session.compaction.is_compacted() {
+            session
+                .messages
+                .len()
+                .saturating_sub(session.compaction.keep_last.max(1))
+        } else {
+            0
+        };
+        let active_slice = &session.messages[start..];
+        let chat_messages: Vec<ChatMessage> =
+            active_slice.iter().map(stored_message_to_chat).collect();
+        let compacted_summary_tokens = if let Some(ref bridge) = session.handoff_bridge_summary {
+            if start == session.handoff_bridge_after_len && !bridge.trim().is_empty() {
+                (bridge.chars().count() / 4) as u64
+            } else {
+                0
+            }
+        } else if session.compaction.is_compacted() {
+            (session.compaction.summary_chars / 4) as u64
+        } else {
+            0
+        };
+        let attachments_tokens: u64 = active_slice
+            .iter()
+            .map(|msg| {
+                let img_tokens = (msg.images.len() as u64) * 256;
+                let mention_chars: usize = msg
+                    .context_mentions
+                    .iter()
+                    .map(|m| {
+                        m.label.chars().count()
+                            + m.path.as_deref().unwrap_or("").chars().count()
+                            + m.metadata.as_deref().unwrap_or("").chars().count()
+                            + m.content.as_deref().unwrap_or("").chars().count()
+                            + 16
+                    })
+                    .sum();
+                img_tokens + (mention_chars / 4) as u64
+            })
+            .sum();
+        let system_and_tools_tokens = estimate_system_and_tools_tokens(session.mode, rules_chars);
+        let projected =
+            skarn_ai::project_context_window_usage(skarn_ai::ContextWindowProjectionInput {
+                context_window,
+                compaction_threshold_ratio: skarn_ai::CONTEXT_COMPACTION_THRESHOLD_RATIO,
+                system_and_tools_tokens,
+                messages: &chat_messages,
+                attachments_tokens,
+                compacted_summary_tokens,
+                latest_usage: session.latest_usage,
+            });
+        ContextWindowUsageDto {
+            used_tokens: projected.used_tokens,
+            context_window: projected.context_window,
+            compaction_threshold_ratio: projected.compaction_threshold_ratio,
+            system_and_tools_tokens: projected.system_and_tools_tokens,
+            messages_tokens: projected.messages_tokens,
+            attachments_tokens: projected.attachments_tokens,
+            is_estimated: projected.is_estimated,
+        }
+    }
+
+    pub(crate) fn session_context_usage(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<ContextWindowUsageDto> {
+        let rules_chars = self
+            .rules_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1
+            .chars()
+            .count();
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .sessions
+            .get(session_id)
+            .map(|session| self.project_session_context_usage_locked(&inner, session, rules_chars))
+    }
+
     /// Replace the process-wide fallback model used by plain chat, workflows,
     /// and any request that does not carry an explicit model id.
     ///
@@ -2975,7 +3101,7 @@ impl SessionEngine {
         // Check if an explicit `HandoffSessionModel` already queued a boundary
         // waiting for the very next user turn.
         if let Some(pending) = session.pending_handoff.take() {
-            if pending.to_model_id == target_model.id {
+            if pending.to_model_id == target_model.id && !force_compact {
                 return HandoffTransition {
                     recorded_event: None,
                     wire_notice: Some(pending),
@@ -3081,6 +3207,7 @@ impl SessionEngine {
         let summary_already_bridged = if use_compact {
             session.handoff_bridge_summary = summary.clone();
             session.handoff_bridge_after_len = prior_len;
+            session.latest_usage = None;
             true
         } else {
             false
@@ -3188,11 +3315,13 @@ impl SessionEngine {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let dto = scrub_serializable(handoff_event_dto(event), &keys);
+        let context_usage = self.session_context_usage(session_id);
         log.record_session(
             app,
             FrontendEvent::SessionModelHandedOff(SessionModelHandedOffDto {
                 session_id: session_id.clone(),
                 handoff: dto,
+                context_usage,
             }),
             request_id,
             session_id.clone(),
@@ -3218,6 +3347,13 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let rules_chars = self
+            .rules_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1
+            .chars()
+            .count();
         let inner = self
             .inner
             .lock()
@@ -3305,6 +3441,11 @@ impl SessionEngine {
                         .collect()
                 } else {
                     Vec::new()
+                },
+                context_usage: if key_available {
+                    Some(self.project_session_context_usage_locked(&inner, session, rules_chars))
+                } else {
+                    None
                 },
             });
             for message in &session.messages {
@@ -3412,6 +3553,13 @@ impl SessionEngine {
     }
 
     pub(crate) fn live_sessions(&self) -> Vec<AgentSessionLiveDto> {
+        let rules_chars = self
+            .rules_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .1
+            .chars()
+            .count();
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .sessions
@@ -3504,6 +3652,11 @@ impl SessionEngine {
                         .iter()
                         .map(handoff_event_dto)
                         .collect(),
+                    context_usage: Some(self.project_session_context_usage_locked(
+                        &inner,
+                        session,
+                        rules_chars,
+                    )),
                 }
             })
             .collect()
@@ -5319,6 +5472,7 @@ impl SessionEngine {
         session_id: &SessionId,
         assistant: Option<(MessageId, String, Option<String>)>,
         last_error: Option<ProtocolErrorDto>,
+        latest_usage: Option<skarn_ai::LatestRoundUsage>,
     ) {
         {
             let mut inner = self
@@ -5331,6 +5485,9 @@ impl SessionEngine {
                     session.active_request = None;
                 }
                 session.last_error = last_error;
+                if let Some(usage) = latest_usage {
+                    session.latest_usage = Some(usage);
+                }
                 if let Some(approval) = session.pending_approval.take() {
                     self.question_timeouts
                         .lock()
@@ -6249,7 +6406,14 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                             http_status: if persisted { report.http_status } else { None },
                         })
                     };
-                engine.finish_agent(&request_id, &session_id, assistant, turn_error.clone());
+                engine.finish_agent(
+                    &request_id,
+                    &session_id,
+                    assistant,
+                    turn_error.clone(),
+                    report.latest_usage,
+                );
+                let context_usage = engine.session_context_usage(&session_id);
                 if final_text.is_empty() && !report.final_message.trim().is_empty() {
                     let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
                     log.record_session(
@@ -6281,6 +6445,7 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                         end_message,
                         model_id: used_model,
                         error: turn_error,
+                        context_usage,
                     }),
                     Some(request_id.clone()),
                     session_id.clone(),
@@ -6387,7 +6552,14 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
         } else {
             Some((fresh_message_id(), final_text.clone(), used_model.clone()))
         };
-        engine.finish_agent(&request_id, &session_id, assistant, turn_error.clone());
+        engine.finish_agent(
+            &request_id,
+            &session_id,
+            assistant,
+            turn_error.clone(),
+            None,
+        );
+        let context_usage = engine.session_context_usage(&session_id);
         log.record_session(
             &app,
             FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
@@ -6403,6 +6575,7 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 end_message: redacted_end,
                 model_id: used_model,
                 error: turn_error,
+                context_usage,
             }),
             Some(request_id),
             session_id.clone(),
@@ -7578,6 +7751,7 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
         project_path: session.project_path.clone(),
         project_name: session.project_name.clone(),
         handoff_events: session.handoff_events.clone(),
+        latest_usage: session.latest_usage,
     }
 }
 
@@ -8041,6 +8215,17 @@ fn manifest_for(mode: AgentModeDto) -> Vec<ToolSpec> {
             .filter(|spec| EXPLORE_TOOLS.contains(&spec.name.as_str()))
             .collect(),
     }
+}
+
+fn estimate_system_and_tools_tokens(mode: AgentModeDto, rules_chars: usize) -> u64 {
+    let manifest_chars: usize = manifest_for(mode)
+        .iter()
+        .map(|spec| {
+            spec.name.len() + spec.description.len() + spec.parameters.to_string().len() + 24
+        })
+        .sum();
+    let base_prompt_chars = 1_600usize;
+    ((base_prompt_chars + rules_chars + manifest_chars) / 4) as u64
 }
 
 fn map_state(state: &AgentTurnState) -> (AgentPhase, Option<String>) {
@@ -9251,6 +9436,7 @@ mod tests {
                 error_code: None,
                 is_auth_error: false,
                 http_status: None,
+                latest_usage: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             tx.send(skarn_ai::AgentEvent::Delta(first.into())).unwrap();
@@ -9319,6 +9505,7 @@ mod tests {
             error_code: None,
             is_auth_error: false,
             http_status: None,
+            latest_usage: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(skarn_ai::AgentEvent::Delta("sec".into())).unwrap();
@@ -14800,5 +14987,164 @@ mod tests {
                 || err_text.contains("refused"),
             "unexpected traversal error: {err_text}"
         );
+    }
+
+    #[test]
+    fn context_window_usage_updates_on_turn_model_switch_and_compaction() {
+        let app = mock_app_handle();
+        let root = temp_workspace("ctx-usage-projection");
+        let app_data_dir = temp_workspace("ctx-usage-projection-appdata");
+        let settings_path = app_data_dir.join("settings.json");
+
+        let large_prompt = format!("Analyze codebase {}", "token ".repeat(600));
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("Immediate Next Step"))
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("Analyze codebase"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse(&[
+                            content_chunk("Initial analysis complete."),
+                            usage_chunk("stop", 14_000, 1_000, 0.01),
+                        ])),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        let mk_model = |id: &str, cw: u32| Model {
+            id: id.into(),
+            display_name: id.into(),
+            context_window: Some(cw),
+            price_per_1k_input: 0.0,
+            price_per_1k_output: 0.0,
+            supports_streaming: true,
+            tool_capability: ToolCapability::Supported,
+            tool_support_status: ToolSupportStatus::Verified,
+            model_category: ModelCategory::Chat,
+            reasoning_capability: skarn_ai::ReasoningCapability::default(),
+            supports_vision: false,
+            available: true,
+            family: "test".into(),
+        };
+        state.sessions().set_models_and_connection(
+            vec![
+                mk_model("model-200k", 200_000),
+                mk_model("model-32k", 32_000),
+            ],
+            ConnectionStatus::Connected,
+            Some("model-200k".into()),
+        );
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::SelectProject {
+                        path: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .unwrap();
+        let sess_id = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .unwrap()
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        // 1. Run turn on 200k model -> AgentTurnDone carries provider usage (15,000 / 200,000).
+        let mut cmd = send_agent("req-ctx-1", sess_id.as_str(), &large_prompt);
+        if let FrontendCommand::SendAgent { request, .. } = &mut cmd {
+            request.model_id = None;
+        }
+        state.dispatch(&app, envelope(&state, cmd)).unwrap();
+        let done_events = wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-ctx-1"),
+        );
+        let turn_usage = done_events
+            .iter()
+            .find_map(|e| match &e.payload {
+                FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-ctx-1" => {
+                    d.context_usage.clone()
+                }
+                _ => None,
+            })
+            .expect("turn context_usage");
+        assert_eq!(turn_usage.used_tokens, 15_000);
+        assert_eq!(turn_usage.context_window, 200_000);
+        assert!(!turn_usage.is_estimated);
+
+        // 2. Switch model mid-session without compacting -> context_window recalculates to 32,000.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::HandoffSessionModel {
+                        session_id: sess_id.clone(),
+                        target_model_id: "model-32k".into(),
+                        compact: false,
+                    },
+                ),
+            )
+            .unwrap();
+        let boot_switched = state.bootstrap();
+        let sess_switched = boot_switched
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .unwrap();
+        let switched_usage = sess_switched
+            .context_usage
+            .as_ref()
+            .expect("switched context_usage");
+        assert_eq!(switched_usage.used_tokens, 15_000);
+        assert_eq!(switched_usage.context_window, 32_000);
+
+        // 3. Trigger /compact -> used_tokens drops cleanly to post-compaction estimate.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::HandoffSessionModel {
+                        session_id: sess_id.clone(),
+                        target_model_id: "model-32k".into(),
+                        compact: true,
+                    },
+                ),
+            )
+            .unwrap();
+        let boot_compacted = state.bootstrap();
+        let sess_compacted = boot_compacted
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .unwrap();
+        let compacted_usage = sess_compacted
+            .context_usage
+            .as_ref()
+            .expect("compacted context_usage");
+        assert!(compacted_usage.is_estimated);
+        assert!(compacted_usage.used_tokens < switched_usage.used_tokens);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
     }
 }
