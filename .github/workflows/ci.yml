@@ -1,226 +1,334 @@
-# Skarn - continuous integration.
+# Skarn - parallel multi-runner continuous integration.
 #
-# Signing requirements: see SIGNING.md at the repository root.
-#
-# apps/skarn-desktop/frontend/dist is gitignored and tauri-build embeds it
-# at compile time, so the frontend is installed, checked, and built before
-# any cargo step that compiles skarn-desktop.
-#
-# Tags are covered too: a release tag is a commit anyone can push, so the
-# same lane runs on v*.*.* tags. release.yml repeats these checks as its own
-# gate (it does not trust that this workflow ran) - keep the two in sync.
+# Architecture:
+#   1. `changes` detects affected surfaces on PRs (and forces full runs on `main`
+#      and `workflow_dispatch`).
+#   2. `frontend-and-gates` (ubuntu-latest) validates TypeScript, Vitest, Vite
+#      build, and the 4 Skarn Node quality/security gates.
+#   3. `rust-core-linux` (ubuntu-latest) validates formatting, clippy, parallel
+#      nextest, doctests, and cargo-deny across all pure-Rust crates.
+#   4. `rust-desktop-windows` (windows-latest) validates release metadata,
+#      builds frontend/dist (required by tauri-build at compile time), and runs
+#      clippy + nextest for `skarn-desktop`.
+#   5. `ci-gate` aggregates all results into a single branch-protection check.
 
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ['v*.*.*']
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  build-and-test:
-    name: Build and test
-    runs-on: windows-latest
-    timeout-minutes: 90
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      frontend: ${{ steps.resolve.outputs.frontend }}
+      rust_core: ${{ steps.resolve.outputs.rust_core }}
+      rust_desktop: ${{ steps.resolve.outputs.rust_desktop }}
+      workflows: ${{ steps.resolve.outputs.workflows }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v6
 
-      # Fails fast on a version or repository-slug mismatch (Cargo.toml,
-      # tauri.conf.json, frontend package.json, skarn.iss; mkdocs.yml
-      # only when docs/ exists). On a tag push it also requires the CHANGELOG
-      # section, mirroring release.yml. No build is needed.
-      - name: Verify release metadata
-        shell: pwsh
+      - name: Filter changed paths (PRs)
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            frontend:
+              - 'apps/skarn-desktop/frontend/**'
+              - '.agents/skills/**'
+            rust_core:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'deny.toml'
+              - '.config/nextest.toml'
+            rust_desktop:
+              - 'apps/skarn-desktop/src-tauri/**'
+              - 'apps/skarn-desktop/frontend/package.json'
+              - 'apps/skarn-desktop/frontend/package-lock.json'
+              - 'installer/**'
+              - 'scripts/check-release-metadata.ps1'
+              - 'CHANGELOG.md'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.config/nextest.toml'
+            workflows:
+              - '.github/workflows/**'
+
+      - name: Resolve effective job matrix
+        id: resolve
+        shell: bash
         run: |
-          $params = @{}
-          if ($env:GITHUB_REF_TYPE -eq 'tag') { $params.Tag = $env:GITHUB_REF_NAME }
-          & .\scripts\check-release-metadata.ps1 @params
-          if ($LASTEXITCODE -ne 0) { throw "Release metadata check failed with $LASTEXITCODE" }
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            {
+              echo "frontend=${{ steps.filter.outputs.frontend }}"
+              echo "rust_core=${{ steps.filter.outputs.rust_core }}"
+              echo "rust_desktop=${{ steps.filter.outputs.rust_desktop }}"
+              echo "workflows=${{ steps.filter.outputs.workflows }}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "frontend=true"
+              echo "rust_core=true"
+              echo "rust_desktop=true"
+              echo "workflows=true"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  frontend-and-gates:
+    name: Frontend & Skarn Gates
+    needs: changes
+    if: >-
+      needs.changes.outputs.frontend == 'true' ||
+      needs.changes.outputs.workflows == 'true' ||
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4.1.0
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
 
       - name: Install frontend dependencies
-        working-directory: apps/skarn-desktop/frontend
-        run: npm ci
+        run: npm --prefix apps/skarn-desktop/frontend ci
 
       - name: Typecheck frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm run typecheck
+        run: npm --prefix apps/skarn-desktop/frontend run typecheck
 
       - name: Test frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm test
+        run: npm --prefix apps/skarn-desktop/frontend test -- --run
 
       - name: Build frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm run build
+        run: npm --prefix apps/skarn-desktop/frontend run build
 
-      - name: Verify frontend bundle
-        shell: pwsh
+      - name: CSS craft constitution gate
+        run: node .agents/skills/skarn-craft-constitution/scripts/css-audit.mjs --strict --strict-no-legacy-c
+
+      - name: IPC parity gate
+        run: node .agents/skills/skarn-migration-guard/scripts/check-ipc-parity.mjs
+
+      - name: Decision hygiene gate
+        run: node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
+
+      - name: Supply-chain & de-brand gate
+        run: node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict
+
+  rust-core-linux:
+    name: Rust Core (Linux)
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust_core == 'true' ||
+      needs.changes.outputs.workflows == 'true' ||
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Linux system libraries (D-Bus for keyring)
         run: |
-          $index = 'apps\skarn-desktop\frontend\dist\index.html'
-          if (-not (Test-Path -LiteralPath $index)) {
-            throw "Frontend build did not produce $index; tauri-build embeds this directory."
-          }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
-      # This action has no semver tags; "stable" is its documented ref. The
-      # toolchain that is actually compiled with comes from
-      # rust-toolchain.toml (channel = "stable").
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2.7.5
+        uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-windows
+          shared-key: rust-core-linux
           cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Install cargo-deny
+        if: hashFiles('deny.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
 
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Clippy (warnings are errors)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (pure-Rust workspace)
+        run: cargo clippy --workspace --exclude skarn-desktop --all-targets --locked -- -D warnings
 
-      - name: Build
-        run: cargo build --workspace --locked
+      - name: Nextest (pure-Rust workspace)
+        run: cargo nextest run --profile ci --workspace --exclude skarn-desktop --locked
 
-      - name: Test
-        run: cargo test --workspace --locked
-
-      # cargo-deny-action is a container action, which GitHub cannot run on
-      # windows-latest. Install the same pinned tool natively instead, so the
-      # merge gate and release.yml agree on the cargo-deny version.
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Doctests (pure-Rust workspace)
+        run: cargo test --doc --workspace --exclude skarn-desktop --locked
 
       - name: cargo-deny (licenses + advisories)
+        if: hashFiles('deny.toml') != ''
         run: cargo deny check
 
-  # Stability checks that need a release build and, for the cold-start probe,
-  # a real desktop + WebView2 runtime. The large-file guard is deterministic
-  # and always runs. The cold-start probe is opt-in because GitHub-hosted
-  # windows-latest does not guarantee an interactive desktop: set the
-  # repository variable ENABLE_STARTUP_SMOKE=true to run it. When the variable
-  # is absent the probe is reported as skipped, never as a pass.
-  stability-smoke:
-    name: Stability smoke
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
+  rust-desktop-windows:
+    name: Rust Desktop (Windows)
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust_core == 'true' ||
+      needs.changes.outputs.rust_desktop == 'true' ||
+      needs.changes.outputs.workflows == 'true' ||
+      github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
     steps:
       - name: Checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v6
+
+      - name: Verify release metadata
+        shell: pwsh
+        run: |
+          & .\scripts\check-release-metadata.ps1 -RequireChangelog
+          if ($LASTEXITCODE -ne 0) { throw "Release metadata check failed with $LASTEXITCODE" }
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4.1.0
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
 
       - name: Install frontend dependencies
-        working-directory: apps/skarn-desktop/frontend
-        run: npm ci
+        run: npm --prefix apps/skarn-desktop/frontend ci
 
-      # tauri-build embeds frontend/dist at compile time.
-      - name: Build frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm run build
+      # tauri-build embeds apps/skarn-desktop/frontend/dist at compile time.
+      - name: Build frontend dist
+        run: npm --prefix apps/skarn-desktop/frontend run build
+
+      - name: Verify frontend dist
+        shell: pwsh
+        run: |
+          $index = 'apps\skarn-desktop\frontend\dist\index.html'
+          if (-not (Test-Path -LiteralPath $index -PathType Leaf)) {
+            throw "Frontend build did not produce $index; tauri-build embeds this directory."
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        shell: pwsh
+        run: |
+          'RUSTC_WRAPPER=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2.7.5
+        uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-stability-windows
+          shared-key: rust-desktop-win
           cache-on-failure: true
 
-      # Existing unit coverage for the open path: a file over MAX_FILE_BYTES
-      # must be rejected with file_too_large, and binary files with
-      # binary_file. This needs no window or WebView2.
-      - name: Large-file open guard
-        run: cargo test -p skarn-desktop --bin skarn-desktop --locked binary_and_oversized_files_are_rejected
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
-      - name: Build release binary
-        run: cargo build --release -p skarn-desktop --locked
+      - name: Clippy (skarn-desktop)
+        run: cargo clippy -p skarn-desktop --all-targets --locked -- -D warnings
 
-      # Measures spawn -> the Rust-side "Window shown & focused!" boot marker
-      # in %TEMP%\skarn_boot.log. A missing marker inside the timeout fails
-      # the step; the process tree is killed either way.
-      - name: Cold-start smoke (release exe)
-        if: vars.ENABLE_STARTUP_SMOKE == 'true'
-        shell: pwsh
+      - name: Nextest (skarn-desktop)
+        run: cargo nextest run --profile ci -p skarn-desktop --locked
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [changes, frontend-and-gates, rust-core-linux, rust-desktop-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate job results
+        shell: bash
         env:
-          STARTUP_TIMEOUT_SECONDS: '60'
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_FRONTEND: ${{ needs.frontend-and-gates.result }}
+          RES_RUST_CORE: ${{ needs.rust-core-linux.result }}
+          RES_RUST_DESKTOP: ${{ needs.rust-desktop-windows.result }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = 'target\release\skarn-desktop.exe'
-          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-            throw "Release binary not found at $exe."
-          }
-          $exe = (Resolve-Path -LiteralPath $exe).Path
-          $boot = Join-Path $env:TEMP 'skarn_boot.log'
-          Remove-Item -LiteralPath $boot -Force -ErrorAction SilentlyContinue
-          $timeout = [int]$env:STARTUP_TIMEOUT_SECONDS
-          $marker = 'Window shown & focused!'
+          echo "changes:              $RES_CHANGES"
+          echo "frontend-and-gates:   $RES_FRONTEND"
+          echo "rust-core-linux:      $RES_RUST_CORE"
+          echo "rust-desktop-windows: $RES_RUST_DESKTOP"
 
-          $timer = [System.Diagnostics.Stopwatch]::StartNew()
-          $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru
-          $coldStartMs = -1
-          try {
-            $deadline = (Get-Date).AddSeconds($timeout)
-            while ((Get-Date) -lt $deadline) {
-              if ($proc.HasExited) {
-                throw "Release binary exited with $($proc.ExitCode) before creating its window."
-              }
-              if (Test-Path -LiteralPath $boot) {
-                if (Select-String -LiteralPath $boot -SimpleMatch $marker -Quiet -ErrorAction SilentlyContinue) {
-                  $coldStartMs = [math]::Round($timer.Elapsed.TotalMilliseconds, 1)
-                  break
-                }
-              }
-              Start-Sleep -Milliseconds 50
-            }
-            $timer.Stop()
-            if ($coldStartMs -lt 0) {
-              throw "Startup marker '$marker' not seen within $timeout s; the release build did not finish startup."
-            }
-            "Cold start (spawn -> window shown): $coldStartMs ms"
-            "Cold-start smoke: $coldStartMs ms (timeout ${timeout}s)" >> $env:GITHUB_STEP_SUMMARY
-          }
-          finally {
-            if (-not $proc.HasExited) {
-              & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
-            }
-            Get-Process -Name 'skarn-desktop' -ErrorAction SilentlyContinue |
-              Stop-Process -Force -ErrorAction SilentlyContinue
-          }
-
-      - name: Cold-start smoke not enabled
-        if: vars.ENABLE_STARTUP_SMOKE != 'true'
-        shell: pwsh
-        run: |
-          '::notice::Cold-start smoke skipped: GitHub-hosted runners do not guarantee an interactive desktop. Set repository variable ENABLE_STARTUP_SMOKE=true to enable it.'
-          'Cold-start smoke skipped (ENABLE_STARTUP_SMOKE is not `true`).' >> $env:GITHUB_STEP_SUMMARY
+          for pair in \
+            "changes:$RES_CHANGES" \
+            "frontend-and-gates:$RES_FRONTEND" \
+            "rust-core-linux:$RES_RUST_CORE" \
+            "rust-desktop-windows:$RES_RUST_DESKTOP"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::Job '$name' finished with result '$result'."
+              exit 1
+            fi
+          done
+          echo "All required CI jobs passed or were cleanly skipped."

@@ -1,0 +1,17 @@
+# Nextest configuration for Skarn.
+#
+# Pure-Rust crates execute at full parallelism; only stateful crates that
+# touch OS keyring / process-wide settings / Tauri mock state are serialized
+# in the `serial-desktop` group.
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2 }
+retries = 0
+
+[test-groups.serial-desktop]
+max-threads = 1
+
+[[profile.ci.overrides]]
+filter = 'package(skarn-desktop) | package(skarn-settings)'
+test-group = 'serial-desktop'

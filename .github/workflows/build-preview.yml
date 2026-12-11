@@ -1,0 +1,349 @@
+# Skarn - on-demand cloud preview build.
+#
+# Triggered manually via `workflow_dispatch` or `scripts/cloud-build.ps1` to
+# build a Windows preview executable or Inno Setup installer on GitHub-hosted
+# runners with sccache + cargo caching.
+
+name: Cloud Preview Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Preview target to build'
+        required: true
+        default: 'skarn-desktop'
+        type: choice
+        options:
+          - skarn-desktop
+          - installer
+          # - skarn-gpui
+      profile:
+        description: 'Cargo build profile'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - fast-dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.ref }}-${{ inputs.target }}-${{ inputs.profile }}
+  cancel-in-progress: true
+
+jobs:
+  build-preview:
+    name: Build Windows Preview (${{ inputs.target }} / ${{ inputs.profile }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/skarn-desktop/frontend ci
+
+      # tauri-build embeds apps/skarn-desktop/frontend/dist at compile time.
+      - name: Build frontend dist
+        run: npm --prefix apps/skarn-desktop/frontend run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        shell: pwsh
+        run: |
+          'RUSTC_WRAPPER=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preview-win-${{ inputs.profile }}
+          cache-on-failure: true
+
+      - name: Build Windows binary
+        id: build
+        shell: pwsh
+        env:
+          PREVIEW_TARGET: ${{ inputs.target }}
+          PREVIEW_PROFILE: ${{ inputs.profile }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          switch ($env:PREVIEW_TARGET) {
+            'skarn-desktop' { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
+            'installer'     { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
+            # 'skarn-gpui'  { $pkg = 'skarn-gpui';    $bin = 'skarn-gpui.exe' }
+            default         { throw "Unsupported preview target: $env:PREVIEW_TARGET" }
+          }
+
+          $cargoArgs = @('build', '-p', $pkg, '--locked')
+          if ($env:PREVIEW_PROFILE -eq 'release') {
+            $cargoArgs += '--release'
+            $profileDir = 'release'
+          }
+          else {
+            $profileDir = 'debug'
+          }
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo $($cargoArgs -join ' ') failed with exit code $LASTEXITCODE"
+          }
+          $sw.Stop()
+
+          $targetDir = Join-Path $env:GITHUB_WORKSPACE "target\$profileDir"
+          $exePath = Join-Path $targetDir $bin
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Built binary not found at $exePath"
+          }
+
+          $durationSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+          "PROFILE_DIR=$profileDir" >> $env:GITHUB_OUTPUT
+          "TARGET_DIR=$targetDir" >> $env:GITHUB_OUTPUT
+          "BINARY_PATH=$exePath" >> $env:GITHUB_OUTPUT
+          "BINARY_NAME=$bin" >> $env:GITHUB_OUTPUT
+          "DURATION_S=$durationSec" >> $env:GITHUB_OUTPUT
+          "Built $exePath in ${durationSec}s"
+
+      - name: Resolve version (installer)
+        id: version
+        if: inputs.target == 'installer'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& .\installer\read-version.ps1 | Out-String).Trim()
+          if (-not $version) { throw 'Failed to read version from Cargo.toml' }
+          "VERSION=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Stage Visual C++ runtime DLLs (installer)
+        id: crt
+        if: inputs.target == 'installer'
+        shell: pwsh
+        env:
+          TARGET_DIR: ${{ steps.build.outputs.TARGET_DIR }}
+          BINARY_PATH: ${{ steps.build.outputs.BINARY_PATH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw 'vswhere.exe not found on runner.'
+          }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) {
+            throw 'No MSVC x64 toolset found.'
+          }
+
+          $redist = Join-Path $vs 'VC\Redist\MSVC'
+          $crt = $null
+          $crtVersion = $null
+          foreach ($candidate in (Get-ChildItem -LiteralPath $redist -Directory |
+              Where-Object { $_.Name -match '^\d+\.' } |
+              Sort-Object { [version]$_.Name } -Descending)) {
+            $x64 = Join-Path $candidate.FullName 'x64'
+            if (-not (Test-Path -LiteralPath $x64)) { continue }
+            $dir = Get-ChildItem -LiteralPath $x64 -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'vcruntime140.dll') } |
+              Select-Object -First 1
+            if ($dir) {
+              $crt = $dir
+              $crtVersion = $candidate
+              break
+            }
+          }
+          if (-not $crt) { throw "MSVC x64 CRT redist not found under $redist." }
+
+          $redistDirs = @($crt.FullName) + @(
+            Get-ChildItem -LiteralPath (Join-Path $crtVersion.FullName 'x64') -Directory -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.FullName }
+          )
+
+          $tools = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Tools\MSVC') -Directory |
+            Where-Object { $_.Name -match '^\d+\.' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          $dumpbin = Join-Path $tools.FullName 'bin\Hostx64\x64\dumpbin.exe'
+          if (-not (Test-Path -LiteralPath $dumpbin)) { throw "dumpbin.exe not found at $dumpbin." }
+
+          $imports = (& $dumpbin /nologo /dependents $env:BINARY_PATH) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with $LASTEXITCODE." }
+
+          $crtPattern = '^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_[a-z0-9_]+|concrt140|vcomp140)\.dll$'
+          $dlls = [System.Collections.Generic.List[string]]::new()
+          foreach ($required in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $dlls.Add($required)
+          }
+          foreach ($token in ($imports -split '\s+')) {
+            $name = $token.Trim().ToLowerInvariant()
+            if ($name -match $crtPattern -and -not $dlls.Contains($name)) {
+              $dlls.Add($name)
+            }
+          }
+
+          foreach ($dll in $dlls) {
+            $source = $null
+            foreach ($dir in $redistDirs) {
+              $candidatePath = Join-Path $dir $dll
+              if (Test-Path -LiteralPath $candidatePath) {
+                $source = $candidatePath
+                break
+              }
+            }
+            if (-not $source) {
+              throw "MSVC redist has no $dll required by $env:BINARY_PATH."
+            }
+            Copy-Item -LiteralPath $source -Destination $env:TARGET_DIR -Force
+          }
+
+          "DLLS=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
+          "Staged CRT DLLs: $($dlls -join ', ')"
+
+      - name: Fetch WebView2 Evergreen bootstrapper (installer)
+        if: inputs.target == 'installer'
+        shell: pwsh
+        env:
+          TARGET_DIR: ${{ steps.build.outputs.TARGET_DIR }}
+        run: |
+          $out = Join-Path $env:TARGET_DIR 'MicrosoftEdgeWebview2Setup.exe'
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $uri = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+              Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $out -TimeoutSec 120 -ErrorAction Stop
+              $sig = Get-AuthenticodeSignature -FilePath $out
+              if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Microsoft') {
+                "Fetched verified WebView2 bootstrapper ($((Get-Item -LiteralPath $out).Length) bytes)."
+                exit 0
+              }
+            }
+            catch {
+              Write-Warning "WebView2 bootstrapper attempt $attempt failed: $($_.Exception.Message)"
+              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+              if ($attempt -lt 3) { Start-Sleep -Seconds 3 }
+            }
+          }
+          throw 'Could not download and verify the WebView2 Evergreen bootstrapper.'
+
+      - name: Install Inno Setup 6 (installer)
+        id: iscc
+        if: inputs.target == 'installer'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with $LASTEXITCODE" }
+          $iscc = (& .\installer\find-iscc.ps1 | Out-String).Trim()
+          if (-not $iscc -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw 'ISCC.exe could not be located after Inno Setup install.'
+          }
+          "ISCC=$iscc" >> $env:GITHUB_OUTPUT
+
+      - name: Build Inno Setup installer
+        id: installer
+        if: inputs.target == 'installer'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          TARGET_DIR: ${{ steps.build.outputs.TARGET_DIR }}
+          CRT_DLLS: ${{ steps.crt.outputs.DLLS }}
+          ISCC: ${{ steps.iscc.outputs.ISCC }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $installerName = "Skarn-Setup-$env:VERSION.exe"
+          $installerPath = Join-Path $out $installerName
+          Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+
+          & $env:ISCC "/DMyAppVersion=$env:VERSION" "/DMyTargetDir=$env:TARGET_DIR" "/DMyCrtDlls=$env:CRT_DLLS" "/O$out" (Join-Path $env:GITHUB_WORKSPACE 'installer\skarn.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "Expected installer not found at $installerPath"
+          }
+
+          "INSTALLER_PATH=$installerPath" >> $env:GITHUB_OUTPUT
+          "INSTALLER_NAME=$installerName" >> $env:GITHUB_OUTPUT
+
+      - name: Stage preview artifact, compute SHA-256, and write summary
+        shell: pwsh
+        env:
+          PREVIEW_TARGET: ${{ inputs.target }}
+          PREVIEW_PROFILE: ${{ inputs.profile }}
+          BINARY_PATH: ${{ steps.build.outputs.BINARY_PATH }}
+          DURATION_S: ${{ steps.build.outputs.DURATION_S }}
+          INSTALLER_PATH: ${{ steps.installer.outputs.INSTALLER_PATH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:GITHUB_WORKSPACE 'preview-out'
+          Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $srcFile = if ($env:PREVIEW_TARGET -eq 'installer') { $env:INSTALLER_PATH } else { $env:BINARY_PATH }
+          if (-not $srcFile -or -not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
+            throw "Preview artifact missing at '$srcFile'."
+          }
+
+          $leafName = Split-Path -Leaf $srcFile
+          $destFile = Join-Path $stageDir $leafName
+          Copy-Item -LiteralPath $srcFile -Destination $destFile -Force
+
+          $hash = (Get-FileHash -LiteralPath $destFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$destFile.sha256"
+          Set-Content -LiteralPath $shaPath -Value "$hash  $leafName" -Encoding ascii
+
+          $sizeBytes = (Get-Item -LiteralPath $destFile).Length
+          $sizeMb = [math]::Round($sizeBytes / 1MB, 2)
+
+          $summary = @(
+            '## Skarn Cloud Preview Build'
+            ''
+            '| Field | Value |'
+            '| --- | --- |'
+            "| Target | ``$env:PREVIEW_TARGET`` |"
+            "| Profile | ``$env:PREVIEW_PROFILE`` |"
+            "| Commit SHA | ``$env:GITHUB_SHA`` |"
+            "| Build Duration | ${env:DURATION_S}s |"
+            "| Artifact File | ``$leafName`` |"
+            "| Size | ${sizeMb} MB ($sizeBytes bytes) |"
+            "| SHA-256 | ``$hash`` |"
+          ) -join "`n"
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          Write-Host "Staged $leafName (${sizeMb} MB), sha256=$hash"
+
+      - name: Upload preview bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: skarn-preview-windows
+          path: preview-out/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
