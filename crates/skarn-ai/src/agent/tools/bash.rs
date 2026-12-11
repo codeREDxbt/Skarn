@@ -446,12 +446,16 @@ async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Result<Vec<u8>, tokio:
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::path::Path;
 
+    #[cfg(windows)]
     use super::super::testutil::{temp_root, touch};
     use super::*;
+    #[cfg(windows)]
     use crate::agent::router::{AgentToolSettings, ToolContext};
 
+    #[cfg(windows)]
     fn ctx(root: &Path, allowlist: &[&str]) -> ToolContext {
         ToolContext::new(
             root,

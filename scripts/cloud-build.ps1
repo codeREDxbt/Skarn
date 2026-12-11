@@ -86,13 +86,22 @@ if (-not [string]::IsNullOrWhiteSpace($dirty)) {
 }
 
 # Snapshot existing workflow_dispatch runs so we can identify the newly created run ID cleanly.
-$beforeRaw = & gh run list --workflow build-preview.yml --branch $Ref --event workflow_dispatch --limit 10 --json databaseId
-if ($LASTEXITCODE -ne 0) {
-    throw 'Failed to query existing build-preview.yml runs via gh.'
+$ErrorActionPreference = 'Continue'
+$beforeRaw = (& gh run list --workflow build-preview.yml --branch $Ref --event workflow_dispatch --limit 10 --json databaseId 2>&1 | Out-String)
+$beforeExit = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($beforeExit -ne 0) {
+    $msg = $beforeRaw.Trim()
+    if ($msg -match 'not found on the default branch') {
+        throw "build-preview.yml is not on the repository's default branch yet. GitHub Actions requires workflow_dispatch workflows to exist on the default branch before they can be dispatched (even with --ref '$Ref'). Merge/push .github/workflows/build-preview.yml to the default branch first."
+    }
+    throw "Failed to query existing build-preview.yml runs via gh: $msg"
 }
 $beforeIds = @{}
-foreach ($item in ($beforeRaw | ConvertFrom-Json)) {
-    $beforeIds[[string]$item.databaseId] = $true
+foreach ($item in @($beforeRaw | ConvertFrom-Json)) {
+    if ($null -ne $item) {
+        $beforeIds[[string]$item.databaseId] = $true
+    }
 }
 
 Write-Host "Triggering build-preview.yml on ref '$Ref' (target=$Target, profile=$Profile)..." -ForegroundColor Cyan
