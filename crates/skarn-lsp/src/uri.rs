@@ -149,18 +149,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn windows_drive_letter_paths() {
         let path = Path::new("C:\\repo\\crates\\buffer.rs");
         let uri = path_to_uri(path);
         assert_eq!(uri, "file:///C:/repo/crates/buffer.rs");
-        if cfg!(windows) {
-            assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
-        } else {
-            assert_eq!(
-                uri_to_path(&uri).as_deref(),
-                Some(Path::new("C:/repo/crates/buffer.rs"))
-            );
-        }
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn posix_file_paths() {
+        let path = Path::new("/repo/crates/buffer.rs");
+        let uri = path_to_uri(path);
+        assert_eq!(uri, "file:///repo/crates/buffer.rs");
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path));
     }
 
     #[test]

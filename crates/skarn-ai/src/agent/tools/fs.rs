@@ -1557,12 +1557,21 @@ mod tests {
     fn s17_2_dotdot_traversal_is_rejected() {
         let root = temp_root("path-escape");
         std::fs::write(root.join("../secret.txt"), "x").expect("fixture outside root");
-        for bad in [
+        #[cfg(windows)]
+        let probes = [
             "../secret.txt",
             "a/../../secret.txt",
             "..\\secret.txt",
+            "sub\\..\\..\\..\\secret.txt",
+        ];
+        #[cfg(not(windows))]
+        let probes = [
+            "../secret.txt",
+            "a/../../secret.txt",
             "sub/../../../secret.txt",
-        ] {
+            "./../../secret.txt",
+        ];
+        for bad in probes {
             let err = resolve_rooted(&root, bad).expect_err(bad);
             assert!(
                 err.contains("escapes"),
@@ -1575,11 +1584,19 @@ mod tests {
     #[test]
     fn s17_2_absolute_path_escape_is_rejected() {
         let root = temp_root("path-abs-out");
-        for bad in [
+        #[cfg(windows)]
+        let probes = [
             "C:\\Windows\\System32\\config.sys",
             "\\\\localhost\\c$\\secret",
             concat!(env!("CARGO_MANIFEST_DIR"), "\\Cargo.toml"),
-        ] {
+        ];
+        #[cfg(not(windows))]
+        let probes = [
+            "/etc/passwd",
+            "/tmp",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        ];
+        for bad in probes {
             let err = resolve_rooted(&root, bad).expect_err(bad);
             assert!(
                 err.contains("escapes"),

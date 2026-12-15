@@ -487,10 +487,21 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+    static INIT_MOCK_KEYRING: std::sync::Once = std::sync::Once::new();
+
+    /// Install `keyring`'s built-in in-memory mock builder during unit tests so
+    /// tests run deterministically on headless Linux CI without D-Bus/Secret
+    /// Service and never mutate the host Windows Credential Manager.
+    fn ensure_test_keyring() {
+        INIT_MOCK_KEYRING.call_once(|| {
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        });
+    }
 
     /// A throwaway service name so the round-trips below never read,
     /// overwrite, or delete the owner's real `skarn-ide` entry.
     fn test_service() -> String {
+        ensure_test_keyring();
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         format!("skarn-ide-keyring-test-{}-{n}", std::process::id())
     }

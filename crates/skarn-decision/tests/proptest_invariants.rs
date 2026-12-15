@@ -204,6 +204,7 @@ proptest! {
         kind in 0u8..6,
     ) {
         let (_dir, reader) = setup_workspace();
+        #[cfg(windows)]
         let escape_path = match kind {
             0 => format!("../../{seg}.txt"),
             1 => format!("..\\..\\{seg}.txt"),
@@ -211,6 +212,12 @@ proptest! {
             3 => format!("C:{seg}.rs"),
             4 => format!("/etc/{seg}"),
             _ => format!("\\\\?\\C:\\Windows\\System32\\{seg}"),
+        };
+        #[cfg(not(windows))]
+        let escape_path = match kind % 3 {
+            0 => format!("../../{seg}.txt"),
+            1 => format!("src/{seg}\0.rs"),
+            _ => format!("/etc/{seg}"),
         };
 
         prop_assert!(resolve_rooted(reader.workspace_root(), &escape_path).is_err());

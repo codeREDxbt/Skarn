@@ -875,12 +875,22 @@ mod tests {
         assert_eq!(repo.status().expect("status").entries[0].letter(), 'A');
         repo.unstage(Path::new("a.txt")).expect("unstage relative");
 
-        // A different case of the same workdir prefix still resolves
-        // (Windows is case-insensitive).
-        let dir_text = dir.path().to_string_lossy().to_uppercase();
-        let folded = PathBuf::from(dir_text).join("a.txt");
-        repo.stage(&folded).expect("stage case-folded");
-        assert_eq!(repo.status().expect("status").entries[0].letter(), 'A');
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            // A different case of the same workdir prefix still resolves
+            // on case-insensitive filesystems (Windows / macOS).
+            let dir_text = dir.path().to_string_lossy().to_uppercase();
+            let folded = PathBuf::from(dir_text).join("a.txt");
+            repo.stage(&folded).expect("stage case-folded");
+            assert_eq!(repo.status().expect("status").entries[0].letter(), 'A');
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            // On case-sensitive POSIX filesystems, exact canonical absolute paths resolve.
+            let abs = dir.path().join("a.txt");
+            repo.stage(&abs).expect("stage absolute");
+            assert_eq!(repo.status().expect("status").entries[0].letter(), 'A');
+        }
     }
 
     #[test]
