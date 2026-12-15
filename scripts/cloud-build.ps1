@@ -98,9 +98,13 @@ if ($beforeExit -ne 0) {
     throw "Failed to query existing build-preview.yml runs via gh: $msg"
 }
 $beforeIds = @{}
-foreach ($item in @($beforeRaw | ConvertFrom-Json)) {
-    if ($null -ne $item) {
-        $beforeIds[[string]$item.databaseId] = $true
+$beforeTrimmed = $beforeRaw.Trim()
+if (-not [string]::IsNullOrWhiteSpace($beforeTrimmed)) {
+    $beforeParsed = ConvertFrom-Json -InputObject $beforeTrimmed
+    foreach ($item in @($beforeParsed)) {
+        if ($null -ne $item -and $item -is [System.Management.Automation.PSCustomObject] -and $null -ne $item.PSObject.Properties['databaseId']) {
+            $beforeIds[[string]$item.databaseId] = $true
+        }
     }
 }
 
@@ -113,10 +117,13 @@ if ($LASTEXITCODE -ne 0) {
 $runId = $null
 for ($attempt = 1; $attempt -le 20; $attempt++) {
     Start-Sleep -Seconds 3
-    $afterRaw = & gh run list --workflow build-preview.yml --branch $Ref --event workflow_dispatch --limit 10 --json databaseId,url
-    if ($LASTEXITCODE -ne 0) { continue }
-    $after = @($afterRaw | ConvertFrom-Json)
-    foreach ($item in $after) {
+    $afterRaw = (& gh run list --workflow build-preview.yml --branch $Ref --event workflow_dispatch --limit 10 --json databaseId,url | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($afterRaw)) { continue }
+    $after = ConvertFrom-Json -InputObject $afterRaw
+    foreach ($item in @($after)) {
+        if ($null -eq $item -or -not ($item -is [System.Management.Automation.PSCustomObject]) -or $null -eq $item.PSObject.Properties['databaseId']) {
+            continue
+        }
         $idStr = [string]$item.databaseId
         if (-not $beforeIds.ContainsKey($idStr)) {
             $runId = $idStr
