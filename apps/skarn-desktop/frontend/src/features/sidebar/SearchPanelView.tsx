@@ -217,12 +217,9 @@ export const SearchPanelView: FC<SearchPanelViewProps> = ({ bootstrap, onNavigat
   if (!workspaceRoot) {
     return (
       <div className="search-panel-view" data-testid="search-panel-view">
-        <div className="search-empty-state">
-          <div className="search-empty-icon" aria-hidden="true">
-            <Search size={22} />
-          </div>
-          <h3>Open a folder to search</h3>
-          <p>Workspace search is available after a folder is open.</p>
+        <div className="studio-empty">
+          <p className="studio-empty-title">Open a folder to search</p>
+          <p className="studio-empty-detail">Workspace search is available once a folder is open.</p>
         </div>
       </div>
     );

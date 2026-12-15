@@ -338,43 +338,36 @@
   background: var(--focus-color);
 }
 
-/* --- 3. Title bar ------------------------------------------------------- */
+/* --- 3. Calm 3-Zone Title bar (40px) ------------------------------------ */
 
 .titlebar {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding-left: var(--space-2);
+  padding-left: var(--space-3);
   background: var(--ink-low);
   min-width: 0;
   border-bottom: 1px solid var(--grid-major);
+  user-select: none;
 }
 
-.titlebar-identity {
+.titlebar-left {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 4px;
+  flex: 0 0 auto;
 }
 
 .titlebar-mark {
   display: flex;
   color: var(--fg-default);
-}
-
-.titlebar-title {
-  font-size: var(--type-xl);
-  line-height: var(--type-xl-lh);
-  font-weight: var(--weight-semibold);
-  letter-spacing: var(--tracking-tight);
-  color: var(--fg-default);
-  white-space: nowrap;
+  margin-right: 4px;
 }
 
 .titlebar-menus {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
-  margin-left: var(--space-3);
+  gap: 2px;
 }
 
 .titlebar-menu {
@@ -382,24 +375,27 @@
 }
 
 .titlebar-menu-button {
-  padding: var(--space-1) var(--space-2);
+  height: 28px;
+  padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
-  font-size: var(--type-md);
-  line-height: var(--type-md-lh);
+  font-size: var(--type-xs);
+  font-weight: var(--weight-medium);
   color: var(--fg-muted);
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   cursor: pointer;
+  transition: background-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .titlebar-menu-button:hover {
   background: var(--surface-hover);
-  color: var(--fg-default);
+  color: var(--fg-bright);
 }
 
 .titlebar-menu-button.is-open {
   background: var(--surface-active);
-  color: var(--fg-default);
+  color: var(--fg-bright);
 }
 
 .titlebar-menu-button:focus-visible,
@@ -486,12 +482,46 @@
 }
 
 .titlebar-center {
-  margin: 0 auto;
+  flex: 1 1 auto;
+  min-width: 48px;
+  align-self: stretch;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: var(--space-2);
   user-select: none;
-  min-width: 0;
+  overflow: hidden;
+}
+
+.titlebar-drag-spacer {
+  flex: 1 1 24px;
+  min-width: 24px;
+  align-self: stretch;
+}
+
+.titlebar-center .project-switcher-trigger {
+  height: 28px;
+  max-width: 240px;
+  padding: 0 var(--space-2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  font-size: var(--type-sm);
+  font-weight: var(--weight-medium);
+  color: var(--fg-default);
+}
+
+.titlebar-center .project-switcher-trigger:hover {
+  background: var(--surface-hover);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--fg-bright);
+}
+
+.titlebar-center .project-switcher-trigger.is-open {
+  background: var(--surface-active);
+  border-color: transparent;
 }
 
 .titlebar-search-trigger {
@@ -680,80 +710,53 @@
 .titlebar-agents-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   align-self: center;
-  height: 24px;
+  height: 28px;
   padding: 0 var(--space-2);
-  margin-right: var(--space-1);
   background: var(--ink-mid);
   border: 1px solid var(--grid-major);
-  border-radius: var(--radius-1);
-  box-shadow: var(--elev-key);
+  border-radius: var(--radius-sm);
   color: var(--fg-default);
   font-size: var(--type-xs);
   font-weight: var(--weight-medium);
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
   transition: background-color var(--dur-hover) var(--ease-out),
     border-color var(--dur-hover) var(--ease-out),
-    color var(--dur-hover) var(--ease-out),
-    box-shadow var(--dur-hover) var(--ease-out),
-    transform var(--dur-press) var(--ease-out);
+    color var(--dur-hover) var(--ease-out);
 }
 
 .titlebar-agents-btn:hover {
   background: var(--surface-3);
   border-color: var(--grid-intersect);
   color: var(--fg-bright);
-  box-shadow: var(--elev-key-hover);
 }
 
-.titlebar-agents-btn:active {
-  transform: translateY(var(--press-travel));
-  box-shadow: var(--elev-key-active);
+.titlebar-agents-btn:focus-visible {
+  outline: var(--border-focus);
+  outline-offset: 1px;
 }
 
-.titlebar-browser-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  align-self: center;
-  height: 24px;
-  padding: 0 var(--space-2);
-  background: var(--ink-mid);
-  border: 1px solid var(--grid-major);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--elev-key);
-  color: var(--fg-default);
-  font-size: var(--type-xs);
-  font-weight: var(--weight-medium);
-  -webkit-app-region: no-drag;
-  transition: background-color var(--dur-hover) var(--ease-out),
-    border-color var(--dur-hover) var(--ease-out),
-    color var(--dur-hover) var(--ease-out),
-    box-shadow var(--dur-hover) var(--ease-out),
-    transform var(--dur-press) var(--ease-out);
-}
-
-.titlebar-browser-btn:hover {
-  background: var(--surface-3);
-  border-color: var(--grid-intersect);
-  color: var(--fg-bright);
-  box-shadow: var(--elev-key-hover);
-}
-
-.titlebar-browser-btn:active {
-  transform: translateY(var(--press-travel));
-  box-shadow: var(--elev-key-active);
+@media (max-width: 860px) {
+  .titlebar-agents-label {
+    display: none;
+  }
+  .titlebar-agents-btn {
+    width: 28px;
+    padding: 0;
+  }
 }
 
 .titlebar-browser-btn.is-open {
-  background: var(--surface-2);
-  border-color: var(--accent-line);
+  background: var(--tint-accent);
   color: var(--fg-bright);
 }
 
 .titlebar-browser-glyph {
-  color: var(--fg-muted);
+  color: inherit;
   flex-shrink: 0;
 }
 
@@ -763,8 +766,11 @@
 }
 
 .titlebar-browser-dot {
-  width: 6px;
-  height: 6px;
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
   border-radius: var(--radius-pill);
   background: var(--accent);
   flex-shrink: 0;
@@ -772,9 +778,10 @@
 
 .titlebar-right {
   display: flex;
-  align-items: stretch;
+  align-items: center;
+  gap: 4px;
   flex-shrink: 0;
-  margin-left: var(--space-1);
+  align-self: stretch;
 }
 
 .titlebar-window-controls {
@@ -814,30 +821,30 @@
 .notification-center {
   position: relative;
   display: flex;
-  align-items: stretch;
+  align-items: center;
   flex-shrink: 0;
 }
 
 .notification-bell {
   position: relative;
-  width: var(--space-6);
-  height: var(--chrome-titlebar-h);
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
   padding: 0;
-  border: none;
-  border-radius: var(--radius-0);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-muted);
   cursor: pointer;
-  transition: background-color var(--dur-instant) var(--ease-calm),
-    color var(--dur-instant) var(--ease-calm);
+  transition: background-color var(--dur-hover) var(--ease-out),
+    color var(--dur-hover) var(--ease-out);
 }
 
 .notification-bell:hover,
 .notification-bell.is-open {
-  background: var(--ink-faint);
-  color: var(--fg-default);
+  background: var(--surface-hover);
+  color: var(--fg-bright);
 }
 
 .notification-bell:focus-visible {
@@ -1683,37 +1690,29 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 1px 10px;
-  background: var(--ink-mid);
-  border: 1px solid var(--grid-major);
-  border-radius: var(--radius-pill);
-  box-shadow: var(--elev-key);
+  height: 20px;
+  padding: 0 var(--space-2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   color: var(--fg-muted);
   font-size: var(--type-xs);
   cursor: pointer;
   transition: background-color var(--dur-hover) var(--ease-out),
-    border-color var(--dur-hover) var(--ease-out),
-    color var(--dur-hover) var(--ease-out),
-    box-shadow var(--dur-hover) var(--ease-out),
-    transform var(--dur-press) var(--ease-out);
+    color var(--dur-hover) var(--ease-out);
 }
 
 .statusbar-agent-pill:hover {
-  background: var(--surface-3);
-  border-color: var(--grid-intersect);
+  background: var(--surface-hover);
   color: var(--fg-bright);
-  box-shadow: var(--elev-key-hover);
 }
 
 .statusbar-agent-pill:active {
   background: var(--surface-active);
-  transform: translateY(1px);
-  box-shadow: var(--elev-key-active);
 }
 
 .statusbar-agent-pill.is-active {
   background: var(--tint-ok);
-  border-color: var(--tint-ok-strong);
   color: var(--ok);
 }
 
@@ -1734,15 +1733,15 @@
 }
 
 .statusbar-local-lock {
-  background: var(--ok-well);
-  border-color: var(--ok);
+  background: transparent;
+  border-color: transparent;
   color: var(--ok);
   cursor: default;
 }
 
 .statusbar-local-lock:hover {
-  background: var(--ok-well);
-  border-color: var(--ok);
+  background: transparent;
+  border-color: transparent;
   color: var(--ok);
 }
 

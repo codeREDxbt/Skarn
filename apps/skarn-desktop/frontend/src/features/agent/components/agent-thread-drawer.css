@@ -39,14 +39,9 @@
 }
 
 .agent-thread-drawer-count {
-  padding: 1px var(--space-1);
-  border: 1px solid var(--grid-major);
-  border-radius: var(--radius-pill);
-  background: var(--ink-well);
   color: var(--fg-faint);
   font-family: var(--font-mono);
   font-size: var(--type-eyebrow);
-  line-height: 1.2;
 }
 
 .agent-thread-drawer-header-actions {
@@ -301,22 +296,19 @@
   white-space: nowrap;
 }
 
-.agent-thread-group-active {
-  padding: 0 5px;
+.agent-thread-group-active-dot {
+  width: 5px;
+  height: 5px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--accent-20);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  text-transform: none;
-  letter-spacing: 0;
+  background: var(--accent);
+  flex-shrink: 0;
 }
 
 .agent-thread-group-count {
   margin-left: auto;
   color: var(--fg-faint);
   font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
   font-weight: var(--weight-medium);
 }
 
@@ -357,72 +349,58 @@
 }
 
 .agent-thread-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--grid-minor);
+  min-height: 30px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--ink-mid);
+  background: transparent;
   transition: background-color var(--dur-hover) var(--ease-out),
     border-color var(--dur-hover) var(--ease-out);
 }
 
 .agent-thread-row:hover {
-  background: var(--surface-hover);
-  border-color: var(--grid-major);
+  background: var(--ink-faint);
+  border-color: var(--border-subtle);
 }
 
 .agent-thread-row.is-active {
-  background: var(--surface-3);
-  border-color: var(--accent);
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.agent-thread-row.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
 }
 
 .agent-thread-select {
   flex: 1;
   min-width: 0;
-  padding: 2px 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 8px;
   border: none;
   background: transparent;
   color: inherit;
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  border-radius: var(--radius-sm);
 }
 
 .agent-thread-select:focus-visible {
   outline: var(--border-focus);
   outline-offset: 1px;
-}
-
-.agent-thread-row-top {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.agent-thread-status-pip {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-pill);
-  flex-shrink: 0;
-  background: var(--fg-disabled);
-}
-
-.agent-thread-status-pip.is-running {
-  background: var(--ok);
-}
-
-.agent-thread-status-pip.is-attention {
-  background: var(--warn);
-}
-
-.agent-thread-status-pip.is-error {
-  background: var(--err);
 }
 
 .agent-thread-row-title {
@@ -432,12 +410,27 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg-default);
-  font-size: var(--type-xs);
-  font-weight: var(--weight-medium);
+  font-family: var(--font-sans);
+  font-size: var(--type-sm);
+  font-weight: var(--weight-regular);
 }
 
 .agent-thread-row.is-active .agent-thread-row-title {
   color: var(--fg-bright);
+  font-weight: var(--weight-medium);
+}
+
+.agent-thread-row-rest {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--fg-faint);
+  transition: opacity var(--dur-instant) var(--ease-calm);
+}
+
+.agent-thread-rest-pin {
+  color: var(--fg-faint);
 }
 
 .agent-thread-time {
@@ -445,67 +438,38 @@
   color: var(--fg-faint);
   font-family: var(--font-mono);
   font-size: var(--type-eyebrow);
-}
-
-.agent-thread-row-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1);
-}
-
-.agent-thread-status-badge {
-  padding: 1px var(--space-1);
-  border-radius: var(--radius-2);
-  font-size: var(--type-eyebrow);
-  font-weight: var(--weight-medium);
-  line-height: 1.2;
-}
-
-.agent-thread-status-badge.is-running {
-  color: var(--ok);
-  background: var(--ok-well);
-}
-
-.agent-thread-status-badge.is-attention {
-  color: var(--warn);
-  background: var(--warn-well);
-}
-
-.agent-thread-status-badge.is-error {
-  color: var(--err);
-  background: var(--err-well);
-}
-
-.agent-thread-meta-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px var(--space-1);
-  border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-2);
-  background: var(--ink-well);
-  color: var(--fg-faint);
-  font-family: var(--font-mono);
-  font-size: var(--type-eyebrow);
-  line-height: 1.2;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.agent-thread-msg-count {
-  color: var(--fg-faint);
-  font-family: var(--font-mono);
-  font-size: var(--type-eyebrow);
-}
-
 .agent-thread-row-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex;
   align-items: center;
   gap: 2px;
-  flex-shrink: 0;
+  padding: 0 2px;
+  border-radius: var(--radius-2);
+  background: var(--ink-faint);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-instant) var(--ease-calm);
+}
+
+.agent-thread-row.is-active .agent-thread-row-actions {
+  background: var(--bg-elevated);
+}
+
+.agent-thread-row:hover .agent-thread-row-rest,
+.agent-thread-row:focus-within .agent-thread-row-rest {
+  opacity: 0;
+}
+
+.agent-thread-row:hover .agent-thread-row-actions,
+.agent-thread-row:focus-within .agent-thread-row-actions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .agent-thread-action-btn {
@@ -518,13 +482,16 @@
   border: 1px solid transparent;
   border-radius: var(--radius-2);
   background: transparent;
-  color: var(--fg-faint);
+  color: var(--fg-muted);
   cursor: pointer;
+  transition: background-color var(--dur-instant) var(--ease-calm),
+    border-color var(--dur-instant) var(--ease-calm),
+    color var(--dur-instant) var(--ease-calm);
 }
 
 .agent-thread-action-btn:hover:not(:disabled) {
-  background: var(--surface-3);
-  border-color: var(--grid-major);
+  background: var(--surface-hover);
+  border-color: var(--border-subtle);
   color: var(--fg-bright);
 }
 

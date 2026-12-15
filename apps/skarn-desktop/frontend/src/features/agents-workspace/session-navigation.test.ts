@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentSession, ChatMessage, ResumableAgentSession } from '../agent/types';
+import { agentStore } from '../agent/agent-store';
+import { makeBootstrap } from '../../testing/fixtures';
 import {
   cycleNavigationSession,
+  deriveSessionRowStatus,
   filterNavigationSessions,
   groupNavigationSessions,
   mergeNavigationSessions,
@@ -52,7 +55,7 @@ describe('session navigation projection', () => {
       .toEqual(['failed', 'pending']);
   });
 
-  it('derives errors and approval attention from real transcript states', () => {
+  it('derives session attention from unhandled turn errors and approvals without failing completed tool-error turns', () => {
     const message = (extra: Partial<ChatMessage>): ChatMessage => ({
       id: 'message', role: 'assistant', content: '', status: 'complete', timestamp: 0, ...extra,
     });
@@ -64,8 +67,102 @@ describe('session navigation projection', () => {
       quiet: [message({})],
     });
     expect([...attention.entries()]).toEqual([
-      ['messageError', 'error'], ['toolError', 'error'], ['approval', 'approval'],
+      ['messageError', 'error'], ['approval', 'approval'],
     ]);
+  });
+
+  it('enforces mutually exclusive deriveSessionRowStatus priority: needs_approval > working > error > unread > idle', () => {
+    const tool = { id: 'tool', toolName: 'bash', argsSummary: 'ls', startedAt: 0 };
+    const failedMessage: ChatMessage = {
+      id: 'err-msg', role: 'assistant', content: 'Turn failed', status: 'error', timestamp: 1,
+    };
+    const approvalMessage: ChatMessage = {
+      id: 'appr-msg', role: 'assistant', content: '', status: 'streaming', timestamp: 1,
+      toolCalls: [{ ...tool, status: 'needs_approval' }],
+    };
+
+    // 1. needs_approval beats working, error, and unread
+    expect(
+      deriveSessionRowStatus(
+        { isRunning: true, hasUnread: true, lastError: { code: 'e', message: 'boom', retryable: false, is_auth_error: false } },
+        { transcript: [approvalMessage], hasUnread: true },
+      ),
+    ).toBe('needs_approval');
+
+    // 2. working beats error and unread
+    expect(
+      deriveSessionRowStatus(
+        { isRunning: true, hasUnread: true },
+        { transcript: [failedMessage], lastError: { code: 'e', message: 'boom', retryable: false, is_auth_error: false } },
+      ),
+    ).toBe('working');
+
+    // 3. error beats unread & idle for unhandled turn failures
+    expect(
+      deriveSessionRowStatus(
+        { isRunning: false, hasUnread: true },
+        { transcript: [failedMessage] },
+      ),
+    ).toBe('error');
+
+    // 4. completed turn containing a failed/blocked tool call is NOT error -> falls through to unread or idle
+    expect(
+      deriveSessionRowStatus(
+        { isRunning: false, hasUnread: false },
+        {
+          transcript: [{
+            id: 'ok-after-tool-fail',
+            role: 'assistant',
+            content: 'Fixed after checking error.',
+            status: 'complete',
+            timestamp: 2,
+            toolCalls: [{ ...tool, status: 'error' }],
+          }],
+        },
+      ),
+    ).toBe('idle');
+
+    // 5. unread when background turn finished without error
+    expect(deriveSessionRowStatus({ isRunning: false, hasUnread: true }, { transcript: [] })).toBe('unread');
+
+    // 6. idle fallback
+    expect(deriveSessionRowStatus({ isRunning: false, hasUnread: false }, { transcript: [] })).toBe('idle');
+  });
+
+  it('clears isRunning unconditionally when AgentTurnDone arrives in agentStore', () => {
+    agentStore.reset();
+    agentStore.hydrate(
+      makeBootstrap({
+        workspace: { id: 'ws-state-machine', core_instance_id: 'core-1', root: 'C:/repo', display_name: 'repo' },
+        chat: {
+          sessions: [{ session_id: 's1', title: 'Live run', active: true, message_ids: ['m1'] }],
+          messages: [{ message_id: 'm1', session_id: 's1', role: 'user', text: 'Go' }],
+          active_session_id: 's1',
+          active_request_id: 'req-1',
+          active_turn_id: 'turn-1',
+          pending_approval: null,
+        },
+      }),
+    );
+    expect(agentStore.getSnapshot().sessions.find((s) => s.id === 's1')?.isRunning).toBe(true);
+
+    agentStore.handleAgentTurnDone({
+      request_id: 'req-1',
+      session_id: 's1',
+      turn_id: 'turn-1',
+      total_tokens: 100,
+      cost_usd: 0.01,
+      num_tools: 1,
+      approved: 1,
+      denied: 0,
+      completed: true,
+      end_message: 'Completed',
+    });
+
+    const snap = agentStore.getSnapshot();
+    expect(snap.inFlight).toBe(false);
+    expect(snap.sessions.find((s) => s.id === 's1')?.isRunning).toBe(false);
+    expect(deriveSessionRowStatus(snap.sessions.find((s) => s.id === 's1')!, { transcript: snap.messages, lastError: snap.lastError })).toBe('idle');
   });
 
   it('searches title, ID and model with running and pin filters', () => {

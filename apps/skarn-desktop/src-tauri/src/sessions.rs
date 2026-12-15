@@ -7060,6 +7060,51 @@ fn system_prompt_for_scope(
     system_prompt_for_scope_with_mentions(payload, root, rules_instructions, "")
 }
 
+#[cfg(windows)]
+fn local_utc_offset_minutes() -> Option<i32> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetSystemTime(lp_system_time: *mut SystemTimeWin);
+        fn SystemTimeToTzSpecificLocalTime(
+            lp_time_zone_information: *const std::ffi::c_void,
+            lp_universal_time: *const SystemTimeWin,
+            lp_local_time: *mut SystemTimeWin,
+        ) -> i32;
+    }
+
+    let mut utc = SystemTimeWin::default();
+    let mut local = SystemTimeWin::default();
+    // SAFETY: Standard Win32 kernel32 APIs converting one stack SYSTEMTIME to local SYSTEMTIME.
+    unsafe {
+        GetSystemTime(&mut utc);
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+    }
+    let to_minutes = |st: SystemTimeWin| -> i64 {
+        let days =
+            skarn_ai::days_from_civil(i64::from(st.year), u32::from(st.month), u32::from(st.day));
+        days * 1_440 + i64::from(st.hour) * 60 + i64::from(st.minute)
+    };
+    i32::try_from(to_minutes(local) - to_minutes(utc)).ok()
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_minutes() -> Option<i32> {
+    None
+}
+
 fn system_prompt_for_scope_with_mentions(
     payload: &skarn_protocol::AgentRequestDto,
     root: Option<&Path>,
@@ -7225,9 +7270,12 @@ fn system_prompt_for_scope_with_mentions(
         None => "Workspace Mode: No Project attached (Scratch Mode). Do not assume workspace files exist; web_search, web_fetch, reasoning, todo tools, planning, and copyable fenced code blocks work normally. If a task requires reading or modifying local project files, ask the user to attach or select a project folder first.".to_owned(),
     };
 
+    let date_line = skarn_ai::current_local_date_line(local_utc_offset_minutes());
+
     format!(
         "You are Skarn, a senior autonomous coding agent in Skarn.\n\
          Operating System: Windows. Shell: PowerShell.\n\
+         {}\n\
          {}\n\
          Available tools: read_file, list_dir, fuzzy_find, search_files, write_file, edit_file, delete_file, bash, web_search, web_fetch, run_workflow, enter_plan_mode, exit_plan_mode, todo_read, todo_write, spawn_subagent, wait, send_message, ask_user_question.\n\
          Instructions:\n\
@@ -7240,6 +7288,7 @@ fn system_prompt_for_scope_with_mentions(
          7. Editorial Structure: Use clean Markdown headings, proper bullet/numbered lists, Markdown tables for multi-option comparisons, blockquotes for callouts, and inline code spans for file paths, symbols, and commands.\n\
          8. Copy-Paste Output Blocks: Always emit copyable code, terminal commands, configs, or reusable prompts inside fenced code blocks with an explicit language tag (`powershell`, `bash`, `rust`, `ts`, `json`, `markdown`, `text`, etc.). For multi-file or multi-step outputs, optionally include a short label in the fence info string (e.g. `title=\"path/to/file.rs\"` or `title=\"PowerShell\"`). When a copyable block itself contains 3-backtick code fences (e.g. prompts or Markdown), wrap the outer block in 4+ backticks so inner fences never break rendering or copy-paste. Keep runnable command blocks clean with no leading `$ `, `PS> `, or line numbers mixed into copyable code.\n\
          {}{}{}{}{}{}",
+        date_line,
         workspace_line,
         approval_note,
         depth_instructions,
@@ -11346,9 +11395,11 @@ mod tests {
 
         // Today's prompt, hard-coded: root `C:/repo`, execute mode, standard
         // depth, no custom instructions, and the empty editor slot.
+        let date_line = skarn_ai::current_local_date_line(local_utc_offset_minutes());
         let expected = format!(
             "You are Skarn, a senior autonomous coding agent in Skarn.\n\
              Operating System: Windows. Shell: PowerShell.\n\
+             {date_line}\n\
              Workspace Root: {}\n\
              Available tools: read_file, list_dir, fuzzy_find, search_files, write_file, edit_file, delete_file, bash, web_search, web_fetch, run_workflow, enter_plan_mode, exit_plan_mode, todo_read, todo_write, spawn_subagent, wait, send_message, ask_user_question.\n\
              Instructions:\n\
@@ -15143,6 +15194,214 @@ mod tests {
             .expect("compacted context_usage");
         assert!(compacted_usage.is_estimated);
         assert!(compacted_usage.used_tokens < switched_usage.used_tokens);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn system_prompt_injects_local_date_without_per_second_drift() {
+        let payload = agent_payload(None);
+        let first = system_prompt(&payload, Path::new("C:/repo"), "");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second = system_prompt(&payload, Path::new("C:/repo"), "");
+
+        let date_line = first
+            .lines()
+            .find(|line| line.starts_with("Current local date: "))
+            .expect("system prompt must include Current local date header");
+        assert!(date_line.contains(", UTC"));
+        assert!(date_line.contains('(') && date_line.contains(')'));
+        // Date-only granularity keeps prompt identical across turns on the same day.
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn completed_turn_with_failed_tool_clears_running_and_stays_idle_not_failed() {
+        let app = mock_app_handle();
+        let root = temp_workspace("failed-tool-still-idle");
+        let app_data_dir = temp_workspace("failed-tool-still-idle-data");
+        let settings_path = app_data_dir.join("settings.json");
+        let server = tauri::async_runtime::block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("turn-fail-400"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_string(r#"{"error":{"message":"bad request"}}"#),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("checking file"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(answer_round_sse(
+                    "Recovered from missing file cleanly.",
+                    0.001,
+                )))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .and(body_string_contains("check missing file"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(tool_round_sse(
+                    &[("c1", "read_file", r#"{"path":"does_not_exist.txt"}"#)],
+                    "checking file",
+                    0.001,
+                )))
+                .mount(&server)
+                .await;
+            server
+        });
+        let settings = gateway_settings(format!("{}/v1", server.uri()));
+        write_settings_file(&settings_path, &settings);
+        let state = desktop_with_settings_path(settings_path);
+        seed_supported_test_model(&state);
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    FrontendCommand::OpenFolderAt {
+                        root: root.to_string_lossy().into_owned(),
+                    },
+                ),
+            )
+            .expect("open folder");
+
+        let sess_id = match state
+            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .expect("new session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    send_agent("req-tool-err-1", sess_id.as_str(), "check missing file"),
+                ),
+            )
+            .expect("send agent");
+
+        let events = wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-tool-err-1"),
+        );
+        let saw_tool_error = events.iter().any(|e| {
+            matches!(
+                &e.payload,
+                FrontendEvent::ToolResult(res) if res.is_err
+            )
+        });
+        assert!(saw_tool_error, "expected failed ToolResult in turn stream");
+
+        let done = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-tool-err-1" => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("AgentTurnDone present");
+        assert!(done.completed);
+        assert!(
+            done.error.is_none(),
+            "tool failure in a completed turn must NOT fail the session"
+        );
+
+        let snap = state.agents_snapshot();
+        let live = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .expect("session in snapshot");
+        assert!(
+            live.active_request_id.is_none(),
+            "active_request_id must be cleared on turn completion"
+        );
+        assert!(
+            live.last_error.is_none(),
+            "live snapshot last_error must remain None when turn completed cleanly"
+        );
+        assert_eq!(
+            live.state.as_ref().map(|s| s.state),
+            Some(AgentPhase::Done),
+            "projected state must transition to Done"
+        );
+
+        let boot = state.bootstrap();
+        let meta = boot
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .expect("session metadata");
+        assert!(
+            meta.last_error.is_none(),
+            "session last_error must remain None when turn completed cleanly"
+        );
+
+        // Unhandled turn failure clears running flag AND sets last_error.
+        state
+            .dispatch(
+                &app,
+                envelope(
+                    &state,
+                    send_agent("req-turn-err-2", sess_id.as_str(), "turn-fail-400"),
+                ),
+            )
+            .expect("send failing turn");
+        let fail_events = wait_for(
+            &state,
+            |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-turn-err-2"),
+        );
+        let done_fail = fail_events
+            .iter()
+            .find_map(|e| match &e.payload {
+                FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-turn-err-2" => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .expect("AgentTurnDone after turn error");
+        assert!(!done_fail.completed);
+        assert!(done_fail.error.is_some());
+
+        let snap_after_fail = state.agents_snapshot();
+        let live_after_fail = snap_after_fail
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .expect("session after turn fail");
+        assert!(
+            live_after_fail.active_request_id.is_none(),
+            "active_request_id must be cleared on unhandled turn error"
+        );
+        assert!(
+            live_after_fail.last_error.is_some(),
+            "live snapshot last_error must be populated on unhandled turn error"
+        );
+        assert_eq!(
+            live_after_fail.state.as_ref().map(|s| s.state),
+            Some(AgentPhase::Done)
+        );
+        let boot_after_fail = state.bootstrap();
+        let meta_after_fail = boot_after_fail
+            .chat
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sess_id)
+            .expect("meta after turn fail");
+        assert!(
+            meta_after_fail.last_error.is_some(),
+            "unhandled turn error must populate session last_error"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);

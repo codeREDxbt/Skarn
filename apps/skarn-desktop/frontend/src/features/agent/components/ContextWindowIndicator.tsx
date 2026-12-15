@@ -12,6 +12,7 @@ export type ContextThresholdTone = 'neutral' | 'warn' | 'danger';
 
 export type ContextWindowIndicatorProps = {
   usage: ContextWindowUsageDto | null;
+  fallbackContextWindow?: number | null;
   modelLabel?: string | null;
   inFlight?: boolean;
   onCompact?: () => Promise<unknown> | void;
@@ -46,11 +47,13 @@ export function contextThresholdTone(
   return 'neutral';
 }
 
+const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000;
 const RING_RADIUS = 5.25;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 export const ContextWindowIndicator: React.FC<ContextWindowIndicatorProps> = ({
   usage,
+  fallbackContextWindow,
   modelLabel,
   inFlight = false,
   onCompact,
@@ -102,6 +105,30 @@ export const ContextWindowIndicator: React.FC<ContextWindowIndicatorProps> = ({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [open]);
 
+  const resolvedFallbackWindow =
+    typeof fallbackContextWindow === 'number' &&
+    Number.isFinite(fallbackContextWindow) &&
+    fallbackContextWindow > 0
+      ? fallbackContextWindow
+      : DEFAULT_FALLBACK_CONTEXT_WINDOW;
+  const resolvedUsage: ContextWindowUsageDto =
+    usage && usage.context_window > 0
+      ? usage
+      : {
+          used_tokens: Math.max(0, usage?.used_tokens ?? 0),
+          context_window: resolvedFallbackWindow,
+          compaction_threshold_ratio:
+            usage &&
+            Number.isFinite(usage.compaction_threshold_ratio) &&
+            usage.compaction_threshold_ratio > 0
+              ? usage.compaction_threshold_ratio
+              : 0.85,
+          system_and_tools_tokens: Math.max(0, usage?.system_and_tools_tokens ?? 0),
+          messages_tokens: Math.max(0, usage?.messages_tokens ?? 0),
+          attachments_tokens: Math.max(0, usage?.attachments_tokens ?? 0),
+          is_estimated: true,
+        };
+
   useLayoutEffect(() => {
     if (!open) {
       setPopoverPos(null);
@@ -115,17 +142,14 @@ export const ContextWindowIndicator: React.FC<ContextWindowIndicatorProps> = ({
       window.removeEventListener('resize', handleReclamp);
       window.removeEventListener('scroll', handleReclamp, true);
     };
-  }, [open, updatePosition, usage?.used_tokens, usage?.context_window]);
+  }, [open, updatePosition, resolvedUsage.used_tokens, resolvedUsage.context_window]);
 
-  if (!usage || usage.context_window <= 0) {
-    return null;
-  }
-
-  const contextWindow = Math.max(1, usage.context_window);
-  const usedTokens = Math.max(0, usage.used_tokens);
+  const contextWindow = Math.max(1, resolvedUsage.context_window);
+  const usedTokens = Math.max(0, resolvedUsage.used_tokens);
   const thresholdRatio =
-    Number.isFinite(usage.compaction_threshold_ratio) && usage.compaction_threshold_ratio > 0
-      ? usage.compaction_threshold_ratio
+    Number.isFinite(resolvedUsage.compaction_threshold_ratio) &&
+    resolvedUsage.compaction_threshold_ratio > 0
+      ? resolvedUsage.compaction_threshold_ratio
       : 0.85;
   const rawRatio = usedTokens / contextWindow;
   const clampedRatio = Math.max(0, Math.min(1, rawRatio));
@@ -135,14 +159,14 @@ export const ContextWindowIndicator: React.FC<ContextWindowIndicatorProps> = ({
   const tone = contextThresholdTone(usedTokens, contextWindow, thresholdRatio);
   const dashOffset = RING_CIRCUMFERENCE * (1 - clampedRatio);
 
-  const approxPrefix = usage.is_estimated ? '~' : '';
+  const approxPrefix = resolvedUsage.is_estimated ? '~' : '';
   const usedLabel = `${approxPrefix}${formatCompactTokens(usedTokens)}`;
   const windowLabel = formatCompactTokens(contextWindow);
   const headerSummary = `${usedLabel} / ${windowLabel} · ${precisePct}%`;
 
-  const systemTokens = Math.max(0, usage.system_and_tools_tokens);
-  const messagesTokens = Math.max(0, usage.messages_tokens);
-  const attachmentsTokens = Math.max(0, usage.attachments_tokens);
+  const systemTokens = Math.max(0, resolvedUsage.system_and_tools_tokens);
+  const messagesTokens = Math.max(0, resolvedUsage.messages_tokens);
+  const attachmentsTokens = Math.max(0, resolvedUsage.attachments_tokens);
   const autoCompactAtTokens = Math.round(contextWindow * thresholdRatio);
   const autoCompactBufferTokens = Math.max(0, contextWindow - autoCompactAtTokens);
   const freeSpaceTokens = Math.max(0, contextWindow - usedTokens);
@@ -304,7 +328,7 @@ export const ContextWindowIndicator: React.FC<ContextWindowIndicatorProps> = ({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Context window: ${headerSummary}`}
-        title={`Context window: ${headerSummary} (${usage.is_estimated ? 'estimated' : 'reported'})`}
+        title={`Context window: ${headerSummary} (${resolvedUsage.is_estimated ? 'estimated' : 'reported'})`}
         onClick={() => setOpen((cur) => !cur)}
       >
         <svg

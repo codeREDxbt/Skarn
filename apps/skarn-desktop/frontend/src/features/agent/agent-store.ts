@@ -1124,10 +1124,17 @@ function isLatestTurnCleanComplete(messages: readonly ChatMessage[]): boolean {
   return Boolean(last && last.role === 'assistant' && last.status === 'complete' && !(last as CancelledChatMessage).cancelled);
 }
 
-function updateSessionLastError(sessionId: string, lastError: ProtocolErrorDto | null): AgentSession[] {
+function updateSessionRuntime(
+  sessionId: string,
+  patch: Partial<Pick<AgentSession, 'isRunning' | 'lastError' | 'hasUnread' | 'contextUsage'>>,
+): AgentSession[] {
   return state.sessions.map((session) =>
-    session.id === sessionId ? { ...session, lastError } : session,
+    session.id === sessionId ? { ...session, ...patch } : session,
   );
+}
+
+function updateSessionLastError(sessionId: string, lastError: ProtocolErrorDto | null): AgentSession[] {
+  return updateSessionRuntime(sessionId, { lastError });
 }
 // Explicit Retry invalidates metadata on its old tail. Weak keys disappear
 // with those messages, without granting a replacement turn their old status.
@@ -1276,8 +1283,14 @@ function selectSessionView(sessionId: string, clearChildSelection = false) {
   const rawEffort = view?.reasoningEffort ?? session?.reasoningEffort ?? state.reasoningEffort;
   const nextEffort = resolvedEffortForState(rawEffort);
   activeRequestId = view?.requestId ?? null;
+  const nextSessions = routingSessionEvent
+    ? state.sessions
+    : state.sessions.map((entry) =>
+        entry.id === sessionId && entry.hasUnread ? { ...entry, hasUnread: false } : entry,
+      );
   state = {
     ...state,
+    sessions: nextSessions,
     activeSessionId: sessionId,
     activeSubagentId: clearChildSelection
       ? activeChildStillBelongs(state.activeSubagentId, sessionId, state.subagents)
@@ -2094,7 +2107,7 @@ export const agentStore = {
       const localLive = Boolean(previousView?.inFlight && sameTurn && !snapshotCompleted &&
         (!previousView.requestId || !terminalRequests.has(previousView.requestId)));
       const live = localLive || backendLive;
-      if (snapshotEnded && !localLive) session.isRunning = false;
+      session.isRunning = live;
       if (live) liveSessions.add(session.id);
       hydratedRequests.set(session.id, live ? remoteRequest ?? (localLive ? previousView?.requestId ?? null : null) : null);
       // Never let a bootstrap snapshot truncate a longer live transcript.
@@ -3565,7 +3578,9 @@ export const agentStore = {
             ...state.sessions,
           ]
     ).map((session) =>
-      session.id === targetSessionId ? { ...session, lastError: null } : session,
+      session.id === targetSessionId
+        ? { ...session, isRunning: true, lastError: null, hasUnread: false }
+        : session,
     );
     state = {
       ...state,
@@ -3629,7 +3644,10 @@ export const agentStore = {
         state = {
           ...state,
           messages: nextMessages,
-          sessions: updateSessionLastError(targetSessionId, structuredError),
+          sessions: updateSessionRuntime(targetSessionId, {
+            isRunning: false,
+            lastError: structuredError,
+          }),
           lastError: structuredError,
           inFlight: false,
           thinkingState: 'breathing',
@@ -4066,6 +4084,9 @@ export const agentStore = {
       inFlight: false,
       thinkingState: 'breathing',
       streamingActivityLevel: 0,
+      sessions: state.activeSessionId
+        ? updateSessionRuntime(state.activeSessionId, { isRunning: false })
+        : state.sessions,
       metrics: {
         ...state.metrics,
         ...metricsUpdate,
@@ -4095,7 +4116,17 @@ export const agentStore = {
   },
 
   handleChatCompleted(payload: ChatCompletedPayload) {
-    if (!isActiveEvent(payload)) return;
+    const targetId = payload.session_id || state.activeSessionId;
+    if (!isActiveEvent(payload)) {
+      if (targetId && state.sessions.some((s) => s.id === targetId && s.isRunning)) {
+        state = {
+          ...state,
+          sessions: updateSessionRuntime(targetId, { isRunning: false, lastError: null }),
+        };
+        notify();
+      }
+      return;
+    }
     const lastIndex = state.messages.length - 1;
     if (lastIndex >= 0 && state.messages[lastIndex]?.role === 'assistant') {
       const messages = [...state.messages];
@@ -4108,12 +4139,17 @@ export const agentStore = {
       };
       state = { ...state, messages };
     }
-    const targetId = payload.session_id || state.activeSessionId;
     if (targetId) dismissedSessionErrors.delete(targetId);
     state = {
       ...state,
       lastError: null,
-      sessions: targetId ? updateSessionLastError(targetId, null) : state.sessions,
+      sessions: targetId
+        ? updateSessionRuntime(targetId, {
+            isRunning: false,
+            lastError: null,
+            ...(routingSessionEvent && !hydratingSnapshot ? { hasUnread: true } : {}),
+          })
+        : state.sessions,
     };
     this.completeActiveTurn({
       totalTokens: payload.total_tokens,
@@ -4127,7 +4163,17 @@ export const agentStore = {
     turn_id?: string;
     error: Partial<ProtocolErrorDto> & { message: string };
   }) {
-    if (!isActiveEvent(payload)) return;
+    const targetId = payload.session_id || state.activeSessionId;
+    if (!isActiveEvent(payload)) {
+      if (targetId && state.sessions.some((s) => s.id === targetId && s.isRunning)) {
+        state = {
+          ...state,
+          sessions: updateSessionRuntime(targetId, { isRunning: false }),
+        };
+        notify();
+      }
+      return;
+    }
     const normalizedError: ProtocolErrorDto = {
       code: payload.error.code ?? 'chat_failed',
       message: payload.error.message,
@@ -4139,14 +4185,15 @@ export const agentStore = {
         ? { http_status: payload.error.http_status }
         : {}),
     };
-    const targetId = payload.session_id || state.activeSessionId;
     if (targetId) dismissedSessionErrors.delete(targetId);
     // Partial text is preserved and the surfaced error is appended, never
     // substituted; the row is flagged as an error for the feed.
     state = {
       ...state,
       lastError: normalizedError,
-      sessions: targetId ? updateSessionLastError(targetId, normalizedError) : state.sessions,
+      sessions: targetId
+        ? updateSessionRuntime(targetId, { isRunning: false, lastError: normalizedError })
+        : state.sessions,
       messages: markActiveMessageFailed(state.messages, normalizedError.message, normalizedError, payload.turn_id),
     };
     this.completeActiveTurn();
@@ -4412,6 +4459,7 @@ export const agentStore = {
 
   handleAgentStateChanged(payload: AgentStateChangedPayload) {
     if (!isActiveEvent(payload)) return;
+    const targetId = payload.session_id || state.activeSessionId;
     let mappedState: ThinkingState = 'breathing';
     switch (payload.state) {
       case 'thinking':
@@ -4425,16 +4473,34 @@ export const agentStore = {
         mappedState = 'breathing';
         break;
     }
+    const stillRunning = payload.state !== 'done';
     state = {
       ...state,
       thinkingState: mappedState,
-      inFlight: payload.state !== 'done',
+      inFlight: stillRunning,
+      sessions: targetId
+        ? updateSessionRuntime(targetId, {
+            isRunning: stillRunning,
+            ...(stillRunning ? { hasUnread: false } : {}),
+          })
+        : state.sessions,
     };
     notify();
   },
 
   handleAgentTurnDone(payload: AgentTurnDonePayload) {
-    if (!isActiveEvent(payload)) return;
+    const targetId = payload.session_id || state.activeSessionId;
+    if (!isActiveEvent(payload)) {
+      if (payload.request_id) terminalRequests.add(payload.request_id);
+      if (targetId && state.sessions.some((s) => s.id === targetId && s.isRunning)) {
+        state = {
+          ...state,
+          sessions: updateSessionRuntime(targetId, { isRunning: false }),
+        };
+        notify();
+      }
+      return;
+    }
     terminalRequests.add(payload.request_id);
     const stoppedByUser = isUserStoppedTurn(payload.completed, payload.end_message);
     if (!hydratingSnapshot && getFrontendSurface().kind === 'main') {
@@ -4508,7 +4574,6 @@ export const agentStore = {
       state = { ...state, messages: [...state.messages, appended] };
     }
 
-    const targetId = payload.session_id || state.activeSessionId;
     const cleanComplete = (payload.completed && !payload.error) || stoppedByUser;
     const nextLastError: ProtocolErrorDto | null = cleanComplete
       ? null
@@ -4534,11 +4599,12 @@ export const agentStore = {
       inFlight: false,
       lastError: nextLastError,
       sessions: targetId
-        ? updateSessionLastError(targetId, nextLastError).map((s) =>
-            s.id === targetId && payload.context_usage
-              ? { ...s, contextUsage: payload.context_usage }
-              : s,
-          )
+        ? updateSessionRuntime(targetId, {
+            isRunning: false,
+            lastError: nextLastError,
+            ...(payload.context_usage ? { contextUsage: payload.context_usage } : {}),
+            ...(routingSessionEvent && !hydratingSnapshot && cleanComplete ? { hasUnread: true } : {}),
+          })
         : state.sessions,
       thinkingState: 'breathing',
       streamingActivityLevel: 0,

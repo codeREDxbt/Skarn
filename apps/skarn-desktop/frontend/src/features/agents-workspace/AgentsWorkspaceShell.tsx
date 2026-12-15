@@ -201,7 +201,6 @@ export function AgentsWorkspaceShell({
                 <div className="agents-workspace__terminal-title">
                   <TerminalPromptGlyph size={12} aria-hidden="true" />
                   <span>Quick Terminal</span>
-                  <kbd className="agents-workspace__header-kbd" aria-hidden="true">Ctrl+J</kbd>
                 </div>
                 <button
                   type="button"

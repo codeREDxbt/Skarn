@@ -18,6 +18,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { Icon } from '../../components/Icon';
+import { StudioCallout, StudioEmptyState } from '../../components/StudioCallout';
 import { currentEnvelopeContext } from '../../app/app-store';
 import { editorStore } from '../editor/editor-store';
 import {
@@ -325,34 +326,41 @@ function TerminalView({
       data-terminal-id={session.terminal_id}
     >
       {session.status === 'exited' ? (
-        <div className="terminal-exit-banner" role="status" data-testid="terminal-exit-banner">
-          <span>
-            Process exited with code {session.exit_code ?? 'unknown'}. The shell is no longer running.
-          </span>
-          <div className="terminal-exit-actions">
-            <button type="button" onClick={onNew}>
-              New terminal
-            </button>
-            <button type="button" onClick={onClose}>
-              Close tab
-            </button>
-          </div>
-        </div>
+        <StudioCallout
+          tone="warning"
+          compact
+          role="status"
+          testId="terminal-exit-banner"
+          className="terminal-callout"
+          headline={`Process exited with code ${session.exit_code ?? 'unknown'}`}
+          actions={
+            <>
+              <button type="button" className="studio-callout-btn" onClick={onNew}>
+                New terminal
+              </button>
+              <button type="button" className="studio-callout-btn" onClick={onClose}>
+                Close tab
+              </button>
+            </>
+          }
+        />
       ) : null}
 
       {failure ? (
-        <div className="terminal-view-error" role="alert">
-          <p>Terminal view failed to start: {failure}</p>
-          <button
-            type="button"
-            onClick={() => {
+        <StudioCallout
+          tone="danger"
+          compact
+          role="alert"
+          className="terminal-callout"
+          headline={`Terminal view failed to start: ${failure}`}
+          action={{
+            label: 'Retry view',
+            onClick: () => {
               setFailure(null);
               setAttempt((value) => value + 1);
-            }}
-          >
-            Retry view
-          </button>
-        </div>
+            },
+          }}
+        />
       ) : (
         <div
           ref={hostRef}
@@ -487,20 +495,21 @@ export function TerminalPanel() {
     body = null;
   } else {
     body = (
-      <div className="terminal-empty" role="status">
-        <Icon name="terminal" size={20} />
-        <h3>{state.creating ? 'Starting shell…' : 'No terminal session is running'}</h3>
-        <p>
-          {state.creating
+      <StudioEmptyState
+        role="status"
+        className="terminal-empty"
+        title={state.creating ? 'Starting shell…' : 'No terminal session running'}
+        detail={
+          state.creating
             ? 'Waiting for the backend to create a real shell.'
-            : 'Start a shell to use the integrated terminal.'}
-        </p>
-        {!state.creating ? (
-          <button type="button" onClick={startTerminal}>
-            Start terminal
-          </button>
-        ) : null}
-      </div>
+            : 'Start a shell to use the integrated terminal.'
+        }
+        action={
+          !state.creating
+            ? { label: 'Start terminal', onClick: startTerminal }
+            : undefined
+        }
+      />
     );
   }
 
@@ -586,19 +595,30 @@ export function TerminalPanel() {
 
       <div ref={bodyRef} className="terminal-body">
         {state.error ? (
-          <div className="terminal-error-banner" role="alert" data-testid="terminal-error">
-            <span>{state.error}</span>
-            <div className="terminal-error-actions">
-              {state.sessions.length === 0 ? (
-                <button type="button" onClick={startTerminal}>
-                  Retry
+          <StudioCallout
+            tone="danger"
+            compact
+            role="alert"
+            testId="terminal-error"
+            className="terminal-callout"
+            headline={state.error}
+            actions={
+              <>
+                {state.sessions.length === 0 ? (
+                  <button type="button" className="studio-callout-btn" onClick={startTerminal}>
+                    Retry
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="studio-callout-btn"
+                  onClick={() => terminalStore.dismissError()}
+                >
+                  Dismiss
                 </button>
-              ) : null}
-              <button type="button" onClick={() => terminalStore.dismissError()}>
-                Dismiss
-              </button>
-            </div>
-          </div>
+              </>
+            }
+          />
         ) : null}
         {body}
         <span className="terminal-notice" role="status" aria-live="polite">

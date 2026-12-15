@@ -10,17 +10,20 @@ import {
   ChevronRight,
   CloseIcon,
   GitBranch,
-  Messages1,
   More,
   PinGlyph,
   Search,
   Setting2,
   WorkflowsGlyph,
 } from '../../components/icons';
+import { StudioCallout, StudioEmptyState } from '../../components/StudioCallout';
 import { ProjectSwitcherPopover } from '../agent/components/ProjectSwitcherPopover';
+import { SessionStatusGlyph } from './SessionStatusGlyph';
 import {
+  deriveSessionRowStatus,
   filterNavigationSessions,
   filterSessionsByProjectScope,
+  formatCompactRelativeTime,
   formatSessionDate,
   groupNavigationSessionsByProject,
   mergeNavigationSessions,
@@ -213,17 +216,30 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
           </button>
         </div>
       </div>
-      {(error || state.sessionError) && <p role="alert">{error || state.sessionError}</p>}
+      {(error || state.sessionError) && (
+        <StudioCallout
+          tone="danger"
+          compact
+          role="alert"
+          headline={error || state.sessionError}
+        />
+      )}
       {historyError && (
-        <div className="agents-nav-error-banner" role="alert">
-          <span>Could not load session history: {historyError}</span>
-          <button type="button" className="agents-nav-error-retry" onClick={() => void agentStore.refreshAgents()}>Retry</button>
-        </div>
+        <StudioCallout
+          tone="danger"
+          compact
+          role="alert"
+          headline={`Could not load session history: ${historyError}`}
+          action={{
+            label: 'Retry',
+            onClick: () => void agentStore.refreshAgents(),
+          }}
+        />
       )}
       <div className="agents-navigation-sessions" aria-busy={busy || historyLoading}>
         {historyLoading && (
           <>
-            <p role="status">Loading session history…</p>
+            <p role="status" className="agents-nav-loading-label">Loading session history…</p>
             <div className="agents-nav-skeleton-wrap" aria-hidden="true">
               <div className="agents-nav-skeleton-card" />
               <div className="agents-nav-skeleton-card" />
@@ -231,8 +247,12 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
             </div>
           </>
         )}
-        {!historyLoading && !historyError && groups.length === 0 &&
-          <p>{rows.length ? 'No matching sessions' : 'No sessions yet'}</p>}
+        {!historyLoading && !historyError && groups.length === 0 && (
+          <StudioEmptyState
+            compact
+            title={rows.length ? 'No matching sessions' : 'No sessions yet'}
+          />
+        )}
         {groups.map((group) => {
           const isCollapsed = Boolean(collapsedGroups[group.key]);
           return (
@@ -278,12 +298,29 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
                 <Add size={11} aria-hidden="true" />
               </button>
             </h3>
-            {!isCollapsed && group.sessions.map((row) => (
-              <div className={`agents-navigation-session${page === 'conversation' && state.activeSessionId === row.id ? ' is-active' : ''}`} key={row.id}>
+            {!isCollapsed && group.sessions.map((row) => {
+              const transcript =
+                row.id === state.activeSessionId && state.messages?.length
+                  ? state.messages
+                  : (state.transcripts[row.id] ?? []);
+              const status = deriveSessionRowStatus(row, {
+                transcript,
+                lastError:
+                  row.id === state.activeSessionId
+                    ? (state.lastError ?? row.lastError)
+                    : row.lastError,
+                hasUnread: row.hasUnread,
+              });
+              const date = row.updatedAt !== undefined ? formatSessionDate(row.updatedAt) : null;
+              const compactTime = row.updatedAt !== undefined ? formatCompactRelativeTime(row.updatedAt) : null;
+              const isActive = page === 'conversation' && state.activeSessionId === row.id;
+
+              return (
+              <div className={`agents-navigation-session${isActive ? ' is-active' : ''}`} key={row.id}>
                 <button type="button" disabled={busy}
-                  aria-current={page === 'conversation' && state.activeSessionId === row.id ? 'page' : undefined}
+                  aria-current={isActive ? 'page' : undefined}
                   aria-busy={row.isRunning || undefined}
-                  title={row.pending?.summary || row.title}
+                  title={row.pending?.summary ? `${row.title} — ${row.pending.summary}` : row.title}
                   onClick={() => void select(row.id)}
                   onContextMenu={(event) => {
                     event.preventDefault();
@@ -296,57 +333,22 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
                       openMenu(row, rect.left, rect.bottom);
                     }
                   }}>
-                  <div className="agents-nav-session-main">
-                    <span className="agents-nav-session-title">{row.title}</span>
-                    {row.isRunning && (
-                      <small className="agents-nav-badge agents-nav-badge--running">
-                        <svg
-                          className="agents-nav-running-arc"
-                          width="12"
-                          height="12"
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          aria-hidden="true"
-                        >
-                          <circle cx="8" cy="8" r="5.5" stroke="var(--grid-major)" strokeWidth="1.5" />
-                          <path d="M 8 2.5 A 5.5 5.5 0 1 1 2.5 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                        </svg>
-                        Running
-                      </small>
-                    )}
-                    {attention.get(row.id) === 'error' ? (
-                      <small className="agents-nav-badge agents-nav-badge--error">Failed</small>
-                    ) : attention.get(row.id) === 'approval' || row.pending?.kind === 'approval' ? (
-                      <small className="agents-nav-badge agents-nav-badge--approval">
-                        <span className="agents-nav-emitter-pip" aria-hidden="true" />
-                        Needs approval
-                      </small>
-                    ) : row.pending ? (
-                      <small className="agents-nav-badge agents-nav-badge--approval">
-                        <span className="agents-nav-emitter-pip" aria-hidden="true" />
-                        Needs attention · {row.pending.kind}
-                      </small>
+                  <SessionStatusGlyph status={status} />
+                  <span className="agents-nav-session-title" title={row.title}>{row.title}</span>
+                  <span className="agents-nav-row-rest">
+                    {row.pinned && !compactTime ? (
+                      <PinGlyph size={10} className="agents-nav-rest-pin" aria-hidden="true" />
                     ) : null}
-                  </div>
-                  <div className="agents-nav-session-meta">
-                    {row.updatedAt !== undefined && (() => {
-                      const date = formatSessionDate(row.updatedAt);
-                      return <time className="agents-navigation-date" dateTime={date.dateTime}
-                        title={date.tooltip}>{date.label}</time>;
-                    })()}
-                    {row.branchName && (
-                      <span className="agents-nav-meta-item agents-nav-meta-branch" title={`Branch: ${row.branchName}`}>
-                        <GitBranch size={10} aria-hidden="true" />
-                        <span>{row.branchName}</span>
-                      </span>
-                    )}
-                    {row.messageCount !== undefined && row.messageCount > 0 && (
-                      <span className="agents-nav-meta-item agents-nav-meta-count tabular-nums">
-                        <Messages1 size={10} aria-hidden="true" />
-                        <span>{row.messageCount} msg{row.messageCount === 1 ? '' : 's'}</span>
-                      </span>
-                    )}
-                  </div>
+                    {date && compactTime ? (
+                      <time
+                        className="agents-navigation-date tabular-nums"
+                        dateTime={date.dateTime}
+                        title={date.tooltip}
+                      >
+                        {compactTime}
+                      </time>
+                    ) : null}
+                  </span>
                 </button>
                 <div className="agents-nav-row-actions">
                   <button
@@ -369,7 +371,8 @@ export function AgentsNavigationRail({ page, onNavigate, onSelectSession }: Agen
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </section>
           );
         })}

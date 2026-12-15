@@ -245,6 +245,8 @@ export type AgentSession = {
   isCompacted?: boolean;
   /** True while the backend reports an active request for this session. */
   isRunning?: boolean;
+  /** True when a background session finished a turn while inactive and hasn't been viewed yet. */
+  hasUnread?: boolean;
   durable?: boolean;
   modelId?: string | null;
   pinned?: boolean;

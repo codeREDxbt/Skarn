@@ -1,4 +1,13 @@
+import type { ProtocolErrorDto } from '../../bridge/bridge';
 import type { AgentSession, ChatMessage, ResumableAgentSession } from '../agent/types';
+
+export type SessionRowStatus = 'needs_approval' | 'working' | 'error' | 'unread' | 'idle';
+
+export type SessionRowLiveState = {
+  transcript?: readonly ChatMessage[];
+  lastError?: ProtocolErrorDto | null;
+  hasUnread?: boolean;
+};
 
 export type NavigationSession = {
   id: string;
@@ -7,6 +16,8 @@ export type NavigationSession = {
   isLive: boolean;
   pinned: boolean;
   needsAttention: boolean;
+  hasUnread?: boolean;
+  lastError?: ProtocolErrorDto | null;
   updatedAt?: number;
   model?: string;
   branchName?: string;
@@ -53,13 +64,63 @@ function projectLabelFromPath(path: string | null | undefined, explicitName?: st
   return parts[parts.length - 1] || norm;
 }
 
+/**
+ * Derive ONE mutually exclusive session status in strict priority order:
+ * needs_approval > working > error > unread > idle.
+ *
+ * Tool-level failures inside a turn that subsequently completed are NOT session
+ * failures; session `error` is reserved strictly for unhandled turn/provider
+ * errors (active `lastError` or the latest turn terminating with `status === 'error'`).
+ */
+export function deriveSessionRowStatus(
+  session: {
+    isRunning?: boolean;
+    pending?: ResumableAgentSession['pending'];
+    hasUnread?: boolean;
+    lastError?: ProtocolErrorDto | null;
+  },
+  liveState?: SessionRowLiveState,
+): SessionRowStatus {
+  const transcript = liveState?.transcript ?? [];
+  const hasPendingApprovalTool = transcript.some((message) =>
+    message.toolCalls?.some(
+      (tool) => tool.status === 'needs_approval' || String(tool.status) === 'awaiting_approval',
+    ),
+  );
+  if (hasPendingApprovalTool || Boolean(session.pending)) {
+    return 'needs_approval';
+  }
+  if (Boolean(session.isRunning)) {
+    return 'working';
+  }
+  const latestMessage = transcript[transcript.length - 1];
+  const activeError = liveState?.lastError ?? session.lastError ?? null;
+  if (activeError || latestMessage?.status === 'error') {
+    return 'error';
+  }
+  if (Boolean(liveState?.hasUnread ?? session.hasUnread)) {
+    return 'unread';
+  }
+  return 'idle';
+}
+
 export function sessionAttention(transcripts: Record<string, ChatMessage[]>) {
   const attention = new Map<string, 'error' | 'approval'>();
   for (const [id, messages] of Object.entries(transcripts)) {
-    if (messages.some((message) => message.status === 'error' ||
-      message.toolCalls?.some((tool) => tool.status === 'error'))) attention.set(id, 'error');
-    else if (messages.some((message) => message.toolCalls?.some((tool) =>
-      tool.status === 'needs_approval' || String(tool.status) === 'awaiting_approval'))) attention.set(id, 'approval');
+    if (
+      messages.some((message) =>
+        message.toolCalls?.some(
+          (tool) => tool.status === 'needs_approval' || String(tool.status) === 'awaiting_approval',
+        ),
+      )
+    ) {
+      attention.set(id, 'approval');
+      continue;
+    }
+    const latestMessage = messages[messages.length - 1];
+    if (latestMessage?.status === 'error') {
+      attention.set(id, 'error');
+    }
   }
   return attention;
 }
@@ -76,6 +137,21 @@ export function formatSessionDate(timestamp: number) {
     label: date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }),
     tooltip: date.toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long' }),
   };
+}
+
+export function formatCompactRelativeTime(timestamp: number, nowMs = Date.now()): string {
+  const diffMs = Math.max(0, nowMs - timestamp);
+  const seconds = Math.floor(diffMs / 1000);
+  if (seconds < 60) return 'now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo`;
+  return `${Math.floor(days / 365)}y`;
 }
 
 /** Legacy hydrate invents dates; snapshot metadata marks authoritative live dates. */
@@ -116,6 +192,8 @@ export function mergeNavigationSessions(
       isLive: true,
       pinned: pinned.has(session.id) || Boolean(session.pinned),
       needsAttention: attention.has(session.id) || Boolean(previous?.pending),
+      hasUnread: Boolean(session.hasUnread),
+      lastError: session.lastError ?? null,
       updatedAt: (authoritative ? validDate(session.updatedAt) ?? validDate(session.createdAt) : undefined)
         ?? previous?.updatedAt,
       model: session.modelId ?? previous?.model,

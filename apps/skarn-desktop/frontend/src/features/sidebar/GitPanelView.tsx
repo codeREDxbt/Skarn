@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
+import { StudioEmptyState } from '../../components/StudioCallout';
 import {
   currentEnvelopeContext,
   getAppSnapshot,
@@ -1242,7 +1243,7 @@ export const GitPanelView: FC<GitPanelViewProps> = ({ bootstrap }) => {
         {stagedOpen ? (
           <div className="git-file-list">
             {stagedPaths.length === 0 ? (
-              <div className="git-empty-hint">No staged changes</div>
+              <StudioEmptyState compact className="git-empty-hint" title="No staged changes" />
             ) : (
               stagedPaths.map((path) => renderFileRow(path, true))
             )}
@@ -1283,7 +1284,7 @@ export const GitPanelView: FC<GitPanelViewProps> = ({ bootstrap }) => {
         {changedOpen ? (
           <div className="git-file-list">
             {changedPaths.length === 0 ? (
-              <div className="git-empty-hint">Working tree clean</div>
+              <StudioEmptyState compact className="git-empty-hint" title="Working tree clean" />
             ) : (
               changedPaths.map((path) => renderFileRow(path, false))
             )}

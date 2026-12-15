@@ -3,6 +3,7 @@ import { useMemo, useState, useSyncExternalStore } from 'react';
 import { getAppSnapshot, subscribeApp } from '../../app/app-store';
 import type { Diagnostic } from '../../bridge/bridge';
 import { Icon } from '../../components/Icon';
+import { StudioEmptyState } from '../../components/StudioCallout';
 import { editorStore, type EditorBlockingIssue } from '../editor/editor-store';
 import { diagnosticClipboardText } from '../agent/components/chat-safety';
 import { toastStore } from '../toasts/toast-store';
@@ -193,34 +194,31 @@ export function ProblemsPanel() {
           </div>
         ))}
         {filteredProblems.length === 0 && blockingIssues.length === 0 ? (
-          <div className="problems-empty-view">
-            {diagnostics.length === 0 ? (
-              <>
-                <div className="problems-empty-icon">
-                  <Icon name="check" size={24} />
-                </div>
-                <span>No problems have been detected in the workspace.</span>
-              </>
-            ) : (
-              <>
-                <div className="problems-empty-icon">
-                  <Icon name="search" size={20} />
-                </div>
-                <span>No problems match the current filter.</span>
-                <button
-                  type="button"
-                  className="dock-btn"
-                  onClick={() => {
-                    setActiveFilter('all');
-                    setSearchQuery('');
-                  }}
-                  title="Clear problem filters"
-                >
-                  Clear Filters
-                </button>
-              </>
-            )}
-          </div>
+          <StudioEmptyState
+            className="problems-empty-view"
+            title={
+              diagnostics.length === 0
+                ? 'No problems detected'
+                : 'No matching problems'
+            }
+            detail={
+              diagnostics.length === 0
+                ? 'Workspace diagnostics are clean.'
+                : 'Adjust severity or text filters to see diagnostics.'
+            }
+            action={
+              diagnostics.length > 0
+                ? {
+                    label: 'Clear Filters',
+                    title: 'Clear problem filters',
+                    onClick: () => {
+                      setActiveFilter('all');
+                      setSearchQuery('');
+                    },
+                  }
+                : undefined
+            }
+          />
         ) : (
           groups.map((group) => (
             <div className="problems-file-group" key={group.path}>

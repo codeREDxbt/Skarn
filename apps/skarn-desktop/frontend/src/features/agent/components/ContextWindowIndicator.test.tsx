@@ -97,4 +97,26 @@ describe('ContextWindowIndicator', () => {
     compactBtn = screen.getByRole('button', { name: 'Compact context' }) as HTMLButtonElement;
     expect(compactBtn.disabled).toBe(true);
   });
+
+  it('renders visibly at 0% on a fresh session with missing usage and opens the breakdown popover', () => {
+    render(
+      <ContextWindowIndicator
+        usage={null}
+        fallbackContextWindow={200_000}
+        modelLabel="claude-sonnet-4"
+        compactDisabled={true}
+        onCompact={vi.fn()}
+      />,
+    );
+
+    const trigger = screen.getByTestId('context-window-trigger');
+    expect(trigger).toBeTruthy();
+    expect(trigger.textContent).toContain('0%');
+    expect(trigger.getAttribute('data-tone')).toBe('neutral');
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId('context-window-popover');
+    expect(within(popover).getByTestId('context-popover-count').textContent).toBe('~0 / 200k · 0%');
+    expect((within(popover).getByRole('button', { name: 'Compact context' }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

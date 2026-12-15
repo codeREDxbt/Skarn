@@ -3,6 +3,7 @@ import { agentsReadGitDiff, revealInExplorer, type BootstrapState } from '../../
 import type { ChatMessage } from '../agent/types';
 import { attachAgentFile, openAgentFileInEditor } from './AgentsFilePreview';
 import { Copy, ExternalLink, FolderOpen, Paperclip, RefreshCw } from '../../components/icons';
+import { StudioCallout, StudioEmptyState } from '../../components/StudioCallout';
 
 type Baseline = 'index' | 'working_tree';
 type Diff = Awaited<ReturnType<typeof agentsReadGitDiff>>;
@@ -96,7 +97,7 @@ export function AgentsChangesView({
 
   const group = (title: string, entries: { path: string }[], baseline: Baseline) => <section aria-label={title}>
     <h3>{title} <span className="tabular-nums">{entries.length}</span></h3>
-    {entries.length === 0 ? <p className="agents-context-muted">No files</p> : entries.map(({ path }) => {
+    {entries.length === 0 ? <StudioEmptyState compact title="No files" /> : entries.map(({ path }) => {
       const fileName = path.split('/').pop() ?? path;
       const dirName = path.includes('/') ? path.split('/').slice(0, -1).join('/') : '';
       const touched = sessionTouched.get(normalize(path));
@@ -184,7 +185,7 @@ export function AgentsChangesView({
     {group('Working tree · index to disk', working, 'working_tree')}
     <section aria-label="Conflicts">
       <h3>Conflicts <span className="tabular-nums">{conflicts.length}</span></h3>
-      {conflicts.length === 0 ? <p className="agents-context-muted">No conflicts</p> : conflicts.map((path) => (
+      {conflicts.length === 0 ? <StudioEmptyState compact title="No conflicts" /> : conflicts.map((path) => (
         <div className="agents-change-row-wrap" key={path}>
           <button type="button" className="agents-change-row" aria-label={path} onClick={() => setSelection({ path, baseline: 'working_tree' })}>
             <span className="agents-change-status-badge is-conflict">!</span>
@@ -207,7 +208,11 @@ export function AgentsChangesView({
     </section>
     <section aria-label="Unsaved buffers">
       <h3>Unsaved buffers <span className="tabular-nums">{dirty.length}</span></h3>
-      <p className="agents-context-muted">Unsaved text is not included in disk Git diffs. Use Files to preview buffer text.</p>
+      {dirty.length === 0 ? (
+        <StudioEmptyState compact title="No unsaved buffers" />
+      ) : (
+        <p className="agents-context-muted">Unsaved edits are excluded from disk diffs.</p>
+      )}
       {dirty.map((buffer) => <div key={buffer.buffer_id} className="agents-context-unsaved">{buffer.path}</div>)}
     </section>
     {selection && <section className="agents-diff-preview" aria-label={`Diff ${selection.path}`}>
@@ -224,7 +229,14 @@ export function AgentsChangesView({
         )}
       </header>
       <p>{selection.baseline === 'index' ? 'Staged: HEAD to index' : 'Working tree: index to disk'}</p>
-      {selectedDirty && <p className="agents-context-dirty">Unsaved editor edits are not included in this diff.</p>}
+      {selectedDirty && (
+        <StudioCallout
+          tone="warning"
+          compact
+          role="status"
+          headline="Unsaved edits are not included in this diff."
+        />
+      )}
       <div className="agents-context-actions">
         <button type="button" onClick={() => {
           setActionError(null);
@@ -261,10 +273,17 @@ export function AgentsChangesView({
           Reload diff
         </button>
       </div>
-      {actionError && <p role="alert">{actionError}</p>}
-      {reply?.error ? <p role="alert">{reply.error}</p> : !reply?.diff ? <p role="status">Loading diff…</p>
+      {actionError && <StudioCallout tone="danger" compact role="alert" headline={actionError} />}
+      {reply?.error ? <StudioCallout tone="danger" compact role="alert" headline={reply.error} /> : !reply?.diff ? <p role="status">Loading diff…</p>
         : <><pre tabIndex={0} className="agents-diff-pre">{reply.diff.unified_diff ? renderDiffLines(reply.diff.unified_diff) : selectedSessionDiff?.hunks?.length ? renderDiffLines(selectedSessionDiff.hunks.join('\n')) : 'No text diff available for this baseline.'}</pre>
-          {reply.diff.truncated && <p role="status">Diff is partial: binary, oversized, or truncated at 256 KiB.</p>}</>}
+          {reply.diff.truncated && (
+            <StudioCallout
+              tone="neutral"
+              compact
+              role="status"
+              headline="Diff is partial: truncated at 256 KiB."
+            />
+          )}</>}
     </section>}
   </div>;
 }

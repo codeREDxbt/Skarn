@@ -12,6 +12,7 @@ import {
   TaskChecklistGlyph,
   VerifiedCheckGlyph,
 } from '../../components/icons';
+import { StudioCallout, StudioEmptyState } from '../../components/StudioCallout';
 import { agentStore } from '../agent/agent-store';
 import type { AgentTodo, ChatMessage, TodoStatus } from '../agent/types';
 import { FileTypeIcon } from '../sidebar/FileTreeView';
@@ -369,7 +370,7 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
       <button type="button" className="agents-context-refresh-btn" title="Refresh workspace tree" aria-label="Refresh workspace tree"
         onClick={() => perform(() => refreshTree(context))}><RefreshCw size={14} /></button>
     </div>
-    {error && <p role="alert">{error}</p>}
+    {error && <StudioCallout tone="danger" compact role="alert" headline={error} />}
     <div
       id="agents-context-content"
       role="tabpanel"
@@ -387,29 +388,32 @@ export function AgentsContextPane({ bootstrap }: { bootstrap: BootstrapState }) 
         <AgentsTasksTabView todos={todos} />
       ) : tab === 'rules' ? (
         <div className="agents-rules-view" data-testid="agents-rules-view">
-          <div className={`agents-rules-boundary ${rulesSnapshot.workspaceTrusted ? 'is-trusted' : 'is-untrusted'}`}>
-            <div className="agents-rules-boundary-title">
-              {rulesSnapshot.workspaceTrusted ? (
-                <VerifiedCheckGlyph size={13} aria-hidden="true" />
+          <StudioCallout
+            tone={rulesSnapshot.workspaceTrusted ? 'ok' : 'warning'}
+            compact
+            role="status"
+            icon={
+              rulesSnapshot.workspaceTrusted ? (
+                <VerifiedCheckGlyph size={13} />
               ) : (
-                <ProblemsDiagGlyph size={13} aria-hidden="true" />
-              )}
-              <span>
-                {rulesSnapshot.workspaceTrusted
-                  ? 'Trusted workspace boundary'
-                  : 'Untrusted workspace boundary'}
-              </span>
-            </div>
-            <p className="agents-rules-boundary-desc">
-              {rulesSnapshot.workspaceTrusted
+                <ProblemsDiagGlyph size={13} />
+              )
+            }
+            headline={
+              rulesSnapshot.workspaceTrusted
+                ? 'Trusted workspace boundary'
+                : 'Untrusted workspace boundary'
+            }
+            detail={
+              rulesSnapshot.workspaceTrusted
                 ? 'Workspace and global instruction sources are active.'
-                : 'Workspace rules are skipped until trusted.'}
-            </p>
-          </div>
+                : 'Workspace rules are skipped until trusted.'
+            }
+          />
 
           <h3 className="agents-rules-heading">Loaded Instruction Sources</h3>
           {rules.length === 0 ? (
-            <p className="agents-context-muted">No AGENTS.md or .skarn/rules sources loaded.</p>
+            <StudioEmptyState compact title="No instruction sources loaded" detail="Add AGENTS.md or .skarn/rules to customize behavior." />
           ) : (
             <ul className="agents-rules-cards">
               {rules.map((rule) => {

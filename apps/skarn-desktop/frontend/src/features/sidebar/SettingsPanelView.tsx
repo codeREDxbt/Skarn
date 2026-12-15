@@ -14,6 +14,7 @@ import {
   type StartupMode,
 } from '../../bridge/bridge';
 import { Icon } from '../../components/Icon';
+import { StudioCallout } from '../../components/StudioCallout';
 import { buildCommandList, commandCategory, validateKeymapConflicts } from '../keymap/commands';
 import { canonicalKeybind, parseKeybind } from '../keymap/keybind';
 import { THEME_OPTIONS, normalizeThemeValue } from '../theme/theme';
@@ -407,14 +408,15 @@ const restartServer = (language: string): void => {
         </div>
 
         {settingsError ? (
-          <p className="settings-card-hint" role="alert">
-            Settings update failed: {settingsError}
-          </p>
+          <StudioCallout
+            tone="danger"
+            compact
+            role="alert"
+            headline={`Settings update failed: ${settingsError}`}
+          />
         ) : null}
         {fieldError ? (
-          <p className="settings-card-hint" role="alert">
-            {fieldError}
-          </p>
+          <StudioCallout tone="danger" compact role="alert" headline={fieldError} />
         ) : null}
 
         {/* Tab 0: General (Startup Surface & System Tray) */}
@@ -599,11 +601,13 @@ const restartServer = (language: string): void => {
               request.
             </p>
             {activeProviderDisabled && activeProviderPreset ? (
-              <p className="settings-card-hint is-warning" role="alert">
-                {activeProviderPreset.name} is disabled but remains active for this session.
-                Current model {activeModelLabel} is unchanged. Choose another model to stop
-                using it.
-              </p>
+              <StudioCallout
+                tone="warning"
+                compact
+                role="alert"
+                headline={`${activeProviderPreset.name} is disabled but remains active for this session.`}
+                detail={`Current model ${activeModelLabel} is unchanged.`}
+              />
             ) : null}
             <ul className="settings-provider-list">
               {PROVIDER_PRESETS.map((preset) => {

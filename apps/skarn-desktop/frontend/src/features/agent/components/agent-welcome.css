@@ -18,9 +18,9 @@
 
 .agent-welcome-heading {
   margin: 0;
-  font-size: var(--type-xxl);
-  line-height: var(--type-xxl-lh);
-  font-weight: var(--weight-semibold);
+  font-size: var(--type-xl);
+  line-height: var(--type-xl-lh);
+  font-weight: var(--weight-medium);
   letter-spacing: var(--tracking-tight);
   color: var(--fg-default);
   text-wrap: balance;
@@ -29,7 +29,7 @@
 .agent-welcome-sub {
   margin: 0;
   max-width: calc(var(--space-4) * 22); /* 352px: keeps the subline to two lines before it wraps */
-  font-size: var(--type-md);
+  font-size: var(--type-sm);
   line-height: var(--type-md-lh);
   color: var(--fg-muted);
 }
@@ -104,9 +104,9 @@
 }
 
 .agent-welcome-brand-mark {
-  width: calc(var(--space-6) * 2.3); /* ~73.6px optical hero size */
-  height: calc(var(--space-6) * 2.3);
-  transform-style: preserve-3d;
+  width: calc(var(--space-6) * 1.5); /* 48px quiet optical mark */
+  height: calc(var(--space-6) * 1.5);
+  color: var(--fg-muted);
 }
 
 /* Reduced-motion compliance (loops frozen by base.css) */

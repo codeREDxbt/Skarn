@@ -8,23 +8,26 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  overflow: visible;
 }
 
 .context-indicator-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 7px;
+  height: 26px;
+  padding: 0 8px;
   background: var(--ink-well);
   border: 1px solid var(--grid-minor);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-sm);
   color: var(--fg-muted);
   font-family: var(--font-mono);
   font-size: var(--type-xs);
   font-weight: var(--weight-medium);
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
+  box-sizing: border-box;
   transition: background-color var(--dur-hover) var(--ease-out),
     border-color var(--dur-hover) var(--ease-out),
     color var(--dur-hover) var(--ease-out);

@@ -1423,8 +1423,10 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const activeContextWindow =
     storeState.contextUsage && storeState.contextUsage.context_window > 0
       ? storeState.contextUsage.context_window
-      : (rawMatchedModel?.context_window ?? 0);
-  const effectiveContextUsage: ContextWindowUsageDto | null =
+      : rawMatchedModel?.context_window && rawMatchedModel.context_window > 0
+      ? rawMatchedModel.context_window
+      : 128_000;
+  const effectiveContextUsage: ContextWindowUsageDto =
     storeState.contextUsage && storeState.contextUsage.context_window > 0
       ? {
           ...storeState.contextUsage,
@@ -1433,8 +1435,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               ? rawMatchedModel.context_window
               : storeState.contextUsage.context_window,
         }
-      : activeContextWindow > 0
-      ? {
+      : {
           used_tokens: estimatedSessionTokens,
           context_window: activeContextWindow,
           compaction_threshold_ratio: 0.85,
@@ -1442,8 +1443,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
           messages_tokens: Math.max(0, estimatedSessionTokens - Math.min(estimatedSessionTokens, 1200)),
           attachments_tokens: images.length * 256,
           is_estimated: true,
-        }
-      : null;
+        };
 
   return (
     <div
@@ -2068,6 +2068,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
             {/* Claude Code-style Context Window telemetry ring & popover */}
             <ContextWindowIndicator
               usage={effectiveContextUsage}
+              fallbackContextWindow={activeContextWindow}
               modelLabel={fullModelLabel}
               inFlight={inFlight}
               compactDisabled={!hasExistingTurns}

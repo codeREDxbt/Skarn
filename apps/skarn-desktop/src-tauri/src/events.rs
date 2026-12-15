@@ -83,9 +83,22 @@ impl AgentsProjection {
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
+                if let Some(state) = session.state.as_mut() {
+                    state.state = skarn_protocol::AgentPhase::Done;
+                    state.tool_name = None;
+                }
                 Some(AgentTimelineEventDto::ChatCompleted(dto.clone()))
             }
-            ChatFailed(dto) => Some(AgentTimelineEventDto::ChatFailed(dto.clone())),
+            ChatFailed(dto) => {
+                session.approvals.retain(|_, approval| {
+                    approval.request_id != dto.request_id || approval.subagent_id.is_some()
+                });
+                if let Some(state) = session.state.as_mut() {
+                    state.state = skarn_protocol::AgentPhase::Done;
+                    state.tool_name = None;
+                }
+                Some(AgentTimelineEventDto::ChatFailed(dto.clone()))
+            }
             AgentTurnDone(dto) => {
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()

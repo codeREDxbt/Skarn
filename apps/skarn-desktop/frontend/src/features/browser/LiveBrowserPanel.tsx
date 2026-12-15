@@ -20,6 +20,7 @@ import {
   Terminal,
   X,
 } from '../../components/icons';
+import { StudioCallout } from '../../components/StudioCallout';
 import { getAppSnapshot, subscribeApp } from '../../app/app-store';
 import { terminalStore } from '../dock/terminal-store';
 import { layoutStore } from '../layout/layout-store';
@@ -341,63 +342,58 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({ onClose }) =
 
       {/* 2. Security Guardrail Banners */}
       {browser.blocked && (
-        <div
-          className={`live-browser-banner ${
-            browser.blocked.reason === 'local_only' ? 'is-local-only' : 'is-error'
-          }`}
+        <StudioCallout
+          tone={browser.blocked.reason === 'local_only' ? 'warning' : 'danger'}
+          compact
           role="alert"
-        >
-          <div className="live-browser-banner-main">
-            <LocalOnlyLockGlyph size={14} aria-hidden="true" />
-            <div className="live-browser-banner-copy">
-              <strong className="live-browser-banner-title">
-                {browser.blocked.reason === 'local_only'
-                  ? 'Local-only mode'
-                  : 'Blocked URL'}
-              </strong>
-              <span className="live-browser-banner-desc">{browser.blocked.message}</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="live-browser-banner-btn"
-            onClick={() => liveBrowserStore.dismissBlocked()}
-          >
-            Dismiss
-          </button>
-        </div>
+          className="live-browser-callout"
+          icon={<LocalOnlyLockGlyph size={14} />}
+          headline={
+            browser.blocked.reason === 'local_only'
+              ? 'Local-only mode'
+              : 'Blocked URL'
+          }
+          detail={browser.blocked.message}
+          action={{
+            label: 'Dismiss',
+            onClick: () => liveBrowserStore.dismissBlocked(),
+          }}
+        />
       )}
 
       {browser.pendingUrl && browser.pendingOrigin && !browser.blocked && (
-        <div className="live-browser-banner is-approval" role="region" aria-label="Approve preview origin">
-          <div className="live-browser-banner-main">
-            <ProblemsDiagGlyph size={14} aria-hidden="true" />
-            <div className="live-browser-banner-copy">
-              <strong className="live-browser-banner-title">
-                Approve origin <code className="live-browser-code">{browser.pendingOrigin}</code>
-              </strong>
-              <span className="live-browser-banner-desc">
-                Confirm before loading {browser.pendingUrl}. Approval is scoped strictly to this exact origin and port.
-              </span>
-            </div>
-          </div>
-          <div className="live-browser-banner-actions">
-            <button
-              type="button"
-              className="live-browser-banner-btn"
-              onClick={() => liveBrowserStore.cancelPending()}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="live-browser-banner-btn is-primary"
-              onClick={() => liveBrowserStore.approvePending(localOnly)}
-            >
-              Approve &amp; Load
-            </button>
-          </div>
-        </div>
+        <StudioCallout
+          tone="warning"
+          compact
+          role="region"
+          ariaLabel="Approve preview origin"
+          className="live-browser-callout"
+          icon={<ProblemsDiagGlyph size={14} />}
+          headline={
+            <>
+              Approve origin <code className="live-browser-code">{browser.pendingOrigin}</code>
+            </>
+          }
+          detail={`Confirm before loading ${browser.pendingUrl}.`}
+          actions={
+            <>
+              <button
+                type="button"
+                className="studio-callout-btn"
+                onClick={() => liveBrowserStore.cancelPending()}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="studio-callout-btn is-primary"
+                onClick={() => liveBrowserStore.approvePending(localOnly)}
+              >
+                Approve &amp; Load
+              </button>
+            </>
+          }
+        />
       )}
 
       {/* 3. Preview Stage */}

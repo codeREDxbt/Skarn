@@ -14,8 +14,10 @@ import {
   HistoryGlyph,
   Plus,
 } from '../../../components/icons';
+import { StudioCallout } from '../../../components/StudioCallout';
 import { agentStore, getComposerGate } from '../agent-store';
 import { agentsWorkspaceStore } from '../../agents-workspace/agents-workspace-store';
+import { TranscriptDensityDropdown } from '../../agents-workspace/TranscriptDensityDropdown';
 import { AgentSessionContextMenu } from './AgentSessionContextMenu';
 import { AgentExecutionFeed } from './AgentExecutionFeed';
 import { AgentPlanSpine } from './AgentPlanSpine';
@@ -106,7 +108,27 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
   });
 
   return (
-    <div className={`agent-dock agent-workbench-root${presentation === 'agents' ? ' agents-conversation-surface' : ''}`} data-presentation={presentation} data-conversation-state={hasMessages ? 'active' : 'welcome'} role="region" aria-label="Agent workbench">
+    <div
+      className={`agent-dock agent-workbench-root${presentation === 'agents' ? ' agents-conversation-surface' : ''}`}
+      data-presentation={presentation}
+      data-conversation-state={hasMessages ? 'active' : 'welcome'}
+      role="region"
+      aria-label="Agent workbench"
+      onKeyDown={(event) => {
+        if (
+          presentation === 'sidebar' &&
+          event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          !event.metaKey &&
+          event.key.toLowerCase() === 'o'
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          agentsWorkspaceStore.cycleTranscriptDensity();
+        }
+      }}
+    >
       {/* 1. Compact single-row dock header */}
       {presentation === 'sidebar' && <>
       <header className="agent-header agent-workbench-header">
@@ -193,9 +215,15 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
             </button>
           </div>
 
+          <TranscriptDensityDropdown
+            density={workspaceUi.transcriptDensity}
+            onSelect={(next) => agentsWorkspaceStore.setTranscriptDensity(next)}
+            align="right"
+          />
+
           <button
             type="button"
-            className="agent-exit-btn"
+            className="agent-exit-btn studio-icon-btn"
             aria-label="Open Agents window"
             title="Open this conversation in the Agents window"
             onClick={() => {
@@ -209,14 +237,18 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
               );
             }}
           >
-            <AgentsWindowGlyph size={12} aria-hidden="true" />
+            <AgentsWindowGlyph size={13} aria-hidden="true" />
           </button>
         </div>
       </header>
       {(windowError || state.sessionError) && (
-        <p className="agent-session-error" role="alert">
-          {windowError || state.sessionError}
-        </p>
+        <StudioCallout
+          tone="danger"
+          compact
+          role="alert"
+          className="agent-session-callout"
+          headline={windowError || state.sessionError}
+        />
       )}
 
       {tracePopoverOpen && (
@@ -290,7 +322,7 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
                   <AgentExecutionFeed
                     scrollKey={`${state.workspace?.id ?? ''}:${state.activeSessionId ?? ''}:${presentation}`}
                     surface={presentation === 'agents' ? 'agents' : 'main'}
-                    density={presentation === 'agents' ? workspaceUi.transcriptDensity : 'normal'}
+                    density={workspaceUi.transcriptDensity}
                     messages={state.messages}
                     inFlight={state.inFlight}
                     thinkingState={state.thinkingState}
@@ -301,11 +333,7 @@ export function AgentConversationSurface({ bootstrap, onExit: _onExit, presentat
                     <div className="agent-body">
                       <div className="agent-welcome">
                         <div className="agent-welcome-brand" aria-hidden="true">
-                          <div className="agent-welcome-brand-ambient" />
-                          <div className="agent-welcome-brand-stage">
-                            <BrandMark className="agent-welcome-brand-mark" />
-                            <span className="agent-welcome-pulse-ring" />
-                          </div>
+                          <BrandMark className="agent-welcome-brand-mark" />
                         </div>
                         <h2 className="agent-welcome-heading">What are we building today?</h2>
                         <p className="agent-welcome-sub">Ask about the code, or describe a change.</p>

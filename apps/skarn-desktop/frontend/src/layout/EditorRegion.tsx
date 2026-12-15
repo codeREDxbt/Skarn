@@ -6,6 +6,8 @@
 // open it points at the Files sidebar with top-level file chips.
 import { lazy, Suspense, useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { EmptyState, EmptyStateButton, KeyChip } from '../components/EmptyState';
+import { StudioCallout } from '../components/StudioCallout';
+import { ProblemsDiagGlyph } from '../components/icons';
 import { SkarnMark } from '../components/SkarnMark';
 import { EditorTabBar, type EditorTabView } from '../components/editor/EditorTabBar';
 import { EditorBreadcrumbs } from '../components/editor/EditorBreadcrumbs';
@@ -341,53 +343,52 @@ export function EditorRegion() {
       <EditorBreadcrumbs segments={breadcrumbs} />
 
       {blockingIssue ? (
-        <div
-          className="editor-conflict-banner is-blocking"
+        <StudioCallout
+          tone="danger"
+          compact
           role="alert"
-          aria-label={`${blockingIssue.filename}: ${blockingIssue.summary}`}
-        >
-          <span className="editor-conflict-message">
-            <strong>{blockingIssue.summary}:</strong> {blockingIssue.detail}
-          </span>
-          <span className="editor-conflict-actions">
-            <button
-              type="button"
-              className="editor-conflict-action is-primary"
-              onClick={() => void editorStore.retryBlockingIssue(blockingIssue.bufferId)}
-            >
-              {blockingIssue.actionLabel}
-            </button>
-          </span>
-        </div>
+          ariaLabel={`${blockingIssue.filename}: ${blockingIssue.summary}`}
+          icon={<ProblemsDiagGlyph size={13} />}
+          headline={blockingIssue.summary}
+          detail={blockingIssue.detail}
+          className="editor-callout"
+          action={{
+            label: blockingIssue.actionLabel,
+            variant: 'primary',
+            onClick: () => void editorStore.retryBlockingIssue(blockingIssue.bufferId),
+          }}
+        />
       ) : null}
 
       {conflictTab ? (
-        <div
-          className="editor-conflict-banner"
+        <StudioCallout
+          tone="warning"
+          compact
           role="alert"
-          aria-label={`${conflictTab.filename} changed on disk`}
-        >
-          <span className="editor-conflict-message">
-            <strong>{conflictTab.filename}</strong> changed on disk. Your unsaved edits are
-            kept until you choose.
-          </span>
-          <span className="editor-conflict-actions">
-            <button
-              type="button"
-              className="editor-conflict-action is-primary"
-              onClick={() => editorStore.reloadFromDisk(conflictTab.id)}
-            >
-              Reload from disk
-            </button>
-            <button
-              type="button"
-              className="editor-conflict-action"
-              onClick={() => editorStore.keepMyEdits(conflictTab.id)}
-            >
-              Keep my edits
-            </button>
-          </span>
-        </div>
+          ariaLabel={`${conflictTab.filename} changed on disk`}
+          icon={<ProblemsDiagGlyph size={13} />}
+          headline={`${conflictTab.filename} changed on disk`}
+          detail="Unsaved edits are kept until you choose."
+          className="editor-callout"
+          actions={
+            <>
+              <button
+                type="button"
+                className="studio-callout-btn is-primary"
+                onClick={() => editorStore.reloadFromDisk(conflictTab.id)}
+              >
+                Reload from disk
+              </button>
+              <button
+                type="button"
+                className="studio-callout-btn"
+                onClick={() => editorStore.keepMyEdits(conflictTab.id)}
+              >
+                Keep my edits
+              </button>
+            </>
+          }
+        />
       ) : null}
 
       <div

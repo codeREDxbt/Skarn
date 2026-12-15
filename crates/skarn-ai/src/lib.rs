@@ -27,10 +27,11 @@ pub mod updates;
 pub use agent::turn::estimate_conversation_tokens;
 pub use agent::{
     bound_summary, build_handoff_summary_with_fallback, compact_conversation,
-    compacted_conversation, denied_result, execute_approved, execute_tool,
-    extractive_handoff_summary, handoff_summary_request, new_store, now_millis, plan,
-    plan_approved_result, project_context_window_usage, revise_plan_result, run_agent_turn,
-    should_compact, should_compact_for_handoff, spawn_agent_turn, summary_request, tool_manifest,
+    compacted_conversation, current_local_date_line, days_from_civil, denied_result,
+    execute_approved, execute_tool, extractive_handoff_summary, format_local_date_line,
+    handoff_summary_request, new_store, now_millis, plan, plan_approved_result,
+    project_context_window_usage, revise_plan_result, run_agent_turn, should_compact,
+    should_compact_for_handoff, spawn_agent_turn, summary_request, tool_manifest,
     transcript_conversation, wait_tool_result, wait_tool_spec, AgentDecision, AgentEvent,
     AgentQuestion, AgentSessionMode, AgentSessionState, AgentSessionStore, AgentSessionSummary,
     AgentSummary, AgentToolSettings, AgentTurn, AgentTurnReport, AgentTurnState, ApprovalCard,

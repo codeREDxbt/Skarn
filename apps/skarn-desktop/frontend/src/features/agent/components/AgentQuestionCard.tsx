@@ -14,6 +14,7 @@ import {
   ResumeGlyph,
   VerifiedCheckGlyph,
 } from '../../../components/icons';
+import { StudioCallout } from '../../../components/StudioCallout';
 import type {
   AgentDecisionResolution,
   AgentQuestionPrompt,
@@ -220,11 +221,7 @@ export const AgentQuestionCard: React.FC<AgentQuestionCardProps> = ({
             </label>
           ) : null}
 
-          {error ? (
-            <p className="agent-decision-error" role="alert">
-              {error}
-            </p>
-          ) : null}
+          {error ? <StudioCallout tone="danger" compact role="alert" headline={error} /> : null}
 
           <div className="agent-decision-actions">
             <button

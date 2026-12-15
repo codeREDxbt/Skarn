@@ -1,12 +1,19 @@
-// Skarn — Phase Z2 custom title bar (DESIGN §3.1, ARCHITECTURE §7.3).
-//
-// 32px, --ink-canvas background. Left: 16px orbital mark + "Skarn" + File/Edit/View/Help menus.
-// Center: Command search trigger pill + workspace session / git branch pill + workbench view mode switcher.
-// Right: Native-acting window controls with sleek micro-interactions.
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+// Skarn — Studio v3 Calm 3-Zone Titlebar (40px, matte mineral, 1px bottom hairline).
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Icon } from '../components/Icon';
-import { GlobeGlyph } from '../components/icons';
+import {
+  AgentsWindowGlyph,
+  ChevronDown,
+  GlobeGlyph,
+  Search,
+  Setting2,
+  SidebarLeft,
+  SidebarRight,
+  TerminalPromptGlyph,
+  VerifiedCheckGlyph,
+} from '../components/icons';
 import { NotificationCenter } from '../components/NotificationCenter';
 import { SkarnMark } from '../components/SkarnMark';
 import {
@@ -19,10 +26,13 @@ import type { BootstrapState } from '../bridge/bridge';
 import { getAppSnapshot, subscribeApp } from '../app/app-store';
 import { agentStore } from '../features/agent/agent-store';
 import { liveBrowserStore } from '../features/browser/live-browser-store';
+import { getLayoutSnapshot, regionOpen, subscribeLayout } from '../features/layout/layout-store';
 import { ProjectSwitcherPopover } from '../features/agent/components/ProjectSwitcherPopover';
+import { computeClampedPopoverPosition, type ClampedPopoverStyle } from '../features/agent/components/popover-clamp';
 import { SubagentPets } from '../features/agent/components/SubagentPets';
 
 type MenuKind = 'file' | 'edit' | 'view' | 'help';
+type ViewMode = 'agent' | 'split' | 'editor';
 
 const MENU_LABEL: Record<MenuKind, string> = {
   file: 'File',
@@ -30,6 +40,12 @@ const MENU_LABEL: Record<MenuKind, string> = {
   view: 'View',
   help: 'Help',
 };
+
+const VIEW_MODE_OPTIONS: Array<{ value: ViewMode; label: string }> = [
+  { value: 'agent', label: 'Agent' },
+  { value: 'split', label: 'Split' },
+  { value: 'editor', label: 'Editor' },
+];
 
 function menuCommands(commands: CommandSpec[], kind: MenuKind): CommandSpec[] {
   if (kind === 'view') return paletteCommands(commands);
@@ -68,7 +84,6 @@ function TitleBarMenu({
       const first = rootRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])');
       first?.focus();
     } else {
-      // Focus returns to the invoking control when the popover closes (DESIGN §7).
       if (rootRef.current && document.activeElement instanceof Node && rootRef.current.contains(document.activeElement)) {
         buttonRef.current?.focus();
       }
@@ -86,18 +101,18 @@ function TitleBarMenu({
       return;
     }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    const items = Array.from(
+    const menuItems = Array.from(
       rootRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])') ?? [],
     );
-    if (items.length === 0) return;
+    if (menuItems.length === 0) return;
     event.preventDefault();
-    const current = items.indexOf(document.activeElement as HTMLElement);
+    const current = menuItems.indexOf(document.activeElement as HTMLElement);
     let next = current;
     if (event.key === 'Home') next = 0;
-    else if (event.key === 'End') next = items.length - 1;
-    else if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length;
-    else if (event.key === 'ArrowUp') next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
-    items[next]?.focus();
+    else if (event.key === 'End') next = menuItems.length - 1;
+    else if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % menuItems.length;
+    else if (event.key === 'ArrowUp') next = current < 0 ? menuItems.length - 1 : (current - 1 + menuItems.length) % menuItems.length;
+    menuItems[next]?.focus();
   };
 
   return (
@@ -135,6 +150,143 @@ function TitleBarMenu({
   );
 }
 
+function ViewModeDropdown({
+  viewMode,
+  onSelectViewMode,
+}: {
+  viewMode: ViewMode;
+  onSelectViewMode: (mode: ViewMode) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [popoverPos, setPopoverPos] = useState<ClampedPopoverStyle | null>(null);
+
+  const active = VIEW_MODE_OPTIONS.find((opt) => opt.value === viewMode) ?? VIEW_MODE_OPTIONS[1];
+
+  const updatePosition = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl || typeof window === 'undefined') return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popRect = menuRef.current?.getBoundingClientRect();
+    const popWidth = popRect && popRect.width > 0 ? popRect.width : 144;
+    const popHeight = popRect && popRect.height > 0 ? popRect.height : 120;
+    setPopoverPos(
+      computeClampedPopoverPosition(
+        triggerRect,
+        { width: popWidth, height: popHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        { preferredPlacement: 'down', align: 'right', maxWidthCap: 200, margin: 8, gap: 6 },
+      ),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverPos(null);
+      return;
+    }
+    updatePosition();
+    const reclamp = () => updatePosition();
+    window.addEventListener('resize', reclamp);
+    window.addEventListener('scroll', reclamp, true);
+    return () => {
+      window.removeEventListener('resize', reclamp);
+      window.removeEventListener('scroll', reclamp, true);
+    };
+  }, [open, updatePosition]);
+
+  const closeAndFocus = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const menuStyle: React.CSSProperties = popoverPos
+    ? {
+        position: 'fixed',
+        left: `${popoverPos.left}px`,
+        top: `${popoverPos.top}px`,
+        maxWidth: `${popoverPos.maxWidth}px`,
+        maxHeight: `${popoverPos.maxHeight}px`,
+      }
+    : { position: 'fixed', left: '8px', top: '44px' };
+
+  const menuNode = open ? (
+    <div
+      ref={menuRef}
+      style={menuStyle}
+      className="studio-menu-popover"
+      role="menu"
+      aria-label="Workbench view mode"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeAndFocus();
+        }
+      }}
+    >
+      <div className="studio-menu-header">
+        <span>Layout</span>
+      </div>
+      {VIEW_MODE_OPTIONS.map((option) => {
+        const selected = option.value === viewMode;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="menuitemradio"
+            aria-checked={selected}
+            className={`studio-menu-item${selected ? ' is-selected' : ''}`}
+            onClick={() => {
+              onSelectViewMode(option.value);
+              closeAndFocus();
+            }}
+          >
+            <span className="studio-menu-check" aria-hidden="true">
+              {selected ? <VerifiedCheckGlyph size={12} /> : null}
+            </span>
+            <span className="studio-menu-label">{option.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
+  return (
+    <div ref={rootRef} className="studio-menu-root">
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`studio-menu-trigger${open ? ' is-open' : ''}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Workbench view: ${active.label}`}
+        title="Workbench view mode"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span>{active.label}</span>
+        <ChevronDown size={11} aria-hidden="true" />
+      </button>
+      {menuNode &&
+        (typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode)}
+    </div>
+  );
+}
+
 export function WindowControls() {
   const [maximized, setMaximized] = useState(false);
 
@@ -150,8 +302,8 @@ export function WindowControls() {
       };
       update();
       void win
-          .onResized(update)
-          .then((stop) => {
+        .onResized(update)
+        .then((stop) => {
           if (disposed) stop();
           else unlisten = stop;
         })
@@ -193,10 +345,6 @@ export function WindowControls() {
   );
 }
 
-/**
- * Run an action against the current Tauri window; outside the WebView
- * (browser preview, tests) the constructor throws and the control no-ops.
- */
 function withCurrentWindow(action: (win: ReturnType<typeof getCurrentWindow>) => void): void {
   try {
     action(getCurrentWindow());
@@ -208,8 +356,8 @@ function withCurrentWindow(action: (win: ReturnType<typeof getCurrentWindow>) =>
 export type TitleBarProps = {
   commands: CommandSpec[];
   onRunCommand: (id: CommandSpec['id']) => void;
-  viewMode?: 'agent' | 'split' | 'editor';
-  onSelectViewMode?: (mode: 'agent' | 'split' | 'editor') => void;
+  viewMode?: ViewMode;
+  onSelectViewMode?: (mode: ViewMode) => void;
   onToggleBrowser?: () => void;
   bootstrap?: BootstrapState;
 };
@@ -220,127 +368,128 @@ export function TitleBar({
   viewMode = 'split',
   onSelectViewMode,
   onToggleBrowser,
-  bootstrap: initialBootstrap,
 }: TitleBarProps) {
-  const appState = useSyncExternalStore(subscribeApp, getAppSnapshot);
-  const bootstrap = initialBootstrap ?? appState.bootstrap;
-  // The pet strip tracks the agent store directly: children appear as their
-  // started events arrive and stay visible through terminal states.
+  useSyncExternalStore(subscribeApp, getAppSnapshot);
+  const layoutState = useSyncExternalStore(subscribeLayout, getLayoutSnapshot);
   const agentState = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
   const browserState = useSyncExternalStore(liveBrowserStore.subscribe, liveBrowserStore.getSnapshot);
   const activeSubagentId =
     (agentState as { activeSubagentId?: string | null }).activeSubagentId ?? null;
   const hasPreviewSession = browserState.open || browserState.currentUrl !== null;
 
+  const sidebarOpen = Boolean(layoutState.layout && regionOpen(layoutState.layout, 'primary_sidebar'));
+  const agentOpen = Boolean(layoutState.layout && regionOpen(layoutState.layout, 'agent_dock'));
+  const terminalOpen = Boolean(
+    layoutState.layout &&
+      regionOpen(layoutState.layout, 'bottom_dock') &&
+      layoutState.layout.bottom_view === 'terminal',
+  );
+
   return (
     <header className="titlebar" data-tauri-drag-region="">
-      <div className="titlebar-identity">
-        <span className="titlebar-mark" data-tauri-drag-region="">
-          <SkarnMark size={16} />
+      {/* Left Zone: Skarn mark + borderless sidebar toggle + File/Edit/View/Help menus */}
+      <div className="titlebar-left" data-tauri-drag-region="">
+        <span className="titlebar-mark" title="Skarn" data-tauri-drag-region="">
+          <SkarnMark size={17} />
         </span>
-        <span className="titlebar-title" data-tauri-drag-region="">
-          Skarn
-        </span>
-      </div>
-
-      <nav className="titlebar-menus" aria-label="Window menus">
-        <TitleBarMenu kind="file" commands={commands} onRunCommand={onRunCommand} />
-        <TitleBarMenu kind="edit" commands={commands} onRunCommand={onRunCommand} />
-        <TitleBarMenu kind="view" commands={commands} onRunCommand={onRunCommand} />
-        <TitleBarMenu kind="help" commands={commands} onRunCommand={onRunCommand} />
-      </nav>
-
-      {/* Clean 3-Zone Center Bar: Project Switcher, Command Search Pill, Active Session Companions & View Mode Switcher */}
-      <div className="titlebar-center" data-tauri-drag-region="">
-        <ProjectSwitcherPopover compact placement="down" align="left" />
-        {/* Quick-action command search trigger pill */}
         <button
           type="button"
-          className="titlebar-search-trigger"
-          onClick={() => onRunCommand('skarn.openCommandPalette')}
-          title="Open Command Palette (Ctrl+Shift+P)"
-          aria-label="Open Command Palette"
+          className="studio-icon-btn"
+          aria-label="Toggle Primary Sidebar"
+          aria-pressed={sidebarOpen}
+          title="Toggle Primary Sidebar (Ctrl+B)"
+          onClick={() => onRunCommand('skarn.togglePrimarySidebar')}
         >
-          <Icon name="search" size={12} className="titlebar-search-icon" aria-hidden="true" />
-          <span className="titlebar-search-text">Search or type a command...</span>
-          <kbd className="titlebar-search-kbd">Ctrl+Shift+P</kbd>
+          <SidebarLeft size={15} aria-hidden="true" />
         </button>
+        <nav className="titlebar-menus" aria-label="Window menus">
+          <TitleBarMenu kind="file" commands={commands} onRunCommand={onRunCommand} />
+          <TitleBarMenu kind="edit" commands={commands} onRunCommand={onRunCommand} />
+          <TitleBarMenu kind="view" commands={commands} onRunCommand={onRunCommand} />
+          <TitleBarMenu kind="help" commands={commands} onRunCommand={onRunCommand} />
+        </nav>
+      </div>
 
-        {/* Subagent pet worlds: one badge per child of the active session */}
+      {/* Center Zone: Borderless workspace title + active subagent companions + matte drag space */}
+      <div className="titlebar-center" data-tauri-drag-region="">
+        <div className="titlebar-drag-spacer" data-tauri-drag-region="" />
+        <ProjectSwitcherPopover compact placement="down" align="left" />
         <SubagentPets
           subagents={agentState.subagents}
           activeSessionId={agentState.activeSessionId}
           activeSubagentId={activeSubagentId}
           onSelectViewMode={onSelectViewMode}
         />
+        <div className="titlebar-drag-spacer" data-tauri-drag-region="" />
+      </div>
 
-        {/* Skarn Live Browser trigger */}
+      {/* Right Zone: Layout dropdown + uniform 28x28 ghost utility toggles + Agents button + divider + Window controls */}
+      <div className="titlebar-right">
+        {onSelectViewMode && (
+          <ViewModeDropdown viewMode={viewMode} onSelectViewMode={onSelectViewMode} />
+        )}
         <button
           type="button"
-          className={`titlebar-browser-btn${browserState.open ? ' is-open' : ''}${hasPreviewSession ? ' has-session' : ''}`}
+          className="studio-icon-btn"
+          onClick={() => onRunCommand('skarn.openCommandPalette')}
+          title="Command Palette (Ctrl+Shift+P)"
+          aria-label="Open Command Palette"
+        >
+          <Search size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="studio-icon-btn"
+          onClick={() => onRunCommand('skarn.toggleBottomDock')}
+          title="Toggle Terminal (Ctrl+J)"
+          aria-label="Toggle Terminal"
+          aria-pressed={terminalOpen}
+        >
+          <TerminalPromptGlyph size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="studio-icon-btn"
+          onClick={() => onRunCommand('skarn.toggleAgentDock')}
+          title="Toggle Agent Dock (Ctrl+L)"
+          aria-label="Toggle Agent Dock"
+          aria-pressed={agentOpen}
+        >
+          <SidebarRight size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={`studio-icon-btn titlebar-browser-btn${browserState.open ? ' is-open' : ''}${hasPreviewSession ? ' has-session' : ''}`}
           onClick={() => (onToggleBrowser ? onToggleBrowser() : liveBrowserStore.toggleOpen())}
           onPointerDown={(event) => event.stopPropagation()}
           title={browserState.currentUrl ? `Live Browser (${browserState.currentUrl})` : 'Toggle Skarn Live Browser'}
           aria-label="Toggle Live Browser"
           aria-pressed={browserState.open}
         >
-          <GlobeGlyph size={16} className="titlebar-browser-glyph" aria-hidden="true" />
-          <span>Browser</span>
+          <GlobeGlyph size={15} className="titlebar-browser-glyph" aria-hidden="true" />
           {hasPreviewSession && <span className="titlebar-browser-dot" aria-hidden="true" />}
         </button>
-
-        {/* Workbench View Mode Switcher */}
-        {onSelectViewMode && (
-          <div className="titlebar-view-switcher" role="group" aria-label="Workbench View Mode">
-            <button
-              type="button"
-              className={`view-mode-pill ${viewMode === 'agent' ? 'is-active' : ''}`}
-              onClick={() => onSelectViewMode('agent')}
-              title="Agent Workbench View"
-              aria-label="Agent View"
-              aria-pressed={viewMode === 'agent'}
-            >
-              <Icon name="agent-spark" size={13} aria-hidden="true" />
-              <span>Agent</span>
-            </button>
-            <button
-              type="button"
-              className={`view-mode-pill ${viewMode === 'split' ? 'is-active' : ''}`}
-              onClick={() => onSelectViewMode('split')}
-              title="Split Agent and Editor View"
-              aria-label="Split View"
-              aria-pressed={viewMode === 'split'}
-            >
-              <Icon name="split" size={13} aria-hidden="true" />
-              <span>Split</span>
-            </button>
-            <button
-              type="button"
-              className={`view-mode-pill ${viewMode === 'editor' ? 'is-active' : ''}`}
-              onClick={() => onSelectViewMode('editor')}
-              title="Editor View"
-              aria-label="Editor View"
-              aria-pressed={viewMode === 'editor'}
-            >
-              <Icon name="explorer-files" size={13} aria-hidden="true" />
-              <span>Editor</span>
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="titlebar-right">
+        <NotificationCenter />
         <button
           type="button"
-          className="titlebar-menu-button titlebar-agents-btn"
+          className="studio-icon-btn"
+          onClick={() => onRunCommand('skarn.showSettings')}
+          title="Settings (Ctrl+,)"
+          aria-label="Open Settings"
+        >
+          <Setting2 size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="titlebar-agents-btn"
           title="Open Agents Window (Ctrl+Shift+Alt+A)"
           aria-label="Open Agents Window"
           onClick={() => onRunCommand('skarn.openAgentsWindow')}
         >
-          <Icon name="agents-window" size={14} aria-hidden="true" />
-          <span>Agents</span>
+          <AgentsWindowGlyph size={14} aria-hidden="true" />
+          <span className="titlebar-agents-label">Agents</span>
         </button>
-        <NotificationCenter />
+        <span className="titlebar-divider" aria-hidden="true" />
         <WindowControls />
       </div>
     </header>

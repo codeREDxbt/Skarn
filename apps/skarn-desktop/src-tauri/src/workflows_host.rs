@@ -755,8 +755,10 @@ impl WorkflowHost {
     /* -------------------------------- ask -------------------------------- */
 
     fn system_prompt(&self, agent: &str, persona: Option<&str>) -> String {
+        let date_line = skarn_ai::current_local_date_line(None);
         let mut prompt = format!(
             "You are the `{agent}` subagent inside a Skarn workflow run.\n\
+             {date_line}\n\
              \n\
              Workspace root: {root}\n\
              \n\

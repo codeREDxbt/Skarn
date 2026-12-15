@@ -91,6 +91,10 @@ describe('AgentComposer two-sided toolbar layout (Pass H2)', () => {
     expect(rulesBtn.className).toContain('is-icon-only');
     expect(rulesBtn.textContent?.trim()).toBe('');
 
+    // Context window indicator sits inline inside toolbar-right on fresh sessions too
+    const ctxTrigger = within(toolbarRight).getByTestId('context-window-trigger');
+    expect(ctxTrigger.textContent).toContain('0%');
+
     // Permissions is in toolbar-right immediately left of Send
     const modeBtn = within(toolbarRight).getByTitle('Toggle permission policy (Shift+Tab to cycle)');
     const sendBtn = within(toolbarRight).getByRole('button', { name: 'Send' });

@@ -6,6 +6,7 @@
 // increasing local version; protocol echoes are applied without being sent
 // back, and selection changes are debounced before leaving the webview.
 import { useEffect, useMemo, useRef } from 'react';
+import { StudioCallout } from '../../components/StudioCallout';
 import {
   Annotation,
   Compartment,
@@ -932,20 +933,14 @@ export function CodeMirrorPane({
         flexDirection: 'column',
       }}
     >
-      <div
-        className="editor-large-file-notice"
-        data-testid="large-file-notice"
+      <StudioCallout
+        tone="neutral"
+        compact
         role="status"
-        style={{
-          padding: '4px 10px',
-          fontSize: '12px',
-          color: 'var(--text-secondary, #9aa4b2)',
-          background: 'var(--ink-panel, #1b1f24)',
-          borderBottom: '1px solid var(--border-subtle, #2c333c)',
-        }}
-      >
-        {largeDocumentMessage}
-      </div>
+        testId="large-file-notice"
+        className="editor-large-file-notice"
+        headline={largeDocumentMessage}
+      />
       {codeHost}
     </div>
   );

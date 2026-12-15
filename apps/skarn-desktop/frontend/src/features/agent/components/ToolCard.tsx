@@ -28,6 +28,7 @@ import {
   Eye,
   ExternalLink,
 } from '../../../components/icons';
+import { StudioCallout } from '../../../components/StudioCallout';
 import { getFrontendSurface } from '../../../app/surface';
 import { openEditorWindow } from '../../../app/app-store';
 import type { AgentToolCall } from '../types';
@@ -41,7 +42,7 @@ export type ToolCardProps = {
   /** A workflow card carries the §18.1 confirmation payload on the call. */
   tool: WorkflowToolCall;
   /** Transcript density mode (`verbose` expands every card & decision trace). */
-  density?: 'normal' | 'verbose' | 'summary';
+  density?: 'normal' | 'thinking' | 'verbose' | 'summary';
 };
 
 type DiffLine = {
@@ -627,9 +628,7 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
               <div className="approval-banner">
                 <div className="approval-banner-left">
                   <span className="approval-badge">Needs Approval</span>
-                  <span className="approval-desc">
-                    Review proposed file changes before applying to workspace.
-                  </span>
+                  <span className="approval-desc">Review proposed changes.</span>
                 </div>
 
                 {/* Split vs Unified Diff Toggle */}
@@ -719,15 +718,17 @@ export const ToolCard: React.FC<ToolCardProps> = ({ tool, density = 'normal' }) 
 
               {/* Scoped Approval Actions */}
               {tool.decisionError && (
-                <p className="agent-decision-error" role="alert">
-                  {tool.decisionError}
-                </p>
+                <StudioCallout tone="danger" compact role="alert" headline={tool.decisionError} />
               )}
               {highOrCriticalRisk && (
-                <div className="approval-risk-ceiling" data-testid="approval-risk-ceiling">
-                  <BlockedShieldGlyph size={12} aria-hidden="true" />
-                  <span>{effectiveRisk} risk: persistent session/project allow disabled</span>
-                </div>
+                <StudioCallout
+                  tone="danger"
+                  compact
+                  role="status"
+                  testId="approval-risk-ceiling"
+                  icon={<BlockedShieldGlyph size={12} />}
+                  headline={`${effectiveRisk} risk: persistent session/project allow disabled`}
+                />
               )}
               <div className="tool-approval-deck">
                 <div className="approval-actions approval-actions-primary">

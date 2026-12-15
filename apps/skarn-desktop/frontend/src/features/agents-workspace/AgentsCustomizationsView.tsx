@@ -7,6 +7,7 @@ import {
   Setting2,
   VerifiedCheckGlyph,
 } from '../../components/icons';
+import { StudioCallout } from '../../components/StudioCallout';
 import { agentStore } from '../agent/agent-store';
 import './agents-customizations.css';
 
@@ -110,16 +111,22 @@ export function AgentsCustomizationsView({ onOpenSettings }: AgentsCustomization
         </header>
 
         {error ? (
-          <div className="agents-customizations-banner is-error" role="alert">
-            <BlockedShieldGlyph size={14} aria-hidden="true" />
-            <span>{error}</span>
-          </div>
+          <StudioCallout
+            tone="danger"
+            compact
+            role="alert"
+            icon={<BlockedShieldGlyph size={14} />}
+            headline={error}
+          />
         ) : null}
         {feedback ? (
-          <div className="agents-customizations-banner is-success" role="status">
-            <VerifiedCheckGlyph size={14} aria-hidden="true" />
-            <span>{feedback}</span>
-          </div>
+          <StudioCallout
+            tone="ok"
+            compact
+            role="status"
+            icon={<VerifiedCheckGlyph size={14} />}
+            headline={feedback}
+          />
         ) : null}
 
         <fieldset className="agents-customizations-card" disabled={busy}>
@@ -150,23 +157,23 @@ export function AgentsCustomizationsView({ onOpenSettings }: AgentsCustomization
           />
 
           {instructionsConflict ? (
-            <div className="agents-customizations-conflict">
-              <div className="agents-customizations-conflict-body">
-                <ProblemsDiagGlyph size={14} aria-hidden="true" />
-                <p id={`${id}-instructions-conflict`} role="status">
-                  Shared instructions changed while you were editing. Your unsaved draft is preserved. Saving replaces the shared instructions.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="agents-customizations-secondary-btn"
-                onClick={() =>
-                  setInstructionsDraft({ value: sharedInstructions, base: sharedInstructions })
-                }
-              >
-                Use shared instructions
-              </button>
-            </div>
+            <StudioCallout
+              tone="warning"
+              compact
+              role="status"
+              icon={<ProblemsDiagGlyph size={14} />}
+              headline="Sync conflict"
+              detail={
+                <span id={`${id}-instructions-conflict`}>
+                  Shared instructions changed. Your unsaved draft is preserved.
+                </span>
+              }
+              action={{
+                label: 'Use shared instructions',
+                onClick: () =>
+                  setInstructionsDraft({ value: sharedInstructions, base: sharedInstructions }),
+              }}
+            />
           ) : null}
 
           <div className="agents-customizations-card-footer">

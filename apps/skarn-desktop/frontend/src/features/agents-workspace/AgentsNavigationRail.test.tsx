@@ -39,6 +39,7 @@ beforeEach(() => {
   mocks.switchSession.mockResolvedValue(true);
   mocks.newSession.mockResolvedValue(true);
   mocks.refreshAgents.mockResolvedValue(undefined);
+  mocks.state.sessions = [{ id: 'live', title: 'Live session', isRunning: true, branchName: 'feat/w3' }];
   mocks.state.transcripts = {};
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: mocks.copy } });
 });
@@ -92,12 +93,47 @@ describe('AgentsNavigationRail', () => {
     expect(mocks.refreshAgents).toHaveBeenCalledTimes(1);
   });
 
-  it('filters attention from transcript errors and renders textual failure status', async () => {
+  it('filters attention from transcript errors and renders compact error glyph without text status pills', async () => {
+    mocks.state.sessions = [{ id: 'live', title: 'Live session', isRunning: false, branchName: 'feat/w3' }];
     mocks.state.transcripts = { live: [{ id: 'failed', role: 'assistant', content: 'Error', status: 'error', timestamp: 0 }] };
-    setup();
+    const { container } = render(
+      <AgentsNavigationRail page="conversation" onNavigate={vi.fn()} onSelectSession={vi.fn()} />,
+    );
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'attention' } });
-    expect(screen.getByText('Failed')).toBeTruthy();
+    const row = screen.getByRole('button', { name: /^Live session/ });
+    expect(row.querySelector('[data-status="error"]')?.getAttribute('title')).toBe('Last turn failed');
+    expect(container.querySelector('.agents-nav-badge')).toBeNull();
     expect(screen.queryByRole('button', { name: /^Saved session/ })).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Loading session history…')).toBeNull());
+  });
+
+  it('never renders working and error glyphs simultaneously and ignores tool failures in completed turns', async () => {
+    mocks.state.sessions = [
+      { id: 'live', title: 'Live session', isRunning: true, branchName: 'feat/w3' },
+      { id: 'completed-with-tool-err', title: 'Recovered session', isRunning: false, branchName: 'main' },
+    ];
+    mocks.state.transcripts = {
+      live: [{ id: 'old-err', role: 'assistant', content: 'Error', status: 'error', timestamp: 0 }],
+      'completed-with-tool-err': [
+        {
+          id: 'done',
+          role: 'assistant',
+          content: 'Recovered cleanly.',
+          status: 'complete',
+          timestamp: 1000,
+          toolCalls: [{ id: 't1', toolName: 'bash', argsSummary: 'test', status: 'error', startedAt: 100 }],
+        },
+      ],
+    };
+    const { container } = render(
+      <AgentsNavigationRail page="conversation" onNavigate={vi.fn()} onSelectSession={vi.fn()} />,
+    );
+    const liveRow = screen.getByRole('button', { name: /^Live session/ });
+    const recoveredRow = screen.getByRole('button', { name: /^Recovered session/ });
+    expect(liveRow.querySelector('[data-status="working"]')?.getAttribute('title')).toBe('Running');
+    expect(liveRow.querySelector('[data-status="error"]')).toBeNull();
+    expect(recoveredRow.querySelector('[data-status="idle"]')).toBeTruthy();
+    expect(container.querySelector('.agents-nav-badge')).toBeNull();
     await waitFor(() => expect(screen.queryByText('Loading session history…')).toBeNull());
   });
 
@@ -110,13 +146,14 @@ describe('AgentsNavigationRail', () => {
     await waitFor(() => expect(screen.queryByText('Loading session history…')).toBeNull());
   });
 
-  it('renders approval status for transcript tools awaiting a decision', async () => {
+  it('renders Pyrite attention glyph for transcript tools awaiting a decision', async () => {
     mocks.state.transcripts = { live: [{ id: 'approval', role: 'assistant', content: '',
       status: 'complete', timestamp: 0, toolCalls: [{ id: 'tool', toolName: 'bash', argsSummary: '',
         status: 'needs_approval', startedAt: 0 }] }] };
     setup();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'attention' } });
-    expect(screen.getByText('Needs approval')).toBeTruthy();
+    const row = screen.getByRole('button', { name: /^Live session/ });
+    expect(row.querySelector('[data-status="needs_approval"]')?.getAttribute('title')).toBe('Action required');
     await waitFor(() => expect(screen.queryByText('Loading session history…')).toBeNull());
   });
 
@@ -218,7 +255,7 @@ describe('main-window session context menu', () => {
     expect(close).not.toHaveBeenCalled();
   });
 
-  it('renders branch_name context, filter pill counts, concentric running arc, amber approval pip, and inline pin toggle', async () => {
+  it('renders filter pill counts, leading status spinner/attention glyphs, zero text pills, and inline pin toggle', async () => {
     mocks.state.transcripts = {
       saved: [{
         id: 'msg-approval', role: 'assistant', content: '', status: 'complete', timestamp: 0,
@@ -229,10 +266,10 @@ describe('main-window session context menu', () => {
       <AgentsNavigationRail page="conversation" onNavigate={vi.fn()} onSelectSession={vi.fn()} />,
     );
 
-    expect(container.querySelector('.agents-nav-running-arc')).toBeTruthy();
-    expect(container.querySelector('.agents-nav-emitter-pip')).toBeTruthy();
+    expect(container.querySelector('.session-status-spinner')).toBeTruthy();
+    expect(container.querySelector('.session-status-slot.is-needs-approval')).toBeTruthy();
+    expect(container.querySelector('.agents-nav-badge')).toBeNull();
     expect(screen.getAllByText('feat/w3').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('main')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Pin Live session' }));
     expect(mocks.pin).toHaveBeenCalledWith('live');

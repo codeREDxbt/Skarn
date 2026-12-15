@@ -175,8 +175,14 @@ describe('AgentThreadDrawer', () => {
       });
     });
 
-    // Inline Rename Auth refactor
-    fireEvent.click(within(drawer).getByRole('button', { name: 'Rename Auth refactor' }));
+    // Zero text status badges; clean leading status glyphs instead
+    expect(drawer.querySelector('.agent-thread-status-badge')).toBeNull();
+    expect(drawer.querySelector('[data-status="working"]')?.getAttribute('title')).toBe('Running');
+    expect(drawer.querySelector('[data-status="needs_approval"]')?.getAttribute('title')).toBe('Action required');
+
+    // Inline Rename Auth refactor via Actions (...) menu
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Actions for Auth refactor' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename session' }));
     const renameInput = within(drawer).getByLabelText('Rename thread title');
     fireEvent.change(renameInput, { target: { value: 'Auth v2' } });
     fireEvent.submit(renameInput.closest('form')!);
@@ -193,10 +199,15 @@ describe('AgentThreadDrawer', () => {
     });
     expect(within(drawer).getByText('Auth v2')).toBeTruthy();
 
-    // Running thread delete button is disabled; non-running thread delete dispatches delete_session
-    const runningDeleteBtn = within(drawer).getByRole('button', { name: 'Delete Running migration' }) as HTMLButtonElement;
+    // Running thread delete menu item is disabled; non-running thread delete confirms and dispatches delete_session
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Actions for Running migration' }));
+    const runningDeleteBtn = screen.getByRole('menuitem', { name: 'Delete session' }) as HTMLButtonElement;
     expect(runningDeleteBtn.disabled).toBe(true);
-    fireEvent.click(within(drawer).getByRole('button', { name: 'Delete Auth v2' }));
+    fireEvent.keyDown(runningDeleteBtn, { key: 'Escape' });
+
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Actions for Auth v2' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith('dispatch_command', {
         envelope: expect.objectContaining({

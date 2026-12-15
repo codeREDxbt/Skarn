@@ -478,22 +478,21 @@ export function FileTreeView({ bootstrap }: FileTreeViewProps) {
   if (!root) {
     return (
       <div className="file-tree-view" data-testid="file-tree-view">
-        <div className="file-tree-empty">
-          <div className="file-tree-empty-icon" aria-hidden="true">
-            <Icon name="explorer-files" size={20} />
+        <div className="studio-empty">
+          <p className="studio-empty-title">No folder open</p>
+          <p className="studio-empty-detail">Open a workspace folder to browse files.</p>
+          <div className="studio-empty-actions">
+            <button
+              type="button"
+              className="studio-callout-btn is-primary"
+              title="Open Folder"
+              aria-label="Open Folder"
+              aria-busy={isOpening}
+              onClick={() => void handleOpenFolder()}
+            >
+              {isOpening ? 'Opening…' : 'Open Folder'}
+            </button>
           </div>
-          <h3>No folder open</h3>
-          <p>Open a workspace folder to browse its files and start editing.</p>
-          <button
-            type="button"
-            className="empty-state-btn file-tree-open-btn"
-            title="Open Folder"
-            aria-label="Open Folder"
-            aria-busy={isOpening}
-            onClick={() => void handleOpenFolder()}
-          >
-            {isOpening ? 'Opening…' : 'Open Folder'}
-          </button>
           {status ? (
             <p className={'file-tree-status is-' + status.kind} role="status">
               {status.text}

@@ -5,23 +5,28 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } fro
 import {
   ChevronDown,
   ChevronRight,
-  Edit,
-  GitBranch,
   HistoryGlyph,
+  More,
   PinGlyph,
   Plus,
   Search,
-  Trash2,
   X,
 } from '../../../components/icons';
+import { StudioEmptyState } from '../../../components/StudioCallout';
 import {
+  deriveSessionRowStatus,
   filterSessionsByProjectScope,
+  formatCompactRelativeTime,
+  formatSessionDate,
   groupNavigationSessionsByProject,
   projectScopeCounts,
   type NavigationSession,
   type ProjectScopeFilter,
+  type SessionRowStatus,
 } from '../../agents-workspace/session-navigation';
+import { SessionStatusGlyph } from '../../agents-workspace/SessionStatusGlyph';
 import { agentStore } from '../agent-store';
+import { AgentSessionContextMenu } from './AgentSessionContextMenu';
 import { ProjectSwitcherPopover } from './ProjectSwitcherPopover';
 import './agent-thread-drawer.css';
 
@@ -41,30 +46,12 @@ type ThreadItem = {
   isRunning: boolean;
   needsAttention: boolean;
   hasError: boolean;
+  status: SessionRowStatus;
   isPinned: boolean;
   messageCount: number | null;
   projectPath: string | null;
   projectName: string | null;
 };
-
-function formatRelativeTime(timestamp: number | null): string {
-  if (!timestamp || !Number.isFinite(timestamp)) return '';
-  const diffMs = Math.max(0, Date.now() - timestamp);
-  const seconds = Math.floor(diffMs / 1000);
-  if (seconds < 60) return 'just now';
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
-
-function shortModelLabel(modelId: string | null): string | null {
-  if (!modelId) return null;
-  const parts = modelId.split('/');
-  return parts[parts.length - 1] || modelId;
-}
 
 export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onClose }) => {
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.getSnapshot);
@@ -74,6 +61,7 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -96,20 +84,30 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         session.id === state.activeSessionId
           ? state.messages
           : (state.transcripts[session.id] ?? []);
-      const needsApproval = transcript.some((msg) =>
-        msg.toolCalls?.some((call) => call.status === 'needs_approval'),
+      const status = deriveSessionRowStatus(
+        {
+          isRunning: Boolean(session.isRunning),
+          hasUnread: Boolean(session.hasUnread),
+          lastError:
+            session.id === state.activeSessionId ? state.lastError : session.lastError,
+        },
+        {
+          transcript,
+          lastError:
+            session.id === state.activeSessionId ? state.lastError : session.lastError,
+          hasUnread: Boolean(session.hasUnread),
+        },
       );
-      const lastMsg = transcript[transcript.length - 1];
-      const hasError = lastMsg?.status === 'error';
       byId.set(session.id, {
         id: session.id,
         title: session.title || 'Untitled thread',
         updatedAt: session.updatedAt ?? session.createdAt ?? null,
         model: session.modelId ?? null,
         branchName: session.branchName ?? null,
-        isRunning: Boolean(session.isRunning),
-        needsAttention: needsApproval,
-        hasError,
+        isRunning: status === 'working',
+        needsAttention: status === 'needs_approval',
+        hasError: status === 'error',
+        status,
         isPinned: pinnedSet.has(session.id) || Boolean(session.pinned),
         messageCount: transcript.length > 0 ? transcript.length : null,
         projectPath: session.projectPath ?? null,
@@ -123,13 +121,22 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         if (!existing.model && durable.model) existing.model = durable.model;
         if (!existing.branchName && durable.branchName) existing.branchName = durable.branchName;
         if (!existing.updatedAt && durable.updatedAt) existing.updatedAt = durable.updatedAt;
-        if (durable.pending) existing.needsAttention = true;
+        if (durable.pending) {
+          existing.needsAttention = true;
+          existing.isRunning = false;
+          existing.hasError = false;
+          existing.status = 'needs_approval';
+        }
         if (durable.pinned) existing.isPinned = true;
         if (existing.messageCount === null) existing.messageCount = durable.messageCount;
         if (!existing.projectPath && durable.projectPath) existing.projectPath = durable.projectPath;
         if (!existing.projectName && durable.projectName) existing.projectName = durable.projectName;
         continue;
       }
+      const durableStatus = deriveSessionRowStatus({
+        isRunning: false,
+        pending: durable.pending,
+      });
       byId.set(durable.id, {
         id: durable.id,
         title: durable.title || 'Untitled thread',
@@ -137,8 +144,9 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
         model: durable.model ?? null,
         branchName: durable.branchName ?? null,
         isRunning: false,
-        needsAttention: Boolean(durable.pending),
+        needsAttention: durableStatus === 'needs_approval',
         hasError: false,
+        status: durableStatus,
         isPinned: pinnedSet.has(durable.id) || Boolean(durable.pinned),
         messageCount: durable.messageCount,
         projectPath: durable.projectPath ?? null,
@@ -251,6 +259,11 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
       }),
     );
   }, [filteredThreads, activeProjectPath, activeProjectName]);
+
+  const menuThread = useMemo(
+    () => (menu ? threads.find((t) => t.id === menu.id) ?? null : null),
+    [menu, threads],
+  );
 
   if (!open) return null;
 
@@ -391,11 +404,12 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
 
       <div className="agent-thread-list" role="list" aria-label="Agent threads">
         {filteredThreads.length === 0 ? (
-          <p className="agent-thread-empty">
-            {threads.length === 0
-              ? 'No agent threads yet. Start a new thread above.'
-              : 'No threads match this filter.'}
-          </p>
+          <StudioEmptyState
+            compact
+            className="agent-thread-empty"
+            title={threads.length === 0 ? 'No agent threads yet' : 'No matching threads'}
+            detail={threads.length === 0 ? 'Start a new thread above.' : undefined}
+          />
         ) : (
           projectGroups.map((group) => {
             const isCollapsed = Boolean(collapsedGroups[group.key]);
@@ -424,7 +438,7 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                     )}
                     <span className="agent-thread-group-label">{group.label}</span>
                     {group.isActiveProject && (
-                      <span className="agent-thread-group-active">Active</span>
+                      <span className="agent-thread-group-active-dot" title="Active project" aria-hidden="true" />
                     )}
                     <span className="agent-thread-group-count tabular-nums">
                       {group.items.length}
@@ -450,22 +464,8 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                   group.items.map((thread) => {
             const isActive = thread.id === state.activeSessionId;
             const isRenaming = renamingId === thread.id;
-            const statusClass = thread.isRunning
-              ? 'is-running'
-              : thread.needsAttention
-              ? 'is-attention'
-              : thread.hasError
-              ? 'is-error'
-              : 'is-idle';
-            const statusLabel = thread.isRunning
-              ? 'Running'
-              : thread.needsAttention
-              ? 'Needs Approval'
-              : thread.hasError
-              ? 'Error'
-              : null;
-            const relTime = formatRelativeTime(thread.updatedAt);
-            const modelTag = shortModelLabel(thread.model);
+            const date = thread.updatedAt ? formatSessionDate(thread.updatedAt) : null;
+            const compactTime = thread.updatedAt ? formatCompactRelativeTime(thread.updatedAt) : null;
 
             return (
               <div
@@ -506,41 +506,33 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                   <button
                     type="button"
                     className="agent-thread-select"
+                    title={thread.title}
                     onClick={() => {
                       void agentStore.requestSwitchSession(thread.id).then((switched) => {
                         if (switched) onClose();
                       });
                     }}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setMenu({ id: thread.id, x: event.clientX, y: event.clientY });
+                    }}
                   >
-                    <div className="agent-thread-row-top">
-                      <span
-                        className={`agent-thread-status-pip ${statusClass}`}
-                        aria-hidden="true"
-                      />
-                      <span className="agent-thread-row-title">{thread.title}</span>
-                      {relTime && (
-                        <span className="agent-thread-time tabular-nums">{relTime}</span>
-                      )}
-                    </div>
-                    <div className="agent-thread-row-meta">
-                      {statusLabel && (
-                        <span className={`agent-thread-status-badge ${statusClass}`}>
-                          {statusLabel}
-                        </span>
-                      )}
-                      {modelTag && <span className="agent-thread-meta-chip">{modelTag}</span>}
-                      {thread.branchName && (
-                        <span className="agent-thread-meta-chip">
-                          <GitBranch size={10} aria-hidden="true" />
-                          <span>{thread.branchName}</span>
-                        </span>
-                      )}
-                      {thread.messageCount !== null && (
-                        <span className="agent-thread-msg-count tabular-nums">
-                          {thread.messageCount}m
-                        </span>
-                      )}
-                    </div>
+                    <SessionStatusGlyph status={thread.status} />
+                    <span className="agent-thread-row-title" title={thread.title}>{thread.title}</span>
+                    <span className="agent-thread-row-rest">
+                      {thread.isPinned && !compactTime ? (
+                        <PinGlyph size={10} className="agent-thread-rest-pin" aria-hidden="true" />
+                      ) : null}
+                      {date && compactTime ? (
+                        <time
+                          className="agent-thread-time tabular-nums"
+                          dateTime={date.dateTime}
+                          title={date.tooltip}
+                        >
+                          {compactTime}
+                        </time>
+                      ) : null}
+                    </span>
                   </button>
                 )}
 
@@ -550,6 +542,7 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                       type="button"
                       className={`agent-thread-action-btn${thread.isPinned ? ' is-pinned' : ''}`}
                       aria-label={thread.isPinned ? `Unpin ${thread.title}` : `Pin ${thread.title}`}
+                      aria-pressed={thread.isPinned}
                       title={thread.isPinned ? 'Unpin thread' : 'Pin thread'}
                       onClick={(event) => {
                         event.stopPropagation();
@@ -561,32 +554,15 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
                     <button
                       type="button"
                       className="agent-thread-action-btn"
-                      aria-label={`Rename ${thread.title}`}
-                      title="Rename thread"
+                      aria-label={`Actions for ${thread.title}`}
+                      title={`Actions for ${thread.title}`}
                       onClick={(event) => {
                         event.stopPropagation();
-                        setRenamingId(thread.id);
-                        setRenameDraft(thread.title);
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        setMenu({ id: thread.id, x: rect.left, y: rect.bottom });
                       }}
                     >
-                      <Edit size={11} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="agent-thread-action-btn is-danger"
-                      aria-label={`Delete ${thread.title}`}
-                      title={
-                        thread.isRunning
-                          ? 'Stop running turn before deleting'
-                          : 'Delete thread'
-                      }
-                      disabled={thread.isRunning || state.sessionBusy}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void agentStore.requestDeleteSession(thread.id);
-                      }}
-                    >
-                      <Trash2 size={11} aria-hidden="true" />
+                      <More size={13} aria-hidden="true" />
                     </button>
                   </div>
                 )}
@@ -598,6 +574,25 @@ export const AgentThreadDrawer: React.FC<AgentThreadDrawerProps> = ({ open, onCl
           })
         )}
       </div>
+      {menu && menuThread ? (
+        <AgentSessionContextMenu
+          key={menuThread.id}
+          session={{ id: menuThread.id, title: menuThread.title }}
+          x={menu.x}
+          y={menu.y}
+          isPinned={menuThread.isPinned}
+          canDelete={!state.sessionBusy && !menuThread.isRunning}
+          onTogglePin={() => agentStore.toggleSessionPinned(menuThread.id)}
+          onRename={() => {
+            setRenamingId(menuThread.id);
+            setRenameDraft(menuThread.title);
+          }}
+          onDelete={() => {
+            void agentStore.requestDeleteSession(menuThread.id);
+          }}
+          onClose={() => setMenu(null)}
+        />
+      ) : null}
     </aside>
   );
 };

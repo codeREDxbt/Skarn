@@ -10,7 +10,8 @@
 // the store (which forwards to the shell). The panel never invents a run,
 // step, approval, or artifact.
 import { useId, useSyncExternalStore } from 'react';
-import { StopIcon } from '../../components/icons';
+import { ProblemsDiagGlyph, StopIcon } from '../../components/icons';
+import { StudioCallout, StudioEmptyState } from '../../components/StudioCallout';
 import {
   isTerminalRunStatus,
   workflowsStore,
@@ -191,7 +192,9 @@ function ApprovalCard({
       {approval.diff_or_input !== null ? (
         <pre className="wf-approval-input" aria-label="Diff or input">{approval.diff_or_input}</pre>
       ) : null}
-      {approval.error ? <p className="wf-step-error" role="alert">{approval.error}</p> : null}
+      {approval.error ? (
+        <StudioCallout tone="danger" compact role="alert" headline={approval.error} />
+      ) : null}
       {approval.submitting ? <p className="wf-muted" role="status">Sending decision…</p> : null}
       {approval.tool_name ? (
         <span className="wf-chip">{approval.tool_name}</span>
@@ -238,13 +241,13 @@ export function WorkflowsPanel({ store = workflowsStore }: WorkflowsPanelProps) 
         <header className="wf-header">
           <h2 className="wf-title">Workflows</h2>
         </header>
-        <div className="wf-empty" role="status" data-testid="workflows-empty">
-          <h3 className="wf-empty-title">No workflow runs</h3>
-          <p className="wf-empty-hint">
-            Approve a workflow script in the chat and its phase graph, steps, artifacts, and
-            cost will appear here.
-          </p>
-        </div>
+        <StudioEmptyState
+          className="wf-empty"
+          role="status"
+          testId="workflows-empty"
+          title="No workflow runs"
+          detail="Approve a workflow script in chat to inspect phases and runs."
+        />
       </div>
     );
   }
@@ -301,60 +304,65 @@ export function WorkflowsPanel({ store = workflowsStore }: WorkflowsPanelProps) 
       </header>
 
       {run.partial_effects && !run.resume_confirmation ? (
-        <div className="wf-resume-warning" role="alert" data-testid="wf-partial-effects">
-          <p className="wf-resume-warning-title">Earlier tool effects may already exist</p>
-          <p className="wf-resume-warning-text">
-            The run&apos;s tool-effect ledger recorded a file write, edit, delete, or bash
-            command that did not prove completion. Those effects are not undone by resume.
-          </p>
-          <div className="wf-resume-warning-actions">
-            <button
-              type="button"
-              className="wf-btn wf-btn-approve"
-              disabled={!state.resume_wired || run.resume_requested}
-              onClick={() => store.acknowledgePartialEffects(run.id)}
-            >
-              {run.resume_requested ? 'Resuming' : 'Acknowledge and resume anyway'}
-            </button>
-          </div>
-        </div>
+        <StudioCallout
+          tone="warning"
+          compact
+          role="alert"
+          testId="wf-partial-effects"
+          icon={<ProblemsDiagGlyph size={13} />}
+          headline="Earlier tool effects may already exist"
+          detail="Prior writes or commands were recorded and are not undone by resume."
+          action={{
+            label: run.resume_requested ? 'Resuming' : 'Acknowledge and resume anyway',
+            disabled: !state.resume_wired || run.resume_requested,
+            variant: 'primary',
+            onClick: () => store.acknowledgePartialEffects(run.id),
+          }}
+        />
       ) : null}
       {run.resume_error ? (
-        <p className="wf-step-error" role="alert">{run.resume_error}</p>
+        <StudioCallout tone="danger" compact role="alert" headline={run.resume_error} />
       ) : null}
       {run.resume_confirmation ? (
-        <div className="wf-resume-warning" role="alert" data-testid="wf-resume-warning">
-          <p className="wf-resume-warning-title">
-            {run.resume_confirmation.kind === 'partial_effects'
+        <StudioCallout
+          tone="warning"
+          compact
+          role="alert"
+          testId="wf-resume-warning"
+          icon={<ProblemsDiagGlyph size={13} />}
+          headline={
+            run.resume_confirmation.kind === 'partial_effects'
               ? 'Earlier tool effects may already exist'
               : run.resume_confirmation.count > 0
                 ? `${run.resume_confirmation.count} unfinished ${
                     run.resume_confirmation.count === 1 ? 'step' : 'steps'
                   } may run again`
-                : 'Unfinished steps may run again'}
-          </p>
-          <p className="wf-resume-warning-text">{run.resume_confirmation.summary}</p>
-          <div className="wf-resume-warning-actions">
-            <button
-              type="button"
-              className="wf-btn wf-btn-approve"
-              disabled={!state.resume_wired || run.resume_requested}
-              onClick={() => store.confirmResume(run.id)}
-            >
-              {run.resume_confirmation.kind === 'partial_effects'
-                ? 'Acknowledge and resume anyway'
-                : 'Resume anyway'}
-            </button>
-            <button
-              type="button"
-              className="wf-btn"
-              disabled={run.resume_requested}
-              onClick={() => store.dismissResumeConfirmation(run.id)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
+                : 'Unfinished steps may run again'
+          }
+          detail={run.resume_confirmation.summary}
+          actions={
+            <>
+              <button
+                type="button"
+                className="studio-callout-btn is-primary"
+                disabled={!state.resume_wired || run.resume_requested}
+                onClick={() => store.confirmResume(run.id)}
+              >
+                {run.resume_confirmation.kind === 'partial_effects'
+                  ? 'Acknowledge and resume anyway'
+                  : 'Resume anyway'}
+              </button>
+              <button
+                type="button"
+                className="studio-callout-btn"
+                disabled={run.resume_requested}
+                onClick={() => store.dismissResumeConfirmation(run.id)}
+              >
+                Cancel
+              </button>
+            </>
+          }
+        />
       ) : null}
       <div className="wf-scroll">
         <nav className="wf-runs" aria-label="Workflow runs">
@@ -419,8 +427,8 @@ export function WorkflowsPanel({ store = workflowsStore }: WorkflowsPanelProps) 
               />
             </div>
           ) : null}
-          {run.error ? <p className="wf-run-error">{run.error}</p> : null}
-          {run.stop_error ? <p className="wf-run-error" role="alert">{run.stop_error}</p> : null}
+          {run.error ? <StudioCallout tone="danger" compact role="status" headline={run.error} /> : null}
+          {run.stop_error ? <StudioCallout tone="danger" compact role="alert" headline={run.stop_error} /> : null}
         </section>
 
         <section className="wf-section" aria-labelledby={`${headingId}-phases`}>

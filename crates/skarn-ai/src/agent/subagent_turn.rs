@@ -508,9 +508,10 @@ fn child_system_prompt(name: &str, policy: SubagentPolicy, persona: Option<&str>
              the parent session. Approval is not a grant you can assume."
         }
     };
+    let date_line = super::current_local_date_line(None);
     let mut prompt = format!(
         "You are the `{name}` subagent in Skarn. You were spawned by a parent agent to \
-         complete one mission.\n\n{policy_line}\n\n\
+         complete one mission.\n{date_line}\n\n{policy_line}\n\n\
          Stay inside the workspace root. Do not spawn nested subagents or ask the user direct \
          questions; report evidence and answer the mission. Never claim to have changed a file \
          or run a command you did not actually run."

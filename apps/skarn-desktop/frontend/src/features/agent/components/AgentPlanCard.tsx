@@ -7,6 +7,7 @@
 // without 9b still receives a valid decision, so the parked turn continues.
 import React, { useId, useState } from 'react';
 import { Check, Edit, X } from '../../../components/icons';
+import { StudioCallout } from '../../../components/StudioCallout';
 import type { AgentDecisionResolution, AgentPlanPrompt } from '../../../bridge/bridge';
 
 export type AgentPlanCardProps = {
@@ -104,11 +105,7 @@ export const AgentPlanCard: React.FC<AgentPlanCardProps> = ({
         </label>
       ) : null}
 
-      {error ? (
-        <p className="agent-decision-error" role="alert">
-          {error}
-        </p>
-      ) : null}
+      {error ? <StudioCallout tone="danger" compact role="alert" headline={error} /> : null}
 
       <div className="agent-decision-actions">
         {onDeny && <button type="button" className="agent-decision-danger" disabled={submitting} onClick={onDeny}>Deny plan</button>}

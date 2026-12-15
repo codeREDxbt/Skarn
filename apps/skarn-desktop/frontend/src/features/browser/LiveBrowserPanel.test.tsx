@@ -90,7 +90,8 @@ describe('TitleBar Browser Trigger & Skarn LiveBrowserPanel', () => {
     expect(screen.queryByText('Earth')).toBeNull();
     const browserBtn = screen.getByRole('button', { name: 'Toggle Live Browser' });
     expect(browserBtn).toBeTruthy();
-    expect(browserBtn.textContent).toContain('Browser');
+    expect(browserBtn.getAttribute('aria-label')).toBe('Toggle Live Browser');
+    expect(browserBtn.textContent).toBe('');
     expect(container.querySelector('.titlebar-browser-btn svg')).not.toBeNull();
     expect(container.querySelector('.titlebar-browser-dot')).toBeNull();
 

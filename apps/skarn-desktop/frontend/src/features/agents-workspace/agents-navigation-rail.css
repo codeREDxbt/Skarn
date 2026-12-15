@@ -502,23 +502,20 @@
 .agents-nav-group-count {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: var(--type-eyebrow);
   font-weight: var(--weight-medium);
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-1);
-  border: 1px solid var(--hairline-faint);
   color: var(--fg-faint);
 }
 
-/* --- Session Card --- */
+/* --- Antigravity-Clean Session Row --- */
 .agents-navigation-session {
   position: relative;
   display: flex;
-  align-items: stretch;
-  margin-bottom: var(--space-1);
-  background: var(--ink-canvas);
-  border: 1px solid var(--grid-minor);
+  align-items: center;
+  min-height: 30px;
+  margin-bottom: 2px;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   transition: background-color var(--dur-hover) var(--ease-out),
     border-color var(--dur-hover) var(--ease-out);
@@ -526,39 +523,41 @@
 
 .agents-navigation-session:hover {
   background: var(--ink-faint);
-  border-color: var(--grid-major);
+  border-color: var(--border-subtle);
 }
 
 .agents-navigation-session.is-active,
 .agents-navigation-session:has(> button:first-child[aria-current="page"]) {
-  background: var(--ink-mid);
-  border-color: var(--accent);
-  box-shadow: var(--elev-card);
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.agents-navigation-session.is-active::before,
+.agents-navigation-session:has(> button:first-child[aria-current="page"])::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
 }
 
 .agents-navigation-session > button:first-child {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  padding: var(--space-2) 10px;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 8px;
   border: 0;
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
-  border-radius: var(--radius-sm) var(--radius-0) var(--radius-0) var(--radius-sm);
-}
-
-/* Card Top Row */
-.agents-nav-session-main {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  width: 100%;
-  min-width: 0;
+  border-radius: var(--radius-sm);
 }
 
 .agents-nav-session-title {
@@ -567,129 +566,75 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
-  font-weight: var(--weight-medium);
+  font-family: var(--font-sans);
+  font-size: var(--type-sm);
+  font-weight: var(--weight-regular);
   color: var(--fg-default);
-  letter-spacing: var(--tracking-tight);
 }
 
 .agents-navigation-session.is-active .agents-nav-session-title,
 .agents-navigation-session:has(> button:first-child[aria-current="page"]) .agents-nav-session-title {
   color: var(--fg-bright);
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-medium);
 }
 
-/* Secondary Meta Row */
-.agents-nav-session-meta {
-  display: flex;
+.agents-nav-row-rest {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: var(--type-xs);
-  color: var(--fg-muted);
-  margin-top: 1px;
+  gap: 4px;
+  flex-shrink: 0;
+  color: var(--fg-faint);
+  transition: opacity var(--dur-instant) var(--ease-calm);
+}
+
+.agents-nav-rest-pin {
+  color: var(--fg-faint);
 }
 
 .agents-navigation-date {
-  font-size: var(--type-xs);
-  color: var(--fg-muted);
-}
-
-.agents-nav-meta-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 3.5px;
-  font-size: 10.5px;
-  color: var(--fg-muted);
-}
-
-.agents-nav-meta-item::before {
-  content: "•";
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
   color: var(--fg-faint);
-  margin-right: 2px;
-}
-
-.agents-nav-meta-branch {
-  color: var(--mono-300);
-}
-
-/* Status Badges */
-.agents-nav-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  font-size: 10px;
-  font-family: var(--font-sans);
-  font-weight: var(--weight-medium);
   white-space: nowrap;
-  padding: 1.5px 7px;
-  border-radius: var(--radius-pill);
-  width: fit-content;
-  max-width: 125px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 0;
-  line-height: 1.35;
 }
 
-.agents-nav-badge--running {
-  color: var(--ok);
-  background: var(--tint-ok);
-  border: 1px solid var(--ok);
+.agents-nav-loading-label {
+  margin: var(--space-2) var(--space-1);
+  font-size: var(--type-xs);
+  color: var(--fg-faint);
 }
 
-.agents-nav-badge--approval {
-  color: var(--warn);
-  background: var(--tint-warn);
-  border: 1px solid var(--warn);
-}
-
-.agents-nav-badge--error {
-  color: var(--err);
-  background: var(--tint-err);
-  border: 1px solid var(--err);
-}
-
-.agents-nav-running-arc {
-  display: block;
-  flex-shrink: 0;
-  animation: nav-arc-spin var(--dur-max) var(--ease-linear) infinite;
-}
-
-@keyframes nav-arc-spin {
-  to { transform: rotate(360deg); }
-}
-
-.agents-nav-emitter-pip {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-pill);
-  background: var(--warn);
-  flex-shrink: 0;
-  animation: nav-pulse var(--dur-max) var(--ease-calm) infinite alternate;
-}
-
-.agents-nav-dot-pulse {
-  width: 5px;
-  height: 5px;
-  border-radius: var(--radius-pill);
-  background: currentColor;
-  animation: nav-pulse var(--dur-max) var(--ease-calm) infinite alternate;
-  flex-shrink: 0;
-}
-
-@keyframes nav-pulse {
-  0% { opacity: 0.45; }
-  100% { opacity: 1; }
-}
-
-/* Action Triggers (Pin & Menu Dots) */
+/* Hover / focus-within trailing action swap without shrinking title */
 .agents-nav-row-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex;
   align-items: center;
   gap: 2px;
-  padding-right: 4px;
-  flex-shrink: 0;
+  padding: 0 2px;
+  border-radius: var(--radius-2);
+  background: var(--ink-faint);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-instant) var(--ease-calm);
+}
+
+.agents-navigation-session.is-active .agents-nav-row-actions,
+.agents-navigation-session:has(> button:first-child[aria-current="page"]) .agents-nav-row-actions {
+  background: var(--bg-elevated);
+}
+
+.agents-navigation-session:hover .agents-nav-row-rest,
+.agents-navigation-session:focus-within .agents-nav-row-rest {
+  opacity: 0;
+}
+
+.agents-navigation-session:hover .agents-nav-row-actions,
+.agents-navigation-session:focus-within .agents-nav-row-actions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .agents-nav-pin-btn,
@@ -705,30 +650,19 @@
   background: transparent;
   color: var(--fg-muted);
   cursor: pointer;
-  opacity: 0.35;
-  transition: opacity var(--dur-instant) var(--ease-calm),
-    background-color var(--dur-instant) var(--ease-calm),
+  transition: background-color var(--dur-instant) var(--ease-calm),
     border-color var(--dur-instant) var(--ease-calm),
     color var(--dur-instant) var(--ease-calm);
 }
 
 .agents-nav-pin-btn.is-pinned {
-  opacity: 0.95;
   color: var(--accent);
-}
-
-.agents-navigation-session:hover .agents-nav-pin-btn,
-.agents-navigation-session:focus-within .agents-nav-pin-btn,
-.agents-navigation-session:hover .agents-nav-action-btn,
-.agents-navigation-session:focus-within .agents-nav-action-btn {
-  opacity: 0.9;
 }
 
 .agents-nav-pin-btn:hover,
 .agents-nav-action-btn:hover {
-  opacity: 1;
   background: var(--surface-hover);
-  border-color: var(--hairline-active);
+  border-color: var(--border-subtle);
   color: var(--fg-bright);
 }
 

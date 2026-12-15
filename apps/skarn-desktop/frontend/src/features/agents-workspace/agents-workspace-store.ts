@@ -1,7 +1,7 @@
 // UI-only Agents workspace state. Protocol/session state remains in agent-store.
 export type AgentsWorkspacePage = 'conversation' | 'automations' | 'customizations';
 export type AgentsContextTab = 'files' | 'changes' | 'tasks' | 'rules';
-export type TranscriptDensity = 'normal' | 'verbose' | 'summary';
+export type TranscriptDensity = 'normal' | 'thinking' | 'verbose' | 'summary';
 export type AgentsWorkspaceVisit = { page: AgentsWorkspacePage; sessionId: string | null; childId: string | null };
 export type AgentsWorkspacePanel = 'navigation' | 'context';
 
@@ -63,7 +63,7 @@ function isValidContextTab(value: unknown): value is AgentsContextTab {
 }
 
 function isValidDensity(value: unknown): value is TranscriptDensity {
-  return value === 'normal' || value === 'verbose' || value === 'summary';
+  return value === 'normal' || value === 'thinking' || value === 'verbose' || value === 'summary';
 }
 
 function update(patch: Partial<AgentsWorkspaceState>, persist = false): void {
@@ -142,7 +142,7 @@ export const agentsWorkspaceStore = {
     update({ transcriptDensity }, true);
   },
   cycleTranscriptDensity() {
-    const order: TranscriptDensity[] = ['normal', 'verbose', 'summary'];
+    const order: TranscriptDensity[] = ['normal', 'thinking', 'verbose', 'summary'];
     const next = order[(order.indexOf(state.transcriptDensity) + 1) % order.length] ?? 'normal';
     update({ transcriptDensity: next }, true);
   },

@@ -81,6 +81,9 @@
   --scrim: rgb(22 20 17 / 0.34);
 
   /* Surface aliases (Alabaster Daylight) */
+  --bg-surface: var(--ink-low);
+  --bg-elevated: var(--ink-mid);
+  --border-subtle: var(--grid-minor);
   --surface-canvas: var(--ink-canvas);
   --surface-sunken: var(--ink-well);
   --surface-1: var(--ink-low);

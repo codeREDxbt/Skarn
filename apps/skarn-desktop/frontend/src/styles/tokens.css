@@ -115,6 +115,9 @@
   --tint-info: rgba(111, 166, 217, 0.14);
 
   /* Compatibility aliases */
+  --bg-surface: var(--ink-low);
+  --bg-elevated: var(--ink-mid);
+  --border-subtle: var(--grid-minor);
   --fg-normal: var(--fg-default);
   --fg-secondary: var(--fg-muted);
   --selection-bg: var(--surface-active);
@@ -211,7 +214,7 @@
   --motion-loops: 1;
 
   /* --- 8. Web chrome metrics (4px grid) --------------------------------- */
-  --chrome-titlebar-h: 36px;
+  --chrome-titlebar-h: 40px;
   --chrome-statusbar-h: 24px;
   --chrome-activitybar-w: 48px;
   --chrome-activity-pill: 36px;
@@ -219,7 +222,7 @@
   --chrome-panel-header-h: 36px;
   --chrome-tabbar-h: 36px;
   --chrome-breadcrumbs-h: 28px;
-  --chrome-agent-header-h: 36px;
+  --chrome-agent-header-h: 40px;
 }
 
 :root[data-font-scale="large"] {
