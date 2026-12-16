@@ -154,6 +154,7 @@ mod fallback {
     #[allow(dead_code)] // constructed only by the Windows path
     pub(crate) struct ProcessTree(());
 
+    #[allow(dead_code)] // used only by the Windows path
     impl ProcessTree {
         pub(crate) fn create() -> Result<Self, HostError> {
             Err(HostError::new(

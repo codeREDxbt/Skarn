@@ -47,12 +47,13 @@ pub fn existing(root: &Path, relative: &str) -> Result<PathBuf, String> {
         basename(part)?;
         path.push(part);
         let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        let mut link = metadata.file_type().is_symlink();
         #[cfg(windows)]
-        {
+        let link = {
             use std::os::windows::fs::MetadataExt;
-            link |= metadata.file_attributes() & 0x400 != 0;
-        }
+            metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x400 != 0)
+        };
+        #[cfg(not(windows))]
+        let link = metadata.file_type().is_symlink();
         if link {
             return Err("Explorer actions cannot traverse symbolic links or junctions.".into());
         }

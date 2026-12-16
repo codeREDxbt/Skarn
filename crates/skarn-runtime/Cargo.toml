@@ -15,7 +15,6 @@ serde_json.workspace = true
 uuid.workspace = true
 url.workspace = true
 tokio.workspace = true
-portable-pty.workspace = true
 skarn-protocol.workspace = true
 skarn-settings.workspace = true
 skarn-ai.workspace = true
@@ -27,6 +26,7 @@ skarn-lsp.workspace = true
 skarn-workflow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+portable-pty.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -1,3 +1,5 @@
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 //! The embedded terminal backend: real Windows ConPTY sessions.
 //!
 //! One [`TerminalManager`] owns at most [`MAX_TERMINAL_SESSIONS`] live shells.
