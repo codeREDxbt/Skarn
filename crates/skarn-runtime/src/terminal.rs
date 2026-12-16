@@ -1155,6 +1155,7 @@ mod tests {
             .map(|(name, _)| name.to_ascii_uppercase())
             .collect();
         assert!(!names.iter().any(|name| is_secret_env_name(name)));
+        #[cfg(windows)]
         assert!(names.contains(&"SYSTEMROOT".to_string()));
         assert!(names.contains(&"TERM".to_string()));
     }

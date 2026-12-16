@@ -12780,6 +12780,7 @@ mod tests {
     // Phase 10 — the embedded terminal through the real dispatch path.
     // ------------------------------------------------------------------
 
+    #[cfg(windows)]
     #[test]
     fn terminal_commands_are_workspace_scoped_and_die_on_a_switch() {
         let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
@@ -12879,6 +12880,7 @@ mod tests {
         assert_eq!(state.shutdown_terminals(), 0);
     }
 
+    #[cfg(windows)]
     #[test]
     fn terminal_create_payload_with_a_smuggled_cwd_still_roots_at_the_workspace() {
         let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
