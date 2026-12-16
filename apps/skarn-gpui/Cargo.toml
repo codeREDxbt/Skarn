@@ -1,0 +1,28 @@
+[package]
+name = "skarn-gpui"
+description = "Native GPUI Standalone Agents Window shell over skarn-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+skarn-runtime.workspace = true
+skarn-protocol.workspace = true
+skarn-ai.workspace = true
+skarn-settings.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+unicode-segmentation = "1.10"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+skarn-runtime = { path = "../../crates/skarn-runtime", features = ["test-support"] }
+tempfile = "3"
+
+[[bin]]
+name = "skarn-gpui"
+path = "src/main.rs"

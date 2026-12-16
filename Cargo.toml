@@ -16,6 +16,7 @@ members = [
     "crates/skarn-decision",
     "crates/skarn-runtime",
     "apps/skarn-desktop/src-tauri",
+    "apps/skarn-gpui",
 ]
 
 [workspace.package]

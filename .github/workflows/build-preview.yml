@@ -16,8 +16,8 @@ on:
         type: choice
         options:
           - skarn-desktop
+          - skarn-gpui
           - installer
-          # - skarn-gpui
       profile:
         description: 'Cargo build profile'
         required: true
@@ -49,6 +49,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Node.js
+        if: inputs.target != 'skarn-gpui'
         uses: actions/setup-node@v6
         with:
           node-version: '22'
@@ -56,10 +57,12 @@ jobs:
           cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
 
       - name: Install frontend dependencies
+        if: inputs.target != 'skarn-gpui'
         run: npm --prefix apps/skarn-desktop/frontend ci
 
       # tauri-build embeds apps/skarn-desktop/frontend/dist at compile time.
       - name: Build frontend dist
+        if: inputs.target != 'skarn-gpui'
         run: npm --prefix apps/skarn-desktop/frontend run build
 
       - name: Install Rust toolchain
@@ -94,8 +97,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           switch ($env:PREVIEW_TARGET) {
             'skarn-desktop' { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
+            'skarn-gpui'    { $pkg = 'skarn-gpui';    $bin = 'skarn-gpui.exe' }
             'installer'     { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
-            # 'skarn-gpui'  { $pkg = 'skarn-gpui';    $bin = 'skarn-gpui.exe' }
             default         { throw "Unsupported preview target: $env:PREVIEW_TARGET" }
           }
 

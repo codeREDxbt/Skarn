@@ -1,0 +1,1545 @@
+//! Studio v3 Native GPUI Multi-line Composer & Single-Row Footer Bar.
+//!
+//! Features:
+//! - Native GPUI multi-line text input (`EntityInputHandler`, `Enter` to send,
+//!   `Shift+Enter` for newline, `Esc` / Stop button to cancel active turn)
+//! - Single non-wrapping footer bar containing:
+//!   - Active provider/model switcher (from `skarn-settings` / `BootstrapState`)
+//!   - Genuine reasoning-depth picker (visible ONLY when `capability.kind != None`)
+//!   - Compact Context Window Indicator (`tabular-nums` percentage + clickable
+//!     breakdown popover with 1-click `Compact context`)
+
+use std::ops::Range;
+
+use gpui::{
+    actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, Anchor, App,
+    Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
+    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+};
+use skarn_protocol::ReasoningKindDto;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::runtime_bridge::{
+    format_compact_tokens, visible_reasoning_levels, ContextTone, RuntimeBridge,
+};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+};
+
+actions!(
+    composer,
+    [
+        SendPrompt,
+        InsertNewline,
+        CancelTurn,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectAll,
+        Home,
+        End,
+        Paste,
+        Copy,
+        Cut,
+    ]
+);
+
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", SendPrompt, Some("Composer")),
+        KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
+        KeyBinding::new("escape", CancelTurn, Some("Composer")),
+        KeyBinding::new("backspace", Backspace, Some("Composer")),
+        KeyBinding::new("delete", Delete, Some("Composer")),
+        KeyBinding::new("left", Left, Some("Composer")),
+        KeyBinding::new("right", Right, Some("Composer")),
+        KeyBinding::new("up", Up, Some("Composer")),
+        KeyBinding::new("down", Down, Some("Composer")),
+        KeyBinding::new("shift-left", SelectLeft, Some("Composer")),
+        KeyBinding::new("shift-right", SelectRight, Some("Composer")),
+        KeyBinding::new("home", Home, Some("Composer")),
+        KeyBinding::new("end", End, Some("Composer")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Composer")),
+        KeyBinding::new("ctrl-v", Paste, Some("Composer")),
+        KeyBinding::new("ctrl-c", Copy, Some("Composer")),
+        KeyBinding::new("ctrl-x", Cut, Some("Composer")),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivePopover {
+    Model,
+    Reasoning,
+    Context,
+}
+
+struct ShapedParagraph {
+    byte_range: Range<usize>,
+    line: WrappedLine,
+    top_offset: Pixels,
+    height: Pixels,
+}
+
+pub struct ComposerView {
+    bridge: Entity<RuntimeBridge>,
+    theme: StudioTheme,
+    focus_handle: FocusHandle,
+    content: SharedString,
+    placeholder: SharedString,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    marked_range: Option<Range<usize>>,
+    last_paragraphs: Vec<ShapedParagraph>,
+    last_line_height: Pixels,
+    last_bounds: Option<Bounds<Pixels>>,
+    is_selecting: bool,
+    active_popover: Option<ActivePopover>,
+}
+
+impl ComposerView {
+    pub fn new(bridge: Entity<RuntimeBridge>, theme: StudioTheme, cx: &mut Context<Self>) -> Self {
+        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        Self {
+            bridge,
+            theme,
+            focus_handle: cx.focus_handle(),
+            content: "".into(),
+            placeholder: "Ask Skarn Agents… (Enter to send, Shift+Enter for newline)".into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            last_paragraphs: Vec::new(),
+            last_line_height: px(20.0),
+            last_bounds: None,
+            is_selecting: false,
+            active_popover: None,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let clamped = offset.min(self.content.len());
+        self.selected_range = clamped..clamped;
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let clamped = offset.min(self.content.len());
+        if self.selection_reversed {
+            self.selected_range.start = clamped;
+        } else {
+            self.selected_range.end = clamped;
+        }
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .rev()
+            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .unwrap_or(self.content.len())
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+        for ch in self.content.chars() {
+            if utf16_count >= offset {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+        utf8_offset
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let mut utf16_offset = 0;
+        let mut utf8_count = 0;
+        for ch in self.content.chars() {
+            if utf8_count >= offset {
+                break;
+            }
+            utf8_count += ch.len_utf8();
+            utf16_offset += ch.len_utf16();
+        }
+        utf16_offset
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+    }
+
+    fn position_for_byte(&self, byte_index: usize) -> Option<Point<Pixels>> {
+        let bounds = self.last_bounds?;
+        for para in &self.last_paragraphs {
+            if byte_index >= para.byte_range.start && byte_index <= para.byte_range.end {
+                let local_ix = byte_index - para.byte_range.start;
+                if let Some(pos) = para
+                    .line
+                    .position_for_index(local_ix, self.last_line_height)
+                {
+                    return Some(point(
+                        bounds.left() + pos.x,
+                        bounds.top() + para.top_offset + pos.y,
+                    ));
+                }
+            }
+        }
+        Some(bounds.origin)
+    }
+
+    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        if self.content.is_empty() {
+            return 0;
+        }
+        let Some(bounds) = self.last_bounds else {
+            return 0;
+        };
+        if position.y < bounds.top() {
+            return 0;
+        }
+        if position.y > bounds.bottom() {
+            return self.content.len();
+        }
+        let rel_y = position.y - bounds.top();
+        let rel_x = (position.x - bounds.left()).max(px(0.0));
+        for para in &self.last_paragraphs {
+            if rel_y >= para.top_offset && rel_y <= para.top_offset + para.height {
+                let local_y = rel_y - para.top_offset;
+                let idx = match para
+                    .line
+                    .closest_index_for_position(point(rel_x, local_y), self.last_line_height)
+                {
+                    Ok(i) | Err(i) => i,
+                };
+                return (para.byte_range.start + idx).min(para.byte_range.end);
+            }
+        }
+        self.content.len()
+    }
+
+    fn send_prompt(&mut self, _: &SendPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_current_prompt(window, cx);
+    }
+
+    fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.content.to_string();
+        if prompt.trim().is_empty() {
+            return;
+        }
+        self.content = "".into();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.active_popover = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.bridge.update(cx, |b, cx| b.send_prompt(prompt, cx));
+        cx.notify();
+    }
+
+    fn insert_newline(&mut self, _: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, "\n", window, cx);
+    }
+
+    fn cancel_turn(&mut self, _: &CancelTurn, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover.is_some() {
+            self.active_popover = None;
+            cx.notify();
+            return;
+        }
+        self.bridge.update(cx, |b, cx| b.stop_active_turn(cx));
+    }
+
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.start, window, cx);
+        }
+    }
+
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.next_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.end, window, cx);
+        }
+    }
+
+    fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pos) = self.position_for_byte(self.cursor_offset()) {
+            let target = point(pos.x, pos.y - self.last_line_height * 0.5);
+            let idx = self.index_for_mouse_position(target);
+            self.move_to(idx, window, cx);
+        }
+    }
+
+    fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pos) = self.position_for_byte(self.cursor_offset()) {
+            let target = point(pos.x, pos.y + self.last_line_height * 1.5);
+            let idx = self.index_for_mouse_position(target);
+            self.move_to(idx, window, cx);
+        }
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.cursor_offset();
+        let line_start = self.content[..cursor].rfind('\n').map_or(0, |i| i + 1);
+        self.move_to(line_start, window, cx);
+    }
+
+    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
+        let cursor = self.cursor_offset();
+        let line_end = self.content[cursor..]
+            .find('\n')
+            .map_or(self.content.len(), |i| cursor + i);
+        self.move_to(line_end, window, cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_boundary(self.cursor_offset());
+            if prev == self.cursor_offset() {
+                return;
+            }
+            self.select_to(prev, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = self.next_boundary(self.cursor_offset());
+            if next == self.cursor_offset() {
+                return;
+            }
+            self.select_to(next, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            self.replace_text_in_range(None, &normalized, window, cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = true;
+        window.focus(&self.focus_handle, cx);
+        window.request_virtual_keyboard();
+        if event.modifiers.shift {
+            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        } else {
+            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting {
+            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        }
+    }
+}
+
+impl Focusable for ComposerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for ComposerView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.content[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.selected_range),
+            reversed: self.selection_reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.content.encode_utf16().count())
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_range
+            .as_ref()
+            .map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        let next = self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
+        self.content = next.into();
+        let new_cursor = range.start + new_text.len();
+        self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
+        self.marked_range.take();
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        let next = self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
+        self.content = next.into();
+        if !new_text.is_empty() {
+            self.marked_range = Some(range.start..range.start + new_text.len());
+        } else {
+            self.marked_range = None;
+        }
+        let insertion_start_utf16 = self.offset_to_utf16(range.start);
+        let inserted_len_utf16 = new_text.encode_utf16().count();
+        self.selected_range = new_selected_range_utf16
+            .map(|sel| {
+                self.range_from_utf16(
+                    &(insertion_start_utf16 + sel.start.min(inserted_len_utf16)
+                        ..insertion_start_utf16 + sel.end.min(inserted_len_utf16)),
+                )
+            })
+            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        let start_pos = self.position_for_byte(range.start)?;
+        let end_pos = self.position_for_byte(range.end)?;
+        Some(
+            Bounds::from_corners(
+                start_pos,
+                point(
+                    end_pos.x.max(start_pos.x + px(2.0)),
+                    end_pos.y + self.last_line_height,
+                ),
+            )
+            .intersect(&bounds),
+        )
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let idx = self.index_for_mouse_position(point);
+        Some(self.offset_to_utf16(idx))
+    }
+}
+
+struct ComposerTextElement {
+    composer: Entity<ComposerView>,
+}
+
+struct ComposerPrepaint {
+    paragraphs: Vec<ShapedParagraph>,
+    cursor: Option<PaintQuad>,
+    selection: Vec<PaintQuad>,
+    line_height: Pixels,
+    show_placeholder: bool,
+}
+
+impl Element for ComposerTextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ComposerPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let line_height = window.line_height();
+        let content = self.composer.read(cx).content.clone();
+        let line_count = content.split('\n').count().clamp(2, 6) as f32;
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = (line_height * line_count).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let state = self.composer.read(cx);
+        let theme = state.theme;
+        let content = state.content.clone();
+        let placeholder = state.placeholder.clone();
+        let selected_range = state.selected_range.clone();
+        let marked_range = state.marked_range.clone();
+        let cursor_offset = state.cursor_offset();
+        let show_cursor = state.focus_handle.is_focused(window);
+        let text_style = window.text_style();
+        let line_height = window.line_height();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let wrap_width = (bounds.size.width - px(2.0)).max(px(80.0));
+        let show_placeholder = content.is_empty();
+
+        let (source_text, base_color) = if show_placeholder {
+            (placeholder, theme.ink_disabled)
+        } else {
+            (content.clone(), theme.ink_bright)
+        };
+
+        let mut paragraphs = Vec::new();
+        let mut y_offset = px(0.0);
+        let mut byte_cursor = 0usize;
+
+        for raw_line in source_text.as_ref().split('\n') {
+            let line_len = raw_line.len();
+            let byte_range = byte_cursor..byte_cursor + line_len;
+            let run = TextRun {
+                len: line_len,
+                font: text_style.font(),
+                color: base_color.into(),
+                background_color: None,
+                underline: marked_range.as_ref().and_then(|mr| {
+                    (mr.start < byte_range.end && mr.end > byte_range.start).then_some(
+                        UnderlineStyle {
+                            color: Some(theme.pyrite.into()),
+                            thickness: px(1.0),
+                            wavy: false,
+                        },
+                    )
+                }),
+                strikethrough: None,
+            };
+            let runs = if line_len > 0 { vec![run] } else { Vec::new() };
+            let shaped_lines = window
+                .text_system()
+                .shape_text(
+                    raw_line.to_string().into(),
+                    font_size,
+                    &runs,
+                    Some(wrap_width),
+                    None,
+                )
+                .unwrap_or_default();
+            let wrapped = shaped_lines.into_iter().next().unwrap_or_default();
+            let para_height = wrapped.size(line_height).height.max(line_height);
+            paragraphs.push(ShapedParagraph {
+                byte_range,
+                line: wrapped,
+                top_offset: y_offset,
+                height: para_height,
+            });
+            y_offset += para_height;
+            byte_cursor += line_len + 1;
+        }
+
+        let mut selection_quads = Vec::new();
+        let mut cursor_quad = None;
+
+        if !show_placeholder {
+            if selected_range.is_empty() && show_cursor {
+                for para in &paragraphs {
+                    if cursor_offset >= para.byte_range.start
+                        && cursor_offset <= para.byte_range.end
+                    {
+                        let local_ix = cursor_offset - para.byte_range.start;
+                        if let Some(pos) = para.line.position_for_index(local_ix, line_height) {
+                            cursor_quad = Some(fill(
+                                Bounds::new(
+                                    point(
+                                        bounds.left() + pos.x,
+                                        bounds.top() + para.top_offset + pos.y,
+                                    ),
+                                    size(px(1.5), line_height),
+                                ),
+                                theme.pyrite,
+                            ));
+                        }
+                        break;
+                    }
+                }
+            } else if !selected_range.is_empty() {
+                for para in &paragraphs {
+                    let overlap_start = selected_range.start.max(para.byte_range.start);
+                    let overlap_end = selected_range.end.min(para.byte_range.end);
+                    if overlap_start < overlap_end {
+                        let local_s = overlap_start - para.byte_range.start;
+                        let local_e = overlap_end - para.byte_range.start;
+                        if let (Some(p1), Some(p2)) = (
+                            para.line.position_for_index(local_s, line_height),
+                            para.line.position_for_index(local_e, line_height),
+                        ) {
+                            let end_x = if (p1.y - p2.y).abs() < px(1.0) {
+                                p2.x
+                            } else {
+                                wrap_width
+                            };
+                            selection_quads.push(fill(
+                                Bounds::from_corners(
+                                    point(
+                                        bounds.left() + p1.x,
+                                        bounds.top() + para.top_offset + p1.y,
+                                    ),
+                                    point(
+                                        bounds.left() + end_x,
+                                        bounds.top() + para.top_offset + p1.y + line_height,
+                                    ),
+                                ),
+                                theme.tint_accent_strong,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if show_cursor {
+            cursor_quad = Some(fill(
+                Bounds::new(bounds.origin, size(px(1.5), line_height)),
+                theme.pyrite,
+            ));
+        }
+
+        ComposerPrepaint {
+            paragraphs,
+            cursor: cursor_quad,
+            selection: selection_quads,
+            line_height,
+            show_placeholder,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.composer.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.composer.clone()),
+            cx,
+        );
+        for quad in prepaint.selection.drain(..) {
+            window.paint_quad(quad);
+        }
+        let line_height = prepaint.line_height;
+        for para in &prepaint.paragraphs {
+            let origin = point(bounds.left(), bounds.top() + para.top_offset);
+            let _ = para.line.paint(
+                origin,
+                line_height,
+                TextAlign::Left,
+                Some(bounds),
+                window,
+                cx,
+            );
+        }
+        if let Some(cursor) = prepaint.cursor.take() {
+            window.paint_quad(cursor);
+        }
+        let paragraphs = std::mem::take(&mut prepaint.paragraphs);
+        let is_placeholder = prepaint.show_placeholder;
+        self.composer.update(cx, |composer, _| {
+            composer.last_bounds = Some(bounds);
+            composer.last_line_height = line_height;
+            composer.last_paragraphs = if is_placeholder {
+                Vec::new()
+            } else {
+                paragraphs
+            };
+        });
+    }
+}
+
+impl ComposerView {
+    fn render_model_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let open = self.active_popover == Some(ActivePopover::Model);
+        let (models, active_id) = self
+            .bridge
+            .read_with(cx, |b, _| (b.available_models(), b.effective_model_id()));
+        let active_label = active_id
+            .as_deref()
+            .and_then(|id| {
+                models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.display_name.clone())
+            })
+            .or_else(|| active_id.clone())
+            .unwrap_or_else(|| "Select model".to_string());
+
+        div()
+            .id("composer-model-picker-root")
+            .relative()
+            .child(
+                div()
+                    .id("composer-model-trigger")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .max_w(px(210.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if open { t.surface_3 } else { t.surface })
+                    .border_1()
+                    .border_color(if open { t.pyrite } else { t.grid_minor })
+                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .text_color(t.ink_primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_popover = if this.active_popover == Some(ActivePopover::Model) {
+                            None
+                        } else {
+                            Some(ActivePopover::Model)
+                        };
+                        cx.notify();
+                    }))
+                    .child(div().truncate().child(active_label))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(t.ink_muted)
+                            .child(if open { "▲" } else { "▼" }),
+                    ),
+            )
+            .when(open, |el| {
+                el.child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::BottomLeft)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(
+                                div()
+                                    .id("composer-model-popover")
+                                    .mb(px(6.0))
+                                    .w(px(280.0))
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .p(px(4.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(t.surface_floating)
+                                    .border_1()
+                                    .border_color(t.grid_major)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        cx.notify();
+                                    }))
+                                    .when(models.is_empty(), |pop| {
+                                        pop.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(8.0))
+                                                .text_size(px(12.0))
+                                                .text_color(t.ink_muted)
+                                                .child("No models configured in settings."),
+                                        )
+                                    })
+                                    .children(models.into_iter().map(|model| {
+                                        let is_selected =
+                                            active_id.as_deref() == Some(model.id.as_str());
+                                        let model_id = model.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "model-option-{}",
+                                                model.id
+                                            )))
+                                            .h(px(28.0))
+                                            .px(px(8.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(if is_selected {
+                                                t.surface_active
+                                            } else {
+                                                t.surface_floating
+                                            })
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .text_size(px(12.0))
+                                            .text_color(if is_selected {
+                                                t.ink_bright
+                                            } else {
+                                                t.ink_primary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let chosen = model_id.clone();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.select_model(chosen, cx);
+                                                });
+                                                this.active_popover = None;
+                                                cx.notify();
+                                            }))
+                                            .child(div().truncate().child(model.display_name))
+                                            .when(is_selected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.pyrite)
+                                                        .child("✓"),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    )
+                    .priority(10),
+                )
+            })
+    }
+
+    fn render_reasoning_picker(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let t = self.theme;
+        let (cap, active_effort) = self.bridge.read_with(cx, |b, _| {
+            (b.active_reasoning_capability(), b.active_reasoning_effort())
+        });
+        if cap.kind == ReasoningKindDto::None {
+            return None;
+        }
+        let options = visible_reasoning_levels(&cap);
+        if options.is_empty() {
+            return None;
+        }
+
+        let open = self.active_popover == Some(ActivePopover::Reasoning);
+        let active_label = active_effort
+            .as_deref()
+            .and_then(|id| options.iter().find(|o| o.id.eq_ignore_ascii_case(id)))
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| "Reasoning".to_string());
+
+        Some(
+            div()
+                .id("composer-reasoning-picker-root")
+                .relative()
+                .child(
+                    div()
+                        .id("composer-reasoning-trigger")
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(if open { t.surface_3 } else { t.surface })
+                        .border_1()
+                        .border_color(if open { t.pyrite } else { t.grid_minor })
+                        .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(t.ink_secondary)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_popover =
+                                if this.active_popover == Some(ActivePopover::Reasoning) {
+                                    None
+                                } else {
+                                    Some(ActivePopover::Reasoning)
+                                };
+                            cx.notify();
+                        }))
+                        .child(format!("Thinking: {active_label}"))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(t.ink_muted)
+                                .child(if open { "▲" } else { "▼" }),
+                        ),
+                )
+                .when(open, |el| {
+                    el.child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::BottomLeft)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(
+                                    div()
+                                        .id("composer-reasoning-popover")
+                                        .mb(px(6.0))
+                                        .w(px(180.0))
+                                        .p(px(4.0))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(t.surface_floating)
+                                        .border_1()
+                                        .border_color(t.grid_major)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            this.active_popover = None;
+                                            cx.notify();
+                                        }))
+                                        .children(options.into_iter().map(|opt| {
+                                            let selected = active_effort
+                                                .as_deref()
+                                                .is_some_and(|e| e.eq_ignore_ascii_case(&opt.id));
+                                            let opt_id = opt.id.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "reasoning-opt-{}",
+                                                    opt.id
+                                                )))
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(if selected {
+                                                    t.surface_active
+                                                } else {
+                                                    t.surface_floating
+                                                })
+                                                .hover(|s| s.bg(t.surface_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(12.0))
+                                                .text_color(if selected {
+                                                    t.ink_bright
+                                                } else {
+                                                    t.ink_primary
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let chosen = opt_id.clone();
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.set_reasoning_effort(Some(chosen), cx);
+                                                    });
+                                                    this.active_popover = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(opt.label)
+                                                .when(selected, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(t.pyrite)
+                                                            .child("✓"),
+                                                    )
+                                                })
+                                        })),
+                                ),
+                        )
+                        .priority(10),
+                    )
+                }),
+        )
+    }
+
+    fn render_context_indicator(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let open = self.active_popover == Some(ActivePopover::Context);
+        let (metrics, model_label) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.active_context_metrics(),
+                b.active_model()
+                    .map(|m| m.display_name)
+                    .or_else(|| b.effective_model_id()),
+            )
+        });
+        let tone_color = match metrics.tone {
+            ContextTone::Neutral => t.ink_secondary,
+            ContextTone::Warn => t.warn,
+            ContextTone::Danger => t.err,
+        };
+        let fill_pct =
+            ((metrics.used_tokens as f32) / (metrics.context_window.max(1) as f32)).clamp(0.0, 1.0);
+        let can_compact = metrics.can_compact;
+
+        div()
+            .id("composer-context-root")
+            .relative()
+            .child(
+                div()
+                    .id("composer-context-trigger")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if open { t.surface_3 } else { t.surface })
+                    .border_1()
+                    .border_color(if open { t.pyrite } else { t.grid_minor })
+                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_popover = if this.active_popover == Some(ActivePopover::Context)
+                        {
+                            None
+                        } else {
+                            Some(ActivePopover::Context)
+                        };
+                        cx.notify();
+                    }))
+                    // Compact micro-meter bar
+                    .child(
+                        div()
+                            .w(px(24.0))
+                            .h(px(4.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(t.grid_minor)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(24.0 * fill_pct))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(if metrics.tone == ContextTone::Neutral {
+                                        t.pyrite
+                                    } else {
+                                        tone_color
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(11.0))
+                            .text_color(tone_color)
+                            .child(format!("{}%", metrics.percent_rounded)),
+                    ),
+            )
+            .when(open, |el| {
+                el.child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::BottomRight)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(
+                                div()
+                                    .id("composer-context-popover")
+                                    .mb(px(6.0))
+                                    .w(px(296.0))
+                                    .p(px(12.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(t.surface_floating)
+                                    .border_1()
+                                    .border_color(t.grid_major)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.ink_bright)
+                                                            .child("Context Window"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_MONO)
+                                                            .font_features(tabular_nums())
+                                                            .text_size(px(11.5))
+                                                            .text_color(tone_color)
+                                                            .child(metrics.header_summary.clone()),
+                                                    ),
+                                            )
+                                            .when_some(model_label, |hdr, label| {
+                                                hdr.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.ink_muted)
+                                                        .child(label),
+                                                )
+                                            }),
+                                    )
+                                    // Segmented usage bar
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.well)
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .overflow_hidden()
+                                            .flex()
+                                            .child(div().h_full().w(px(270.0 * fill_pct)).bg(
+                                                if metrics.tone == ContextTone::Neutral {
+                                                    t.pyrite
+                                                } else {
+                                                    tone_color
+                                                },
+                                            )),
+                                    )
+                                    // Breakdown rows
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(self.breakdown_row(
+                                                "System & tools",
+                                                format_compact_tokens(metrics.system_tokens),
+                                                t.info,
+                                            ))
+                                            .child(self.breakdown_row(
+                                                "Messages",
+                                                format_compact_tokens(metrics.messages_tokens),
+                                                t.pyrite,
+                                            ))
+                                            .child(self.breakdown_row(
+                                                "Attachments",
+                                                format_compact_tokens(metrics.attachments_tokens),
+                                                t.ok,
+                                            ))
+                                            .child(self.breakdown_row(
+                                                "Auto-compact buffer",
+                                                format_compact_tokens(
+                                                    metrics.auto_compact_buffer_tokens,
+                                                ),
+                                                t.warn,
+                                            ))
+                                            .child(self.breakdown_row(
+                                                "Free space",
+                                                format_compact_tokens(metrics.free_space_tokens),
+                                                t.grid_intersect,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(6.0))
+                                            .border_t_1()
+                                            .border_color(t.grid_minor)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_features(tabular_nums())
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_muted)
+                                                    .child(format!(
+                                                        "Auto-compacts at {}%",
+                                                        metrics.threshold_pct
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("context-compact-btn")
+                                                    .h(px(26.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(if can_compact {
+                                                        t.surface_3
+                                                    } else {
+                                                        t.surface
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if can_compact {
+                                                        t.grid_major
+                                                    } else {
+                                                        t.grid_minor
+                                                    })
+                                                    .when(can_compact, |btn| {
+                                                        btn.hover(|s| s.bg(t.surface_hover))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.bridge.update(cx, |b, cx| {
+                                                                    b.compact_active_context(cx);
+                                                                });
+                                                                    this.active_popover = None;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if can_compact {
+                                                        t.ink_bright
+                                                    } else {
+                                                        t.ink_disabled
+                                                    })
+                                                    .child("Compact context"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .priority(10),
+                )
+            })
+    }
+
+    fn breakdown_row(&self, label: &str, value: String, swatch: gpui::Rgba) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.5))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(t.ink_secondary)
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(RADIUS_1)).bg(swatch))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .font_features(tabular_nums())
+                    .text_color(t.ink_primary)
+                    .child(value),
+            )
+    }
+}
+
+impl Render for ComposerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let is_focused = self.focus_handle.is_focused(window);
+        let (is_running, has_text) = self.bridge.read_with(cx, |b, _| {
+            (b.is_active_turn_running(), !self.content.trim().is_empty())
+        });
+        let reasoning_picker = self.render_reasoning_picker(cx);
+        let model_picker = self.render_model_picker(cx);
+        let context_indicator = self.render_context_indicator(cx);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(t.ground)
+            .px(px(24.0))
+            .pb(px(16.0))
+            .pt(px(8.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(820.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(if is_focused { t.pyrite } else { t.grid_major })
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    // Multi-line input trough
+                    .child(
+                        div()
+                            .id("composer-input-area")
+                            .key_context("Composer")
+                            .track_focus(&self.focus_handle)
+                            .cursor(CursorStyle::IBeam)
+                            .on_action(cx.listener(Self::send_prompt))
+                            .on_action(cx.listener(Self::insert_newline))
+                            .on_action(cx.listener(Self::cancel_turn))
+                            .on_action(cx.listener(Self::backspace))
+                            .on_action(cx.listener(Self::delete))
+                            .on_action(cx.listener(Self::left))
+                            .on_action(cx.listener(Self::right))
+                            .on_action(cx.listener(Self::up))
+                            .on_action(cx.listener(Self::down))
+                            .on_action(cx.listener(Self::select_left))
+                            .on_action(cx.listener(Self::select_right))
+                            .on_action(cx.listener(Self::select_all))
+                            .on_action(cx.listener(Self::home))
+                            .on_action(cx.listener(Self::end))
+                            .on_action(cx.listener(Self::paste))
+                            .on_action(cx.listener(Self::copy))
+                            .on_action(cx.listener(Self::cut))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                            .on_mouse_move(cx.listener(Self::on_mouse_move))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(t.well)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .child(ComposerTextElement {
+                                composer: cx.entity().clone(),
+                            }),
+                    )
+                    // Single non-wrapping footer bar
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(30.0))
+                            .flex()
+                            .flex_nowrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_nowrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(model_picker)
+                                    .when_some(reasoning_picker, |row, picker| row.child(picker)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_nowrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(context_indicator)
+                                    .when(is_running, |row| {
+                                        row.child(
+                                            div()
+                                                .id("composer-stop-btn")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err)
+                                                .hover(|s| s.opacity(0.9))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.err)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bridge
+                                                        .update(cx, |b, cx| b.stop_active_turn(cx));
+                                                }))
+                                                .child("Stop"),
+                                        )
+                                    })
+                                    .when(!is_running, |row| {
+                                        row.child(
+                                            div()
+                                                .id("composer-send-btn")
+                                                .h(px(26.0))
+                                                .px(px(12.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(if has_text { t.pyrite } else { t.surface_3 })
+                                                .border_1()
+                                                .border_color(if has_text {
+                                                    t.pyrite
+                                                } else {
+                                                    t.grid_minor
+                                                })
+                                                .when(has_text, |btn| {
+                                                    btn.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if has_text {
+                                                    t.pyrite_ink
+                                                } else {
+                                                    t.ink_disabled
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_current_prompt(window, cx);
+                                                }))
+                                                .child("Send"),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+    }
+}

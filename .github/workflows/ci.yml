@@ -10,7 +10,9 @@
 #   4. `rust-desktop-windows` (windows-latest) validates release metadata,
 #      builds frontend/dist (required by tauri-build at compile time), and runs
 #      clippy + nextest for `skarn-desktop`.
-#   5. `ci-gate` aggregates all results into a single branch-protection check.
+#   5. `rust-gpui-windows` (windows-latest) runs clippy + nextest for
+#      `skarn-gpui` concurrently on a separate Windows runner.
+#   6. `ci-gate` aggregates all results into a single branch-protection check.
 
 name: CI
 
@@ -40,6 +42,7 @@ jobs:
       frontend: ${{ steps.resolve.outputs.frontend }}
       rust_core: ${{ steps.resolve.outputs.rust_core }}
       rust_desktop: ${{ steps.resolve.outputs.rust_desktop }}
+      rust_gpui: ${{ steps.resolve.outputs.rust_gpui }}
       workflows: ${{ steps.resolve.outputs.workflows }}
     steps:
       - name: Checkout
@@ -72,6 +75,13 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
+            rust_gpui:
+              - 'apps/skarn-gpui/**'
+              - 'apps/skarn-desktop/frontend/src/assets/fonts/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.config/nextest.toml'
             workflows:
               - '.github/workflows/**'
 
@@ -84,6 +94,7 @@ jobs:
               echo "frontend=${{ steps.filter.outputs.frontend }}"
               echo "rust_core=${{ steps.filter.outputs.rust_core }}"
               echo "rust_desktop=${{ steps.filter.outputs.rust_desktop }}"
+              echo "rust_gpui=${{ steps.filter.outputs.rust_gpui }}"
               echo "workflows=${{ steps.filter.outputs.workflows }}"
             } >> "$GITHUB_OUTPUT"
           else
@@ -91,6 +102,7 @@ jobs:
               echo "frontend=true"
               echo "rust_core=true"
               echo "rust_desktop=true"
+              echo "rust_gpui=true"
               echo "workflows=true"
             } >> "$GITHUB_OUTPUT"
           fi
@@ -198,13 +210,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (pure-Rust workspace)
-        run: cargo clippy --workspace --exclude skarn-desktop --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude skarn-desktop --exclude skarn-gpui --all-targets --locked -- -D warnings
 
       - name: Nextest (pure-Rust workspace)
-        run: cargo nextest run --profile ci --workspace --exclude skarn-desktop --locked
+        run: cargo nextest run --profile ci --workspace --exclude skarn-desktop --exclude skarn-gpui --locked
 
       - name: Doctests (pure-Rust workspace)
-        run: cargo test --doc --workspace --exclude skarn-desktop --locked
+        run: cargo test --doc --workspace --exclude skarn-desktop --exclude skarn-gpui --locked
 
       - name: cargo-deny (licenses + advisories)
         if: hashFiles('deny.toml') != ''
@@ -299,10 +311,67 @@ jobs:
         if: always() && steps.sccache.outcome == 'success'
         run: sccache --show-stats
 
+  rust-gpui-windows:
+    name: Rust GPUI (Windows)
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust_core == 'true' ||
+      needs.changes.outputs.rust_gpui == 'true' ||
+      needs.changes.outputs.workflows == 'true' ||
+      github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        shell: pwsh
+        run: |
+          'RUSTC_WRAPPER=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gpui-win
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy (skarn-gpui)
+        run: cargo clippy -p skarn-gpui --all-targets --locked -- -D warnings
+
+      - name: Nextest (skarn-gpui)
+        run: cargo nextest run --profile ci -p skarn-gpui --locked
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, frontend-and-gates, rust-core-linux, rust-desktop-windows]
+    needs: [changes, frontend-and-gates, rust-core-linux, rust-desktop-windows, rust-gpui-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -313,17 +382,20 @@ jobs:
           RES_FRONTEND: ${{ needs.frontend-and-gates.result }}
           RES_RUST_CORE: ${{ needs.rust-core-linux.result }}
           RES_RUST_DESKTOP: ${{ needs.rust-desktop-windows.result }}
+          RES_RUST_GPUI: ${{ needs.rust-gpui-windows.result }}
         run: |
           echo "changes:              $RES_CHANGES"
           echo "frontend-and-gates:   $RES_FRONTEND"
           echo "rust-core-linux:      $RES_RUST_CORE"
           echo "rust-desktop-windows: $RES_RUST_DESKTOP"
+          echo "rust-gpui-windows:    $RES_RUST_GPUI"
 
           for pair in \
             "changes:$RES_CHANGES" \
             "frontend-and-gates:$RES_FRONTEND" \
             "rust-core-linux:$RES_RUST_CORE" \
-            "rust-desktop-windows:$RES_RUST_DESKTOP"; do
+            "rust-desktop-windows:$RES_RUST_DESKTOP" \
+            "rust-gpui-windows:$RES_RUST_GPUI"; do
             name="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" && "$result" != "skipped" ]]; then

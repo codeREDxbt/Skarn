@@ -239,6 +239,7 @@ impl DecisionProvider for ScriptedMockProvider {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AdversarialMode {
     RawJson(String),
     Result(DecisionResult),
