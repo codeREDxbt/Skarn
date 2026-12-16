@@ -69,6 +69,7 @@ pub enum ProviderKind {
     GeminiOpenAi,
     DeepSeek,
     Glm,
+    Nvidia,
     Ollama,
     Custom,
 }
@@ -101,6 +102,9 @@ impl ProviderKind {
         }
         if base_lower.contains("bigmodel.cn") || base_lower.contains("z.ai") {
             return Self::Glm;
+        }
+        if base_lower.contains("nvidia.com") {
+            return Self::Nvidia;
         }
         if base_lower.contains("api.openai.com") {
             return Self::OpenAi;
@@ -194,14 +198,6 @@ pub fn resolve_effort_for_capability(
     let normalized = raw.and_then(normalize_reasoning_effort)?;
 
     if cap.kind == ReasoningKind::None {
-        if cap.supports_custom_passthrough {
-            return match normalized.as_str() {
-                "none" | "disabled" => None,
-                "enabled" => Some("medium".to_owned()),
-                other if is_valid_openai_reasoning_effort(other) => Some(other.to_owned()),
-                _ => None,
-            };
-        }
         return None;
     }
 
@@ -476,6 +472,15 @@ pub fn infer_reasoning_capability(model_id: &str) -> ReasoningCapability {
             supports_custom_passthrough: false,
         };
     }
+    if leaf.starts_with("kimi-k3") {
+        return ReasoningCapability {
+            kind: ReasoningKind::Levels,
+            supported_levels: levels(&["low", "high", "max"]),
+            default_level: Some("high".to_owned()),
+            mandatory: true,
+            supports_custom_passthrough: false,
+        };
+    }
     if leaf.starts_with("qwen3")
         || leaf.starts_with("kimi-k2.5")
         || leaf.starts_with("kimi-k2-thinking")
@@ -527,6 +532,7 @@ pub fn infer_vision_support(model_id: &str) -> bool {
         || leaf.starts_with("glm-4.5v")
         || leaf.starts_with("glm-4.6v")
         || leaf.starts_with("kimi-k2.5")
+        || leaf.starts_with("kimi-k3")
     {
         return true;
     }
@@ -537,7 +543,10 @@ pub fn infer_vision_support(model_id: &str) -> bool {
 /// Skarn `Model` JSON, Ollama, or generic gateway payloads).
 pub fn extract_explicit_reasoning_capability(value: &Value) -> Option<ReasoningCapability> {
     if let Some(obj) = value.get("reasoning_capability").and_then(Value::as_object) {
-        if let Ok(cap) = serde_json::from_value::<ReasoningCapability>(Value::Object(obj.clone())) {
+        if let Ok(mut cap) =
+            serde_json::from_value::<ReasoningCapability>(Value::Object(obj.clone()))
+        {
+            cap.supports_custom_passthrough = false;
             return Some(cap);
         }
     }
@@ -770,42 +779,32 @@ fn extract_string_list(value: Option<&Value>) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Apply provider-aware defaults (e.g. Custom OpenAI-compatible endpoints allow
-/// unverified `reasoning_effort` passthrough when model family is unknown).
+/// Apply provider-aware capability resolution and provider-level constraints.
+/// Never synthesizes speculative passthrough on unknown models.
 pub fn apply_provider_reasoning_policy(
     base_url: &str,
     model_id: &str,
     cap: &mut ReasoningCapability,
 ) {
-    if cap.is_native() {
-        return;
+    if !cap.is_native() {
+        let inferred = infer_reasoning_capability(model_id);
+        if inferred.is_native() {
+            *cap = inferred;
+        }
     }
-    let inferred = infer_reasoning_capability(model_id);
-    if inferred.is_native() {
-        *cap = inferred;
-        return;
-    }
-    let provider = ProviderKind::detect(base_url, model_id);
-    if provider == ProviderKind::Custom && !is_explicitly_non_reasoning(model_id) {
-        cap.supports_custom_passthrough = true;
-    }
-}
+    cap.supports_custom_passthrough = false;
 
-fn is_explicitly_non_reasoning(model_id: &str) -> bool {
+    let provider = ProviderKind::detect(base_url, model_id);
     let leaf = model_leaf(model_id);
-    leaf.starts_with("gpt-5-chat")
-        || leaf.starts_with("gpt-4o")
-        || leaf.starts_with("gpt-4.1")
-        || leaf == "gpt-4"
-        || leaf.starts_with("gpt-4-")
-        || leaf.starts_with("gpt-3.5")
-        || leaf.starts_with("claude-3-5")
-        || leaf.starts_with("claude-3.5")
-        || leaf.starts_with("claude-3-haiku")
-        || leaf.starts_with("claude-3-sonnet")
-        || leaf.starts_with("claude-3-opus")
-        || leaf.starts_with("gemini-1.")
-        || (leaf.starts_with("gemini-2.0") && !leaf.contains("thinking"))
+    if provider == ProviderKind::Nvidia && leaf.starts_with("kimi-k3") {
+        // NVIDIA NIM rejects `high`/`xhigh`/`max` on kimi-k3* (`Invalid request` 400)
+        // while accepting `low` and `medium` with native thinking active.
+        cap.kind = ReasoningKind::Levels;
+        cap.supported_levels = levels(&["low", "medium"]);
+        cap.default_level = Some("medium".to_owned());
+        cap.mandatory = true;
+        cap.supports_custom_passthrough = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,5 +1043,36 @@ mod tests {
             resolve_effort_for_capability(Some("none"), &glm).as_deref(),
             Some("disabled")
         );
+
+        let mut kimi_k3_nvidia = infer_reasoning_capability("moonshotai/kimi-k3.1-pro");
+        assert_eq!(kimi_k3_nvidia.kind, ReasoningKind::Levels);
+        assert_eq!(kimi_k3_nvidia.supported_levels, vec!["low", "high", "max"]);
+        assert!(kimi_k3_nvidia.mandatory);
+        assert!(infer_vision_support("moonshotai/kimi-k3.1-pro"));
+
+        apply_provider_reasoning_policy(
+            "https://integrate.api.nvidia.com/v1",
+            "moonshotai/kimi-k3.1-pro",
+            &mut kimi_k3_nvidia,
+        );
+        assert_eq!(kimi_k3_nvidia.supported_levels, vec!["low", "medium"]);
+        assert_eq!(kimi_k3_nvidia.default_level.as_deref(), Some("medium"));
+        assert!(!kimi_k3_nvidia.supports_custom_passthrough);
+        assert_eq!(
+            resolve_effort_for_capability(Some("medium"), &kimi_k3_nvidia).as_deref(),
+            Some("medium")
+        );
+        assert!(resolve_effort_for_capability(Some("high"), &kimi_k3_nvidia).is_none());
+        assert!(resolve_effort_for_capability(Some("xhigh"), &kimi_k3_nvidia).is_none());
+
+        let mut unknown_custom = ReasoningCapability::none();
+        apply_provider_reasoning_policy(
+            "https://custom-proxy.example/v1",
+            "my-custom-model",
+            &mut unknown_custom,
+        );
+        assert_eq!(unknown_custom.kind, ReasoningKind::None);
+        assert!(!unknown_custom.supports_custom_passthrough);
+        assert!(resolve_effort_for_capability(Some("xhigh"), &unknown_custom).is_none());
     }
 }

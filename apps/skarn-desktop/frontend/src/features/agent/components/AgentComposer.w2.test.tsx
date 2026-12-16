@@ -140,6 +140,20 @@ const MODELS: Model[] = [
     },
     supports_vision: false,
   },
+  {
+    id: 'moonshotai/kimi-k3.1-pro',
+    display_name: 'Kimi K3.1 Pro (NVIDIA)',
+    available: true,
+    tool_capability: 'supported',
+    reasoning_capability: {
+      kind: 'levels',
+      supported_levels: ['low', 'medium'],
+      default_level: 'medium',
+      mandatory: true,
+      supports_custom_passthrough: false,
+    },
+    supports_vision: true,
+  },
 ];
 
 function hydrateWithModel(activeModelId: string, sessionEffortA?: string | null, sessionEffortB?: string | null) {
@@ -380,26 +394,36 @@ describe('AgentComposer W2 — Dynamic Reasoning Effort & Clipboard Image Paste'
     expect(screen.getByTitle('Reasoning effort').textContent).toContain('Medium');
   });
 
-  it('supports custom passthrough effort values on Custom endpoints', async () => {
-    hydrateWithModel('custom/local-endpoint');
-    renderComposer();
+  it('hides speculative passthrough controls when kind === none and restricts Kimi K3.1 Pro on NVIDIA to genuine levels', async () => {
+    hydrateWithModel('custom/local-endpoint', 'xhigh');
+    const view = renderComposer();
 
-    fireEvent.click(screen.getByTitle('Custom reasoning passthrough'));
-    const input = screen.getByLabelText('Custom reasoning effort');
-    fireEvent.change(input, { target: { value: '8192' } });
-    fireEvent.submit(input.closest('form')!);
+    // No fake "Reasoning Passthrough" control or freeform custom input when kind === none.
+    expect(screen.queryByTitle(/Reasoning effort|Thinking|Custom reasoning passthrough/i)).toBeNull();
+    expect(screen.queryByLabelText('Custom reasoning effort')).toBeNull();
+    expect(agentStore.getSnapshot().reasoningEffort).toBe('');
 
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith('dispatch_command', {
-        envelope: expect.objectContaining({
-          payload: {
-            type: 'set_session_reasoning_effort',
-            payload: { session_id: SESSION_A, effort: '8192' },
-          },
-        }),
-      });
+    // Switch to NVIDIA Kimi K3.1 Pro: shows only genuine Low / Medium (Default), never High / XHigh / Off.
+    await act(async () => {
+      await agentStore.setSelectedModel('moonshotai/kimi-k3.1-pro');
     });
-    expect(agentStore.getSnapshot().reasoningEffort).toBe('8192');
+    view.rerender(
+      <AgentComposer
+        inFlight={false}
+        streamingActivityLevel={0}
+        permissionMode={agentStore.getSnapshot().permissionMode}
+        reasoningEffort={agentStore.getSnapshot().reasoningEffort}
+        promptHistory={[]}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Reasoning effort'));
+    const menu = screen.getByRole('menu');
+    expect(within(menu).getByText('Low')).toBeTruthy();
+    expect(within(menu).getByText('Medium')).toBeTruthy();
+    expect(within(menu).queryByText('High')).toBeNull();
+    expect(within(menu).queryByText('XHigh')).toBeNull();
+    expect(within(menu).queryByText('Off')).toBeNull();
+    expect(within(menu).queryByLabelText('Custom reasoning effort')).toBeNull();
   });
 
   it('pastes PNG/JPEG images from clipboard, renders thumbnail chips, avoids localStorage base64, and sends image-only turns', async () => {

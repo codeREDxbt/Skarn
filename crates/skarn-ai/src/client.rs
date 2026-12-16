@@ -137,26 +137,13 @@ impl PayloadAdaptation {
         };
         apply_provider_reasoning_policy(base_url, &req.model, &mut cap);
 
-        // OpenRouter models may be discovered dynamically with arbitrary ids; if family
-        // inference returned None, still forward normalized effort in OpenRouter's
-        // `reasoning` object and let HTTP 400 retry safety net drop it if unsupported.
-        let resolved_effort = if provider == ProviderKind::OpenRouter && cap.is_none() {
-            req.reasoning_effort
-                .as_deref()
-                .and_then(normalize_reasoning_effort)
-        } else if provider == ProviderKind::Ollama && cap.is_none() {
-            req.reasoning_effort
-                .as_deref()
-                .and_then(normalize_reasoning_effort)
-                .filter(|eff| eff != "none")
-        } else {
-            resolve_effort_for_capability(req.reasoning_effort.as_deref(), &cap)
-        };
+        let resolved_effort = resolve_effort_for_capability(req.reasoning_effort.as_deref(), &cap);
 
         let is_deepseek = provider == ProviderKind::DeepSeek;
         let is_glm = provider == ProviderKind::Glm;
-        let is_kimi_thinking =
-            leaf.starts_with("kimi-k2-thinking") || leaf.starts_with("kimi-k2.5");
+        let is_kimi_thinking = leaf.starts_with("kimi-k2-thinking")
+            || leaf.starts_with("kimi-k2.5")
+            || leaf.starts_with("kimi-k3");
         let is_openai_reasoning =
             provider == ProviderKind::OpenAi && cap.kind == ReasoningKind::Levels;
 
@@ -308,6 +295,31 @@ impl PayloadAdaptation {
         if !self.omit_temperature && lower.contains("temperature") {
             self.omit_temperature = true;
             return true;
+        }
+        // Some gateways (e.g. NVIDIA NIM `{"message":"Invalid request","type":"Bad Request","code":400}`)
+        // omit the rejected parameter name in 400/422 errors; strip active reasoning parameters safely.
+        let non_reasoning_failure = lower.contains("not found")
+            || lower.contains("bad model")
+            || lower.contains("unknown model")
+            || lower.contains("invalid model")
+            || lower.contains("context length")
+            || lower.contains("context_length")
+            || lower.contains("maximum context")
+            || lower.contains("tool_calls");
+        if !non_reasoning_failure {
+            if self.include_reasoning_effort {
+                self.include_reasoning_effort = false;
+                return true;
+            }
+            if self.include_openrouter_reasoning {
+                self.include_openrouter_reasoning = false;
+                return true;
+            }
+            if self.include_thinking_toggle || self.include_anthropic_budget {
+                self.include_thinking_toggle = false;
+                self.include_anthropic_budget = false;
+                return true;
+            }
         }
         false
     }
@@ -3634,8 +3646,11 @@ mod tests {
             .await;
 
         let client_fb = SkarnClient::new(&format!("{}/v1", server_fallback.uri()), "nvapi-secret");
-        let req_fb = ChatRequest::new("m", vec![ChatMessage::user("hi")])
-            .with_reasoning_effort(Some("standard".into()));
+        let req_fb = ChatRequest::new(
+            "minimaxai/minimax-m3.1-flash",
+            vec![ChatMessage::user("hi")],
+        )
+        .with_reasoning_effort(Some("standard".into()));
         let (tx_fb, _rx_fb) = mpsc::unbounded_channel();
         client_fb
             .stream_chat(req_fb, tx_fb)
@@ -3644,6 +3659,53 @@ mod tests {
         let recorded = server_fallback.received_requests().await.unwrap();
         let second_body: serde_json::Value = serde_json::from_slice(&recorded[1].body).unwrap();
         assert!(second_body.get("reasoning_effort").is_none());
+
+        // Opaque NVIDIA-style HTTP 400 ("Invalid request") also strips rejected reasoning_effort cleanly.
+        let opaque_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/integrate.api.nvidia.com/v1/chat/completions"))
+            .and(body_partial_json(
+                serde_json::json!({ "reasoning_effort": "medium" }),
+            ))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "message": "Invalid request",
+                "type": "Bad Request",
+                "code": 400
+            })))
+            .expect(1)
+            .mount(&opaque_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/integrate.api.nvidia.com/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body(&[
+                        content_chunk("opaque recovered"),
+                        finish_chunk("stop"),
+                    ])),
+            )
+            .expect(1)
+            .mount(&opaque_server)
+            .await;
+        let opaque_client = SkarnClient::new(
+            &format!("{}/integrate.api.nvidia.com/v1", opaque_server.uri()),
+            "nvapi-secret",
+        );
+        let req_opaque = ChatRequest::new(
+            "minimaxai/minimax-m3.1-flash",
+            vec![ChatMessage::user("hi")],
+        )
+        .with_reasoning_effort(Some("medium".into()));
+        let (tx_op, _rx_op) = mpsc::unbounded_channel();
+        opaque_client
+            .stream_chat(req_opaque, tx_op)
+            .await
+            .expect("opaque 400 fallback without reasoning_effort succeeds");
+        let op_recorded = opaque_server.received_requests().await.unwrap();
+        let op_second_body: serde_json::Value =
+            serde_json::from_slice(&op_recorded[1].body).unwrap();
+        assert!(op_second_body.get("reasoning_effort").is_none());
     }
 
     #[tokio::test]
@@ -4110,6 +4172,8 @@ mod tests {
         .await
         .unwrap();
 
+        // Unknown model on custom endpoint omits speculative reasoning_effort; NVIDIA Kimi K3.1 Pro
+        // permits genuine `medium`/`low` while omitting unsupported `high`/`xhigh`.
         let custom = SkarnClient::new(&format!("{}/custom-proxy/v1", server.uri()), "cust-key");
         custom
             .complete_chat(
@@ -4118,10 +4182,28 @@ mod tests {
             )
             .await
             .unwrap();
-        custom
+        let nvidia = SkarnClient::new(
+            &format!("{}/integrate.api.nvidia.com/v1", server.uri()),
+            "nvapi-key",
+        );
+        nvidia
             .complete_chat(
-                ChatRequest::new("my-custom-model", vec![ChatMessage::user("hi")])
-                    .with_reasoning_effort(Some("default".into())),
+                ChatRequest::new("moonshotai/kimi-k3.1-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("medium".into())),
+            )
+            .await
+            .unwrap();
+        nvidia
+            .complete_chat(
+                ChatRequest::new("moonshotai/kimi-k3.1-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("high".into())),
+            )
+            .await
+            .unwrap();
+        nvidia
+            .complete_chat(
+                ChatRequest::new("moonshotai/kimi-k3.1-pro", vec![ChatMessage::user("hi")])
+                    .with_reasoning_effort(Some("xhigh".into())),
             )
             .await
             .unwrap();
@@ -4155,8 +4237,10 @@ mod tests {
         assert!(bodies[7].get("reasoning_effort").is_none());
 
         assert_eq!(bodies[8]["thinking"]["type"], "disabled");
-        assert_eq!(bodies[9]["reasoning_effort"], "xhigh");
-        assert!(bodies[10].get("reasoning_effort").is_none()); // custom omits default
+        assert!(bodies[9].get("reasoning_effort").is_none()); // unknown custom model omitted
+        assert_eq!(bodies[10]["reasoning_effort"], "medium"); // NVIDIA kimi-k3.1-pro genuine medium
+        assert!(bodies[11].get("reasoning_effort").is_none()); // NVIDIA kimi-k3.1-pro omits high
+        assert!(bodies[12].get("reasoning_effort").is_none()); // NVIDIA kimi-k3.1-pro omits xhigh
     }
 
     #[tokio::test]

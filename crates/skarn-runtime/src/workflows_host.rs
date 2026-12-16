@@ -2272,7 +2272,7 @@ mod tests {
                 }
             }
         }
-        let _env_lock = crate::commands::API_KEY_ENV_LOCK
+        let _env_lock = crate::API_KEY_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _env_restore = EnvGuard {

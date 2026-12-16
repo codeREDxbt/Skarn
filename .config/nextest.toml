@@ -13,5 +13,5 @@ retries = 0
 max-threads = 1
 
 [[profile.ci.overrides]]
-filter = 'package(skarn-desktop) | package(skarn-settings)'
+filter = 'package(skarn-desktop) | package(skarn-settings) | (package(skarn-runtime) & test(/^workflows_host::/))'
 test-group = 'serial-desktop'

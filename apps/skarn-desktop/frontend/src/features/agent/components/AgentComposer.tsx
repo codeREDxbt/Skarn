@@ -466,7 +466,6 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
-  const [customEffortInput, setCustomEffortInput] = useState('');
   const [cursorPos, setCursorPos] = useState<number>(() => draft.selectionStart ?? draft.text.length);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
@@ -859,16 +858,30 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
             resolveModelId(snap) ?? snap.selectedModel,
           );
           const cap = modelReasoningCapability(matchedModel);
+          updateDraft({ text: args, selectionStart: args.length, selectionEnd: args.length });
+          setCursorPos(args.length);
+          if (cap.kind === 'none') {
+            toastStore.pushLocal('info', 'Current model does not expose configurable reasoning depth.');
+            break;
+          }
+          if (cap.kind === 'toggle') {
+            if (!cap.mandatory) {
+              agentStore.setReasoningEffort('enabled');
+              toastStore.pushLocal('info', 'Deepen enabled: thinking turned on.');
+            } else {
+              toastStore.pushLocal('info', 'Thinking is already always enabled on the current model.');
+            }
+            break;
+          }
           const options = getReasoningLevelOptions(cap);
           const highOption =
             options.find((opt) => opt.id.toLowerCase() === 'high') ??
             options.find((opt) => opt.id.toLowerCase() === 'xhigh') ??
             options[options.length - 1];
-          const highTarget = highOption?.id ?? 'high';
-          agentStore.setReasoningEffort(highTarget);
-          updateDraft({ text: args, selectionStart: args.length, selectionEnd: args.length });
-          setCursorPos(args.length);
-          toastStore.pushLocal('info', `Deepen enabled: reasoning effort set to ${highTarget}.`);
+          if (highOption) {
+            agentStore.setReasoningEffort(highOption.id);
+            toastStore.pushLocal('info', `Deepen enabled: reasoning effort set to ${highOption.id}.`);
+          }
           break;
         }
         case 'builtin:compact':
@@ -1688,37 +1701,12 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
         />
       )}
 
-      {/* Dynamic Reasoning Effort / Budget / Passthrough Dropdown */}
+      {/* Dynamic Reasoning Effort / Thinking Budget Dropdown (genuine provider-supported modes only) */}
       {activeMenu === 'effort' && effortControlVisible && reasoningCapability.kind !== 'toggle' && (
         <div id="composer-effort-menu" className="composer-floating-menu effort-menu scale-in-menu" role="menu">
           <div className="floating-menu-header">
-            {reasoningCapability.kind === 'budget'
-              ? 'Thinking Budget'
-              : reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none'
-              ? 'Reasoning Passthrough'
-              : 'Reasoning Effort'}
+            {reasoningCapability.kind === 'budget' ? 'Thinking Budget' : 'Reasoning Effort'}
           </div>
-          {reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none' && (
-            <button
-              type="button"
-              className={`floating-menu-item ${!effectiveEffort ? 'is-selected' : ''}`}
-              role="menuitem"
-              onClick={() => {
-                void agentStore.setReasoningEffort(null);
-                setActiveMenu(null);
-              }}
-            >
-              <Zap size={13} className="text-amber-400 flex-shrink-0" />
-              <div className="menu-item-text">
-                <div className="item-title-row">
-                  <span className="item-title">Default</span>
-                  <span className="effort-default-badge">Omit</span>
-                </div>
-                <div className="item-desc">Leave reasoning_effort unset on the request</div>
-              </div>
-              {!effectiveEffort && <Check size={13} className="menu-check text-ok" />}
-            </button>
-          )}
           {availableEffortOptions.map((opt) => {
             const isSelected = effectiveEffort?.toLowerCase() === opt.id.toLowerCase();
             return (
@@ -1744,35 +1732,6 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
               </button>
             );
           })}
-          {reasoningCapability.supports_custom_passthrough && (
-            <form
-              className="effort-custom-row"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const trimmedCustom = customEffortInput.trim();
-                if (!trimmedCustom) return;
-                void agentStore.setReasoningEffort(trimmedCustom);
-                setCustomEffortInput('');
-                setActiveMenu(null);
-              }}
-            >
-              <input
-                type="text"
-                className="effort-custom-input"
-                value={customEffortInput}
-                onChange={(event) => setCustomEffortInput(event.target.value)}
-                placeholder="Custom effort value…"
-                aria-label="Custom reasoning effort"
-              />
-              <button
-                type="submit"
-                className="effort-custom-apply"
-                disabled={!customEffortInput.trim()}
-              >
-                Set
-              </button>
-            </form>
-          )}
         </div>
       )}
 
@@ -2022,11 +1981,7 @@ const SessionAgentComposer: React.FC<AgentComposerProps> = ({
                   className="composer-pill effort-pill"
                   onClick={() => setActiveMenu((cur) => (cur === 'effort' ? null : 'effort'))}
                   title={
-                    reasoningCapability.kind === 'budget'
-                      ? 'Thinking budget'
-                      : reasoningCapability.supports_custom_passthrough && reasoningCapability.kind === 'none'
-                      ? 'Custom reasoning passthrough'
-                      : 'Reasoning effort'
+                    reasoningCapability.kind === 'budget' ? 'Thinking budget' : 'Reasoning effort'
                   }
                   aria-haspopup="menu"
                   aria-expanded={activeMenu === 'effort'}

@@ -1,0 +1,40 @@
+//! Shell-agnostic runtime crate for Skarn IDE.
+//!
+//! Owns session lifecycle (`SessionEngine`), materialized agent projections
+//! (`AgentsProjection`), monotonic event log + broadcast stream (`EventLog` /
+//! `RuntimeEvent`), workspace git/file/LSP/terminal/workflow orchestration,
+//! settings/preferences persistence, and `SkarnRuntime`.
+//!
+//! This crate has zero dependency on `tauri`, `wry`, `tao`, or any UI toolkit;
+//! shell-specific capabilities ride [`HostPlatformServices`] and subscribers
+//! observe [`SkarnRuntime::subscribe`].
+
+pub mod adapter;
+pub mod agents_preferences;
+pub mod agents_preview;
+pub mod async_rt;
+pub mod crash_log;
+pub mod events;
+pub mod explorer;
+pub mod hot_exit;
+pub mod lsp_bridge;
+pub mod mentions;
+pub mod security;
+pub mod sessions;
+pub mod state;
+pub mod terminal;
+pub mod workflow_broker;
+pub mod workflow_command;
+pub mod workflows_host;
+pub mod workflows_process;
+pub mod workspace;
+
+pub use events::{replay_after, AgentsProjection, RuntimeEvent};
+pub use state::{
+    default_reveal_in_file_explorer, validate_provider_base_url, AppSurface, CloseChoice,
+    CloseOutcome, EventLog, HostPlatformServices, NoopHostPlatformServices, SkarnRuntime,
+};
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static API_KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

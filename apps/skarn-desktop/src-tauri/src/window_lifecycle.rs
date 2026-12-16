@@ -2,6 +2,7 @@
 
 use crate::state::{CloseOutcome, DesktopState};
 use skarn_protocol::{ProtocolErrorDto, StartupMode};
+pub use skarn_runtime::AppSurface;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -18,29 +19,6 @@ const TRAY_MENU_OPEN_AGENTS: &str = "tray-open-agents";
 const TRAY_MENU_OPEN_EDITOR: &str = "tray-open-editor";
 #[cfg(not(test))]
 const TRAY_MENU_QUIT: &str = "tray-quit";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AppSurface {
-    Editor,
-    Agents,
-}
-
-impl AppSurface {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Editor => "editor",
-            Self::Agents => "agents",
-        }
-    }
-
-    pub fn from_persisted(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("agents") {
-            Self::Agents
-        } else {
-            Self::Editor
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct WindowLifecycleState {

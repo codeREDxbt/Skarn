@@ -1,27 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod adapter;
 mod agents_preferences;
 mod agents_preview;
 mod agents_window;
 mod commands;
-mod crash_log;
-mod events;
 mod explorer;
-mod hot_exit;
-mod lsp_bridge;
-mod mentions;
 mod security;
-mod sessions;
 mod state;
-mod terminal;
 mod updates;
 mod window_lifecycle;
-mod workflow_broker;
-mod workflow_command;
-mod workflows_host;
-mod workflows_process;
-mod workspace;
 
 use tauri::Manager;
 
@@ -155,10 +142,11 @@ fn main() {
     // Rotating panic records live in `%APPDATA%\skarn\logs\skarn.log`.
     // The hook never touches editor buffers: saving from an unwinding thread is
     // unsafe, so it logs that fact instead (see `crash_log`).
-    crash_log::install_panic_hook();
+    skarn_runtime::crash_log::install_panic_hook();
 
     log_boot("main() started");
     let state = state::DesktopState::new();
+    let prefs_state = agents_preferences::AgentPreferencesState::from_runtime(state.runtime());
     log_boot("DesktopState created");
     tauri::Builder::default()
         // Must be the first plugin: a second process (for example a double-click
@@ -191,7 +179,7 @@ fn main() {
                 .build(),
         )
         .manage(state)
-        .manage(agents_preferences::AgentPreferencesState::default())
+        .manage(prefs_state)
         .manage(agents_window::AgentsWindowState::default())
         .manage(window_lifecycle::WindowLifecycleState::default())
         // Peer window lifecycle:
@@ -313,6 +301,8 @@ fn main() {
             }
 
             let desktop = app.state::<state::DesktopState>().inner().clone();
+            desktop.bind_app(app.handle());
+            state::spawn_runtime_event_forwarder(&desktop, app.handle());
             if desktop.keep_running_in_tray() {
                 if let Err(err) = window_lifecycle::sync_tray_icon(app.handle(), true) {
                     log_boot(&format!("tray icon initialization failed: {}", err.message));
@@ -391,7 +381,7 @@ fn main() {
             |error| {
                 // No window and no IPC left to report through: write the rotating
                 // log and exit non-zero instead of panicking out of `main`.
-                crash_log::record_fatal(&format!("The desktop shell stopped: {error}"));
+                skarn_runtime::crash_log::record_fatal(&format!("The desktop shell stopped: {error}"));
                 std::process::exit(1);
             },
             |app| {

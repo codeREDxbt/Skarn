@@ -5991,29 +5991,20 @@ dependencies = [
 name = "skarn-desktop"
 version = "1.0.1"
 dependencies = [
- "git2",
- "portable-pty",
  "rfd 0.15.4",
  "serde",
  "serde_json",
  "skarn-ai",
  "skarn-core",
- "skarn-decision",
- "skarn-fs",
- "skarn-git",
- "skarn-lsp",
  "skarn-protocol",
+ "skarn-runtime",
  "skarn-settings",
- "skarn-workflow",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
- "url",
- "uuid",
- "windows-sys 0.61.2",
  "wiremock",
 ]
 
@@ -6074,6 +6065,31 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "skarn-runtime"
+version = "1.0.1"
+dependencies = [
+ "git2",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "skarn-ai",
+ "skarn-core",
+ "skarn-decision",
+ "skarn-fs",
+ "skarn-git",
+ "skarn-lsp",
+ "skarn-protocol",
+ "skarn-settings",
+ "skarn-workflow",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "wiremock",
 ]
 
 [[package]]

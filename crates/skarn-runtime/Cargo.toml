@@ -1,0 +1,42 @@
+[package]
+name = "skarn-runtime"
+description = "Shell-agnostic Skarn IDE runtime: session engine, agent/workflow/LSP/terminal/workspace orchestration, and broadcast event stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+url.workspace = true
+tokio.workspace = true
+portable-pty.workspace = true
+skarn-protocol.workspace = true
+skarn-settings.workspace = true
+skarn-ai.workspace = true
+skarn-core.workspace = true
+skarn-decision.workspace = true
+skarn-fs.workspace = true
+skarn-git.workspace = true
+skarn-lsp.workspace = true
+skarn-workflow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+wiremock.workspace = true
+tempfile = "3"
+git2.workspace = true

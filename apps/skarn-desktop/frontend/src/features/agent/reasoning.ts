@@ -8,8 +8,6 @@ export const EMPTY_REASONING_CAPABILITY: ReasoningCapabilityDto = {
   supports_custom_passthrough: false,
 };
 
-export const CUSTOM_PASSTHROUGH_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
-
 export type ReasoningLevelOption = {
   id: string;
   label: string;
@@ -46,7 +44,7 @@ export function modelReasoningCapability(model: Model | undefined): ReasoningCap
 }
 
 export function isReasoningControlVisible(capability: ReasoningCapabilityDto): boolean {
-  return capability.kind !== 'none' || capability.supports_custom_passthrough;
+  return capability.kind !== 'none';
 }
 
 /** Map legacy UI labels (`quick`/`standard`/`max`) onto native wire levels. */
@@ -75,9 +73,6 @@ export function selectableLevelsForCapability(capability: ReasoningCapabilityDto
           return lower !== 'none' && lower !== 'off' && lower !== 'disabled';
         })
       : base;
-  }
-  if (capability.supports_custom_passthrough) {
-    return [...CUSTOM_PASSTHROUGH_LEVELS];
   }
   return [];
 }
@@ -121,7 +116,7 @@ export function resolveEffectiveReasoningEffort(
   capability: ReasoningCapabilityDto | undefined,
 ): string | null {
   const cap = capability ?? EMPTY_REASONING_CAPABILITY;
-  if (cap.kind === 'none' && !cap.supports_custom_passthrough) {
+  if (cap.kind === 'none') {
     return null;
   }
 
@@ -161,9 +156,6 @@ export function resolveEffectiveReasoningEffort(
         const offLevel = levels.find((level) => level.toLowerCase() === 'none' || level.toLowerCase() === 'off');
         if (offLevel) return offLevel;
       }
-      if (cap.supports_custom_passthrough) {
-        return normalized;
-      }
     }
 
     if (cap.default_level) {
@@ -177,10 +169,5 @@ export function resolveEffectiveReasoningEffort(
     return medium ?? levels[0] ?? null;
   }
 
-  // Custom OpenAI-compatible passthrough (`kind === 'none' && supports_custom_passthrough === true`)
-  const normalized = normalizeLegacyEffort(effort, CUSTOM_PASSTHROUGH_LEVELS);
-  if (!normalized || normalized.toLowerCase() === 'none' || normalized.toLowerCase() === 'off') {
-    return cap.default_level ?? null;
-  }
-  return normalized;
+  return null;
 }

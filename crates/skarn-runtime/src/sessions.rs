@@ -143,11 +143,11 @@ const REQUEST_HISTORY_MESSAGES: usize = 20;
 /// tests pin a fixed key (`None` = first-run, never connected) so no test
 /// ever touches the real Credential Manager.
 #[derive(Clone)]
-pub(crate) enum ApiKeySource {
+pub enum ApiKeySource {
     Keyring,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Fixed(Option<String>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Mutable(Arc<Mutex<Result<Option<String>, ProtocolErrorDto>>>),
 }
 
@@ -189,9 +189,9 @@ impl ApiKeySource {
                 }
                 Ok(None)
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(key) => Ok(key.clone()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mutable(key) => key.lock().unwrap().clone(),
         }
     }
@@ -206,14 +206,14 @@ impl ApiKeySource {
                     ..Default::default()
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) => Err(ProtocolErrorDto {
                 code: "keyring_write_failed".into(),
                 message: "Cannot overwrite fixed test API key.".into(),
                 retryable: false,
                 ..Default::default()
             }),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mutable(slot) => {
                 *slot.lock().unwrap() = Ok(Some(value.to_owned()));
                 Ok(())
@@ -231,9 +231,9 @@ impl ApiKeySource {
                     ..Default::default()
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) => Ok(()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Mutable(slot) => {
                 *slot.lock().unwrap() = Ok(None);
                 Ok(())
@@ -244,7 +244,7 @@ impl ApiKeySource {
     pub(crate) fn is_test_override(&self) -> bool {
         match self {
             Self::Keyring => false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) | Self::Mutable(_) => true,
         }
     }
@@ -256,14 +256,14 @@ impl ApiKeySource {
 #[derive(Clone)]
 pub(crate) enum DecisionKeyStore {
     Keyring,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     InMemory(Arc<Mutex<BTreeMap<DecisionProviderKindDto, String>>>),
 }
 
 impl DecisionKeyStore {
     fn from_api_source(source: &ApiKeySource) -> Self {
         if source.is_test_override() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 return Self::InMemory(Arc::new(Mutex::new(BTreeMap::new())));
             }
@@ -303,7 +303,7 @@ impl DecisionKeyStore {
                     }),
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::InMemory(map) => Ok(map
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -357,7 +357,7 @@ impl DecisionKeyStore {
                     ..Default::default()
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::InMemory(map) => {
                 map.lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -395,7 +395,7 @@ impl DecisionKeyStore {
                     ..Default::default()
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::InMemory(map) => {
                 map.lock().unwrap_or_else(|p| p.into_inner()).remove(&kind);
                 Ok(())
@@ -437,7 +437,7 @@ struct PersistedToolProbeCacheFile {
 }
 
 #[derive(Default)]
-pub(crate) struct ToolCapabilityCache {
+pub struct ToolCapabilityCache {
     entries: Mutex<HashMap<(String, String), CachedCapabilityEntry>>,
     provider_entries: Mutex<HashMap<(String, String), CachedCapabilityEntry>>,
     cache_path: Mutex<Option<PathBuf>>,
@@ -853,7 +853,7 @@ pub(crate) type SyncGrantsHook = Arc<dyn Fn(&[ScopedGrantEntry]) + Send + Sync>;
 /// The Z3 session engine. Every mutation locks [`EngineInner`] briefly on
 /// the calling thread — never across an await (the relays only call the
 /// `finish_*`/`set_*` seams between awaits).
-pub(crate) struct SessionEngine {
+pub struct SessionEngine {
     inner: Mutex<EngineInner>,
     /// Serializes dispatch, queue claims, and decisions without holding the model lock over I/O.
     operations: Mutex<()>,
@@ -2656,7 +2656,7 @@ impl SessionEngine {
         Arc::clone(&self.tool_capability_cache)
     }
 
-    pub(crate) fn catalog_models(&self) -> Vec<Model> {
+    pub fn catalog_models(&self) -> Vec<Model> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2824,7 +2824,7 @@ impl SessionEngine {
             .collect()
     }
 
-    pub(crate) fn active_model_id(&self) -> Option<String> {
+    pub fn active_model_id(&self) -> Option<String> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3007,10 +3007,9 @@ impl SessionEngine {
         }
     }
 
-    pub(crate) fn handoff_session_model<R: tauri::Runtime>(
+    pub(crate) fn handoff_session_model(
         &self,
         log: &EventLog,
-        app: &tauri::AppHandle<R>,
         session_id: &SessionId,
         target_model_id: &str,
         compact: bool,
@@ -3070,7 +3069,7 @@ impl SessionEngine {
             (recorded_event, durable)
         };
         if let Some(ref ev) = recorded_event {
-            self.persist_and_emit_handoff(log, app, session_id, ev, request_id);
+            self.persist_and_emit_handoff(log, session_id, ev, request_id);
         } else if should_flush {
             self.flush_session(session_id);
         }
@@ -3279,10 +3278,9 @@ impl SessionEngine {
         .unwrap_or_else(|_| skarn_ai::extractive_handoff_summary(conversation, todos))
     }
 
-    fn persist_and_emit_handoff<R: tauri::Runtime>(
+    fn persist_and_emit_handoff(
         &self,
         log: &EventLog,
-        app: &tauri::AppHandle<R>,
         session_id: &SessionId,
         event: &skarn_ai::ModelHandoffEvent,
         request_id: Option<RequestId>,
@@ -3317,7 +3315,6 @@ impl SessionEngine {
         let dto = scrub_serializable(handoff_event_dto(event), &keys);
         let context_usage = self.session_context_usage(session_id);
         log.record_session(
-            app,
             FrontendEvent::SessionModelHandedOff(SessionModelHandedOffDto {
                 session_id: session_id.clone(),
                 handoff: dto,
@@ -3761,10 +3758,9 @@ impl SessionEngine {
     /// message must be an existing user turn with a recorded dispatch path;
     /// a live turn or an unknown/non-user message is refused without
     /// touching the transcript.
-    pub(crate) fn retry_message<R: tauri::Runtime>(
+    pub(crate) fn retry_message(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         session_id: SessionId,
         message_id: MessageId,
@@ -3784,7 +3780,7 @@ impl SessionEngine {
             .is_none_or(|session| session.durable)
         {
             let request_id = RequestId::new(Uuid::new_v4().to_string()).expect("uuid is valid");
-            self.retry_durable_message(log, app, request_id.clone(), session_id, message_id)?;
+            self.retry_durable_message(log, request_id.clone(), session_id, message_id)?;
             return Ok(request_id);
         }
         let (spec, text) = {
@@ -3827,7 +3823,6 @@ impl SessionEngine {
         match spec {
             RetrySpec::Chat { model_id } => self.send_chat_inner(
                 log,
-                app,
                 Some(session_id.clone()),
                 request_id.clone(),
                 ChatRequestDto {
@@ -3845,7 +3840,6 @@ impl SessionEngine {
                 temperature,
             } => self.send_agent_inner(
                 log,
-                app,
                 Some(session_id.clone()),
                 request_id.clone(),
                 skarn_protocol::AgentRequestDto {
@@ -3870,10 +3864,9 @@ impl SessionEngine {
     // SendChat
     // -----------------------------------------------------------------
 
-    pub(crate) fn send_chat<R: tauri::Runtime>(
+    pub(crate) fn send_chat(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         request_id: RequestId,
         payload: ChatRequestDto,
@@ -3889,14 +3882,7 @@ impl SessionEngine {
         if self.send_duplicate(&request_id, &identity)? {
             return Ok(());
         }
-        self.send_chat_inner(
-            log,
-            app,
-            envelope_session,
-            request_id.clone(),
-            payload,
-            None,
-        )?;
+        self.send_chat_inner(log, envelope_session, request_id.clone(), payload, None)?;
         self.accepted_sends
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3904,10 +3890,9 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn send_chat_inner<R: tauri::Runtime>(
+    fn send_chat_inner(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         request_id: RequestId,
         payload: ChatRequestDto,
@@ -3991,20 +3976,13 @@ impl SessionEngine {
             )
         };
         if let Some(ev) = recorded_handoff {
-            self.persist_and_emit_handoff(
-                &log,
-                &app,
-                &payload.session_id,
-                &ev,
-                Some(request_id.clone()),
-            );
+            self.persist_and_emit_handoff(&log, &payload.session_id, &ev, Some(request_id.clone()));
         }
         let (turn_id, message_id, request, cancel_rx) = conversation;
 
-        tauri::async_runtime::spawn(chat_relay(ChatRelayCtx {
+        crate::async_rt::spawn(chat_relay(ChatRelayCtx {
             log,
             engine: Arc::clone(self),
-            app,
             request_id,
             session_id: payload.session_id,
             turn_id,
@@ -4021,10 +3999,9 @@ impl SessionEngine {
     // SendAgent
     // -----------------------------------------------------------------
 
-    pub(crate) fn send_agent<R: tauri::Runtime>(
+    pub(crate) fn send_agent(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         request_id: RequestId,
         payload: skarn_protocol::AgentRequestDto,
@@ -4050,14 +4027,7 @@ impl SessionEngine {
         if self.send_duplicate(&request_id, &identity)? {
             return Ok(());
         }
-        self.send_agent_inner(
-            log,
-            app,
-            envelope_session,
-            request_id.clone(),
-            payload,
-            None,
-        )?;
+        self.send_agent_inner(log, envelope_session, request_id.clone(), payload, None)?;
         self.accepted_sends
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4081,10 +4051,9 @@ impl SessionEngine {
         }
     }
 
-    pub(crate) fn queue_agent<R: tauri::Runtime>(
+    pub(crate) fn queue_agent(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         request_id: RequestId,
         request: skarn_protocol::AgentRequestDto,
@@ -4125,15 +4094,14 @@ impl SessionEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(request_id, identity);
         }
-        self.publish_queue(&log, &app, &request.session_id);
-        self.kick_queue(log, app, &request.session_id);
+        self.publish_queue(&log, &request.session_id);
+        self.kick_queue(log, &request.session_id);
         Ok(())
     }
 
-    pub(crate) fn mutate_queue<R: tauri::Runtime>(
+    pub(crate) fn mutate_queue(
         &self,
         log: &EventLog,
-        app: &tauri::AppHandle<R>,
         session_id: &SessionId,
         mutation: QueueMutation,
     ) -> Result<(), ProtocolErrorDto> {
@@ -4206,16 +4174,11 @@ impl SessionEngine {
             }
         }
         drop(inner);
-        self.publish_queue(log, app, session_id);
+        self.publish_queue(log, session_id);
         Ok(())
     }
 
-    fn publish_queue<R: tauri::Runtime>(
-        &self,
-        log: &EventLog,
-        app: &tauri::AppHandle<R>,
-        session_id: &SessionId,
-    ) {
+    fn publish_queue(&self, log: &EventLog, session_id: &SessionId) {
         let queue = self
             .inner
             .lock()
@@ -4230,7 +4193,6 @@ impl SessionEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             log.record_session(
-                app,
                 FrontendEvent::AgentQueueChanged(scrub_serializable(
                     AgentQueueChangedDto {
                         session_id: session_id.clone(),
@@ -4245,12 +4207,7 @@ impl SessionEngine {
     }
 
     /// Claims and starts at most one head. Terminal relays are the only automatic drain trigger.
-    pub(crate) fn kick_queue<R: tauri::Runtime>(
-        self: &Arc<Self>,
-        log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
-        session_id: &SessionId,
-    ) {
+    pub(crate) fn kick_queue(self: &Arc<Self>, log: Arc<EventLog>, session_id: &SessionId) {
         let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
         let item = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -4269,7 +4226,7 @@ impl SessionEngine {
             item.status = AgentQueueStatusDto::Starting;
             item.clone()
         };
-        self.publish_queue(&log, &app, session_id);
+        self.publish_queue(&log, session_id);
         // Recheck trust at execution, not just enqueue time. Credentials/model are checked by send.
         let result = if !self.queue_allowed.load(Ordering::SeqCst) {
             Err(ProtocolErrorDto {
@@ -4283,7 +4240,6 @@ impl SessionEngine {
         } else {
             self.send_agent_inner(
                 Arc::clone(&log),
-                app.clone(),
                 Some(session_id.clone()),
                 item.request_id.clone(),
                 item.request,
@@ -4307,13 +4263,12 @@ impl SessionEngine {
                 }
             }
         }
-        self.publish_queue(&log, &app, session_id);
+        self.publish_queue(&log, session_id);
     }
 
-    fn send_agent_inner<R: tauri::Runtime>(
+    fn send_agent_inner(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         envelope_session: Option<SessionId>,
         request_id: RequestId,
         payload: skarn_protocol::AgentRequestDto,
@@ -4488,13 +4443,7 @@ impl SessionEngine {
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
         if let Some(ev) = transition.recorded_event {
-            self.persist_and_emit_handoff(
-                &log,
-                &app,
-                &payload.session_id,
-                &ev,
-                Some(request_id.clone()),
-            );
+            self.persist_and_emit_handoff(&log, &payload.session_id, &ev, Some(request_id.clone()));
         }
         let perm_mode = permission_mode_from_dto(payload.mode);
         let effective_local_only = self.trust.effective_local_only();
@@ -4516,7 +4465,6 @@ impl SessionEngine {
         conversation.extend(tail);
         self.flush_session(&payload.session_id);
         log.record_session(
-            &app,
             FrontendEvent::RulesLoaded(rules_dto),
             Some(request_id.clone()),
             payload.session_id.clone(),
@@ -4614,7 +4562,7 @@ impl SessionEngine {
         let (events_tx, events_rx) = mpsc::unbounded_channel::<skarn_ai::AgentEvent>();
         // The loop spawns on tauri's async runtime; the decision sender
         // stays here (parked in the active map) for `AgentDecision`.
-        let tokio_handle = tauri::async_runtime::handle().inner().clone();
+        let tokio_handle = crate::async_rt::handle();
         let (decision_tx, join) =
             skarn_ai::spawn_agent_turn(&tokio_handle, input, chat, tools, events_tx);
         {
@@ -4632,11 +4580,10 @@ impl SessionEngine {
             );
         }
 
-        self.ensure_subagent_relay(Arc::clone(&log), app.clone());
-        tauri::async_runtime::spawn(agent_relay(AgentRelayCtx {
+        self.ensure_subagent_relay(Arc::clone(&log));
+        crate::async_rt::spawn(agent_relay(AgentRelayCtx {
             log,
             engine: Arc::clone(self),
-            app,
             request_id,
             session_id: payload.session_id,
             turn_id,
@@ -4650,11 +4597,7 @@ impl SessionEngine {
 
     /// Take the runtime's one event receiver and start the session relay.
     /// Called by the first agent turn; later turns reuse the running relay.
-    fn ensure_subagent_relay<R: tauri::Runtime>(
-        self: &Arc<Self>,
-        log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
-    ) {
+    fn ensure_subagent_relay(self: &Arc<Self>, log: Arc<EventLog>) {
         let receiver = self
             .subagent_events
             .lock()
@@ -4663,10 +4606,9 @@ impl SessionEngine {
         let Some(events_rx) = receiver else {
             return;
         };
-        tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log,
             engine: Arc::clone(self),
-            app,
             events_rx,
         }));
     }
@@ -4679,10 +4621,9 @@ impl SessionEngine {
     /// The host-facing spawn tool (Phase 9c) calls this seam; keeping the
     /// relay here means every consumer gets the same event contract.
     #[allow(dead_code)]
-    pub(crate) fn spawn_background_subagent<R: tauri::Runtime, F>(
+    pub(crate) fn spawn_background_subagent<F>(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         request: skarn_ai::SpawnRequest,
         work: F,
     ) -> Result<skarn_ai::SubagentHandle, skarn_ai::SpawnError>
@@ -4692,13 +4633,12 @@ impl SessionEngine {
         let child_id = request.child_id.clone();
         let handle = self.subagents.spawn_background(request, work)?;
         let runtime = self.subagents.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::async_rt::spawn(async move {
             if let Some(completion) = runtime.wait_for_child(&child_id).await {
                 let Ok(parent) = SessionId::new(completion.parent_session.clone()) else {
                     return;
                 };
                 log.record_session(
-                    &app,
                     FrontendEvent::SubagentCompleted(subagent_completed_dto(completion)),
                     None,
                     parent,
@@ -5159,10 +5099,9 @@ impl SessionEngine {
     /// Rewind the session to just before `message_id` and re-send that user
     /// message as a new turn. The rewritten transcript drops the abandoned
     /// branch; the full history of *other* sessions is untouched.
-    fn retry_durable_message<R: tauri::Runtime>(
+    fn retry_durable_message(
         self: &Arc<Self>,
         log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
         request_id: RequestId,
         session_id: SessionId,
         message_id: MessageId,
@@ -5263,7 +5202,6 @@ impl SessionEngine {
         self.flush_session(&session_id);
         self.send_agent(
             log,
-            app,
             Some(session_id.clone()),
             request_id,
             skarn_protocol::AgentRequestDto {
@@ -5290,11 +5228,7 @@ impl SessionEngine {
     /// `ModelsChanged` + `SkarnStatusChanged`. A missing key or a failed
     /// probe is a quiet `Disconnected` (never fabricates a catalog and never
     /// overwrites an explicit persisted model selection).
-    pub(crate) async fn connect_probe<R: tauri::Runtime>(
-        self: &Arc<Self>,
-        log: Arc<EventLog>,
-        app: tauri::AppHandle<R>,
-    ) {
+    pub(crate) async fn connect_probe(self: &Arc<Self>, log: Arc<EventLog>) {
         let key = match self.fetch_api_key() {
             Ok(key) => key,
             Err(err) => {
@@ -5314,13 +5248,12 @@ impl SessionEngine {
                 }
                 let active = self.active_model_id();
                 log.record(
-                    &app,
                     status_changed_with_error(ConnectionStatus::Disconnected, &active, reason),
                     None,
                 );
                 if is_keyring_err {
                     log.record(
-                        &app,
+
                         FrontendEvent::Toast(ToastDto {
                             severity: ToastSeverity::Warning,
                             message: "Saved API key could not be read from Windows Credential Manager — click Connect to re-enter it.".into(),
@@ -5351,7 +5284,6 @@ impl SessionEngine {
                 }
                 let active = self.active_model_id();
                 log.record(
-                    &app,
                     status_changed_with_error(
                         ConnectionStatus::Disconnected,
                         &active,
@@ -5373,7 +5305,6 @@ impl SessionEngine {
                 }
                 let active = self.active_model_id();
                 log.record(
-                    &app,
                     status_changed_with_error(
                         ConnectionStatus::Disconnected,
                         &active,
@@ -5400,7 +5331,6 @@ impl SessionEngine {
             active_model
         };
         log.record(
-            &app,
             FrontendEvent::ModelsChanged(ModelsDto {
                 models: self.models_dto(),
                 discovered_models: self.discovered_models_dto(),
@@ -5409,7 +5339,6 @@ impl SessionEngine {
             None,
         );
         log.record(
-            &app,
             status_changed(ConnectionStatus::Connected, &active_model),
             None,
         );
@@ -5613,7 +5542,7 @@ impl SessionEngine {
     /// - Refuses retired/unavailable models (e.g. HTTP 410 models).
     /// - Refuses an active fallback model that disappeared from a non-empty
     ///   discovered catalog instead of silently swapping it.
-    pub(crate) fn resolve_model_for_dispatch(
+    pub fn resolve_model_for_dispatch(
         &self,
         preferred: Option<&str>,
     ) -> Result<Model, ProtocolErrorDto> {
@@ -5685,7 +5614,7 @@ impl SessionEngine {
             .map(str::to_owned);
         from_settings.or_else(|| match self.config.key_source {
             ApiKeySource::Keyring => skarn_settings::keyring::brave_key_get().ok().flatten(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             ApiKeySource::Fixed(_) | ApiKeySource::Mutable(_) => None,
         })
     }
@@ -5695,10 +5624,9 @@ impl SessionEngine {
 // The chat relay
 // ---------------------------------------------------------------------------
 
-struct ChatRelayCtx<R: tauri::Runtime> {
+struct ChatRelayCtx {
     log: Arc<EventLog>,
     engine: Arc<SessionEngine>,
-    app: tauri::AppHandle<R>,
     request_id: RequestId,
     session_id: SessionId,
     turn_id: TurnId,
@@ -5715,11 +5643,10 @@ struct ChatRelayCtx<R: tauri::Runtime> {
 /// terminal event and always joins the subtask — an error that never
 /// reached the channel is still surfaced (`ChatFailed`), a cancel is
 /// silent, and the partial bubble is preserved either way.
-async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
+async fn chat_relay(ctx: ChatRelayCtx) {
     let ChatRelayCtx {
         log,
         engine,
-        app,
         request_id,
         session_id,
         turn_id,
@@ -5736,7 +5663,7 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
     // (the SSE connection closes), and the subtask resolves `None` so the
     // relay stays silent about the cancel.
     let wire_model_id = request.model.clone();
-    let stream = tauri::async_runtime::spawn(async move {
+    let stream = crate::async_rt::spawn(async move {
         tokio::select! {
             _ = cancel_rx.changed() => None,
             result = client.stream_chat(request, events_tx) => Some(result),
@@ -5769,7 +5696,6 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
                 text.push_str(&delta);
                 delta_seq += 1;
                 log.record_session(
-                    &app,
                     FrontendEvent::ChatDelta(ChatDeltaDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -5801,7 +5727,6 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
         text.push_str(&tail);
         delta_seq += 1;
         log.record_session(
-            &app,
             FrontendEvent::ChatDelta(ChatDeltaDto {
                 request_id: request_id.clone(),
                 session_id: session_id.clone(),
@@ -5846,7 +5771,6 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
                 None,
             );
             log.record_session(
-                &app,
                 FrontendEvent::ChatCompleted(ChatCompletedDto {
                     request_id: request_id.clone(),
                     session_id: session_id.clone(),
@@ -5879,7 +5803,6 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
             error.message = redact_with_keys(&error.message, &keys);
             engine.finish_chat(&request_id, &session_id, assistant, Some(error.clone()));
             log.record_session(
-                &app,
                 FrontendEvent::ChatFailed(ChatFailedDto {
                     request_id: request_id.clone(),
                     session_id: session_id.clone(),
@@ -5905,7 +5828,6 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
             };
             engine.finish_chat(&request_id, &session_id, assistant, None);
             log.record_session(
-                &app,
                 FrontendEvent::ChatCompleted(ChatCompletedDto {
                     request_id: request_id.clone(),
                     session_id: session_id.clone(),
@@ -5921,17 +5843,16 @@ async fn chat_relay<R: tauri::Runtime>(ctx: ChatRelayCtx<R>) {
             );
         }
     }
-    tauri::async_runtime::spawn_blocking(move || engine.kick_queue(log, app, &session_id));
+    crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
 }
 
 // ---------------------------------------------------------------------------
 // The agent relay
 // ---------------------------------------------------------------------------
 
-struct AgentRelayCtx<R: tauri::Runtime> {
+struct AgentRelayCtx {
     log: Arc<EventLog>,
     engine: Arc<SessionEngine>,
-    app: tauri::AppHandle<R>,
     request_id: RequestId,
     session_id: SessionId,
     turn_id: TurnId,
@@ -5948,11 +5869,10 @@ struct AgentRelayCtx<R: tauri::Runtime> {
 /// round); the last `ToolCallStarted` names the card in
 /// `ApprovalNeeded`; `TurnDone` finalizes the transcript, clears the
 /// parked approval, and emits the summary footer.
-async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
+async fn agent_relay(ctx: AgentRelayCtx) {
     let AgentRelayCtx {
         log,
         engine,
-        app,
         request_id,
         session_id,
         turn_id,
@@ -6003,7 +5923,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             delta_seq += 1;
             let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
             log.record_session(
-                &app,
                 FrontendEvent::ChatDelta(ChatDeltaDto {
                     request_id: request_id.clone(),
                     session_id: session_id.clone(),
@@ -6025,7 +5944,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 }
                 let (phase, tool_name) = map_state(&state);
                 log.record_session(
-                    &app,
                     FrontendEvent::AgentStateChanged(AgentStateDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6046,7 +5964,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 delta_seq += 1;
                 let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
                 log.record_session(
-                    &app,
                     FrontendEvent::ChatDelta(ChatDeltaDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6081,7 +5998,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                     }
                 }
                 log.record_session(
-                    &app,
                     FrontendEvent::ToolCallStarted(ToolCallStartedDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6125,7 +6041,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                     }
                 }
                 log.record_session(
-                    &app,
                     FrontendEvent::ToolResult(ToolResultDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6192,7 +6107,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                     tool_name.clone(),
                 );
                 log.record_session(
-                    &app,
                     FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6216,7 +6130,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             skarn_ai::AgentEvent::PlanChanged { phase, plan } => {
                 engine.sync_plan_store(&session_id);
                 log.record_session(
-                    &app,
                     FrontendEvent::PlanStateChanged(PlanStateDto {
                         session_id: session_id.clone(),
                         phase: plan_phase_dto(phase),
@@ -6231,7 +6144,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             skarn_ai::AgentEvent::TodosChanged(todos) => {
                 engine.sync_plan_store(&session_id);
                 log.record_session(
-                    &app,
                     FrontendEvent::TodosChanged(TodosDto {
                         session_id: session_id.clone(),
                         todos: todos
@@ -6246,7 +6158,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             skarn_ai::AgentEvent::DecisionTrace(trace) => {
                 engine.record_decision_telemetry(&trace);
                 log.record_session(
-                    &app,
                     FrontendEvent::DecisionTrace(decision_trace_dto(
                         &request_id,
                         &session_id,
@@ -6303,7 +6214,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                         .insert(approval_id_dto.clone(), timeout.clone());
                 }
                 log.record_session(
-                    &app,
                     FrontendEvent::QuestionCountdownUpdated(QuestionCountdownUpdatedDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6319,7 +6229,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 engine.sync_persisted_grants();
                 let grants: Vec<ScopedGrantDto> = entries.iter().map(scoped_grant_dto).collect();
                 log.record_session(
-                    &app,
                     FrontendEvent::ScopedGrantsChanged(ScopedGrantsChangedDto {
                         session_id: Some(session_id.clone()),
                         grants,
@@ -6331,7 +6240,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             skarn_ai::AgentEvent::TurnCheckpointRecorded(manifest) => {
                 let summary = engine.record_turn_checkpoint(&session_id, &manifest);
                 log.record_session(
-                    &app,
                     FrontendEvent::TurnCheckpointUpdated(summary),
                     Some(request_id.clone()),
                     session_id.clone(),
@@ -6349,7 +6257,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                     other => (other.to_string(), None),
                 };
                 log.record_session(
-                    &app,
                     FrontendEvent::AgentCompactionFailed(AgentCompactionFailedDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6417,7 +6324,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                 if final_text.is_empty() && !report.final_message.trim().is_empty() {
                     let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
                     log.record_session(
-                        &app,
                         FrontendEvent::ChatDelta(ChatDeltaDto {
                             request_id: request_id.clone(),
                             session_id: session_id.clone(),
@@ -6431,7 +6337,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
                     );
                 }
                 log.record_session(
-                    &app,
                     FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6466,7 +6371,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             delta_seq += 1;
             let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
             log.record_session(
-                &app,
                 FrontendEvent::ChatDelta(ChatDeltaDto {
                     request_id: request_id.clone(),
                     session_id: session_id.clone(),
@@ -6561,7 +6465,6 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
         );
         let context_usage = engine.session_context_usage(&session_id);
         log.record_session(
-            &app,
             FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
                 request_id: request_id.clone(),
                 session_id: session_id.clone(),
@@ -6581,17 +6484,16 @@ async fn agent_relay<R: tauri::Runtime>(ctx: AgentRelayCtx<R>) {
             session_id.clone(),
         );
     }
-    tauri::async_runtime::spawn_blocking(move || engine.kick_queue(log, app, &session_id));
+    crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
 }
 
 // ---------------------------------------------------------------------------
 // The subagent relay (completions + child cards)
 // ---------------------------------------------------------------------------
 
-struct SubagentRelayCtx<R: tauri::Runtime> {
+struct SubagentRelayCtx {
     log: Arc<EventLog>,
     engine: Arc<SessionEngine>,
-    app: tauri::AppHandle<R>,
     events_rx: mpsc::Receiver<skarn_ai::SubagentEvent>,
 }
 
@@ -6658,9 +6560,8 @@ fn redact_with_keys(text: &str, keys: &[String]) -> String {
     skarn_ai::scrub_image_data_urls(&buffer.push(text, "", true))
 }
 
-fn emit_subagent_delta<R: tauri::Runtime>(
+fn emit_subagent_delta(
     log: &EventLog,
-    app: &tauri::AppHandle<R>,
     identity: &(String, String, String),
     buffer: &mut SubagentDeltaBuffer,
     text: String,
@@ -6673,7 +6574,6 @@ fn emit_subagent_delta<R: tauri::Runtime>(
     };
     buffer.sequence += 1;
     log.record_session(
-        app,
         FrontendEvent::SubagentActivity(SubagentActivityDto::Delta {
             child_id: identity.1.clone(),
             parent_session_id: parent.clone(),
@@ -6686,10 +6586,9 @@ fn emit_subagent_delta<R: tauri::Runtime>(
     );
 }
 
-fn flush_subagent_deltas<R: tauri::Runtime>(
+fn flush_subagent_deltas(
     buffers: &mut SubagentDeltaBuffers,
     log: &EventLog,
-    app: &tauri::AppHandle<R>,
     child: Option<(&str, &str)>,
     key: &str,
 ) {
@@ -6698,7 +6597,7 @@ fn flush_subagent_deltas<R: tauri::Runtime>(
             return true;
         }
         let text = buffer.push("", key, true);
-        emit_subagent_delta(log, app, identity, buffer, text);
+        emit_subagent_delta(log, identity, buffer, text);
         false
     });
 }
@@ -6706,11 +6605,10 @@ fn flush_subagent_deltas<R: tauri::Runtime>(
 /// Map the shared runtime's events onto the normal session stream. A
 /// completion lands in the roster once (the frontend dedupes by child id) and
 /// a child card parks on the same approval rail as the parent's own cards.
-async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
+async fn subagent_relay(ctx: SubagentRelayCtx) {
     let SubagentRelayCtx {
         log,
         engine,
-        app,
         mut events_rx,
     } = ctx;
     let mut delta_buffers = SubagentDeltaBuffers::new();
@@ -6788,7 +6686,6 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                 flush_subagent_deltas(
                     &mut delta_buffers,
                     &log,
-                    &app,
                     Some((&completion.parent_session, &completion.child_id)),
                     &api_key,
                 );
@@ -6802,7 +6699,7 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                     artifact.kind = redact_with_keys(&artifact.kind, &keys);
                     artifact.path = redact_with_keys(&artifact.path, &keys);
                 }
-                log.record_session(&app, FrontendEvent::SubagentCompleted(dto), None, parent);
+                log.record_session(FrontendEvent::SubagentCompleted(dto), None, parent);
             }
             skarn_ai::SubagentEvent::Activity(activity) => {
                 if let skarn_ai::SubagentActivityKind::Delta {
@@ -6820,7 +6717,7 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                     let buffer = delta_buffers.entry(identity.clone()).or_default();
                     buffer.keys = keys.clone();
                     let text = buffer.push(text, &api_key, false);
-                    emit_subagent_delta(&log, &app, &identity, buffer, text);
+                    emit_subagent_delta(&log, &identity, buffer, text);
                     continue;
                 }
                 let child_id = activity.child_id.clone();
@@ -6831,7 +6728,6 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                     continue;
                 };
                 log.record_session(
-                    &app,
                     FrontendEvent::SubagentActivity(activity),
                     RequestId::new(child_id).ok(),
                     parent,
@@ -6849,7 +6745,6 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                 flush_subagent_deltas(
                     &mut delta_buffers,
                     &log,
-                    &app,
                     Some((&parent_session, &child_id)),
                     &api_key,
                 );
@@ -6857,7 +6752,6 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                     continue;
                 };
                 log.record_session(
-                    &app,
                     FrontendEvent::SubagentCancelled(SubagentCancelledDto {
                         child_id: child_id.clone(),
                         parent_session_id: parent.clone(),
@@ -6910,7 +6804,6 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
                 let (action_class_dto, risk_dto) =
                     pending_card_classification(&card, engine.trust.is_trusted());
                 log.record_session(
-                    &app,
                     FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
                         request_id: request_id.clone(),
                         session_id: session_id.clone(),
@@ -6944,7 +6837,7 @@ async fn subagent_relay<R: tauri::Runtime>(ctx: SubagentRelayCtx<R>) {
             for buffer in delta_buffers.values_mut() {
                 buffer.keys = keys.clone();
             }
-            flush_subagent_deltas(&mut delta_buffers, &log, &app, None, &api_key);
+            flush_subagent_deltas(&mut delta_buffers, &log, None, &api_key);
         }
     }
 }
@@ -7930,10 +7823,7 @@ pub(crate) fn model_dto(model: &Model) -> ModelDto {
 /// reconnects (canonicalizing casing if matched). Only pick an initial default
 /// when there is genuinely no prior selection, preferring chat-capable,
 /// tool-verified, available models.
-pub(crate) fn reconcile_catalog_active_model(
-    current: Option<String>,
-    models: &[Model],
-) -> Option<String> {
+pub fn reconcile_catalog_active_model(current: Option<String>, models: &[Model]) -> Option<String> {
     if let Some(existing) = current
         .as_deref()
         .map(str::trim)
@@ -8025,7 +7915,7 @@ where
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("skarn-capability-probe".into())
-            .spawn_scoped(scope, || tauri::async_runtime::block_on(future))
+            .spawn_scoped(scope, || crate::async_rt::block_on(future))
             .map_err(|err| format!("Could not start capability validation worker: {err}"))?
             .join()
             .map_err(|_| "Capability validation worker panicked".to_owned())
@@ -8223,7 +8113,7 @@ pub(crate) fn discovery_error_message(base_url: &str, api_key: &str, error: &Ska
     redact(&detail, api_key)
 }
 
-pub(crate) fn discovery_protocol_error(
+pub fn discovery_protocol_error(
     base_url: &str,
     api_key: &str,
     error: &SkarnError,
@@ -8242,7 +8132,7 @@ pub(crate) fn discovery_protocol_error(
     }
 }
 
-pub(crate) fn empty_catalog_protocol_error(base_url: &str) -> ProtocolErrorDto {
+pub fn empty_catalog_protocol_error(base_url: &str) -> ProtocolErrorDto {
     let provider = skarn_ai::safe_provider_label(base_url);
     ProtocolErrorDto {
         code: "model_discovery_failed".into(),
@@ -8780,7 +8670,7 @@ fn status_changed(status: ConnectionStatus, active_model: &Option<String>) -> Fr
     status_changed_with_error(status, active_model, None)
 }
 
-pub(crate) fn status_changed_with_error(
+pub fn status_changed_with_error(
     status: ConnectionStatus,
     active_model: &Option<String>,
     error: Option<String>,
@@ -8990,7 +8880,7 @@ fn no_workspace() -> ProtocolErrorDto {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::DesktopState;
+    use crate::state::SkarnRuntime as DesktopState;
     use skarn_protocol::{
         AgentRequestDto, ChatRequestDto, DecisionDto, EditorContextDto, EventEnvelope,
         FrontendCommand, RequestEnvelope, Selection, TextPosition, WorkspaceId, PROTOCOL_VERSION,
@@ -9006,10 +8896,6 @@ mod tests {
     // ------------------------------------------------------------------
     // Fixtures and helpers
     // ------------------------------------------------------------------
-
-    fn mock_app_handle() -> tauri::AppHandle<tauri::test::MockRuntime> {
-        tauri::test::mock_app().handle().clone()
-    }
 
     fn gateway_settings(base_url: String) -> skarn_settings::Settings {
         let mut settings = skarn_settings::Settings::default();
@@ -9185,7 +9071,7 @@ mod tests {
     /// per round (wiremock verifies on drop) — false for turns that are
     /// stopped before their script plays out.
     fn mock_gateway(rounds: Vec<(&str, String)>, expect_hits: bool) -> MockServer {
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             for (marker, body) in rounds {
                 let mut mock = Mock::given(method("POST"))
@@ -9206,7 +9092,7 @@ mod tests {
     /// first request (the egui tests' synchronization rule).
     fn sync_with_server(server: &MockServer) {
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while tauri::async_runtime::block_on(async { server.received_requests().await })
+        while crate::async_rt::block_on(async { server.received_requests().await })
             .is_none_or(|requests| requests.is_empty())
         {
             assert!(
@@ -9304,13 +9190,9 @@ mod tests {
 
     #[test]
     fn send_chat_without_a_key_fails_not_connected() {
-        let app = mock_app_handle();
         let state = DesktopState::with_settings_no_key(skarn_settings::Settings::default());
         let error = state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "hi")),
-            )
+            .dispatch(envelope(&state, send_chat("chat-1", "session-1", "hi")))
             .expect_err("no key is a typed refusal");
         assert_eq!(error.code, "not_connected");
         assert!(error.retryable);
@@ -9319,7 +9201,6 @@ mod tests {
 
     #[test]
     fn send_agent_in_scratch_mode_guides_fs_tools_without_raw_error() {
-        let app = mock_app_handle();
         let app_data_dir = temp_workspace("scratch-mode-agent");
         let settings_path = app_data_dir.join("settings.json");
         let server = mock_gateway(
@@ -9346,13 +9227,10 @@ mod tests {
         assert_eq!(state.bootstrap().active_project_path, None);
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("agent-scratch-1", "sess-scratch-1", "create hello.txt"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("agent-scratch-1", "sess-scratch-1", "create hello.txt"),
+            ))
             .expect("agent turn runs cleanly in Scratch mode");
         let events = wait_for(
             &state,
@@ -9376,7 +9254,6 @@ mod tests {
 
     #[test]
     fn session_commands_reject_stale_envelopes() {
-        let app = mock_app_handle();
         for command in [
             send_chat("chat-1", "session-1", "hi"),
             stop_chat("chat-1"),
@@ -9390,10 +9267,7 @@ mod tests {
             let mut bad = base.clone();
             bad.protocol_version = PROTOCOL_VERSION + 1;
             assert_eq!(
-                state
-                    .dispatch(&app, bad)
-                    .expect_err("version mismatch")
-                    .code,
+                state.dispatch(bad).expect_err("version mismatch").code,
                 "protocol_version_mismatch"
             );
 
@@ -9402,7 +9276,7 @@ mod tests {
             bad.core_instance_id =
                 Some(skarn_protocol::CoreInstanceId::new("other-core").expect("valid id"));
             assert_eq!(
-                state.dispatch(&app, bad).expect_err("stale core").code,
+                state.dispatch(bad).expect_err("stale core").code,
                 "stale_core_instance"
             );
 
@@ -9410,7 +9284,7 @@ mod tests {
             let mut bad = base.clone();
             bad.workspace_id = Some(WorkspaceId::new("a-real-workspace").expect("valid id"));
             assert_eq!(
-                state.dispatch(&app, bad).expect_err("stale workspace").code,
+                state.dispatch(bad).expect_err("stale workspace").code,
                 "stale_workspace_or_session"
             );
 
@@ -9424,10 +9298,7 @@ mod tests {
                 FrontendCommand::SendChat { .. } | FrontendCommand::SendAgent { .. }
             ) {
                 assert_eq!(
-                    state
-                        .dispatch(&app, bad)
-                        .expect_err("session mismatch")
-                        .code,
+                    state.dispatch(bad).expect_err("session mismatch").code,
                     "stale_workspace_or_session"
                 );
             }
@@ -9440,13 +9311,12 @@ mod tests {
         // A matching envelope session id passes the guards (the engine's
         // own payload comparison is the next line of defense) — proven by
         // reaching the not_connected refusal instead of a stale envelope.
-        let app = mock_app_handle();
         let state = DesktopState::with_settings_no_key(skarn_settings::Settings::default());
         let mut accepted = envelope(&state, send_chat("chat-1", "session-1", "hi"));
         accepted.session_id = Some(SessionId::new("session-1").expect("valid id"));
         assert_eq!(
             state
-                .dispatch(&app, accepted)
+                .dispatch(accepted)
                 .expect_err("past the envelope, refused at the key")
                 .code,
             "not_connected"
@@ -9497,12 +9367,11 @@ mod tests {
             tx.send(skarn_ai::AgentEvent::TurnDone(report.clone()))
                 .unwrap();
             drop(tx);
-            tauri::async_runtime::block_on(async {
+            crate::async_rt::block_on(async {
                 let join = tokio::spawn(async move { report });
                 agent_relay(AgentRelayCtx {
                     log: Arc::clone(&log),
                     engine,
-                    app: mock_app_handle(),
                     request_id: RequestId::new("request-1").unwrap(),
                     session_id: SessionId::new("session-1").unwrap(),
                     turn_id: TurnId::new("turn-1").unwrap(),
@@ -9564,12 +9433,11 @@ mod tests {
         tx.send(skarn_ai::AgentEvent::TurnDone(report.clone()))
             .unwrap();
         drop(tx);
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             let join = tokio::spawn(async move { report });
             agent_relay(AgentRelayCtx {
                 log: Arc::clone(&log),
                 engine,
-                app: mock_app_handle(),
                 request_id: RequestId::new("request-1").unwrap(),
                 session_id: SessionId::new("session-1").unwrap(),
                 turn_id: TurnId::new("turn-1").unwrap(),
@@ -9631,12 +9499,11 @@ mod tests {
             let (tx, rx) = mpsc::unbounded_channel();
             tx.send(tool_event).unwrap();
             drop(tx);
-            tauri::async_runtime::block_on(async {
+            crate::async_rt::block_on(async {
                 let join = tokio::spawn(std::future::pending::<skarn_ai::AgentTurnReport>());
                 agent_relay(AgentRelayCtx {
                     log: Arc::clone(&log),
                     engine,
-                    app: mock_app_handle(),
                     request_id: RequestId::new("request-1").unwrap(),
                     session_id: SessionId::new("session-1").unwrap(),
                     turn_id: TurnId::new("turn-1").unwrap(),
@@ -9658,7 +9525,6 @@ mod tests {
 
     #[test]
     fn chat_stream_redacts_a_key_split_across_deltas() {
-        let app = mock_app_handle();
         let server = mock_gateway(
             vec![(
                 "echo",
@@ -9672,10 +9538,7 @@ mod tests {
         );
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "echo")),
-            )
+            .dispatch(envelope(&state, send_chat("chat-1", "session-1", "echo")))
             .unwrap();
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -9689,7 +9552,6 @@ mod tests {
 
     #[test]
     fn send_chat_streams_deltas_and_lands_the_transcript() {
-        let app = mock_app_handle();
         let server = mock_gateway(
             vec![(
                 "list 3 primes",
@@ -9704,10 +9566,10 @@ mod tests {
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "list 3 primes")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-1", "session-1", "list 3 primes"),
+            ))
             .expect("send_chat accepted");
 
         let events = wait_for(&state, |event| {
@@ -9778,15 +9640,14 @@ mod tests {
 
         // Stopping a finished request is a silent idempotent success.
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-1")))
+            .dispatch(envelope(&state, stop_chat("chat-1")))
             .expect("stopping a finished request is fine");
         assert_eq!(state.events_after(0).len(), 3, "no new events");
     }
 
     #[test]
     fn chat_failure_maps_to_typed_error_and_keeps_the_user_turn() {
-        let app = mock_app_handle();
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -9799,10 +9660,7 @@ mod tests {
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "hello?")),
-            )
+            .dispatch(envelope(&state, send_chat("chat-1", "session-1", "hello?")))
             .expect("send accepted");
 
         let events = wait_for(&state, |event| {
@@ -9825,15 +9683,14 @@ mod tests {
 
     #[test]
     fn stop_chat_preserves_the_partial_bubble_silently() {
-        let app = mock_app_handle();
         let uri = stalling_gateway("Hello ");
         let state = DesktopState::with_settings(gateway_settings(uri));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "write a poem")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-1", "session-1", "write a poem"),
+            ))
             .expect("send accepted");
         // The first delta lands while the gateway stalls.
         wait_for(&state, |event| {
@@ -9841,7 +9698,7 @@ mod tests {
         });
 
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-1")))
+            .dispatch(envelope(&state, stop_chat("chat-1")))
             .expect("stop accepted");
 
         // A user stop is never a ChatError: the partial bubble completes.
@@ -9918,9 +9775,8 @@ mod tests {
 
     #[test]
     fn session_busy_refuses_a_second_stream_without_mutating() {
-        let app = mock_app_handle();
         // The response stalls server-side: the first stream stays in flight.
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -9938,16 +9794,16 @@ mod tests {
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-1", "session-1", "first question")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-1", "session-1", "first question"),
+            ))
             .expect("first send accepted");
         let error = state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-2", "session-1", "second question")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-2", "session-1", "second question"),
+            ))
             .expect_err("the session is busy");
         assert_eq!(error.code, "session_busy");
         assert!(!error.retryable);
@@ -9968,7 +9824,7 @@ mod tests {
 
         // Teardown: stop the stalled stream so the test ends promptly.
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-1")))
+            .dispatch(envelope(&state, stop_chat("chat-1")))
             .expect("stop accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -10017,7 +9873,6 @@ mod tests {
 
     #[test]
     fn agent_turn_streams_tools_approvals_and_completes() {
-        let app = mock_app_handle();
         let root = temp_workspace("full-turn");
         let new_content = "notes-body-xyz\nappended line\n";
         let server = mock_gateway(agent_rounds(new_content), true);
@@ -10026,10 +9881,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_agent("agent-1", "session-1", "append a line")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("agent-1", "session-1", "append a line"),
+            ))
             .expect("send_agent accepted");
 
         // The card parks; its announcement carries the write's diff.
@@ -10052,17 +9907,14 @@ mod tests {
 
         // The user approves through the command path.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision(
-                        "agent-1",
-                        approval.approval_id.as_str(),
-                        DecisionDto::Approve,
-                    ),
+            .dispatch(envelope(
+                &state,
+                agent_decision(
+                    "agent-1",
+                    approval.approval_id.as_str(),
+                    DecisionDto::Approve,
                 ),
-            )
+            ))
             .expect("the approval resolves");
 
         let events = wait_for(&state, |event| {
@@ -10131,17 +9983,14 @@ mod tests {
 
         // Single-use: the consumed id can never resolve again.
         let error = state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision(
-                        "agent-1",
-                        approval.approval_id.as_str(),
-                        DecisionDto::Approve,
-                    ),
+            .dispatch(envelope(
+                &state,
+                agent_decision(
+                    "agent-1",
+                    approval.approval_id.as_str(),
+                    DecisionDto::Approve,
                 ),
-            )
+            ))
             .expect_err("the approval was consumed");
         assert_eq!(error.code, "approval_not_pending");
 
@@ -10157,7 +10006,7 @@ mod tests {
         assert!(!json.contains("sk-gw-desktop-test-key"));
 
         // Every scripted round was actually hit.
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             server.verify().await;
         });
 
@@ -10166,7 +10015,6 @@ mod tests {
 
     #[test]
     fn plan_mode_and_todos_ride_the_agent_stream_and_the_chat_snapshot() {
-        let app = mock_app_handle();
         let root = temp_workspace("plan-hydrate");
         let server = mock_gateway(
             vec![
@@ -10199,13 +10047,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("plan-h1", "session-plan", "PLAN_HYDRATE_PROMPT"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("plan-h1", "session-plan", "PLAN_HYDRATE_PROMPT"),
+            ))
             .expect("send_agent accepted");
 
         let events = wait_for(&state, |event| {
@@ -10238,7 +10083,7 @@ mod tests {
         let final_state = state.bootstrap().chat;
         assert!(final_state.pending_approval.is_none());
 
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             server.verify().await;
         });
         let _ = std::fs::remove_dir_all(&root);
@@ -10246,7 +10091,6 @@ mod tests {
 
     #[test]
     fn plan_card_revise_keeps_planning_then_approval_flips_and_writes_still_card() {
-        let app = mock_app_handle();
         let root = temp_workspace("plan-revise-approve");
         let plan_args = r#"{"summary":"Make the file","plan":["Inspect","Write","Verify"]}"#;
         let server = mock_gateway(
@@ -10291,13 +10135,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("plan-a", "session-approve", "PLAN_FLOW_PROMPT"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("plan-a", "session-approve", "PLAN_FLOW_PROMPT"),
+            ))
             .expect("send_agent accepted");
 
         // First card: the plan, with its steps on the parked approval slot
@@ -10310,13 +10151,10 @@ mod tests {
 
         // Revise: the turn continues in plan mode and proposes again.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision("plan-a", first.approval_id.as_str(), DecisionDto::Revise),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                agent_decision("plan-a", first.approval_id.as_str(), DecisionDto::Revise),
+            ))
             .expect("revise resolves the card");
         let second = wait_for_new_approval(&state, Some(first.approval_id.as_str()));
         assert_eq!(
@@ -10327,13 +10165,10 @@ mod tests {
         // Approve: execution, with the approved plan stored and its steps
         // seeded as todos.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision("plan-a", second.approval_id.as_str(), DecisionDto::Approve),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                agent_decision("plan-a", second.approval_id.as_str(), DecisionDto::Approve),
+            ))
             .expect("approve resolves the plan");
         let third = wait_for_new_approval(&state, Some(second.approval_id.as_str()));
         assert_eq!(third.summary, "write_file made.txt");
@@ -10351,13 +10186,10 @@ mod tests {
         assert!(!root.join("made.txt").exists());
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision("plan-a", third.approval_id.as_str(), DecisionDto::Approve),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                agent_decision("plan-a", third.approval_id.as_str(), DecisionDto::Approve),
+            ))
             .expect("approve the write");
 
         wait_for(&state, |event| {
@@ -10368,7 +10200,7 @@ mod tests {
             "approved"
         );
 
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             server.verify().await;
         });
         let _ = std::fs::remove_dir_all(&root);
@@ -10387,7 +10219,6 @@ mod tests {
 
     #[test]
     fn auto_mode_applies_file_writes_without_an_approval_card() {
-        let app = mock_app_handle();
         let root = temp_workspace("auto-mode");
         let new_content = "notes-body-xyz\nauto-applied line\n";
         let server = mock_gateway(agent_rounds(new_content), true);
@@ -10400,7 +10231,7 @@ mod tests {
             request.mode = AgentModeDto::AutoEdit;
         }
         state
-            .dispatch(&app, envelope(&state, command))
+            .dispatch(envelope(&state, command))
             .expect("send_agent accepted");
 
         let events = wait_for(&state, |event| {
@@ -10428,7 +10259,7 @@ mod tests {
             new_content
         );
 
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             server.verify().await;
         });
         let _ = std::fs::remove_dir_all(&root);
@@ -10436,7 +10267,6 @@ mod tests {
 
     #[test]
     fn approval_mismatch_keeps_the_card_parked() {
-        let app = mock_app_handle();
         let root = temp_workspace("mismatch");
         let new_content = "notes-body-xyz\nappended line\n";
         let server = mock_gateway(agent_rounds(new_content), true);
@@ -10445,10 +10275,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_agent("agent-1", "session-1", "append a line")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("agent-1", "session-1", "append a line"),
+            ))
             .expect("send_agent accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ApprovalNeeded(_))
@@ -10461,13 +10291,10 @@ mod tests {
         // A decision naming a different id is refused — and the real card
         // stays parked (not consumed).
         let error = state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision("agent-1", "not-the-approval", DecisionDto::Deny),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                agent_decision("agent-1", "not-the-approval", DecisionDto::Deny),
+            ))
             .expect_err("the ids do not line up");
         assert_eq!(error.code, "approval_mismatch");
         assert_eq!(
@@ -10478,17 +10305,14 @@ mod tests {
 
         // The matching decision still resolves afterwards.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    agent_decision(
-                        "agent-1",
-                        approval.approval_id.as_str(),
-                        DecisionDto::Approve,
-                    ),
+            .dispatch(envelope(
+                &state,
+                agent_decision(
+                    "agent-1",
+                    approval.approval_id.as_str(),
+                    DecisionDto::Approve,
                 ),
-            )
+            ))
             .expect("the real approval resolves");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
@@ -10503,7 +10327,6 @@ mod tests {
 
     #[test]
     fn stop_chat_mid_agent_turn_ends_it_stopped_by_user() {
-        let app = mock_app_handle();
         let root = temp_workspace("stop-mid-turn");
         let new_content = "notes-body-xyz\nappended line\n";
         let server = mock_gateway(agent_rounds(new_content), false);
@@ -10512,10 +10335,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_agent("agent-1", "session-1", "append a line")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("agent-1", "session-1", "append a line"),
+            ))
             .expect("send_agent accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ApprovalNeeded(_))
@@ -10524,7 +10347,7 @@ mod tests {
         // StopChat routes to the agent turn too (one stop story): the loop
         // ends without the write ever executing.
         state
-            .dispatch(&app, envelope(&state, stop_chat("agent-1")))
+            .dispatch(envelope(&state, stop_chat("agent-1")))
             .expect("stop accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
@@ -10548,7 +10371,6 @@ mod tests {
 
     #[test]
     fn explore_mode_arms_the_read_only_manifest() {
-        let app = mock_app_handle();
         let root = temp_workspace("explore");
         // One tool round (a read), then the answer.
         let server = mock_gateway(
@@ -10579,7 +10401,7 @@ mod tests {
             request.mode = AgentModeDto::ReadOnly;
         }
         state
-            .dispatch(&app, envelope(&state, command))
+            .dispatch(envelope(&state, command))
             .expect("send_agent accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
@@ -10587,7 +10409,7 @@ mod tests {
 
         // The manifest the loop armed carries only read-only tools: the
         // model cannot even request a side effect.
-        let requests = tauri::async_runtime::block_on(async { server.received_requests().await })
+        let requests = crate::async_rt::block_on(async { server.received_requests().await })
             .expect("the two rounds were recorded");
         assert_eq!(requests.len(), 2, "two rounds");
         for request in &requests {
@@ -10617,7 +10439,7 @@ mod tests {
 
     #[test]
     fn boot_probe_announces_models_and_connection() {
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/v1/models"))
@@ -10640,11 +10462,8 @@ mod tests {
         });
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
 
-        tauri::async_runtime::block_on(async {
-            state
-                .sessions()
-                .connect_probe(state.event_log(), mock_app_handle())
-                .await;
+        crate::async_rt::block_on(async {
+            state.sessions().connect_probe(state.event_log()).await;
         });
 
         let events = state.events_after(0);
@@ -10716,7 +10535,6 @@ mod tests {
 
     #[test]
     fn manage_todo_stores_session_scoped_todos_and_hydrates_the_chat_state() {
-        let app = mock_app_handle();
         let root = temp_workspace("todos");
         // Round 1: the model writes a plan. Round 2: the tool result is in the
         // request body, so that marker only matches after the store.
@@ -10752,13 +10570,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("agent-todo", "session-todo", "plan the work"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("agent-todo", "session-todo", "plan the work"),
+            ))
             .expect("send_agent accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
@@ -10799,7 +10614,7 @@ mod tests {
 
         // New sessions start empty; switching back restores the same list.
         state
-            .dispatch(&app, envelope(&state, new_session_command()))
+            .dispatch(envelope(&state, new_session_command()))
             .expect("new session");
         let fresh = state.bootstrap().chat;
         assert_eq!(fresh.todos.len(), 0, "todos are session-scoped");
@@ -10807,10 +10622,7 @@ mod tests {
         assert_ne!(fresh_id.as_str(), "session-todo");
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, switch_session_command("session-todo")),
-            )
+            .dispatch(envelope(&state, switch_session_command("session-todo")))
             .expect("switch back");
         let back = state.bootstrap().chat;
         assert_eq!(
@@ -10825,7 +10637,6 @@ mod tests {
 
     #[test]
     fn new_and_switch_sessions_keep_independent_transcripts() {
-        let app = mock_app_handle();
         let server = mock_gateway(
             vec![(
                 "session A",
@@ -10840,10 +10651,10 @@ mod tests {
             .set_workspace_root(Some(root.path().to_path_buf()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-a", "session-a", "session A")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-a", "session-a", "session A"),
+            ))
             .expect("send accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -10852,7 +10663,7 @@ mod tests {
 
         // NewSession is a real, empty session; A's transcript stays with A.
         state
-            .dispatch(&app, envelope(&state, new_session_command()))
+            .dispatch(envelope(&state, new_session_command()))
             .expect("new session");
         let created = state.bootstrap();
         let new_id = created.chat.active_session_id.clone().expect("active");
@@ -10868,7 +10679,7 @@ mod tests {
 
         // Switching back returns A's own transcript and marks A active.
         state
-            .dispatch(&app, envelope(&state, switch_session_command("session-a")))
+            .dispatch(envelope(&state, switch_session_command("session-a")))
             .expect("switch back");
         let back = state.bootstrap();
         assert_eq!(
@@ -10884,10 +10695,7 @@ mod tests {
 
         // An unknown id is refused, never created implicitly.
         let error = state
-            .dispatch(
-                &app,
-                envelope(&state, switch_session_command("no-such-session")),
-            )
+            .dispatch(envelope(&state, switch_session_command("no-such-session")))
             .expect_err("unknown session");
         assert_eq!(error.code, "session_not_found");
         assert_eq!(
@@ -10904,7 +10712,6 @@ mod tests {
 
     #[test]
     fn delete_session_removes_open_and_disk_only_sessions_and_refreshes_bootstrap() {
-        let app = mock_app_handle();
         let root = temp_workspace("delete-session");
         seed_session_store(&root, "sess-open");
         seed_session_store(&root, "sess-disk");
@@ -10923,7 +10730,7 @@ mod tests {
         // A disk-only durable session is not in the dock, but delete still
         // removes its store and the next bootstrap no longer offers it.
         state
-            .dispatch(&app, envelope(&state, delete_session_command("sess-disk")))
+            .dispatch(envelope(&state, delete_session_command("sess-disk")))
             .expect("delete disk-only");
         assert!(!root.join(".selora/agent-sessions/sess-disk").exists()); // skarn-v1-migration-compat
         let after_disk = state.bootstrap();
@@ -10940,7 +10747,7 @@ mod tests {
         // Deleting the open durable session removes both the tab and its
         // transcript, and leaves no stale active id behind.
         state
-            .dispatch(&app, envelope(&state, delete_session_command("sess-open")))
+            .dispatch(envelope(&state, delete_session_command("sess-open")))
             .expect("delete open");
         assert!(!root.join(".selora/agent-sessions/sess-open").exists()); // skarn-v1-migration-compat
         let after_open = state.bootstrap();
@@ -11018,7 +10825,6 @@ mod tests {
 
     #[test]
     fn delete_session_refuses_a_live_turn_without_removing_anything() {
-        let app = mock_app_handle();
         let uri = stalling_gateway("delete-live ");
         let state = DesktopState::with_settings(gateway_settings(uri));
         let root = tempfile::tempdir().unwrap();
@@ -11027,23 +10833,17 @@ mod tests {
             .set_workspace_root(Some(root.path().to_path_buf()));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_chat("chat-delete", "session-delete", "stay live"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-delete", "session-delete", "stay live"),
+            ))
             .expect("send accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatDelta(_))
         });
 
         let error = state
-            .dispatch(
-                &app,
-                envelope(&state, delete_session_command("session-delete")),
-            )
+            .dispatch(envelope(&state, delete_session_command("session-delete")))
             .expect_err("a live turn refuses delete");
         assert_eq!(error.code, "session_busy");
         let chat = state.bootstrap().chat;
@@ -11060,7 +10860,7 @@ mod tests {
         );
 
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-delete")))
+            .dispatch(envelope(&state, stop_chat("chat-delete")))
             .expect("stop accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -11069,7 +10869,6 @@ mod tests {
 
     #[test]
     fn switch_and_new_preserve_a_live_turn() {
-        let app = mock_app_handle();
         let uri = stalling_gateway("first ");
         let state = DesktopState::with_settings(gateway_settings(uri));
         let root = tempfile::tempdir().unwrap();
@@ -11078,27 +10877,24 @@ mod tests {
             .set_workspace_root(Some(root.path().to_path_buf()));
 
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-live", "session-live", "stay live")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-live", "session-live", "stay live"),
+            ))
             .expect("send accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatDelta(_))
         });
 
         state
-            .dispatch(&app, envelope(&state, new_session_command()))
+            .dispatch(envelope(&state, new_session_command()))
             .expect("new session does not cancel another session's turn");
         assert_ne!(
             state.bootstrap().chat.active_session_id.unwrap().as_str(),
             "session-live"
         );
         state
-            .dispatch(
-                &app,
-                envelope(&state, switch_session_command("session-live")),
-            )
+            .dispatch(envelope(&state, switch_session_command("session-live")))
             .expect("switch returns to the live turn");
         assert_eq!(
             state.bootstrap().chat.active_request_id.unwrap().as_str(),
@@ -11106,7 +10902,7 @@ mod tests {
         );
 
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-live")))
+            .dispatch(envelope(&state, stop_chat("chat-live")))
             .expect("stop accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -11115,9 +10911,8 @@ mod tests {
 
     #[test]
     fn retry_truncates_the_failed_tail_and_dispatches_once() {
-        let app = mock_app_handle();
         // The first attempt fails at the gateway (401 is never retried).
-        let failing = tauri::async_runtime::block_on(async {
+        let failing = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -11130,10 +10925,10 @@ mod tests {
         });
         let state = DesktopState::with_settings(gateway_settings(failing.uri()));
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-first", "session-retry", "retry me")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-first", "session-retry", "retry me"),
+            ))
             .expect("send accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatFailed(_))
@@ -11166,13 +10961,10 @@ mod tests {
         );
         state.sessions().set_base_url(success.uri());
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    retry_command("session-retry", user_message.message_id.clone()),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                retry_command("session-retry", user_message.message_id.clone()),
+            ))
             .expect("retry accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -11184,7 +10976,7 @@ mod tests {
             }),
             "answer on retry"
         );
-        tauri::async_runtime::block_on(async { success.verify().await });
+        crate::async_rt::block_on(async { success.verify().await });
 
         // Truncation: one user turn, then the retried answer — no duplicate
         // user bubble, no leftover failed bubble.
@@ -11200,50 +10992,40 @@ mod tests {
         // The old user id is gone (it was re-created), and an assistant id
         // is not a retry target.
         let error = state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    retry_command("session-retry", user_message.message_id),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                retry_command("session-retry", user_message.message_id),
+            ))
             .expect_err("the old id was truncated");
         assert_eq!(error.code, "unknown_message");
         let error = state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    retry_command("session-retry", transcript[1].message_id.clone()),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                retry_command("session-retry", transcript[1].message_id.clone()),
+            ))
             .expect_err("only user messages retry");
         assert_eq!(error.code, "not_a_user_message");
         let error = state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    retry_command(
-                        "session-retry",
-                        MessageId::new("no-such-message").expect("valid id"),
-                    ),
+            .dispatch(envelope(
+                &state,
+                retry_command(
+                    "session-retry",
+                    MessageId::new("no-such-message").expect("valid id"),
                 ),
-            )
+            ))
             .expect_err("unknown id");
         assert_eq!(error.code, "unknown_message");
     }
 
     #[test]
     fn retry_is_refused_during_a_live_turn() {
-        let app = mock_app_handle();
         let uri = stalling_gateway("partial ");
         let state = DesktopState::with_settings(gateway_settings(uri));
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_chat("chat-live", "session-live", "stay live")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_chat("chat-live", "session-live", "stay live"),
+            ))
             .expect("send accepted");
         let events = wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatDelta(_))
@@ -11261,14 +11043,14 @@ mod tests {
             })
             .expect("the live user turn");
         let error = state
-            .dispatch(
-                &app,
-                envelope(&state, retry_command("session-live", live_user.message_id)),
-            )
+            .dispatch(envelope(
+                &state,
+                retry_command("session-live", live_user.message_id),
+            ))
             .expect_err("a live turn cannot retry");
         assert_eq!(error.code, "session_busy");
         state
-            .dispatch(&app, envelope(&state, stop_chat("chat-live")))
+            .dispatch(envelope(&state, stop_chat("chat-live")))
             .expect("stop accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::ChatCompleted(_))
@@ -11771,7 +11553,7 @@ mod tests {
         assert!(skarn_ai::plan::is_planning(&live));
         let context = ToolContext::new(root.path(), skarn_ai::AgentToolSettings::default())
             .with_plan(live.clone());
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             for (name, arguments) in [
                 ("write_file", r#"{"path":"never.txt","content":"no"}"#),
                 ("bash", r#"{"command":"Set-Content never.txt no"}"#),
@@ -11836,7 +11618,6 @@ mod tests {
 
     #[test]
     fn retry_rewinds_the_durable_transcript_and_resends() {
-        let app = mock_app_handle();
         let root = temp_workspace("retry");
         seed_session_store(&root, "sess-retry");
         let durable = skarn_ai::AgentSessionStore::new(&root);
@@ -11908,16 +11689,13 @@ mod tests {
             .clone();
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::RetryMessage {
-                        session_id: session.clone(),
-                        message_id: retry_target,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::RetryMessage {
+                    session_id: session.clone(),
+                    message_id: retry_target,
+                },
+            ))
             .expect("retry accepted");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
@@ -11956,7 +11734,7 @@ mod tests {
         );
         assert!(transcript.entries.iter().any(|entry| matches!(entry, TranscriptEntry::ToolCalls { calls, .. } if calls.len() == 2 && calls[1].id == "bash-original")));
         assert!(transcript.entries.iter().any(|entry| matches!(entry, TranscriptEntry::Tool { call_id, .. } if call_id == "write-original")));
-        let requests = tauri::async_runtime::block_on(server.received_requests()).unwrap();
+        let requests = crate::async_rt::block_on(server.received_requests()).unwrap();
         assert_eq!(requests.len(), 1, "retry sends exactly one request");
         let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert!(request["messages"]
@@ -11994,7 +11772,6 @@ mod tests {
             .sessions()
             .retry_message(
                 state.event_log(),
-                app.clone(),
                 None,
                 session,
                 MessageId::new(target.id()).unwrap(),
@@ -12190,7 +11967,6 @@ mod tests {
     fn phase_9e_background_completion_emits_one_typed_event() {
         let state = DesktopState::with_settings(skarn_settings::Settings::default());
         let log = Arc::new(EventLog::new(state.core_instance_id()));
-        let app = mock_app_handle();
         let engine = Arc::new(SessionEngine::new(EngineConfig {
             base_url: "http://127.0.0.1:1".into(),
             active_model: None,
@@ -12198,10 +11974,9 @@ mod tests {
             key_source: ApiKeySource::Fixed(None),
         }));
 
-        let spawn = tauri::async_runtime::block_on(async {
+        let spawn = crate::async_rt::block_on(async {
             engine.spawn_background_subagent(
                 Arc::clone(&log),
-                app,
                 skarn_ai::SpawnRequest::new(
                     "session-1",
                     "child-desktop-1",
@@ -12226,7 +12001,7 @@ mod tests {
             {
                 break events;
             }
-            tauri::async_runtime::block_on(async {
+            crate::async_rt::block_on(async {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             });
         };
@@ -12369,10 +12144,9 @@ mod tests {
             Some(skarn_ai::ChildState::Cancelled)
         );
         let rx = engine.subagent_events.lock().unwrap().take().unwrap();
-        let task = tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine,
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         let deadline = Instant::now() + TEST_TIMEOUT;
@@ -12439,10 +12213,9 @@ mod tests {
         ))
         .unwrap();
         drop(tx);
-        tauri::async_runtime::block_on(subagent_relay(SubagentRelayCtx {
+        crate::async_rt::block_on(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine: Arc::clone(&engine),
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         assert!(log.events_after(0).is_empty());
@@ -12477,15 +12250,14 @@ mod tests {
         ))
         .unwrap();
         drop(tx);
-        let task = tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine,
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         std::thread::sleep(Duration::from_millis(250));
         assert!(log.events_after(0).is_empty());
-        tauri::async_runtime::block_on(task).unwrap();
+        crate::async_rt::block_on(task).unwrap();
         assert!(log.events_after(0).is_empty());
     }
 
@@ -12502,10 +12274,9 @@ mod tests {
         }));
         engine.register_subagent_redaction_key("original-key");
         let (tx, rx) = mpsc::channel(256);
-        let task = tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine,
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         let activity = |text: &str, sequence| {
@@ -12546,7 +12317,7 @@ mod tests {
         *key.lock().unwrap() = Ok(Some("new-key".into()));
         tx.try_send(activity("new-key recovered", 4)).unwrap();
         drop(tx);
-        tauri::async_runtime::block_on(task).unwrap();
+        crate::async_rt::block_on(task).unwrap();
         let events = log.events_after(0);
         assert_eq!(events.len(), 3);
         assert!(
@@ -12590,10 +12361,9 @@ mod tests {
             .unwrap();
         }
         drop(tx);
-        tauri::async_runtime::block_on(subagent_relay(SubagentRelayCtx {
+        crate::async_rt::block_on(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine,
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         let events = log.events_after(0);
@@ -12645,10 +12415,9 @@ mod tests {
             key_source: ApiKeySource::Fixed(Some(KEY.into())),
         }));
         let (tx, rx) = mpsc::channel(256);
-        let task = tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        let task = crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine,
-            app: mock_app_handle(),
             events_rx: rx,
         }));
         for (child, message, sequence, text) in [
@@ -12686,7 +12455,7 @@ mod tests {
         ))
         .unwrap();
         drop(tx);
-        tauri::async_runtime::block_on(task).unwrap();
+        crate::async_rt::block_on(task).unwrap();
         let events = log.events_after(0);
         let mut children = BTreeMap::<String, String>::new();
         let mut sequences = BTreeMap::<String, Vec<u64>>::new();
@@ -12720,7 +12489,6 @@ mod tests {
         const KEY: &str = "sk-secret-desktop-key";
         let state = DesktopState::with_settings(skarn_settings::Settings::default());
         let log = Arc::new(EventLog::new(state.core_instance_id()));
-        let app = mock_app_handle();
         let engine = Arc::new(SessionEngine::new(EngineConfig {
             base_url: "http://127.0.0.1:1".into(),
             active_model: None,
@@ -12728,10 +12496,9 @@ mod tests {
             key_source: ApiKeySource::Fixed(Some(KEY.into())),
         }));
         let (tx, rx) = mpsc::channel(256);
-        tauri::async_runtime::spawn(subagent_relay(SubagentRelayCtx {
+        crate::async_rt::spawn(subagent_relay(SubagentRelayCtx {
             log: Arc::clone(&log),
             engine: Arc::clone(&engine),
-            app,
             events_rx: rx,
         }));
         tx.try_send(skarn_ai::SubagentEvent::Activity(
@@ -12945,8 +12712,6 @@ mod tests {
             Some("chat/only".into()),
         );
 
-        let app = tauri::test::mock_app();
-        let handle = app.handle().clone();
         let log = Arc::new(EventLog::new(
             skarn_protocol::CoreInstanceId::new("core-sess-gate").unwrap(),
         ));
@@ -12956,7 +12721,6 @@ mod tests {
         let agent_err = engine
             .send_agent(
                 Arc::clone(&log),
-                handle.clone(),
                 Some(session_id.clone()),
                 RequestId::new("req-unsup").unwrap(),
                 skarn_protocol::AgentRequestDto {
@@ -12980,7 +12744,6 @@ mod tests {
         engine
             .send_chat(
                 Arc::clone(&log),
-                handle.clone(),
                 Some(session_id.clone()),
                 RequestId::new("req-chat").unwrap(),
                 skarn_protocol::ChatRequestDto {
@@ -12992,22 +12755,25 @@ mod tests {
             .expect("plain chat succeeds on unsupported model");
         let deadline = Instant::now() + TEST_TIMEOUT;
         while Instant::now() < deadline {
-            if server
+            let received = server
                 .received_requests()
                 .await
                 .map(|r| !r.is_empty())
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let idle = !engine
+                .live_sessions()
+                .iter()
+                .any(|s| s.active_request_id.is_some());
+            if received && idle {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         // 3. Retired/unavailable model fails cleanly before any request.
         let retired_err = engine
             .send_agent(
                 Arc::clone(&log),
-                handle.clone(),
                 Some(session_id.clone()),
                 RequestId::new("req-retired").unwrap(),
                 skarn_protocol::AgentRequestDto {
@@ -13031,7 +12797,6 @@ mod tests {
             engine
                 .send_agent(
                     Arc::clone(&log),
-                    handle.clone(),
                     Some(session_id.clone()),
                     RequestId::new(format!("req-probe-{idx}")).unwrap(),
                     skarn_protocol::AgentRequestDto {
@@ -13058,7 +12823,7 @@ mod tests {
                 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
     }
@@ -13093,7 +12858,6 @@ mod tests {
 
     #[test]
     fn agent_mutation_rejects_dirty_buffer_and_refreshes_clean_buffer() {
-        let app = mock_app_handle();
         let root = temp_workspace("s3-dirty-refresh");
         std::fs::write(root.join("dirty.txt"), "dirty-before\n").expect("seed dirty");
         std::fs::write(root.join("clean.txt"), "clean-before\n").expect("seed clean");
@@ -13133,38 +12897,29 @@ mod tests {
         seed_supported_test_model(&state);
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFile {
-                        path: skarn_protocol::WorkspacePath::new("dirty.txt").unwrap(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFile {
+                    path: skarn_protocol::WorkspacePath::new("dirty.txt").unwrap(),
+                },
+            ))
             .expect("open dirty.txt");
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFile {
-                        path: skarn_protocol::WorkspacePath::new("clean.txt").unwrap(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFile {
+                    path: skarn_protocol::WorkspacePath::new("clean.txt").unwrap(),
+                },
+            ))
             .expect("open clean.txt");
 
         let boot = state.bootstrap();
@@ -13182,27 +12937,24 @@ mod tests {
             .clone();
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::ApplyEditorChange {
-                        buffer_id: dirty_buf.buffer_id,
-                        version: dirty_buf.version,
-                        changes: vec![skarn_protocol::TextChange {
-                            start: TextPosition {
-                                line: 0,
-                                utf16_column: 0,
-                            },
-                            end: TextPosition {
-                                line: 0,
-                                utf16_column: 0,
-                            },
-                            replacement: "unsaved-".into(),
-                        }],
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::ApplyEditorChange {
+                    buffer_id: dirty_buf.buffer_id,
+                    version: dirty_buf.version,
+                    changes: vec![skarn_protocol::TextChange {
+                        start: TextPosition {
+                            line: 0,
+                            utf16_column: 0,
+                        },
+                        end: TextPosition {
+                            line: 0,
+                            utf16_column: 0,
+                        },
+                        replacement: "unsaved-".into(),
+                    }],
+                },
+            ))
             .expect("dirty edit");
 
         let mut command = send_agent("req-dirty-refresh", "sess-dirty", "dirty and clean test");
@@ -13210,7 +12962,7 @@ mod tests {
             request.mode = AgentModeDto::AutoEdit;
         }
         state
-            .dispatch(&app, envelope(&state, command))
+            .dispatch(envelope(&state, command))
             .expect("send_agent");
 
         let events = wait_for(&state, |event| {
@@ -13258,13 +13010,12 @@ mod tests {
             .expect("refresh_clean_buffers must emit updated BufferSnapshot");
         assert!(refreshed_clean.version > clean_buf.version);
 
-        tauri::async_runtime::block_on(async { server.verify().await });
+        crate::async_rt::block_on(async { server.verify().await });
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn trust_revocation_mid_turn_aborts_parked_command_and_new_trust_works_without_restart() {
-        let app = mock_app_handle();
         let root = temp_workspace("s3-trust-revoke");
         let settings_path = temp_settings_file("s3-trust-revoke");
         let mut settings = gateway_settings(String::new());
@@ -13293,25 +13044,19 @@ mod tests {
 
         let state = desktop_with_settings_path(settings_path.clone());
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-risky-1", "sess-trust", "run risky cmd"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-risky-1", "sess-trust", "run risky cmd"),
+            ))
             .expect("send risky turn");
 
         let parked_events = wait_for(&state, |event| {
@@ -13329,18 +13074,15 @@ mod tests {
 
         // Revoke trust live mid-turn while the bash approval card is parked.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SettingsUpdate {
-                        patch: skarn_protocol::SettingsPatchDto {
-                            workspace_trusted: Some(false),
-                            ..Default::default()
-                        },
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SettingsUpdate {
+                    patch: skarn_protocol::SettingsPatchDto {
+                        workspace_trusted: Some(false),
+                        ..Default::default()
                     },
-                ),
-            )
+                },
+            ))
             .expect("revoke trust live");
 
         let after_revoke = wait_for(&state, |event| {
@@ -13375,27 +13117,21 @@ mod tests {
 
         // Re-grant trust live and dispatch a new turn WITHOUT restarting DesktopState.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SettingsUpdate {
-                        patch: skarn_protocol::SettingsPatchDto {
-                            workspace_trusted: Some(true),
-                            ..Default::default()
-                        },
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SettingsUpdate {
+                    patch: skarn_protocol::SettingsPatchDto {
+                        workspace_trusted: Some(true),
+                        ..Default::default()
                     },
-                ),
-            )
+                },
+            ))
             .expect("re-grant trust live");
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-trust-2", "sess-trust", "simple follow-up"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-trust-2", "sess-trust", "simple follow-up"),
+            ))
             .expect("new turn must succeed without restart after live trust toggle");
 
         let done_events = wait_for(&state, |event| {
@@ -13421,7 +13157,6 @@ mod tests {
 
     #[test]
     fn turn_checkpoint_aborts_atomically_on_manual_edit_and_roundtrips_clean_undo_reapply() {
-        let app = mock_app_handle();
         let root = temp_workspace("s3-checkpoint");
         let settings_path = temp_settings_file("s3-checkpoint");
 
@@ -13455,26 +13190,20 @@ mod tests {
         let state = desktop_with_settings_path(settings_path.clone());
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFile {
-                        path: skarn_protocol::WorkspacePath::new("NOTES.md").unwrap(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFile {
+                    path: skarn_protocol::WorkspacePath::new("NOTES.md").unwrap(),
+                },
+            ))
             .expect("open NOTES.md");
 
         let mut command = send_agent("req-cp-1", "sess-cp", "checkpoint two files");
@@ -13482,7 +13211,7 @@ mod tests {
             request.mode = AgentModeDto::AutoEdit;
         }
         state
-            .dispatch(&app, envelope(&state, command))
+            .dispatch(envelope(&state, command))
             .expect("send checkpoint turn");
 
         let events = wait_for(&state, |event| {
@@ -13509,16 +13238,13 @@ mod tests {
         // Simulate human manual edit on disk: Undo must abort atomically with zero partial mutations!
         std::fs::write(root.join("NOTES.md"), "human-manual-edit\n").expect("manual edit");
         let conflict_err = state
-            .dispatch_result(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::UndoAgentTurn {
-                        session_id: summary.session_id.clone(),
-                        turn_id: summary.turn_id.clone(),
-                    },
-                ),
-            )
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::UndoAgentTurn {
+                    session_id: summary.session_id.clone(),
+                    turn_id: summary.turn_id.clone(),
+                },
+            ))
             .expect_err("manual edit must trigger atomic conflict abort");
         assert_eq!(conflict_err.code, "checkpoint_conflict");
         assert!(
@@ -13529,16 +13255,13 @@ mod tests {
         // Restore expected post-turn bytes, then perform clean Undo + Reapply round-trip.
         std::fs::write(root.join("NOTES.md"), "agent-notes-v2\n").expect("restore after bytes");
         state
-            .dispatch_result(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::UndoAgentTurn {
-                        session_id: summary.session_id.clone(),
-                        turn_id: summary.turn_id.clone(),
-                    },
-                ),
-            )
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::UndoAgentTurn {
+                    session_id: summary.session_id.clone(),
+                    turn_id: summary.turn_id.clone(),
+                },
+            ))
             .expect("clean undo succeeds");
         assert_eq!(
             std::fs::read_to_string(root.join("NOTES.md")).expect("undone NOTES.md"),
@@ -13550,16 +13273,13 @@ mod tests {
         );
 
         state
-            .dispatch_result(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::ReapplyAgentTurn {
-                        session_id: summary.session_id.clone(),
-                        turn_id: summary.turn_id.clone(),
-                    },
-                ),
-            )
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::ReapplyAgentTurn {
+                    session_id: summary.session_id.clone(),
+                    turn_id: summary.turn_id.clone(),
+                },
+            ))
             .expect("clean reapply succeeds");
         assert_eq!(
             std::fs::read_to_string(root.join("NOTES.md")).expect("reapplied NOTES.md"),
@@ -13570,14 +13290,13 @@ mod tests {
             "brand-new-v1\n"
         );
 
-        tauri::async_runtime::block_on(async { server.verify().await });
+        crate::async_rt::block_on(async { server.verify().await });
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(settings_path.parent().unwrap());
     }
 
     #[test]
     fn untrusted_workspace_skips_workspace_rules_and_loads_global_rules_only() {
-        let app = mock_app_handle();
         let root = temp_workspace("s3-rules");
         let settings_path = temp_settings_file("s3-rules");
         let app_data_dir = settings_path.parent().unwrap().to_path_buf();
@@ -13600,15 +13319,12 @@ mod tests {
 
         let state = desktop_with_settings_path(settings_path.clone());
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         let boot = state.bootstrap();
@@ -13642,15 +13358,13 @@ mod tests {
                 height: None,
             });
         }
-        state
-            .dispatch(&app, envelope(&state, cmd))
-            .expect("send_agent");
+        state.dispatch(envelope(&state, cmd)).expect("send_agent");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
         });
 
         let requests =
-            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+            crate::async_rt::block_on(async { server.received_requests().await }).unwrap();
         let body = String::from_utf8_lossy(&requests[0].body);
         assert!(body.contains("GLOBAL_RULE_MARKER_777"));
         assert!(!body.contains("WORKSPACE_AGENTS_SECRET_888"));
@@ -13659,18 +13373,15 @@ mod tests {
 
         // Grant trust live -> workspace rules become active immediately via RulesLoaded.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SettingsUpdate {
-                        patch: skarn_protocol::SettingsPatchDto {
-                            workspace_trusted: Some(true),
-                            ..Default::default()
-                        },
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SettingsUpdate {
+                    patch: skarn_protocol::SettingsPatchDto {
+                        workspace_trusted: Some(true),
+                        ..Default::default()
                     },
-                ),
-            )
+                },
+            ))
             .expect("trust workspace live");
         let trusted_boot = state.bootstrap();
         assert!(trusted_boot
@@ -13679,14 +13390,13 @@ mod tests {
             .filter(|r| r.scope == skarn_protocol::RuleScopeDto::Workspace)
             .all(|r| r.active));
 
-        tauri::async_runtime::block_on(async { server.verify().await });
+        crate::async_rt::block_on(async { server.verify().await });
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);
     }
 
     #[test]
     fn question_countdown_and_high_risk_grant_ceiling_enforced_in_desktop_dispatch() {
-        let app = mock_app_handle();
         let root = temp_workspace("s3-question-ceiling");
         let rounds = vec![
             (
@@ -13728,13 +13438,10 @@ mod tests {
         state.sessions().set_workspace_root(Some(root.clone()));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-qc-1", "sess-qc", "question and delete test"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-qc-1", "sess-qc", "question and delete test"),
+            ))
             .expect("send_agent");
 
         // 1. Non-destructive Question carries 300s countdown + supports retroactive pause.
@@ -13751,17 +13458,14 @@ mod tests {
             .is_some_and(|qt| qt.auto_continue_allowed && !qt.paused && !qt.timed_out));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SetQuestionCountdown {
-                        request_id: q_approval.request_id.clone(),
-                        approval_id: q_approval.approval_id.clone(),
-                        paused: true,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SetQuestionCountdown {
+                    request_id: q_approval.request_id.clone(),
+                    approval_id: q_approval.approval_id.clone(),
+                    paused: true,
+                },
+            ))
             .expect("pause countdown");
         let paused_events = wait_for(&state, |event| {
             matches!(
@@ -13776,21 +13480,18 @@ mod tests {
         )));
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::AgentDecision {
-                        request_id: q_approval.request_id.clone(),
-                        approval_id: q_approval.approval_id.clone(),
-                        decision: DecisionDto::Answer,
-                        resolution: Some(skarn_protocol::AgentDecisionResolutionDto::Question {
-                            option_id: Some("Choice A".into()),
-                            text: None,
-                        }),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::AgentDecision {
+                    request_id: q_approval.request_id.clone(),
+                    approval_id: q_approval.approval_id.clone(),
+                    decision: DecisionDto::Answer,
+                    resolution: Some(skarn_protocol::AgentDecisionResolutionDto::Question {
+                        option_id: Some("Choice A".into()),
+                        text: None,
+                    }),
+                },
+            ))
             .expect("answer question");
 
         // 2. Destructive delete_file NEVER carries auto_continue question_timeout & rejects AllowProject.
@@ -13815,37 +13516,31 @@ mod tests {
         assert_eq!(d_card.risk, Some(skarn_protocol::RiskLevelDto::High));
 
         let ceiling_err = state
-            .dispatch_result(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::AgentDecision {
-                        request_id: d_card.request_id.clone(),
-                        approval_id: d_card.approval_id.clone(),
-                        decision: DecisionDto::Approve,
-                        resolution: Some(skarn_protocol::AgentDecisionResolutionDto::Scoped {
-                            grant: skarn_protocol::GrantDecisionDto::AllowProject,
-                            target_pattern: None,
-                        }),
-                    },
-                ),
-            )
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::AgentDecision {
+                    request_id: d_card.request_id.clone(),
+                    approval_id: d_card.approval_id.clone(),
+                    decision: DecisionDto::Approve,
+                    resolution: Some(skarn_protocol::AgentDecisionResolutionDto::Scoped {
+                        grant: skarn_protocol::GrantDecisionDto::AllowProject,
+                        target_pattern: None,
+                    }),
+                },
+            ))
             .expect_err("High-risk AllowProject must fail with grant_exceeds_risk_ceiling");
         assert_eq!(ceiling_err.code, "grant_exceeds_risk_ceiling");
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::AgentDecision {
-                        request_id: d_card.request_id,
-                        approval_id: d_card.approval_id,
-                        decision: DecisionDto::Deny,
-                        resolution: None,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::AgentDecision {
+                    request_id: d_card.request_id,
+                    approval_id: d_card.approval_id,
+                    decision: DecisionDto::Deny,
+                    resolution: None,
+                },
+            ))
             .expect("deny delete");
 
         wait_for(&state, |event| {
@@ -13858,7 +13553,6 @@ mod tests {
 
     #[test]
     fn w1_session_effort_isolation_pin_persistence_task_commands_and_image_bounds() {
-        let app = mock_app_handle();
         let root = temp_workspace("w1-desktop");
         let app_data_dir = temp_workspace("w1-appdata");
         let settings_path = app_data_dir.join("settings.json");
@@ -13870,27 +13564,24 @@ mod tests {
         write_settings_file(&settings_path, &settings);
         let state = desktop_with_settings_path(settings_path);
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         // 1. Create two sessions; setting effort in A does not mutate B.
         let sess_a = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session A")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
             other => panic!("unexpected result: {other:?}"),
         };
         let sess_b = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session B")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -13898,28 +13589,22 @@ mod tests {
         };
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SetSessionReasoningEffort {
-                        session_id: sess_a.clone(),
-                        effort: Some("xhigh".into()),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SetSessionReasoningEffort {
+                    session_id: sess_a.clone(),
+                    effort: Some("xhigh".into()),
+                },
+            ))
             .expect("set effort on A");
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SetSessionPinned {
-                        session_id: sess_a.clone(),
-                        pinned: true,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SetSessionPinned {
+                    session_id: sess_a.clone(),
+                    pinned: true,
+                },
+            ))
             .expect("pin A");
 
         let boot = state.bootstrap();
@@ -13950,32 +13635,26 @@ mod tests {
 
         // 2. Task mutations write to PlanStore + todos.json and emit TodosChanged
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::MutateSessionTasks {
-                        session_id: sess_a.clone(),
-                        op: skarn_protocol::TaskMutationOp::Add {
-                            title: "Run tests".into(),
-                            active_form: Some("Running tests".into()),
-                        },
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::MutateSessionTasks {
+                    session_id: sess_a.clone(),
+                    op: skarn_protocol::TaskMutationOp::Add {
+                        title: "Run tests".into(),
+                        active_form: Some("Running tests".into()),
                     },
-                ),
-            )
+                },
+            ))
             .expect("add task");
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::ToggleSessionTask {
-                        session_id: sess_a.clone(),
-                        task_id: "todo-1".into(),
-                        status: TodoStatusDto::Completed,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::ToggleSessionTask {
+                    session_id: sess_a.clone(),
+                    task_id: "todo-1".into(),
+                    status: TodoStatusDto::Completed,
+                },
+            ))
             .expect("toggle task");
         let saved_todos = store.load_todos(sess_a.as_str()).unwrap();
         assert_eq!(saved_todos.len(), 1);
@@ -13998,7 +13677,7 @@ mod tests {
             });
         }
         let err = state
-            .dispatch_result(&app, envelope(&state, bad_mime))
+            .dispatch_result(envelope(&state, bad_mime))
             .expect_err("svg mime rejected");
         assert_eq!(err.code, "invalid_attachment");
 
@@ -14019,7 +13698,7 @@ mod tests {
             }
         }
         let err = state
-            .dispatch_result(&app, envelope(&state, too_many))
+            .dispatch_result(envelope(&state, too_many))
             .expect_err(">4 images rejected");
         assert_eq!(err.code, "invalid_attachment");
 
@@ -14038,14 +13717,13 @@ mod tests {
             });
         }
         state
-            .dispatch(&app, envelope(&state, valid_img))
+            .dispatch(envelope(&state, valid_img))
             .expect("valid image dispatches");
         wait_for(&state, |event| {
             matches!(event.payload, FrontendEvent::AgentTurnDone(_))
         });
 
-        let reqs =
-            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs = crate::async_rt::block_on(async { server.received_requests().await }).unwrap();
         let wire_body = String::from_utf8_lossy(&reqs[0].body);
         assert!(wire_body.contains("data:image/png;base64,iVBORw0KGgo="));
 
@@ -14105,11 +13783,10 @@ mod tests {
 
     #[test]
     fn p1_mid_session_model_switch_routes_on_wire_and_stamps_turn_metadata() {
-        let app = mock_app_handle();
         let root = temp_workspace("p1-model-switch");
         let app_data_dir = temp_workspace("p1-model-switch-appdata");
         let settings_path = app_data_dir.join("settings.json");
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -14157,19 +13834,16 @@ mod tests {
             Some("model-a".into()),
         );
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -14180,9 +13854,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
             request.model_id = None;
         }
-        state
-            .dispatch(&app, envelope(&state, cmd1))
-            .expect("turn 1");
+        state.dispatch(envelope(&state, cmd1)).expect("turn 1");
         let events1 = wait_for(
             &state,
             |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-1"),
@@ -14200,7 +13872,7 @@ mod tests {
 
         // Switch model mid-session via set_active_model, then send with model_id: None.
         state
-            .set_active_model(&app, "model-b")
+            .set_active_model("model-b")
             .expect("switch active model mid-session");
         let boot_switched = state.bootstrap();
         assert_eq!(boot_switched.active_model_id.as_deref(), Some("model-b"));
@@ -14216,9 +13888,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd2 {
             request.model_id = None;
         }
-        state
-            .dispatch(&app, envelope(&state, cmd2))
-            .expect("turn 2");
+        state.dispatch(envelope(&state, cmd2)).expect("turn 2");
         let events2 = wait_for(
             &state,
             |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-switch-2"),
@@ -14234,8 +13904,7 @@ mod tests {
             .unwrap();
         assert_eq!(done2.model_id.as_deref(), Some("model-b"));
 
-        let reqs =
-            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs = crate::async_rt::block_on(async { server.received_requests().await }).unwrap();
         assert_eq!(reqs.len(), 2);
         let wire_0: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         let wire_1: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
@@ -14267,11 +13936,10 @@ mod tests {
 
     #[test]
     fn p1_turn_error_classification_and_stale_error_cleared_on_next_turn() {
-        let app = mock_app_handle();
         let root = temp_workspace("p1-stale-err");
         let app_data_dir = temp_workspace("p1-stale-err-appdata");
         let settings_path = app_data_dir.join("settings.json");
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -14321,19 +13989,16 @@ mod tests {
             Some("model-a".into()),
         );
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -14344,9 +14009,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut fail_cmd {
             request.model_id = Some("model-a".into());
         }
-        state
-            .dispatch(&app, envelope(&state, fail_cmd))
-            .expect("turn 1");
+        state.dispatch(envelope(&state, fail_cmd)).expect("turn 1");
         let events_err = wait_for(
             &state,
             |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-1"),
@@ -14391,9 +14054,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut ok_cmd {
             request.model_id = Some("model-b".into());
         }
-        state
-            .dispatch(&app, envelope(&state, ok_cmd))
-            .expect("turn 2");
+        state.dispatch(envelope(&state, ok_cmd)).expect("turn 2");
         let events_ok = wait_for(
             &state,
             |event| matches!(&event.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-err-2"),
@@ -14426,7 +14087,6 @@ mod tests {
 
     #[test]
     fn pass_h1_project_and_scratch_persistence_preserves_metadata_across_reloads() {
-        let app = mock_app_handle();
         let proj_a = temp_workspace("h1-proj-alpha");
         let proj_b = temp_workspace("h1-proj-beta");
         let app_data_dir = temp_workspace("h1-proj-appdata");
@@ -14447,30 +14107,27 @@ mod tests {
 
         // Project A
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: proj_a.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: proj_a.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("select Project A");
         let boot_a = state.bootstrap();
         assert!(boot_a.active_project_path.is_some());
         let sess_a = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session in Project A")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
             other => panic!("unexpected result: {other:?}"),
         };
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_agent("req-a", sess_a.as_str(), "alpha prompt")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-a", sess_a.as_str(), "alpha prompt"),
+            ))
             .unwrap();
         wait_for(
             &state,
@@ -14479,28 +14136,25 @@ mod tests {
 
         // Switch to Project B -> Project A chat stays preserved on disk
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: proj_b.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: proj_b.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("select Project B");
         let sess_b = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session in Project B")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
             other => panic!("unexpected result: {other:?}"),
         };
         state
-            .dispatch(
-                &app,
-                envelope(&state, send_agent("req-b", sess_b.as_str(), "beta prompt")),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-b", sess_b.as_str(), "beta prompt"),
+            ))
             .unwrap();
         wait_for(
             &state,
@@ -14509,27 +14163,24 @@ mod tests {
 
         // Clear active project -> Scratch / No Project mode
         state
-            .dispatch(&app, envelope(&state, FrontendCommand::ClearActiveProject))
+            .dispatch(envelope(&state, FrontendCommand::ClearActiveProject))
             .expect("clear_active_project");
         let boot_scratch = state.bootstrap();
         assert_eq!(boot_scratch.active_project_path, None);
         assert_eq!(boot_scratch.recent_projects.len(), 2);
 
         let sess_s = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new scratch session")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
             other => panic!("unexpected result: {other:?}"),
         };
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-s", sess_s.as_str(), "scratch prompt"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-s", sess_s.as_str(), "scratch prompt"),
+            ))
             .unwrap();
         wait_for(
             &state,
@@ -14551,15 +14202,12 @@ mod tests {
         assert_eq!(scratch_summary.project_name, None);
 
         reloaded
-            .dispatch(
-                &app,
-                envelope(
-                    &reloaded,
-                    FrontendCommand::SelectProject {
-                        path: proj_a.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &reloaded,
+                FrontendCommand::SelectProject {
+                    path: proj_a.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let a_summary = reloaded
             .bootstrap()
@@ -14575,15 +14223,12 @@ mod tests {
         );
 
         reloaded
-            .dispatch(
-                &app,
-                envelope(
-                    &reloaded,
-                    FrontendCommand::SelectProject {
-                        path: proj_b.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &reloaded,
+                FrontendCommand::SelectProject {
+                    path: proj_b.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let b_summary = reloaded
             .bootstrap()
@@ -14605,7 +14250,6 @@ mod tests {
 
     #[test]
     fn pass_h1_mid_session_handoff_scrubs_foreign_thinking_and_injects_boundary() {
-        let app = mock_app_handle();
         let root = temp_workspace("h1-handoff-scrub");
         let app_data_dir = temp_workspace("h1-handoff-scrub-appdata");
         let settings_path = app_data_dir.join("settings.json");
@@ -14619,7 +14263,7 @@ mod tests {
             content_chunk("<thought_signature>opaque-gemini-sig-999</thought_signature>\nClean visible answer from A."),
             usage_chunk("stop", 100, 50, 0.001),
         ]);
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -14671,18 +14315,15 @@ mod tests {
             Some("deepseek/deepseek-r1".into()),
         );
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: root.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .unwrap()
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -14693,7 +14334,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd1)).unwrap();
+        state.dispatch(envelope(&state, cmd1)).unwrap();
         wait_for(
             &state,
             |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t1"),
@@ -14701,31 +14342,27 @@ mod tests {
 
         // Switch model via HandoffSessionModel command
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::HandoffSessionModel {
-                        session_id: sess_id.clone(),
-                        target_model_id: "anthropic/claude-sonnet-4".into(),
-                        compact: false,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::HandoffSessionModel {
+                    session_id: sess_id.clone(),
+                    target_model_id: "anthropic/claude-sonnet-4".into(),
+                    compact: false,
+                },
+            ))
             .expect("explicit handoff command");
 
         let mut cmd2 = send_agent("req-h1-t2", sess_id.as_str(), "turn-2");
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd2 {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd2)).unwrap();
+        state.dispatch(envelope(&state, cmd2)).unwrap();
         wait_for(
             &state,
             |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-h1-t2"),
         );
 
-        let reqs =
-            tauri::async_runtime::block_on(async { server.received_requests().await }).unwrap();
+        let reqs = crate::async_rt::block_on(async { server.received_requests().await }).unwrap();
         assert_eq!(reqs.len(), 2);
         let wire_1 = String::from_utf8_lossy(&reqs[1].body);
         assert!(!wire_1.contains("secret-deep-thought-from-model-a"));
@@ -14758,7 +14395,6 @@ mod tests {
 
     #[test]
     fn pass_h1_compacted_handoff_triggers_on_compact_flag_and_75pct_threshold() {
-        let app = mock_app_handle();
         let root = temp_workspace("h1-handoff-compact");
         let app_data_dir = temp_workspace("h1-handoff-compact-appdata");
         let settings_path = app_data_dir.join("settings.json");
@@ -14768,7 +14404,7 @@ mod tests {
             "Refactor modules {} and keep all tests passing.",
             "alpha ".repeat(160)
         );
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             // Mount summary fallback matcher first (wiremock matches in mount order)
             // so handoff summary call returning 503 exercises extractive fallback.
@@ -14820,18 +14456,15 @@ mod tests {
             Some("large-model".into()),
         );
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: root.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .unwrap()
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -14842,7 +14475,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd1 {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd1)).unwrap();
+        state.dispatch(envelope(&state, cmd1)).unwrap();
         wait_for(
             &state,
             |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-compact-1"),
@@ -14850,17 +14483,14 @@ mod tests {
 
         // Switch to small-ctx-model with compact: false -> >75% threshold triggers Compacted handoff!
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::HandoffSessionModel {
-                        session_id: sess_id.clone(),
-                        target_model_id: "small-ctx-model".into(),
-                        compact: false,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::HandoffSessionModel {
+                    session_id: sess_id.clone(),
+                    target_model_id: "small-ctx-model".into(),
+                    compact: false,
+                },
+            ))
             .expect("compacted handoff via context-window threshold");
 
         let boot = state.bootstrap();
@@ -14891,7 +14521,6 @@ mod tests {
 
     #[test]
     fn send_agent_resolves_file_and_skill_mentions_safely_and_blocks_traversal() {
-        let app = mock_app_handle();
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("workspace");
         let outside_file = temp.path().join("outside.txt");
@@ -14911,7 +14540,7 @@ mod tests {
         .unwrap();
         std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE_DATA").unwrap();
 
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -14933,18 +14562,15 @@ mod tests {
         let state = desktop_with_settings_path(settings_path);
         seed_supported_test_model(&state);
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: root.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .unwrap()
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -14982,14 +14608,14 @@ mod tests {
                 ],
             },
         };
-        state.dispatch(&app, envelope(&state, cmd)).unwrap();
+        state.dispatch(envelope(&state, cmd)).unwrap();
         wait_for(
             &state,
             |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-mentions-ok"),
         );
 
         // Raw secret must NEVER reach the model wire payload.
-        let recorded = tauri::async_runtime::block_on(server.received_requests()).unwrap();
+        let recorded = crate::async_rt::block_on(server.received_requests()).unwrap();
         assert_eq!(recorded.len(), 1);
         let wire_body = String::from_utf8_lossy(&recorded[0].body);
         assert!(
@@ -15029,7 +14655,7 @@ mod tests {
             },
         };
         let err = state
-            .dispatch(&app, envelope(&state, bad_cmd))
+            .dispatch(envelope(&state, bad_cmd))
             .expect_err("path traversal in @file mention must fail closed");
         let err_text = format!("{err:?}");
         assert!(
@@ -15042,13 +14668,12 @@ mod tests {
 
     #[test]
     fn context_window_usage_updates_on_turn_model_switch_and_compaction() {
-        let app = mock_app_handle();
         let root = temp_workspace("ctx-usage-projection");
         let app_data_dir = temp_workspace("ctx-usage-projection-appdata");
         let settings_path = app_data_dir.join("settings.json");
 
         let large_prompt = format!("Analyze codebase {}", "token ".repeat(600));
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -15098,18 +14723,15 @@ mod tests {
             Some("model-200k".into()),
         );
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::SelectProject {
-                        path: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SelectProject {
+                    path: root.to_string_lossy().into_owned(),
+                },
+            ))
             .unwrap();
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .unwrap()
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -15121,7 +14743,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut cmd {
             request.model_id = None;
         }
-        state.dispatch(&app, envelope(&state, cmd)).unwrap();
+        state.dispatch(envelope(&state, cmd)).unwrap();
         let done_events = wait_for(
             &state,
             |e| matches!(&e.payload, FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-ctx-1"),
@@ -15141,17 +14763,14 @@ mod tests {
 
         // 2. Switch model mid-session without compacting -> context_window recalculates to 32,000.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::HandoffSessionModel {
-                        session_id: sess_id.clone(),
-                        target_model_id: "model-32k".into(),
-                        compact: false,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::HandoffSessionModel {
+                    session_id: sess_id.clone(),
+                    target_model_id: "model-32k".into(),
+                    compact: false,
+                },
+            ))
             .unwrap();
         let boot_switched = state.bootstrap();
         let sess_switched = boot_switched
@@ -15169,17 +14788,14 @@ mod tests {
 
         // 3. Trigger /compact -> used_tokens drops cleanly to post-compaction estimate.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::HandoffSessionModel {
-                        session_id: sess_id.clone(),
-                        target_model_id: "model-32k".into(),
-                        compact: true,
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::HandoffSessionModel {
+                    session_id: sess_id.clone(),
+                    target_model_id: "model-32k".into(),
+                    compact: true,
+                },
+            ))
             .unwrap();
         let boot_compacted = state.bootstrap();
         let sess_compacted = boot_compacted
@@ -15218,11 +14834,10 @@ mod tests {
 
     #[test]
     fn completed_turn_with_failed_tool_clears_running_and_stays_idle_not_failed() {
-        let app = mock_app_handle();
         let root = temp_workspace("failed-tool-still-idle");
         let app_data_dir = temp_workspace("failed-tool-still-idle-data");
         let settings_path = app_data_dir.join("settings.json");
-        let server = tauri::async_runtime::block_on(async {
+        let server = crate::async_rt::block_on(async {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -15259,19 +14874,16 @@ mod tests {
         let state = desktop_with_settings_path(settings_path);
         seed_supported_test_model(&state);
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    FrontendCommand::OpenFolderAt {
-                        root: root.to_string_lossy().into_owned(),
-                    },
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: root.to_string_lossy().into_owned(),
+                },
+            ))
             .expect("open folder");
 
         let sess_id = match state
-            .dispatch_result(&app, envelope(&state, FrontendCommand::NewSession))
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
             .expect("new session")
         {
             skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
@@ -15279,13 +14891,10 @@ mod tests {
         };
 
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-tool-err-1", sess_id.as_str(), "check missing file"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-tool-err-1", sess_id.as_str(), "check missing file"),
+            ))
             .expect("send agent");
 
         let events = wait_for(
@@ -15349,13 +14958,10 @@ mod tests {
 
         // Unhandled turn failure clears running flag AND sets last_error.
         state
-            .dispatch(
-                &app,
-                envelope(
-                    &state,
-                    send_agent("req-turn-err-2", sess_id.as_str(), "turn-fail-400"),
-                ),
-            )
+            .dispatch(envelope(
+                &state,
+                send_agent("req-turn-err-2", sess_id.as_str(), "turn-fail-400"),
+            ))
             .expect("send failing turn");
         let fail_events = wait_for(
             &state,

@@ -183,8 +183,8 @@ impl LspBridge {
 
         // No egui repaint to request: the frontend is pushed to directly.
         let notify: Notify = Arc::new(|| {});
-        let runtime = tauri::async_runtime::handle();
-        spawn_manager(runtime.inner(), notify, effect_rx, event_tx, config);
+        let runtime = crate::async_rt::handle();
+        spawn_manager(&runtime, notify, effect_rx, event_tx, config);
 
         let buffers: Arc<BufferIndex> = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics: Arc<DiagnosticsMap> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -198,7 +198,7 @@ impl LspBridge {
             root: root.clone(),
             active: Arc::clone(&active),
         };
-        tauri::async_runtime::spawn(drain_events(event_rx, shared, emit.clone()));
+        crate::async_rt::spawn(drain_events(event_rx, shared, emit.clone()));
 
         Self {
             effects: effect_tx,
