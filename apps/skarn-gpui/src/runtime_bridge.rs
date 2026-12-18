@@ -5,18 +5,64 @@
 //! via `AsyncApp::update(...)` + `cx.notify()` with zero polling loops.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{AsyncApp, Context, Task, WeakEntity};
+use serde::{Deserialize, Serialize};
 use skarn_protocol::{
     AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto, AgentTimelineEventDto,
-    AgentsSnapshotDto, ApprovalNeededDto, BootstrapState, DecisionDto, FrontendCommand,
-    FrontendEvent, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto, ReasoningKindDto,
-    RequestEnvelope, RequestId, SessionId, PROTOCOL_VERSION,
+    AgentsSnapshotDto, ApiKeyStatusDto, ApprovalNeededDto, BootstrapState, CommandResultDto,
+    DecisionDto, FrontendCommand, FrontendEvent, MentionCandidateDto, ModelDto, ProtocolErrorDto,
+    ReasoningCapabilityDto, ReasoningKindDto, RequestEnvelope, RequestId, SessionId,
+    SettingsPatchDto, SkillSourceDto, PROTOCOL_VERSION,
 };
 use skarn_runtime::{AgentsProjection, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
+
+use crate::theme::{StudioTheme, ThemeVariant};
+
+/// Active tab inside the Settings workstation modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SettingsTab {
+    #[default]
+    Providers,
+    Appearance,
+}
+
+/// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct GpuiPreferences {
+    default_view_mode: String,
+}
+
+impl GpuiPreferences {
+    fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        skarn_settings::write_atomic(path, &bytes).map_err(|e| e.to_string())
+    }
+}
+
+fn default_gpui_prefs_path(runtime: &SkarnRuntime) -> Option<PathBuf> {
+    runtime
+        .preferences_path()
+        .and_then(|p| p.parent())
+        .map(|dir| dir.join("gpui-preferences.json"))
+        .or_else(|| {
+            skarn_settings::Settings::settings_dir()
+                .ok()
+                .map(|dir| dir.join("gpui-preferences.json"))
+        })
+}
 
 /// Transcript display density (`Ctrl+O` cycles in Studio v3 order).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -37,6 +83,24 @@ impl TranscriptViewMode {
             Self::Thinking => "Thinking",
             Self::Verbose => "Verbose",
             Self::Summary => "Summary",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Thinking => "thinking",
+            Self::Verbose => "verbose",
+            Self::Summary => "summary",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "thinking" => Self::Thinking,
+            "verbose" => Self::Verbose,
+            "summary" => Self::Summary,
+            _ => Self::Normal,
         }
     }
 
@@ -998,21 +1062,56 @@ pub fn compute_context_metrics(
     }
 }
 
+/// Filter project-grouped sessions by case-insensitive substring match against
+/// session title or project label/path.
+pub fn filter_project_groups(groups: Vec<ProjectGroupView>, query: &str) -> Vec<ProjectGroupView> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut group| {
+            let group_matches = group.label.to_ascii_lowercase().contains(&q)
+                || group
+                    .project_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q));
+            if !group_matches {
+                group
+                    .sessions
+                    .retain(|row| row.title.to_ascii_lowercase().contains(&q));
+            }
+            (!group.sessions.is_empty()).then_some(group)
+        })
+        .collect()
+}
+
 /// Live GPUI entity bridging `Arc<SkarnRuntime>` and the Standalone Agents UI.
 pub struct RuntimeBridge {
     runtime: Arc<SkarnRuntime>,
+    gpui_prefs_path: Option<PathBuf>,
     pub bootstrap: BootstrapState,
     pub snapshot: AgentsSnapshotDto,
     projection: AgentsProjection,
     pub active_session_id: Option<SessionId>,
     pub unread_sessions: HashSet<SessionId>,
+    pub theme_variant: ThemeVariant,
+    pub local_only: bool,
     pub view_mode: TranscriptViewMode,
+    pub default_view_mode: TranscriptViewMode,
     pub sidebar_open: bool,
+    pub sidebar_search: String,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub is_provider_connecting: bool,
+    pub provider_feedback: Option<Result<String, String>>,
     pub selected_model_id: Option<String>,
     pub permission_mode: AgentModeDto,
     pub last_error: Option<String>,
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
+    _connect_task: Task<()>,
 }
 
 impl RuntimeBridge {
@@ -1037,6 +1136,14 @@ impl RuntimeBridge {
     ) -> Self {
         let bootstrap = runtime.bootstrap();
         let snapshot = runtime.agents_snapshot();
+        let theme_variant = ThemeVariant::from_settings_key(&bootstrap.settings.theme);
+        let local_only = bootstrap.settings.local_only;
+        let gpui_prefs_path = default_gpui_prefs_path(&runtime);
+        let default_view_mode = gpui_prefs_path
+            .as_deref()
+            .map(GpuiPreferences::load)
+            .map(|p| TranscriptViewMode::from_key(&p.default_view_mode))
+            .unwrap_or(TranscriptViewMode::Normal);
         let active_session_id = snapshot
             .selected_session_id
             .clone()
@@ -1105,18 +1212,28 @@ impl RuntimeBridge {
 
         Self {
             runtime,
+            gpui_prefs_path,
             bootstrap,
             snapshot,
             projection: AgentsProjection::default(),
             active_session_id,
             unread_sessions: HashSet::new(),
-            view_mode: TranscriptViewMode::Normal,
+            theme_variant,
+            local_only,
+            view_mode: default_view_mode,
+            default_view_mode,
             sidebar_open: true,
+            sidebar_search: String::new(),
+            settings_open: false,
+            settings_tab: SettingsTab::Providers,
+            is_provider_connecting: false,
+            provider_feedback: None,
             selected_model_id,
             permission_mode: AgentModeDto::AskBeforeChanges,
             last_error: None,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
+            _connect_task: Task::ready(()),
         }
     }
 
@@ -1180,6 +1297,8 @@ impl RuntimeBridge {
 
         if needs_bootstrap {
             self.bootstrap = self.runtime.bootstrap();
+            self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
+            self.local_only = self.bootstrap.settings.local_only;
         }
         if needs_snapshot {
             self.snapshot = self.runtime.agents_snapshot();
@@ -1188,6 +1307,7 @@ impl RuntimeBridge {
                 .selected_session_id
                 .clone()
                 .or_else(|| self.active_session_id.clone())
+                .filter(|sid| self.snapshot.sessions.iter().any(|s| &s.session_id == sid))
                 .or_else(|| self.snapshot.sessions.first().map(|s| s.session_id.clone()));
             if let Some(active) = self.active_session() {
                 if let Some(model_id) = &active.model_id {
@@ -1203,6 +1323,8 @@ impl RuntimeBridge {
 
     pub fn resync_from_runtime(&mut self) {
         self.bootstrap = self.runtime.bootstrap();
+        self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
+        self.local_only = self.bootstrap.settings.local_only;
         self.snapshot = self.runtime.agents_snapshot();
         self.active_session_id = self
             .snapshot
@@ -1259,6 +1381,44 @@ impl RuntimeBridge {
             &self.unread_sessions,
             now_unix_ms(),
         )
+    }
+
+    pub fn filtered_project_groups(&self) -> Vec<ProjectGroupView> {
+        filter_project_groups(self.project_groups(), &self.sidebar_search)
+    }
+
+    pub fn theme(&self) -> StudioTheme {
+        self.theme_variant.palette()
+    }
+
+    pub fn api_key_status(&self) -> ApiKeyStatusDto {
+        self.runtime.api_key_status()
+    }
+
+    pub fn has_configured_provider(&self) -> bool {
+        let status = self.runtime.api_key_status();
+        status.connected
+            || status.has_key
+            || !self.bootstrap.models.is_empty()
+            || !self.bootstrap.discovered_models.is_empty()
+    }
+
+    pub fn available_skills(&self) -> Vec<SkillSourceDto> {
+        self.bootstrap.available_skills.clone()
+    }
+
+    pub fn search_mentions(&self, query: &str, limit: Option<u32>) -> Vec<MentionCandidateDto> {
+        let env = self.envelope(
+            FrontendCommand::SearchMentions {
+                query: query.to_string(),
+                limit,
+            },
+            self.active_session_id.clone(),
+        );
+        match self.runtime.dispatch_result(env) {
+            Ok(CommandResultDto::Mentions(res)) => res.items,
+            _ => Vec::new(),
+        }
     }
 
     pub fn available_models(&self) -> Vec<ModelDto> {
@@ -1373,6 +1533,226 @@ impl RuntimeBridge {
 
     pub fn cycle_view_mode(&mut self, cx: &mut Context<Self>) {
         self.view_mode = self.view_mode.next();
+        cx.notify();
+    }
+
+    pub fn set_default_view_mode(&mut self, mode: TranscriptViewMode, cx: &mut Context<Self>) {
+        self.default_view_mode = mode;
+        self.view_mode = mode;
+        if let Some(path) = &self.gpui_prefs_path {
+            let prefs = GpuiPreferences {
+                default_view_mode: mode.key().to_string(),
+            };
+            if let Err(err) = prefs.save(path) {
+                self.last_error = Some(format!("Could not save view mode preference: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, variant: ThemeVariant, cx: &mut Context<Self>) {
+        self.theme_variant = variant;
+        let patch = SettingsPatchDto {
+            theme: Some(variant.settings_key().to_string()),
+            ..Default::default()
+        };
+        let env = self.envelope(FrontendCommand::SettingsUpdate { patch }, None);
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn set_local_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.local_only = enabled;
+        let patch = SettingsPatchDto {
+            local_only: Some(enabled),
+            ..Default::default()
+        };
+        let env = self.envelope(FrontendCommand::SettingsUpdate { patch }, None);
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.settings_open = true;
+        self.provider_feedback = None;
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(self.settings_tab, cx);
+        }
+    }
+
+    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        cx.notify();
+    }
+
+    pub fn set_sidebar_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.sidebar_search = query;
+        cx.notify();
+    }
+
+    pub fn pin_session(&mut self, session_id: SessionId, pinned: bool, cx: &mut Context<Self>) {
+        let env = self.envelope(
+            FrontendCommand::SetSessionPinned {
+                session_id: session_id.clone(),
+                pinned,
+            },
+            Some(session_id),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn rename_session(&mut self, session_id: SessionId, title: String, cx: &mut Context<Self>) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let env = self.envelope(
+            FrontendCommand::RenameSession {
+                session_id: session_id.clone(),
+                title: trimmed.to_string(),
+            },
+            Some(session_id),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn delete_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let env = self.envelope(
+            FrontendCommand::DeleteSession {
+                session_id: session_id.clone(),
+            },
+            Some(session_id.clone()),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.unread_sessions.remove(&session_id);
+        self.resync_from_runtime();
+        // Ensure safe fallback if active session was deleted
+        if self.active_session_id.as_ref() == Some(&session_id) {
+            self.active_session_id = self
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.session_id != session_id)
+                .map(|s| s.session_id.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn connect_provider(
+        &mut self,
+        api_key: String,
+        base_url: String,
+        use_stored_key: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_provider_connecting {
+            return;
+        }
+        self.is_provider_connecting = true;
+        self.provider_feedback = None;
+        cx.notify();
+
+        let runtime = Arc::clone(&self.runtime);
+        let base_opt = {
+            let trimmed = base_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+
+        self._connect_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let handle = skarn_runtime::async_rt::spawn(async move {
+                runtime
+                    .connect_api_key(api_key, base_opt, use_stored_key)
+                    .await
+            });
+            let result = match handle.await {
+                Ok(inner) => inner,
+                Err(join_err) => Err(ProtocolErrorDto {
+                    code: "connect_task_failed".into(),
+                    message: format!("Connection task failed: {join_err}"),
+                    retryable: true,
+                    ..Default::default()
+                }),
+            };
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_provider_connecting = false;
+                match result {
+                    Ok(res) => {
+                        bridge.provider_feedback = Some(Ok(format!(
+                            "Connected ({} models discovered).",
+                            res.models_count
+                        )));
+                        bridge.last_error = None;
+                    }
+                    Err(err) => {
+                        bridge.provider_feedback = Some(Err(err.message));
+                    }
+                }
+                bridge.resync_from_runtime();
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn disconnect_provider(&mut self, cx: &mut Context<Self>) {
+        match self.runtime.disconnect_api_key() {
+            Ok(()) => {
+                self.provider_feedback = Some(Ok("Provider key removed from keyring.".to_string()));
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.provider_feedback = Some(Err(err.message));
+            }
+        }
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn set_provider_enabled_models(
+        &mut self,
+        provider_id: String,
+        model_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let env = self.envelope(
+            FrontendCommand::SetProviderEnabledModels {
+                provider_id,
+                model_ids,
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn set_permission_mode(&mut self, mode: AgentModeDto, cx: &mut Context<Self>) {
+        self.permission_mode = mode;
         cx.notify();
     }
 

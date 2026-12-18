@@ -14,9 +14,14 @@ skarn-protocol.workspace = true
 skarn-ai.workspace = true
 skarn-settings.workspace = true
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 unicode-segmentation = "1.10"
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }

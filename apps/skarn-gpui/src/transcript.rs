@@ -1,39 +1,46 @@
 //! Studio v3 Virtualized Scrollable Transcript (`gpui::list` + flush right scrollbar).
 //!
 //! Renders:
-//! - User prompts and streaming assistant responses
-//! - Claude Code-style collapsed `TurnWorkSummary` row (`Worked for X.Xs · N steps · M calls`)
-//!   respecting `Normal` / `Thinking` / `Verbose` / `Summary` view modes
+//! - User prompts and rich GFM Markdown assistant responses (headings, bold/italic/strike,
+//!   inline `CommitMono` code pills, blockquotes, lists, task lists, GFM tables,
+//!   and syntax-highlighted fenced code blocks with 1-click Copy)
+//! - Message-level **Copy response** action on hover for assistant turns
+//! - Collapsed `TurnWorkSummary` row respecting `Normal` / `Thinking` / `Verbose` / `Summary`
 //! - Inline Approval Cards visibly outside collapsed drawers (`Approve` / `Deny`)
+//! - First-run onboarding `StudioCallout` when zero providers are configured
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui::{
-    div, list, prelude::*, px, AnyElement, Context, Entity, FontWeight, ListAlignment, ListState,
-    Render, SharedString, Window,
+    div, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight,
+    ListAlignment, ListState, Render, SharedString, Task, Window,
 };
 use skarn_protocol::{ApprovalNeededDto, DecisionDto, RiskLevelDto, SessionId};
 
+use crate::markdown::{parse_markdown, render_markdown_blocks};
 use crate::runtime_bridge::{
-    build_transcript_items, RuntimeBridge, ToolWorkItem, TranscriptItem, TranscriptViewMode,
-    TurnWorkSummaryData,
+    build_transcript_items, RuntimeBridge, SettingsTab, ToolWorkItem, TranscriptItem,
+    TranscriptViewMode, TurnWorkSummaryData,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
+use crate::ui::{icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon};
 
 pub struct TranscriptView {
     bridge: Entity<RuntimeBridge>,
-    theme: StudioTheme,
     list_state: ListState,
     last_session_id: Option<SessionId>,
     last_item_count: usize,
     last_tail_fingerprint: usize,
     expanded_turns: HashSet<String>,
+    copied_key: Option<String>,
+    _copy_reset_task: Task<()>,
 }
 
 impl TranscriptView {
-    pub fn new(bridge: Entity<RuntimeBridge>, theme: StudioTheme, cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         cx.observe(&bridge, |this, _, cx| {
             this.sync_list_state(cx);
             cx.notify();
@@ -42,15 +49,35 @@ impl TranscriptView {
 
         let mut view = Self {
             bridge,
-            theme,
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             last_session_id: None,
             last_item_count: 0,
             last_tail_fingerprint: 0,
             expanded_turns: HashSet::new(),
+            copied_key: None,
+            _copy_reset_task: Task::ready(()),
         };
         view.sync_list_state(cx);
         view
+    }
+
+    fn theme(&self, cx: &gpui::App) -> StudioTheme {
+        self.bridge.read(cx).theme()
+    }
+
+    fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_key = Some(key.clone());
+        cx.notify();
+        self._copy_reset_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_key.as_deref() == Some(key.as_str()) {
+                    view.copied_key = None;
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn current_items(
@@ -122,8 +149,7 @@ impl TranscriptView {
         }
     }
 
-    fn render_tool_row(&self, tool: &ToolWorkItem) -> AnyElement {
-        let t = self.theme;
+    fn render_tool_row(&self, tool: &ToolWorkItem, t: StudioTheme) -> AnyElement {
         let status_color = if tool.policy_blocked || tool.is_err {
             t.err
         } else if tool.finished {
@@ -218,8 +244,7 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    fn render_reasoning_steps(&self, steps: &[String]) -> AnyElement {
-        let t = self.theme;
+    fn render_reasoning_steps(&self, steps: &[String], t: StudioTheme) -> AnyElement {
         div()
             .w_full()
             .px(px(10.0))
@@ -248,9 +273,9 @@ impl TranscriptView {
         &self,
         work: &TurnWorkSummaryData,
         mode: TranscriptViewMode,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let is_expanded = self.expanded_turns.contains(&work.turn_id);
         let turn_id = work.turn_id.clone();
 
@@ -261,9 +286,9 @@ impl TranscriptView {
                 .flex_col()
                 .gap(px(6.0))
                 .when(!work.steps.is_empty(), |el| {
-                    el.child(self.render_reasoning_steps(&work.steps))
+                    el.child(self.render_reasoning_steps(&work.steps, t))
                 })
-                .children(work.tools.iter().map(|tool| self.render_tool_row(tool)))
+                .children(work.tools.iter().map(|tool| self.render_tool_row(tool, t)))
                 .into_any_element();
         }
 
@@ -274,7 +299,7 @@ impl TranscriptView {
                 .flex_col()
                 .gap(px(6.0))
                 .when(!work.steps.is_empty(), |el| {
-                    el.child(self.render_reasoning_steps(&work.steps))
+                    el.child(self.render_reasoning_steps(&work.steps, t))
                 })
                 .when(!work.tools.is_empty(), |el| {
                     let label = if work.is_streaming {
@@ -297,6 +322,7 @@ impl TranscriptView {
                         work,
                         is_expanded,
                         false,
+                        t,
                         cx,
                     ))
                 })
@@ -332,22 +358,24 @@ impl TranscriptView {
                     work,
                     is_expanded,
                     true,
+                    t,
                     cx,
                 ))
                 .into_any_element();
         }
 
-        // Normal mode (default): ONE unified collapsed disclosure row above assistant prose.
         self.render_disclosure_drawer(
             &turn_id,
             &work.collapsed_label(),
             work,
             is_expanded,
             true,
+            t,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_disclosure_drawer(
         &self,
         turn_id: &str,
@@ -355,9 +383,9 @@ impl TranscriptView {
         work: &TurnWorkSummaryData,
         is_expanded: bool,
         include_reasoning: bool,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let toggle_id = turn_id.to_string();
 
         div()
@@ -395,23 +423,20 @@ impl TranscriptView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(t.ink_muted)
-                                    .child(if is_expanded { "▾" } else { "▸" }),
-                            )
+                            .child(icon(
+                                if is_expanded {
+                                    StudioIcon::ChevronDown
+                                } else {
+                                    StudioIcon::ChevronRight
+                                },
+                                12.0,
+                                t.ink_muted,
+                            ))
                             .when(work.is_streaming, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(t.pyrite),
-                                )
+                                el.child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
                             })
                             .child(
                                 div()
@@ -455,9 +480,9 @@ impl TranscriptView {
                         .flex_col()
                         .gap(px(6.0))
                         .when(include_reasoning && !work.steps.is_empty(), |body| {
-                            body.child(self.render_reasoning_steps(&work.steps))
+                            body.child(self.render_reasoning_steps(&work.steps, t))
                         })
-                        .children(work.tools.iter().map(|tool| self.render_tool_row(tool))),
+                        .children(work.tools.iter().map(|tool| self.render_tool_row(tool, t))),
                 )
             })
             .into_any_element()
@@ -466,9 +491,9 @@ impl TranscriptView {
     fn render_approval_card(
         &self,
         approval: &ApprovalNeededDto,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let is_high_risk = matches!(
             approval.risk,
             Some(RiskLevelDto::High | RiskLevelDto::Critical)
@@ -504,6 +529,11 @@ impl TranscriptView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .child(icon(
+                                StudioIcon::Shield,
+                                14.0,
+                                if is_high_risk { t.err } else { t.warn },
+                            ))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
@@ -576,54 +606,40 @@ impl TranscriptView {
                     .justify_end()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
+                        StudioButton::new(
+                            SharedString::from(format!(
                                 "approval-deny-{}",
                                 approval.approval_id.as_str()
-                            )))
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(t.surface_3)
-                            .border_1()
-                            .border_color(t.grid_major)
-                            .hover(|s| s.bg(t.err_well).border_color(t.err))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.err)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| {
-                                    b.resolve_approval(&deny_payload, DecisionDto::Deny, cx);
-                                });
-                            }))
-                            .child("Deny"),
+                            )),
+                            "Deny",
+                            t,
+                            ButtonVariant::Danger,
+                            None,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.resolve_approval(&deny_payload, DecisionDto::Deny, cx);
+                            });
+                        })),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
+                        StudioButton::new(
+                            SharedString::from(format!(
                                 "approval-approve-{}",
                                 approval.approval_id.as_str()
-                            )))
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(t.pyrite)
-                            .hover(|s| s.opacity(0.92))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.pyrite_ink)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| {
-                                    b.resolve_approval(&approve_payload, DecisionDto::Approve, cx);
-                                });
-                            }))
-                            .child("Approve"),
+                            )),
+                            "Approve",
+                            t,
+                            ButtonVariant::Accent,
+                            Some(StudioIcon::Check),
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.resolve_approval(&approve_payload, DecisionDto::Approve, cx);
+                            });
+                        })),
                     ),
             )
             .into_any_element()
@@ -633,88 +649,188 @@ impl TranscriptView {
         &self,
         item: &TranscriptItem,
         mode: TranscriptViewMode,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let t = self.theme;
         let inner: AnyElement = match item {
-            TranscriptItem::UserMessage { text, .. } => div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(px(640.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(t.elevated)
-                        .border_1()
-                        .border_color(t.grid_minor)
-                        .text_size(px(13.5))
-                        .line_height(px(20.0))
-                        .text_color(t.ink_bright)
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            TranscriptItem::UserMessage { id, text } => {
+                let copy_key = format!("user-{id}");
+                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
+                let copy_text = text.clone();
+                let group_name = SharedString::from(format!("user-msg-{id}"));
+
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .group(group_name.clone())
+                            .max_w(px(640.0))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .text_size(px(13.5))
+                                    .line_height(px(20.0))
+                                    .text_color(t.ink_bright)
+                                    .child(text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("copy-user-{id}")))
+                                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                                    .group_hover(group_name, |s| s.opacity(1.0))
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded(px(RADIUS_2))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_feedback(
+                                            copy_key.clone(),
+                                            copy_text.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(
+                                        if is_copied {
+                                            StudioIcon::Check
+                                        } else {
+                                            StudioIcon::Copy
+                                        },
+                                        10.5,
+                                        if is_copied { t.ok } else { t.ink_muted },
+                                    ))
+                                    .child(if is_copied { "Copied" } else { "Copy" }),
+                            ),
+                    )
+                    .into_any_element()
+            }
             TranscriptItem::AssistantTurn {
+                id,
                 work,
                 prose,
                 is_streaming,
                 error,
                 ..
-            } => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .when_some(work.as_deref(), |el, w| {
-                    el.child(self.render_work_summary(w, mode, cx))
-                })
-                .when(!prose.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .text_size(px(13.5))
-                            .line_height(px(21.0))
-                            .text_color(t.ink_primary)
-                            .child(prose.clone()),
-                    )
-                })
-                .when(*is_streaming && prose.is_empty() && work.is_none(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .text_color(t.ink_muted)
-                            .child(
+            } => {
+                let copy_key = format!("asst-{id}");
+                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
+                let full_prose = prose.clone();
+                let group_name = SharedString::from(format!("asst-msg-{id}"));
+                let weak_self = cx.weak_entity();
+                let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
+                    move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
+                        let _ = weak_self.update(app, |view, cx| {
+                            view.copy_with_feedback(key, code, cx);
+                        });
+                    },
+                );
+
+                let blocks = if prose.is_empty() {
+                    Vec::new()
+                } else {
+                    parse_markdown(prose)
+                };
+
+                div()
+                    .group(group_name.clone())
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when_some(work.as_deref(), |el, w| {
+                        el.child(self.render_work_summary(w, mode, t, cx))
+                    })
+                    .when(!blocks.is_empty(), |el| {
+                        el.child(render_markdown_blocks(
+                            id,
+                            &blocks,
+                            t,
+                            self.copied_key.as_deref(),
+                            &on_copy_code,
+                        ))
+                    })
+                    .when(!prose.is_empty() && !*is_streaming, |el| {
+                        el.child(
+                            div().flex().items_center().child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(t.pyrite),
-                            )
-                            .child("Thinking…"),
-                    )
-                })
-                .when_some(error.as_ref(), |el, err| {
-                    el.child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(t.err_well)
-                            .border_1()
-                            .border_color(t.err)
-                            .text_size(px(12.5))
-                            .text_color(t.err)
-                            .child(err.clone()),
-                    )
-                })
-                .into_any_element(),
+                                    .id(SharedString::from(format!("copy-asst-{id}")))
+                                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                                    .group_hover(group_name, |s| s.opacity(1.0))
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(RADIUS_2))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_feedback(
+                                            copy_key.clone(),
+                                            full_prose.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(
+                                        if is_copied {
+                                            StudioIcon::Check
+                                        } else {
+                                            StudioIcon::Copy
+                                        },
+                                        11.0,
+                                        if is_copied { t.ok } else { t.ink_muted },
+                                    ))
+                                    .child(if is_copied {
+                                        "Copied response"
+                                    } else {
+                                        "Copy response"
+                                    }),
+                            ),
+                        )
+                    })
+                    .when(*is_streaming && prose.is_empty() && work.is_none(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .text_color(t.ink_muted)
+                                .child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
+                                .child("Thinking…"),
+                        )
+                    })
+                    .when_some(error.as_ref(), |el, err| {
+                        el.child(StudioCallout::render(
+                            t,
+                            CalloutTone::Error,
+                            "Turn failed",
+                            Some(err.clone().into()),
+                            None,
+                        ))
+                    })
+                    .into_any_element()
+            }
             TranscriptItem::ApprovalCard { approval, .. } => {
-                self.render_approval_card(approval, cx)
+                self.render_approval_card(approval, t, cx)
             }
         };
 
@@ -731,8 +847,9 @@ impl TranscriptView {
 
 impl Render for TranscriptView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
+        let t = self.theme(cx);
         let (_, mode, items) = self.current_items(cx);
+        let has_provider = self.bridge.read(cx).has_configured_provider();
 
         if items.is_empty() {
             return div()
@@ -744,25 +861,60 @@ impl Render for TranscriptView {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(px(14.0))
                 .px(px(24.0))
+                .child(icon(StudioIcon::Emblem, 28.0, t.pyrite))
                 .child(
                     div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.ink_bright)
-                        .child("Skarn Agents"),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink_bright)
+                                .child("Skarn Agents"),
+                        )
+                        .child(
+                            div().text_size(px(13.0)).text_color(t.ink_secondary).child(
+                                "Ask anything or start an agent task in the composer below.",
+                            ),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(t.ink_secondary)
-                        .child("Ask anything or start an agent task in the composer below."),
-                )
+                .when(!has_provider, |el| {
+                    el.child(
+                        div().w_full().max_w(px(540.0)).child(StudioCallout::render(
+                            t,
+                            CalloutTone::Accent,
+                            "No AI provider configured",
+                            Some(
+                                "Bring your own key. Keys stay in Windows Credential Manager."
+                                    .into(),
+                            ),
+                            Some(
+                                StudioButton::new(
+                                    "onboarding-configure-provider",
+                                    "Configure Provider",
+                                    t,
+                                    ButtonVariant::Accent,
+                                    Some(StudioIcon::Settings),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.open_settings(SettingsTab::Providers, cx);
+                                    });
+                                }))
+                                .into_any_element(),
+                            ),
+                        )),
+                    )
+                })
                 .into_any_element();
         }
 
-        // Flush right-border scrollbar metrics
         let max_offset = self.list_state.max_offset_for_scrollbar().y;
         let current_offset = -self.list_state.scroll_px_offset_for_scrollbar().y;
         let viewport_height = self.list_state.viewport_bounds().size.height;
@@ -799,12 +951,11 @@ impl Render for TranscriptView {
                     let Some(item) = items_for_render.get(ix) else {
                         return div().into_any_element();
                     };
-                    list_entity.update(cx, |view, cx| view.render_item(item, mode, cx))
+                    list_entity.update(cx, |view, cx| view.render_item(item, mode, t, cx))
                 })
                 .flex_1()
                 .h_full(),
             )
-            // Flush right-border scrollbar
             .when(show_scrollbar, |el| {
                 el.child(
                     div()

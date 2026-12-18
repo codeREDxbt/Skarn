@@ -18,15 +18,18 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
-use skarn_protocol::ReasoningKindDto;
+use skarn_protocol::{
+    AgentModeDto, MentionCandidateDto, MentionEntryKindDto, ReasoningKindDto, SkillSourceDto,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::runtime_bridge::{
     format_compact_tokens, visible_reasoning_levels, ContextTone, RuntimeBridge,
 };
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
+use crate::ui::{icon, StudioIcon, StudioPopover};
 
 actions!(
     composer,
@@ -34,6 +37,7 @@ actions!(
         SendPrompt,
         InsertNewline,
         CancelTurn,
+        AcceptCompletion,
         Backspace,
         Delete,
         Left,
@@ -54,6 +58,7 @@ actions!(
 pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", SendPrompt, Some("Composer")),
+        KeyBinding::new("tab", AcceptCompletion, Some("Composer")),
         KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
         KeyBinding::new("escape", CancelTurn, Some("Composer")),
         KeyBinding::new("backspace", Backspace, Some("Composer")),
@@ -78,6 +83,115 @@ enum ActivePopover {
     Model,
     Reasoning,
     Context,
+    Mention,
+    Slash,
+}
+
+#[derive(Clone, Debug)]
+struct SlashItem {
+    id: &'static str,
+    command: String,
+    title: String,
+    description: String,
+    badge: &'static str,
+}
+
+fn builtin_slash_commands() -> Vec<SlashItem> {
+    vec![
+        SlashItem {
+            id: "deepen",
+            command: "/deepen".into(),
+            title: "Deepen Reasoning".into(),
+            description: "Set reasoning effort to high for deeper analysis".into(),
+            badge: "built-in",
+        },
+        SlashItem {
+            id: "compact",
+            command: "/compact".into(),
+            title: "Compact Thread".into(),
+            description: "Compact conversation history into the active model".into(),
+            badge: "built-in",
+        },
+        SlashItem {
+            id: "plan",
+            command: "/plan".into(),
+            title: "Plan Mode".into(),
+            description: "Switch permission mode to Read-only planning".into(),
+            badge: "built-in",
+        },
+        SlashItem {
+            id: "review",
+            command: "/review".into(),
+            title: "Review Changes".into(),
+            description: "Insert a targeted code-review prompt".into(),
+            badge: "built-in",
+        },
+        SlashItem {
+            id: "new",
+            command: "/new".into(),
+            title: "New Thread".into(),
+            description: "Start a fresh agent session".into(),
+            badge: "built-in",
+        },
+    ]
+}
+
+fn build_slash_items(query: &str, skills: &[SkillSourceDto]) -> Vec<SlashItem> {
+    let mut all = builtin_slash_commands();
+    for skill in skills {
+        all.push(SlashItem {
+            id: "skill",
+            command: format!("/skill:{}", skill.name),
+            title: skill.name.clone(),
+            description: skill
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("Attach workspace skill {}", skill.path)),
+            badge: "skill",
+        });
+    }
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return all;
+    }
+    let term = q.strip_prefix('/').unwrap_or(&q);
+    all.into_iter()
+        .filter(|item| {
+            item.command.to_ascii_lowercase().contains(term)
+                || item.title.to_ascii_lowercase().contains(term)
+                || item.description.to_ascii_lowercase().contains(term)
+        })
+        .collect()
+}
+
+/// Detect active `@mention` token immediately before cursor.
+fn detect_at_trigger(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let safe_cursor = cursor.min(text.len());
+    let before = &text[..safe_cursor];
+    let at_pos = before.rfind('@')?;
+    if at_pos > 0 {
+        let prev = before[..at_pos].chars().last()?;
+        if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '"') {
+            return None;
+        }
+    }
+    let query = &before[at_pos + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at_pos, query.to_string()))
+}
+
+/// Detect active leading `/slash` token.
+fn detect_slash_trigger(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let safe_cursor = cursor.min(text.len());
+    let before = &text[..safe_cursor];
+    let trimmed = before.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+        return None;
+    }
+    let start = before.len() - trimmed.len();
+    Some((start, trimmed[1..].to_string()))
 }
 
 struct ShapedParagraph {
@@ -89,7 +203,6 @@ struct ShapedParagraph {
 
 pub struct ComposerView {
     bridge: Entity<RuntimeBridge>,
-    theme: StudioTheme,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
@@ -101,17 +214,23 @@ pub struct ComposerView {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     active_popover: Option<ActivePopover>,
+    mention_range: Option<Range<usize>>,
+    mention_query: String,
+    mention_items: Vec<MentionCandidateDto>,
+    slash_range: Option<Range<usize>>,
+    slash_query: String,
+    slash_items: Vec<SlashItem>,
+    completion_index: usize,
 }
 
 impl ComposerView {
-    pub fn new(bridge: Entity<RuntimeBridge>, theme: StudioTheme, cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
         Self {
             bridge,
-            theme,
             focus_handle: cx.focus_handle(),
             content: "".into(),
-            placeholder: "Ask Skarn Agents… (Enter to send, Shift+Enter for newline)".into(),
+            placeholder: "Ask Skarn Agents… (@ for files, / for commands)".into(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -120,6 +239,150 @@ impl ComposerView {
             last_bounds: None,
             is_selecting: false,
             active_popover: None,
+            mention_range: None,
+            mention_query: String::new(),
+            mention_items: Vec::new(),
+            slash_range: None,
+            slash_query: String::new(),
+            slash_items: Vec::new(),
+            completion_index: 0,
+        }
+    }
+
+    fn theme(&self, cx: &App) -> StudioTheme {
+        self.bridge.read(cx).theme()
+    }
+
+    fn refresh_completion_triggers(&mut self, cx: &mut Context<Self>) {
+        let cursor = self.cursor_offset();
+        let text = self.content.as_ref();
+
+        if let Some((start, query)) = detect_at_trigger(text, cursor) {
+            let items = self.bridge.read(cx).search_mentions(&query, Some(12));
+            self.mention_range = Some(start..cursor);
+            self.mention_query = query;
+            self.mention_items = items;
+            self.slash_range = None;
+            self.slash_items.clear();
+            self.completion_index = 0;
+            self.active_popover = Some(ActivePopover::Mention);
+            return;
+        }
+
+        if let Some((start, query)) = detect_slash_trigger(text, cursor) {
+            let skills = self.bridge.read(cx).available_skills();
+            let items = build_slash_items(&query, &skills);
+            self.slash_range = Some(start..cursor);
+            self.slash_query = query;
+            self.slash_items = items;
+            self.mention_range = None;
+            self.mention_items.clear();
+            self.completion_index = 0;
+            self.active_popover = Some(ActivePopover::Slash);
+            return;
+        }
+
+        if matches!(
+            self.active_popover,
+            Some(ActivePopover::Mention | ActivePopover::Slash)
+        ) {
+            self.active_popover = None;
+            self.mention_range = None;
+            self.slash_range = None;
+        }
+    }
+
+    fn apply_mention(
+        &mut self,
+        candidate: &MentionCandidateDto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(range) = self.mention_range.clone() {
+            let insert = format!("@{} ", candidate.path);
+            let s = range.start.min(self.content.len());
+            let e = range.end.min(self.content.len());
+            let next = format!("{}{}{}", &self.content[..s], insert, &self.content[e..]);
+            self.content = next.into();
+            let new_cursor = s + insert.len();
+            self.selected_range = new_cursor..new_cursor;
+            self.selection_reversed = false;
+            window.notify_text_input_changed(&self.focus_handle);
+        }
+        self.active_popover = None;
+        self.mention_range = None;
+        cx.notify();
+    }
+
+    fn apply_slash(&mut self, item: &SlashItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_popover = None;
+        self.slash_range = None;
+        match item.id {
+            "compact" => {
+                self.clear_input(window);
+                self.bridge.update(cx, |b, cx| b.compact_active_context(cx));
+            }
+            "deepen" => {
+                self.clear_input(window);
+                self.bridge.update(cx, |b, cx| {
+                    b.set_reasoning_effort(Some("high".to_string()), cx);
+                });
+            }
+            "plan" => {
+                self.clear_input(window);
+                self.bridge.update(cx, |b, cx| {
+                    b.set_permission_mode(AgentModeDto::ReadOnly, cx)
+                });
+            }
+            "new" => {
+                self.clear_input(window);
+                self.bridge.update(cx, |b, cx| b.new_session(cx));
+            }
+            "review" => {
+                let text =
+                    "Review my current workspace changes for bugs, edge cases, and test gaps.";
+                self.content = text.into();
+                let len = text.len();
+                self.selected_range = len..len;
+                window.notify_text_input_changed(&self.focus_handle);
+            }
+            _ => {
+                let insert = format!("{} ", item.command);
+                self.content = insert.clone().into();
+                let len = insert.len();
+                self.selected_range = len..len;
+                window.notify_text_input_changed(&self.focus_handle);
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_input(&mut self, window: &mut Window) {
+        self.content = "".into();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+    }
+
+    fn accept_completion(
+        &mut self,
+        _: &AcceptCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.active_popover {
+            Some(ActivePopover::Mention) => {
+                if let Some(item) = self.mention_items.get(self.completion_index).cloned() {
+                    self.apply_mention(&item, window, cx);
+                }
+            }
+            Some(ActivePopover::Slash) => {
+                if let Some(item) = self.slash_items.get(self.completion_index).cloned() {
+                    self.apply_slash(&item, window, cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -257,6 +520,21 @@ impl ComposerView {
     }
 
     fn send_prompt(&mut self, _: &SendPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_popover {
+            Some(ActivePopover::Mention) if !self.mention_items.is_empty() => {
+                if let Some(item) = self.mention_items.get(self.completion_index).cloned() {
+                    self.apply_mention(&item, window, cx);
+                    return;
+                }
+            }
+            Some(ActivePopover::Slash) if !self.slash_items.is_empty() => {
+                if let Some(item) = self.slash_items.get(self.completion_index).cloned() {
+                    self.apply_slash(&item, window, cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.submit_current_prompt(window, cx);
     }
 
@@ -305,6 +583,19 @@ impl ComposerView {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_popover {
+            Some(ActivePopover::Mention) if !self.mention_items.is_empty() => {
+                self.completion_index = self.completion_index.saturating_sub(1);
+                cx.notify();
+                return;
+            }
+            Some(ActivePopover::Slash) if !self.slash_items.is_empty() => {
+                self.completion_index = self.completion_index.saturating_sub(1);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         if let Some(pos) = self.position_for_byte(self.cursor_offset()) {
             let target = point(pos.x, pos.y - self.last_line_height * 0.5);
             let idx = self.index_for_mouse_position(target);
@@ -313,6 +604,20 @@ impl ComposerView {
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_popover {
+            Some(ActivePopover::Mention) if !self.mention_items.is_empty() => {
+                self.completion_index =
+                    (self.completion_index + 1).min(self.mention_items.len() - 1);
+                cx.notify();
+                return;
+            }
+            Some(ActivePopover::Slash) if !self.slash_items.is_empty() => {
+                self.completion_index = (self.completion_index + 1).min(self.slash_items.len() - 1);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         if let Some(pos) = self.position_for_byte(self.cursor_offset()) {
             let target = point(pos.x, pos.y + self.last_line_height * 1.5);
             let idx = self.index_for_mouse_position(target);
@@ -513,6 +818,7 @@ impl EntityInputHandler for ComposerView {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        self.refresh_completion_triggers(cx);
         cx.notify();
     }
 
@@ -634,7 +940,7 @@ impl Element for ComposerTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let state = self.composer.read(cx);
-        let theme = state.theme;
+        let theme = state.theme(cx);
         let content = state.content.clone();
         let placeholder = state.placeholder.clone();
         let selected_range = state.selected_range.clone();
@@ -822,8 +1128,252 @@ impl Element for ComposerTextElement {
 }
 
 impl ComposerView {
+    fn render_mention_popover(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.active_popover != Some(ActivePopover::Mention) {
+            return None;
+        }
+        let items = self.mention_items.clone();
+        let active_ix = self.completion_index;
+        let query = self.mention_query.clone();
+
+        let body = div()
+            .id("composer-mention-scroll")
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.active_popover = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(t.ink_muted)
+                    .child("Mentions")
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .child(format!("@{query}")),
+                    ),
+            )
+            .when(items.is_empty(), |col| {
+                col.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(t.ink_muted)
+                        .child("No matching files, folders, or skills"),
+                )
+            })
+            .children(items.into_iter().enumerate().map(|(ix, item)| {
+                let selected = ix == active_ix;
+                let ic = match item.kind {
+                    MentionEntryKindDto::Folder => StudioIcon::Folder,
+                    MentionEntryKindDto::Skill => StudioIcon::Spark,
+                    MentionEntryKindDto::Rule => StudioIcon::Shield,
+                    _ => StudioIcon::File,
+                };
+                div()
+                    .id(SharedString::from(format!("mention-opt-{ix}")))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if selected {
+                        t.surface_active
+                    } else {
+                        t.surface_floating
+                    })
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_click(cx.listener({
+                        let chosen = item.clone();
+                        move |this, _, window, cx| {
+                            this.apply_mention(&chosen, window, cx);
+                        }
+                    }))
+                    .child(icon(
+                        ic,
+                        12.5,
+                        if selected { t.pyrite } else { t.ink_muted },
+                    ))
+                    .child(
+                        div().flex_1().min_w_0().flex().flex_col().child(
+                            div()
+                                .truncate()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.5))
+                                .text_color(if selected {
+                                    t.ink_bright
+                                } else {
+                                    t.ink_primary
+                                })
+                                .child(item.path.clone()),
+                        ),
+                    )
+            }))
+            .into_any_element();
+
+        Some(div().mb(px(6.0)).child(StudioPopover::render(
+            "composer-mention-popover",
+            t,
+            Anchor::BottomLeft,
+            340.0,
+            body,
+        )))
+    }
+
+    fn render_slash_popover(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.active_popover != Some(ActivePopover::Slash) {
+            return None;
+        }
+        let items = self.slash_items.clone();
+        let active_ix = self.completion_index;
+        let query = self.slash_query.clone();
+
+        let body = div()
+            .id("composer-slash-scroll")
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.active_popover = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(t.ink_muted)
+                    .child("Slash commands")
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .child(format!("/{query}")),
+                    ),
+            )
+            .when(items.is_empty(), |col| {
+                col.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(t.ink_muted)
+                        .child("No matching commands or skills"),
+                )
+            })
+            .children(items.into_iter().enumerate().map(|(ix, item)| {
+                let selected = ix == active_ix;
+                let ic = match item.id {
+                    "new" => StudioIcon::Plus,
+                    "plan" => StudioIcon::Shield,
+                    "review" => StudioIcon::GitBranch,
+                    "skill" => StudioIcon::Spark,
+                    _ => StudioIcon::Terminal,
+                };
+                div()
+                    .id(SharedString::from(format!("slash-opt-{ix}")))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if selected {
+                        t.surface_active
+                    } else {
+                        t.surface_floating
+                    })
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_click(cx.listener({
+                        let chosen = item.clone();
+                        move |this, _, window, cx| {
+                            this.apply_slash(&chosen, window, cx);
+                        }
+                    }))
+                    .child(icon(
+                        ic,
+                        12.5,
+                        if selected { t.pyrite } else { t.ink_muted },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if selected {
+                                        t.ink_bright
+                                    } else {
+                                        t.ink_primary
+                                    })
+                                    .child(item.command.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(t.ink_muted)
+                                    .child(item.description.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_2))
+                            .bg(t.surface)
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(t.ink_muted)
+                            .child(item.badge),
+                    )
+            }))
+            .into_any_element();
+
+        Some(div().mb(px(6.0)).child(StudioPopover::render(
+            "composer-slash-popover",
+            t,
+            Anchor::BottomLeft,
+            340.0,
+            body,
+        )))
+    }
+
     fn render_model_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
+        let t = self.theme(cx);
         let open = self.active_popover == Some(ActivePopover::Model);
         let (models, active_id) = self
             .bridge
@@ -966,7 +1516,7 @@ impl ComposerView {
     }
 
     fn render_reasoning_picker(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let t = self.theme;
+        let t = self.theme(cx);
         let (cap, active_effort) = self.bridge.read_with(cx, |b, _| {
             (b.active_reasoning_capability(), b.active_reasoning_effort())
         });
@@ -1101,7 +1651,7 @@ impl ComposerView {
     }
 
     fn render_context_indicator(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
+        let t = self.theme(cx);
         let open = self.active_popover == Some(ActivePopover::Context);
         let (metrics, model_label) = self.bridge.read_with(cx, |b, _| {
             (
@@ -1263,16 +1813,19 @@ impl ComposerView {
                                                 "System & tools",
                                                 format_compact_tokens(metrics.system_tokens),
                                                 t.info,
+                                                cx,
                                             ))
                                             .child(self.breakdown_row(
                                                 "Messages",
                                                 format_compact_tokens(metrics.messages_tokens),
                                                 t.pyrite,
+                                                cx,
                                             ))
                                             .child(self.breakdown_row(
                                                 "Attachments",
                                                 format_compact_tokens(metrics.attachments_tokens),
                                                 t.ok,
+                                                cx,
                                             ))
                                             .child(self.breakdown_row(
                                                 "Auto-compact buffer",
@@ -1280,11 +1833,13 @@ impl ComposerView {
                                                     metrics.auto_compact_buffer_tokens,
                                                 ),
                                                 t.warn,
+                                                cx,
                                             ))
                                             .child(self.breakdown_row(
                                                 "Free space",
                                                 format_compact_tokens(metrics.free_space_tokens),
                                                 t.grid_intersect,
+                                                cx,
                                             )),
                                     )
                                     .child(
@@ -1354,8 +1909,14 @@ impl ComposerView {
             })
     }
 
-    fn breakdown_row(&self, label: &str, value: String, swatch: gpui::Rgba) -> impl IntoElement {
-        let t = self.theme;
+    fn breakdown_row(
+        &self,
+        label: &str,
+        value: String,
+        swatch: gpui::Rgba,
+        cx: &App,
+    ) -> impl IntoElement {
+        let t = self.theme(cx);
         div()
             .flex()
             .items_center()
@@ -1382,7 +1943,7 @@ impl ComposerView {
 
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
+        let t = self.theme(cx);
         let is_focused = self.focus_handle.is_focused(window);
         let (is_running, has_text) = self.bridge.read_with(cx, |b, _| {
             (b.is_active_turn_running(), !self.content.trim().is_empty())
@@ -1390,6 +1951,8 @@ impl Render for ComposerView {
         let reasoning_picker = self.render_reasoning_picker(cx);
         let model_picker = self.render_model_picker(cx);
         let context_indicator = self.render_context_indicator(cx);
+        let mention_popover = self.render_mention_popover(t, cx);
+        let slash_popover = self.render_slash_popover(t, cx);
 
         div()
             .w_full()
@@ -1412,6 +1975,9 @@ impl Render for ComposerView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .relative()
+                    .when_some(mention_popover, |el, pop| el.child(pop))
+                    .when_some(slash_popover, |el, pop| el.child(pop))
                     // Multi-line input trough
                     .child(
                         div()
@@ -1420,6 +1986,7 @@ impl Render for ComposerView {
                             .track_focus(&self.focus_handle)
                             .cursor(CursorStyle::IBeam)
                             .on_action(cx.listener(Self::send_prompt))
+                            .on_action(cx.listener(Self::accept_completion))
                             .on_action(cx.listener(Self::insert_newline))
                             .on_action(cx.listener(Self::cancel_turn))
                             .on_action(cx.listener(Self::backspace))
@@ -1503,6 +2070,7 @@ impl Render for ComposerView {
                                                     this.bridge
                                                         .update(cx, |b, cx| b.stop_active_turn(cx));
                                                 }))
+                                                .child(icon(StudioIcon::Stop, 11.0, t.err))
                                                 .child("Stop"),
                                         )
                                     })
@@ -1535,11 +2103,62 @@ impl Render for ComposerView {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit_current_prompt(window, cx);
                                                 }))
+                                                .child(icon(
+                                                    StudioIcon::Send,
+                                                    11.5,
+                                                    if has_text {
+                                                        t.pyrite_ink
+                                                    } else {
+                                                        t.ink_disabled
+                                                    },
+                                                ))
                                                 .child("Send"),
                                         )
                                     }),
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_at_mentions_and_leading_slash_commands() {
+        assert_eq!(detect_at_trigger("@main", 5), Some((0, "main".to_string())));
+        assert_eq!(
+            detect_at_trigger("check @src/lib", 14),
+            Some((6, "src/lib".to_string()))
+        );
+        assert_eq!(detect_at_trigger("foo@bar.com", 11), None);
+        assert_eq!(detect_at_trigger("hello @", 7), Some((6, "".to_string())));
+
+        assert_eq!(detect_slash_trigger("/", 1), Some((0, "".to_string())));
+        assert_eq!(
+            detect_slash_trigger("/comp", 5),
+            Some((0, "comp".to_string()))
+        );
+        assert_eq!(detect_slash_trigger("/compact extra", 14), None);
+        assert_eq!(detect_slash_trigger("not /slash", 10), None);
+    }
+
+    #[test]
+    fn slash_command_builder_filters_builtins_and_skills() {
+        let skills = vec![SkillSourceDto {
+            name: "skarn-audit".into(),
+            description: Some("Audit visual tokens".into()),
+            path: ".agents/skills/skarn-audit/SKILL.md".into(),
+            scope: "workspace".into(),
+        }];
+        let all = build_slash_items("", &skills);
+        assert!(all.iter().any(|i| i.command == "/compact"));
+        assert!(all.iter().any(|i| i.command == "/deepen"));
+        assert!(all.iter().any(|i| i.command == "/skill:skarn-audit"));
+
+        let filtered = build_slash_items("aud", &skills);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].command, "/skill:skarn-audit");
     }
 }

@@ -1,8 +1,9 @@
-//! Skarn Studio v3 — Basalt Dark Mineral Palette, Typography & Concentric Geometry.
+//! Skarn Studio v3 — Multi-Theme Mineral Palettes, Typography & Concentric Geometry.
 //!
-//! Direct typed mapping from `apps/skarn-desktop/frontend/src/styles/tokens.css`
-//! and `palette.css` into GPUI color/radius/font tokens. Strictly matte surfaces,
-//! 1px architectural hairlines, zero neon glows, and zero glass blur.
+//! Direct typed mapping from `apps/skarn-desktop/frontend/src/styles/tokens.css`,
+//! `palette.css` (`[data-theme="light"]`), and `theme-galaxy.css` (`[data-theme="galaxy"]`)
+//! into GPUI color/radius/font tokens. Strictly matte surfaces, 1px architectural
+//! hairlines, zero neon glows, and zero glass blur.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -20,7 +21,6 @@ pub const RADIUS_1: f32 = 2.0;
 pub const RADIUS_2: f32 = 4.0;
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_MD: f32 = 10.0;
-#[allow(dead_code)]
 pub const RADIUS_LG: f32 = 14.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
@@ -29,58 +29,139 @@ pub const TITLEBAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const SIDEBAR_ACCENT_PX: f32 = 2.0;
 
-/// Typed Basalt Dark theme token palette (`tokens.css` §1).
+/// Supported Studio v3 calibrated mineral themes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ThemeVariant {
+    #[default]
+    BasaltDark,
+    AlabasterDaylight,
+    CordieriteGalaxy,
+}
+
+impl ThemeVariant {
+    pub const ALL: [Self; 3] = [
+        Self::BasaltDark,
+        Self::AlabasterDaylight,
+        Self::CordieriteGalaxy,
+    ];
+
+    /// Canonical `settings.json` `ui.theme` string value.
+    pub const fn settings_key(self) -> &'static str {
+        match self {
+            Self::BasaltDark => "skarn-dark",
+            Self::AlabasterDaylight => "light",
+            Self::CordieriteGalaxy => "galaxy",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BasaltDark => "Basalt Dark",
+            Self::AlabasterDaylight => "Alabaster Daylight",
+            Self::CordieriteGalaxy => "Cordierite Galaxy",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::BasaltDark => "Warm volcanic hornfels",
+            Self::AlabasterDaylight => "Honed architectural limestone",
+            Self::CordieriteGalaxy => "Deep cordierite indigo",
+        }
+    }
+
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::AlabasterDaylight)
+    }
+
+    /// Map persisted `settings.json` `ui.theme` strings (including legacy aliases).
+    pub fn from_settings_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" | "alabaster" => Self::AlabasterDaylight,
+            "galaxy" | "cordierite" => Self::CordieriteGalaxy,
+            _ => Self::BasaltDark,
+        }
+    }
+
+    pub fn palette(self) -> StudioTheme {
+        match self {
+            Self::BasaltDark => StudioTheme::basalt_dark(),
+            Self::AlabasterDaylight => StudioTheme::alabaster_daylight(),
+            Self::CordieriteGalaxy => StudioTheme::cordierite_galaxy(),
+        }
+    }
+}
+
+/// Typed Studio v3 mineral theme token palette.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StudioTheme {
+    pub variant: ThemeVariant,
+
     // 5-step physical ink & surface ladder
-    pub well: Rgba,             // --ink-well (#0d0c0b)
-    pub ground: Rgba,           // --ink-canvas (#131210)
-    pub faint: Rgba,            // --ink-faint (#161512)
-    pub surface: Rgba,          // --ink-low (#191815)
-    pub elevated: Rgba,         // --ink-mid (#211f1c)
-    pub surface_3: Rgba,        // --surface-3 (#2a2723)
-    pub surface_floating: Rgba, // --surface-floating (#24221f)
-    pub surface_hover: Rgba,    // --surface-hover (#2e2b26)
-    pub surface_active: Rgba,   // --surface-active (#36322d)
+    pub well: Rgba,             // --ink-well
+    pub ground: Rgba,           // --ink-canvas
+    pub faint: Rgba,            // --ink-faint
+    pub surface: Rgba,          // --ink-low
+    pub elevated: Rgba,         // --ink-mid
+    pub surface_3: Rgba,        // --surface-3
+    pub surface_floating: Rgba, // --surface-floating
+    pub surface_hover: Rgba,    // --surface-hover
+    pub surface_active: Rgba,   // --surface-active
 
     // Architectural 1px gridlines & hairlines
-    pub grid_major: Rgba,      // --grid-major (#36322d)
-    pub grid_minor: Rgba,      // --grid-minor (#262320)
-    pub grid_intersect: Rgba,  // --grid-intersect (#4a453e)
+    pub grid_major: Rgba,      // --grid-major
+    pub grid_minor: Rgba,      // --grid-minor
+    pub grid_intersect: Rgba,  // --grid-intersect
     pub hairline_subtle: Rgba, // --hairline-subtle
     pub hairline_faint: Rgba,  // --hairline-faint
     pub hairline_active: Rgba, // --hairline-active
 
-    // Foreground ink ladder (WCAG 2.1 AA+ on Basalt surfaces)
-    pub ink_bright: Rgba,    // --fg-bright (#f0ede6)
-    pub ink_primary: Rgba,   // --fg-default (#ddd8ce)
-    pub ink_secondary: Rgba, // --fg-muted (#a49e93)
-    pub ink_muted: Rgba,     // --fg-faint (#8f897e)
-    pub ink_disabled: Rgba,  // --fg-disabled (#666057)
+    // Foreground ink ladder (WCAG 2.1 AA+)
+    pub ink_bright: Rgba,    // --fg-bright
+    pub ink_primary: Rgba,   // --fg-default
+    pub ink_secondary: Rgba, // --fg-muted
+    pub ink_muted: Rgba,     // --fg-faint
+    pub ink_disabled: Rgba,  // --fg-disabled
 
-    // Brand accent (Pyrite Ochre) & semantic truth
-    pub pyrite: Rgba,             // --accent (#d99b52)
-    pub pyrite_ink: Rgba,         // --accent-ink (#0d0c0b)
-    pub ok: Rgba,                 // --ok (#4ebf8b)
-    pub warn: Rgba,               // --warn (#e0a64b)
-    pub err: Rgba,                // --err (#e06c65)
-    pub info: Rgba,               // --info (#6fa6d9)
-    pub ok_well: Rgba,            // --ok-well (#15261e)
-    pub warn_well: Rgba,          // --warn-well (#282013)
-    pub err_well: Rgba,           // --err-well (#2b1716)
-    pub info_well: Rgba,          // --info-well (#16212c)
-    pub tint_accent: Rgba,        // --tint-accent (rgba(217,155,82,0.14))
-    pub tint_accent_strong: Rgba, // --tint-accent-strong (rgba(217,155,82,0.24))
+    // Brand accent & semantic truth
+    pub pyrite: Rgba,             // --accent
+    pub pyrite_ink: Rgba,         // --accent-ink
+    pub ok: Rgba,                 // --ok
+    pub warn: Rgba,               // --warn
+    pub err: Rgba,                // --err
+    pub info: Rgba,               // --info
+    pub ok_well: Rgba,            // --ok-well
+    pub warn_well: Rgba,          // --warn-well
+    pub err_well: Rgba,           // --err-well
+    pub info_well: Rgba,          // --info-well
+    pub tint_accent: Rgba,        // --tint-accent
+    pub tint_accent_strong: Rgba, // --tint-accent-strong
     pub tint_ok: Rgba,            // --tint-ok
     pub tint_warn: Rgba,          // --tint-warn
     pub tint_err: Rgba,           // --tint-err
     pub tint_info: Rgba,          // --tint-info
+
+    // Backdrop scrim (single sanctioned overlay dim)
+    pub scrim: Rgba, // --scrim
+
+    // Syntax palette for fenced code blocks
+    pub syn_default: Rgba,
+    pub syn_keyword: Rgba,
+    pub syn_fn: Rgba,
+    pub syn_type: Rgba,
+    pub syn_string: Rgba,
+    pub syn_number: Rgba,
+    pub syn_comment: Rgba,
+    pub syn_punct: Rgba,
+    pub syn_attr: Rgba,
 }
 
 impl StudioTheme {
-    /// Canonical Studio v3 Basalt Dark palette.
+    /// Canonical Studio v3 Basalt Dark palette (`tokens.css`).
     pub fn basalt_dark() -> Self {
         Self {
+            variant: ThemeVariant::BasaltDark,
+
             well: rgb(0x0d0c0b),
             ground: rgb(0x131210),
             faint: rgb(0x161512),
@@ -120,7 +201,159 @@ impl StudioTheme {
             tint_warn: rgba(0xe0a64b24),
             tint_err: rgba(0xe06c6524),
             tint_info: rgba(0x6fa6d924),
+
+            scrim: rgba(0x0d0c0ba3),
+
+            syn_default: rgb(0xddd8ce),
+            syn_keyword: rgb(0xd99b52),
+            syn_fn: rgb(0xf0ede6),
+            syn_type: rgb(0xb8c7d9),
+            syn_string: rgb(0x82c9a2),
+            syn_number: rgb(0xe0a64b),
+            syn_comment: rgb(0x8f897e),
+            syn_punct: rgb(0xa49e93),
+            syn_attr: rgb(0xc7b9a5),
         }
+    }
+
+    /// Canonical Studio v3 Alabaster Daylight palette (`palette.css` `[data-theme="light"]`).
+    pub fn alabaster_daylight() -> Self {
+        Self {
+            variant: ThemeVariant::AlabasterDaylight,
+
+            well: rgb(0xe5e0d5),
+            ground: rgb(0xfaf8f4),
+            faint: rgb(0xeae6dc),
+            surface: rgb(0xefece4),
+            elevated: rgb(0xf6f4ee),
+            surface_3: rgb(0xfdfcf9),
+            surface_floating: rgb(0xfdfcf9),
+            surface_hover: rgb(0xe8e3d8),
+            surface_active: rgb(0xdfdad0),
+
+            grid_major: rgb(0xc9c2b5),
+            grid_minor: rgb(0xdfdad0),
+            grid_intersect: rgb(0x9e9687),
+            hairline_subtle: rgba(0x1614110f),
+            hairline_faint: rgba(0x1614111a),
+            hairline_active: rgba(0x16141133),
+
+            ink_bright: rgb(0x161411),
+            ink_primary: rgb(0x26231e),
+            ink_secondary: rgb(0x575147),
+            ink_muted: rgb(0x686156),
+            ink_disabled: rgb(0x8e877b),
+
+            pyrite: rgb(0x8f5b14),
+            pyrite_ink: rgb(0xfdfcf9),
+            ok: rgb(0x1b6e47),
+            warn: rgb(0x8a5600),
+            err: rgb(0xa82a24),
+            info: rgb(0x255e8f),
+            ok_well: rgb(0xe4efe7),
+            warn_well: rgb(0xf5ead8),
+            err_well: rgb(0xf4e3e1),
+            info_well: rgb(0xe3ecf5),
+            tint_accent: rgba(0x8f5b141a),
+            tint_accent_strong: rgba(0x8f5b142e),
+            tint_ok: rgba(0x1b6e471a),
+            tint_warn: rgba(0x8a56001f),
+            tint_err: rgba(0xa82a241c),
+            tint_info: rgba(0x255e8f1a),
+
+            scrim: rgba(0x16141157),
+
+            syn_default: rgb(0x26231e),
+            syn_keyword: rgb(0x8f5b14),
+            syn_fn: rgb(0x161411),
+            syn_type: rgb(0x3e4a59),
+            syn_string: rgb(0x1b6e47),
+            syn_number: rgb(0x8a5600),
+            syn_comment: rgb(0x686156),
+            syn_punct: rgb(0x575147),
+            syn_attr: rgb(0x4f4539),
+        }
+    }
+
+    /// Canonical Studio v3 Cordierite Galaxy palette (`theme-galaxy.css` `[data-theme="galaxy"]`).
+    pub fn cordierite_galaxy() -> Self {
+        Self {
+            variant: ThemeVariant::CordieriteGalaxy,
+
+            well: rgb(0x08080e),
+            ground: rgb(0x0d0d16),
+            faint: rgb(0x10101b),
+            surface: rgb(0x131320),
+            elevated: rgb(0x1a1a2b),
+            surface_3: rgb(0x222238),
+            surface_floating: rgb(0x1e1e32),
+            surface_hover: rgb(0x26263f),
+            surface_active: rgb(0x2a2a44),
+
+            grid_major: rgb(0x302f4c),
+            grid_minor: rgb(0x212136),
+            grid_intersect: rgb(0x434269),
+            hairline_subtle: rgba(0xdce0f50f),
+            hairline_faint: rgba(0xdce0f51a),
+            hairline_active: rgba(0xdce0f533),
+
+            ink_bright: rgb(0xe4e2f2),
+            ink_primary: rgb(0xcecce2),
+            ink_secondary: rgb(0x9694b2),
+            ink_muted: rgb(0x8381a2),
+            ink_disabled: rgb(0x5d5b78),
+
+            pyrite: rgb(0xd4a359),
+            pyrite_ink: rgb(0x08080e),
+            ok: rgb(0x56c28f),
+            warn: rgb(0xdfaa53),
+            err: rgb(0xe2737d),
+            info: rgb(0x7baee3),
+            ok_well: rgb(0x11241e),
+            warn_well: rgb(0x261e14),
+            err_well: rgb(0x28151d),
+            info_well: rgb(0x151f30),
+            tint_accent: rgba(0xd4a35924),
+            tint_accent_strong: rgba(0xd4a3593d),
+            tint_ok: rgba(0x56c28f24),
+            tint_warn: rgba(0xdfaa5326),
+            tint_err: rgba(0xe2737d26),
+            tint_info: rgba(0x7baee324),
+
+            scrim: rgba(0x08080eb8),
+
+            syn_default: rgb(0xcecce2),
+            syn_keyword: rgb(0xd4a359),
+            syn_fn: rgb(0xe4e2f2),
+            syn_type: rgb(0x9fc4eb),
+            syn_string: rgb(0x72d0a4),
+            syn_number: rgb(0xdfaa53),
+            syn_comment: rgb(0x8381a2),
+            syn_punct: rgb(0x9694b2),
+            syn_attr: rgb(0xb7b3d6),
+        }
+    }
+
+    /// Compute WCAG 2.1 relative luminance for an sRGB `Rgba` color.
+    #[cfg(test)]
+    pub fn relative_luminance(c: Rgba) -> f32 {
+        fn channel(v: f32) -> f32 {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+
+    /// Compute WCAG 2.1 contrast ratio between two opaque colors (`>= 1.0`).
+    #[cfg(test)]
+    pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+        let la = Self::relative_luminance(a);
+        let lb = Self::relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
     }
 }
 
@@ -187,20 +420,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn basalt_dark_matches_tokens_css_hex_values() {
-        let t = StudioTheme::basalt_dark();
-        assert_eq!(u32::from(t.well), 0x0d0c0bff);
-        assert_eq!(u32::from(t.ground), 0x131210ff);
-        assert_eq!(u32::from(t.surface), 0x191815ff);
-        assert_eq!(u32::from(t.elevated), 0x211f1cff);
-        assert_eq!(u32::from(t.grid_major), 0x36322dff);
-        assert_eq!(u32::from(t.grid_minor), 0x262320ff);
-        assert_eq!(u32::from(t.ink_primary), 0xddd8ceff);
-        assert_eq!(u32::from(t.ink_secondary), 0xa49e93ff);
-        assert_eq!(u32::from(t.ink_muted), 0x8f897eff);
-        assert_eq!(u32::from(t.pyrite), 0xd99b52ff);
-        assert_eq!(u32::from(t.err), 0xe06c65ff);
-        assert_eq!(u32::from(t.ok), 0x4ebf8bff);
+    fn all_three_mineral_themes_match_css_token_values() {
+        let basalt = StudioTheme::basalt_dark();
+        assert_eq!(u32::from(basalt.well), 0x0d0c0bff);
+        assert_eq!(u32::from(basalt.ground), 0x131210ff);
+        assert_eq!(u32::from(basalt.surface), 0x191815ff);
+        assert_eq!(u32::from(basalt.elevated), 0x211f1cff);
+        assert_eq!(u32::from(basalt.grid_major), 0x36322dff);
+        assert_eq!(u32::from(basalt.grid_minor), 0x262320ff);
+        assert_eq!(u32::from(basalt.ink_primary), 0xddd8ceff);
+        assert_eq!(u32::from(basalt.ink_secondary), 0xa49e93ff);
+        assert_eq!(u32::from(basalt.ink_muted), 0x8f897eff);
+        assert_eq!(u32::from(basalt.pyrite), 0xd99b52ff);
+        assert_eq!(u32::from(basalt.err), 0xe06c65ff);
+        assert_eq!(u32::from(basalt.ok), 0x4ebf8bff);
+
+        let alabaster = StudioTheme::alabaster_daylight();
+        assert_eq!(u32::from(alabaster.well), 0xe5e0d5ff);
+        assert_eq!(u32::from(alabaster.ground), 0xfaf8f4ff);
+        assert_eq!(u32::from(alabaster.surface), 0xefece4ff);
+        assert_eq!(u32::from(alabaster.elevated), 0xf6f4eeff);
+        assert_eq!(u32::from(alabaster.grid_major), 0xc9c2b5ff);
+        assert_eq!(u32::from(alabaster.ink_primary), 0x26231eff);
+        assert_eq!(u32::from(alabaster.pyrite), 0x8f5b14ff);
+        assert_eq!(u32::from(alabaster.err), 0xa82a24ff);
+        assert_eq!(u32::from(alabaster.ok), 0x1b6e47ff);
+
+        let galaxy = StudioTheme::cordierite_galaxy();
+        assert_eq!(u32::from(galaxy.well), 0x08080eff);
+        assert_eq!(u32::from(galaxy.ground), 0x0d0d16ff);
+        assert_eq!(u32::from(galaxy.surface), 0x131320ff);
+        assert_eq!(u32::from(galaxy.elevated), 0x1a1a2bff);
+        assert_eq!(u32::from(galaxy.grid_major), 0x302f4cff);
+        assert_eq!(u32::from(galaxy.ink_bright), 0xe4e2f2ff);
+        assert_eq!(u32::from(galaxy.ink_primary), 0xcecce2ff);
+        assert_eq!(u32::from(galaxy.pyrite), 0xd4a359ff);
+        assert_eq!(u32::from(galaxy.err), 0xe2737dff);
+        assert_eq!(u32::from(galaxy.ok), 0x56c28fff);
+
+        // Galaxy strict contract: lum(--ink-canvas) < 0.02 and lum(--fg-bright) < 0.95
+        assert!(StudioTheme::relative_luminance(galaxy.ground) < 0.02);
+        assert!(StudioTheme::relative_luminance(galaxy.ink_bright) < 0.95);
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_aa_contrast_invariants() {
+        for variant in ThemeVariant::ALL {
+            let t = variant.palette();
+            let primary_on_ground = StudioTheme::contrast_ratio(t.ink_primary, t.ground);
+            let bright_on_surface = StudioTheme::contrast_ratio(t.ink_bright, t.surface);
+            let secondary_on_ground = StudioTheme::contrast_ratio(t.ink_secondary, t.ground);
+            let muted_on_ground = StudioTheme::contrast_ratio(t.ink_muted, t.ground);
+            let accent_ink_on_accent = StudioTheme::contrast_ratio(t.pyrite_ink, t.pyrite);
+            assert!(
+                primary_on_ground >= 7.0,
+                "{:?}: primary on ground contrast {primary_on_ground:.2} < 7.0",
+                variant
+            );
+            assert!(
+                bright_on_surface >= 7.0,
+                "{:?}: bright on surface contrast {bright_on_surface:.2} < 7.0",
+                variant
+            );
+            assert!(
+                secondary_on_ground >= 4.5,
+                "{:?}: secondary on ground contrast {secondary_on_ground:.2} < 4.5",
+                variant
+            );
+            assert!(
+                muted_on_ground >= 4.5,
+                "{:?}: muted on ground contrast {muted_on_ground:.2} < 4.5",
+                variant
+            );
+            assert!(
+                accent_ink_on_accent >= 4.5,
+                "{:?}: accent_ink on accent contrast {accent_ink_on_accent:.2} < 4.5",
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn theme_variant_settings_key_round_trips() {
+        for variant in ThemeVariant::ALL {
+            assert_eq!(
+                ThemeVariant::from_settings_key(variant.settings_key()),
+                variant
+            );
+        }
+        assert_eq!(
+            ThemeVariant::from_settings_key("dark"),
+            ThemeVariant::BasaltDark
+        );
+        assert_eq!(
+            ThemeVariant::from_settings_key("unknown"),
+            ThemeVariant::BasaltDark
+        );
     }
 
     #[test]

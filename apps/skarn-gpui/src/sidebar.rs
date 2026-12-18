@@ -1,11 +1,13 @@
 //! Studio v3 Standalone Agents Left Navigation Rail (`260px`, collapsible).
 //!
-//! Displays `+ New Session` (`Ctrl+N`), project-grouped sessions, and
-//! Antigravity-clean single-line session rows:
-//! - 14px single mutually exclusive leading status indicator (`NeedsApproval > Working > Error > Unread > Idle`)
-//! - readable truncated title
-//! - muted tabular relative timestamp
-//! - calm active highlight with `2px` Pyrite left accent
+//! Features:
+//! - `+ New Session` (`Ctrl+N`)
+//! - Real-time search input filtering sessions by title or project
+//! - Project-grouped Antigravity-clean single-line session rows
+//! - Hover/focus row actions revealed cleanly without shrinking idle titles:
+//!   - Pin / Unpin
+//!   - Inline Rename (`Enter` commit, `Esc` cancel)
+//!   - Delete (with safe active-session fallback)
 
 use std::collections::HashSet;
 
@@ -17,26 +19,91 @@ use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
     SIDEBAR_WIDTH_PX,
 };
+use crate::ui::{icon, StudioButton, StudioIcon, StudioTextInput};
 
 pub struct SidebarView {
     bridge: Entity<RuntimeBridge>,
-    theme: StudioTheme,
+    search_input: Entity<StudioTextInput>,
+    rename_input: Option<Entity<StudioTextInput>>,
+    renaming_session_id: Option<SessionId>,
     collapsed_groups: HashSet<String>,
 }
 
 impl SidebarView {
-    pub fn new(bridge: Entity<RuntimeBridge>, theme: StudioTheme, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        let theme = bridge.read(cx).theme();
+        let bridge_for_search = bridge.clone();
+        let search_input = cx.new(|cx| {
+            StudioTextInput::new("sidebar-search-input", "Search sessions…", theme, cx)
+                .with_compact(true)
+                .on_change(move |value, _, cx| {
+                    let q = value.to_string();
+                    bridge_for_search.update(cx, |b, cx| b.set_sidebar_search(q, cx));
+                })
+        });
+
+        cx.observe(&bridge, |this, bridge, cx| {
+            let t = bridge.read(cx).theme();
+            this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            if let Some(ren) = &this.rename_input {
+                ren.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
+            cx.notify();
+        })
+        .detach();
+
         Self {
             bridge,
-            theme,
+            search_input,
+            rename_input: None,
+            renaming_session_id: None,
             collapsed_groups: HashSet::new(),
         }
     }
 
+    fn begin_rename(
+        &mut self,
+        sid: SessionId,
+        current_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.bridge.read(cx).theme();
+        let weak_self = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let commit_sid = sid.clone();
+        let input = cx.new(|cx| {
+            StudioTextInput::new("sidebar-rename-input", "Session title…", theme, cx)
+                .with_compact(true)
+                .with_value(current_title)
+                .on_submit(move |new_title, _, cx| {
+                    let val = new_title.to_string();
+                    let target = commit_sid.clone();
+                    let _ = weak_self.update(cx, |view, cx| {
+                        view.bridge.update(cx, |b, cx| {
+                            b.rename_session(target, val, cx);
+                        });
+                        view.renaming_session_id = None;
+                        view.rename_input = None;
+                        cx.notify();
+                    });
+                })
+                .on_cancel(move |_, cx| {
+                    let _ = weak_cancel.update(cx, |view, cx| {
+                        view.renaming_session_id = None;
+                        view.rename_input = None;
+                        cx.notify();
+                    });
+                })
+        });
+        input.update(cx, |inp, cx| inp.select_all_and_focus(window, cx));
+        self.renaming_session_id = Some(sid);
+        self.rename_input = Some(input);
+        cx.notify();
+    }
+
     /// Fixed 14px leading status slot — strictly mutually exclusive glyphs, zero bordered pills.
-    fn render_status_slot(&self, status: SidebarStatus) -> impl IntoElement {
-        let t = self.theme;
+    fn render_status_slot(&self, status: SidebarStatus, t: StudioTheme) -> impl IntoElement {
         let slot = div()
             .w(px(14.0))
             .h(px(14.0))
@@ -46,21 +113,9 @@ impl SidebarView {
             .justify_center();
 
         match status {
-            SidebarStatus::NeedsApproval => slot
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.warn)
-                .child("▲"),
-            SidebarStatus::Working => slot
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.pyrite)
-                .child("◌"),
-            SidebarStatus::Error => slot
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.err)
-                .child("!"),
+            SidebarStatus::NeedsApproval => slot.child(icon(StudioIcon::Warning, 11.5, t.warn)),
+            SidebarStatus::Working => slot.child(icon(StudioIcon::Spinner, 11.5, t.pyrite)),
+            SidebarStatus::Error => slot.child(icon(StudioIcon::Error, 11.5, t.err)),
             SidebarStatus::Unread => slot.child(
                 div()
                     .w(px(6.0))
@@ -76,17 +131,42 @@ impl SidebarView {
         &self,
         row: &SessionRowView,
         active_session_id: Option<&SessionId>,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = self.theme;
         let is_active = active_session_id == Some(&row.session_id);
+        let is_renaming = self.renaming_session_id.as_ref() == Some(&row.session_id);
         let sid = row.session_id.clone();
+        let pin_sid = row.session_id.clone();
+        let rename_sid = row.session_id.clone();
+        let delete_sid = row.session_id.clone();
+        let current_title = row.title.clone();
+        let pinned = row.pinned;
+        let group_name = SharedString::from(format!("row-grp-{}", sid.as_str()));
+
+        if is_renaming {
+            if let Some(ref input) = self.rename_input {
+                return div()
+                    .id(SharedString::from(format!(
+                        "sidebar-session-rename-{}",
+                        sid.as_str()
+                    )))
+                    .h(px(30.0))
+                    .w_full()
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .child(input.clone());
+            }
+        }
 
         div()
             .id(SharedString::from(format!(
                 "sidebar-session-row-{}",
                 sid.as_str()
             )))
+            .group(group_name.clone())
+            .relative()
             .h(px(30.0))
             .w_full()
             .px(px(6.0))
@@ -121,7 +201,7 @@ impl SidebarView {
                     .flex_shrink_0(),
             )
             // 14px mutually exclusive leading status slot
-            .child(self.render_status_slot(row.status))
+            .child(self.render_status_slot(row.status, t))
             // Single-line truncated session title
             .child(
                 div()
@@ -141,11 +221,21 @@ impl SidebarView {
                     })
                     .child(row.title.clone()),
             )
+            // Subtle pin marker when pinned (hidden on hover when action cluster shows)
+            .when(pinned, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                        .child(icon(StudioIcon::Pin, 10.5, t.pyrite)),
+                )
+            })
             // Muted tabular relative timestamp
             .when_some(row.relative_time.clone(), |el, rel| {
                 el.child(
                     div()
                         .flex_shrink_0()
+                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
                         .font_family(FONT_MONO)
                         .font_features(tabular_nums())
                         .text_size(px(11.0))
@@ -153,15 +243,86 @@ impl SidebarView {
                         .child(rel),
                 )
             })
+            // Overlay hover/focus row actions (zero idle title shrinkage!)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .top(px(4.0))
+                    .h(px(22.0))
+                    .px(px(2.0))
+                    .rounded(px(RADIUS_2))
+                    .bg(if is_active { t.elevated } else { t.faint })
+                    .opacity(0.0)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(
+                        StudioButton::icon_only(
+                            SharedString::from(format!("row-pin-{}", pin_sid.as_str())),
+                            t,
+                            StudioIcon::Pin,
+                            20.0,
+                            if pinned { t.pyrite } else { t.ink_muted },
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let target = pin_sid.clone();
+                            this.bridge.update(cx, |b, cx| {
+                                b.pin_session(target, !pinned, cx);
+                            });
+                        })),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            SharedString::from(format!("row-rename-{}", rename_sid.as_str())),
+                            t,
+                            StudioIcon::Edit,
+                            20.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_rename(
+                                    rename_sid.clone(),
+                                    current_title.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            SharedString::from(format!("row-delete-{}", delete_sid.as_str())),
+                            t,
+                            StudioIcon::Trash,
+                            20.0,
+                            t.err,
+                            t.err_well,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let target = delete_sid.clone();
+                            this.bridge.update(cx, |b, cx| {
+                                b.delete_session(target, cx);
+                            });
+                        })),
+                    ),
+            )
     }
 
     fn render_project_group(
         &self,
         group: &ProjectGroupView,
         active_session_id: Option<&SessionId>,
+        t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = self.theme;
         let is_collapsed = self.collapsed_groups.contains(&group.key);
         let group_key = group.key.clone();
 
@@ -196,15 +357,18 @@ impl SidebarView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(t.ink_muted)
-                                    .child(if is_collapsed { "▸" } else { "▾" }),
-                            )
+                            .child(icon(
+                                if is_collapsed {
+                                    StudioIcon::ChevronRight
+                                } else {
+                                    StudioIcon::ChevronDown
+                                },
+                                10.5,
+                                t.ink_muted,
+                            ))
                             .child(
                                 div()
                                     .truncate()
@@ -242,7 +406,7 @@ impl SidebarView {
                     group
                         .sessions
                         .iter()
-                        .map(|row| self.render_session_row(row, active_session_id, cx)),
+                        .map(|row| self.render_session_row(row, active_session_id, t, cx)),
                 )
             })
     }
@@ -250,14 +414,16 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let (groups, active_session_id, workspace_name) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.project_groups(),
-                b.active_session_id.clone(),
-                b.bootstrap.workspace.display_name.clone(),
-            )
-        });
+        let (t, groups, active_session_id, workspace_name, search_query) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.theme(),
+                    b.filtered_project_groups(),
+                    b.active_session_id.clone(),
+                    b.bootstrap.workspace.display_name.clone(),
+                    b.sidebar_search.clone(),
+                )
+            });
 
         div()
             .id("agents-sidebar-rail")
@@ -270,7 +436,7 @@ impl Render for SidebarView {
             .flex()
             .flex_col()
             .p(px(10.0))
-            .gap(px(10.0))
+            .gap(px(8.0))
             // + New Session CTA (Ctrl+N)
             .child(
                 div()
@@ -294,16 +460,11 @@ impl Render for SidebarView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_bright)
-                            .child(
-                                div()
-                                    .text_color(t.pyrite)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("+"),
-                            )
+                            .child(icon(StudioIcon::Plus, 13.0, t.pyrite))
                             .child("New Session"),
                     )
                     .child(
@@ -320,10 +481,43 @@ impl Render for SidebarView {
                             .child("Ctrl+N"),
                     ),
             )
+            // Compact real-time session search input
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(StudioIcon::Search, 12.0, t.ink_muted)),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .when(!search_query.is_empty(), |row| {
+                        row.child(
+                            StudioButton::icon_only(
+                                "sidebar-search-clear",
+                                t,
+                                StudioIcon::Close,
+                                20.0,
+                                t.ink_muted,
+                                t.surface_hover,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_input
+                                    .update(cx, |inp, cx| inp.set_value("", cx));
+                                this.bridge
+                                    .update(cx, |b, cx| b.set_sidebar_search(String::new(), cx));
+                            })),
+                        )
+                    }),
+            )
             // Sessions section eyebrow
             .child(
                 div()
                     .px(px(6.0))
+                    .pt(px(2.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -361,11 +555,15 @@ impl Render for SidebarView {
                                 .py(px(12.0))
                                 .text_size(px(12.0))
                                 .text_color(t.ink_muted)
-                                .child("No sessions yet"),
+                                .child(if search_query.is_empty() {
+                                    "No sessions yet"
+                                } else {
+                                    "No matching sessions"
+                                }),
                         )
                     })
                     .children(groups.iter().map(|group| {
-                        self.render_project_group(group, active_session_id.as_ref(), cx)
+                        self.render_project_group(group, active_session_id.as_ref(), t, cx)
                     })),
             )
     }
