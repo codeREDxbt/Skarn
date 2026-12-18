@@ -1,0 +1,470 @@
+//! Studio v3 Decisions & Guardrails Audit Trail (`decisions_pane.rs`).
+//!
+//! Displays:
+//! - Workspace `local_only` privacy policy state (with live toggle)
+//! - Active scoped grants (`ScopedGrantDto`) with 1-click session/project revocation
+//! - Scoped approval & decision trace history (`DecisionTraceDto`) showing FSM phase,
+//!   risk level, tier, privacy blocks, latency, and reason codes.
+
+use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedString, Window};
+use skarn_protocol::{
+    ActionClassDto, DecisionPhaseDto, ExecutionTierDto, GrantDecisionDto, RiskLevelDto,
+};
+
+use crate::runtime_bridge::RuntimeBridge;
+use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::ui::{
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+};
+
+pub fn action_class_label(c: ActionClassDto) -> &'static str {
+    match c {
+        ActionClassDto::ReadInspect => "Read / Inspect",
+        ActionClassDto::FileEdit => "File Edit",
+        ActionClassDto::FileDelete => "File Delete",
+        ActionClassDto::CommandAllowlisted => "Cmd (Allowlisted)",
+        ActionClassDto::CommandGated => "Cmd (Gated)",
+        ActionClassDto::Workflow => "Workflow",
+        ActionClassDto::PlanControl => "Plan Control",
+        ActionClassDto::Question => "Question",
+    }
+}
+
+pub fn risk_label(r: RiskLevelDto) -> &'static str {
+    match r {
+        RiskLevelDto::Low => "LOW",
+        RiskLevelDto::Medium => "MED",
+        RiskLevelDto::High => "HIGH",
+        RiskLevelDto::Critical => "CRIT",
+    }
+}
+
+fn risk_color(r: RiskLevelDto, t: StudioTheme) -> gpui::Rgba {
+    match r {
+        RiskLevelDto::Low => t.ok,
+        RiskLevelDto::Medium => t.warn,
+        RiskLevelDto::High | RiskLevelDto::Critical => t.err,
+    }
+}
+
+fn risk_well(r: RiskLevelDto, t: StudioTheme) -> gpui::Rgba {
+    match r {
+        RiskLevelDto::Low => t.ok_well,
+        RiskLevelDto::Medium => t.warn_well,
+        RiskLevelDto::High | RiskLevelDto::Critical => t.err_well,
+    }
+}
+
+pub fn is_session_scoped_grant(decision: GrantDecisionDto) -> bool {
+    matches!(
+        decision,
+        GrantDecisionDto::AllowSession | GrantDecisionDto::DenySession
+    )
+}
+
+pub fn grant_decision_label(decision: GrantDecisionDto) -> &'static str {
+    match decision {
+        GrantDecisionDto::AllowOnce => "Allow once",
+        GrantDecisionDto::AllowSession => "Allow session",
+        GrantDecisionDto::AllowProject => "Allow project",
+        GrantDecisionDto::DenyOnce => "Deny once",
+        GrantDecisionDto::DenySession => "Deny session",
+        GrantDecisionDto::DenyProject => "Deny project",
+    }
+}
+
+fn tier_label(tier: ExecutionTierDto) -> &'static str {
+    match tier {
+        ExecutionTierDto::Tier1Deterministic => "T1 Det",
+        ExecutionTierDto::Tier2DecisionModel => "T2 Decision",
+        ExecutionTierDto::Tier3GeneralLlm => "T3 LLM",
+    }
+}
+
+fn phase_label(phase: DecisionPhaseDto) -> &'static str {
+    match phase {
+        DecisionPhaseDto::Snapshotted => "Snapshotted",
+        DecisionPhaseDto::Routed => "Routed",
+        DecisionPhaseDto::Inferred => "Inferred",
+        DecisionPhaseDto::SchemaValidated => "Validated",
+        DecisionPhaseDto::PolicyEvaluated => "Policy",
+        DecisionPhaseDto::ApprovalPending => "Pending",
+        DecisionPhaseDto::SnapshotRechecked => "Rechecked",
+        DecisionPhaseDto::Executed => "Executed",
+        DecisionPhaseDto::Verified => "Verified",
+        DecisionPhaseDto::Stale => "Stale",
+        DecisionPhaseDto::Escalated => "Escalated",
+        DecisionPhaseDto::Rejected => "Rejected",
+        DecisionPhaseDto::Cancelled => "Cancelled",
+        DecisionPhaseDto::Failed => "Failed",
+    }
+}
+
+pub struct DecisionsPaneView {
+    bridge: Entity<RuntimeBridge>,
+}
+
+impl DecisionsPaneView {
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        Self { bridge }
+    }
+}
+
+impl Render for DecisionsPaneView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (t, local_only, grants, traces) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.local_only,
+                b.scoped_grants.clone(),
+                b.decision_traces.clone(),
+            )
+        });
+
+        div()
+            .id("decisions-pane-root")
+            .size_full()
+            .bg(t.ground)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Policy status header
+            .child(
+                div()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .bg(t.surface)
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(StudioIcon::Shield, 12.5, t.pyrite))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_bright)
+                                    .child("Decisions & Guardrails"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.0))
+                                    .text_color(t.ink_muted)
+                                    .child(format!(
+                                        "{} grants · {} traces",
+                                        grants.len(),
+                                        traces.len()
+                                    )),
+                            )
+                            .child(
+                                StudioButton::new(
+                                    "decisions-local-only-toggle",
+                                    if local_only { "Local-only: ON" } else { "Local-only: OFF" },
+                                    t,
+                                    if local_only {
+                                        ButtonVariant::Accent
+                                    } else {
+                                        ButtonVariant::Hairline
+                                    },
+                                    Some(StudioIcon::Lock),
+                                    false,
+                                )
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .text_size(px(10.5))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.set_local_only(!local_only, cx);
+                                    });
+                                })),
+                            ),
+                    ),
+            )
+            // Scroll body
+            .child(
+                div()
+                    .id("decisions-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(local_only, |col| {
+                        col.child(StudioCallout::render(
+                            t,
+                            CalloutTone::Ok,
+                            "Local-only privacy boundary active",
+                            Some(
+                                "Cloud decision providers are blocked at the orchestrator boundary."
+                                    .into(),
+                            ),
+                            None,
+                        ))
+                    })
+                    // Active scoped grants
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("ACTIVE SCOPED GRANTS"),
+                            )
+                            .when(grants.is_empty(), |sec| {
+                                sec.child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(t.surface)
+                                        .border_1()
+                                        .border_color(t.grid_minor)
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_muted)
+                                        .child("No active session or project grants."),
+                                )
+                            })
+                            .children(grants.into_iter().enumerate().map(|(ix, g)| {
+                                let action_class = g.action_class;
+                                let target_pattern = g.target_pattern.clone();
+                                let session_scoped = is_session_scoped_grant(g.decision);
+                                let allow = matches!(
+                                    g.decision,
+                                    GrantDecisionDto::AllowOnce
+                                        | GrantDecisionDto::AllowSession
+                                        | GrantDecisionDto::AllowProject
+                                );
+
+                                div()
+                                    .id(SharedString::from(format!("grant-row-{ix}")))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(RADIUS_1))
+                                                    .bg(if allow { t.ok_well } else { t.err_well })
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(if allow { t.ok } else { t.err })
+                                                    .child(grant_decision_label(g.decision)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.ink_primary)
+                                                    .child(action_class_label(g.action_class)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_secondary)
+                                                    .child(g.target_pattern.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(RADIUS_1))
+                                                    .bg(risk_well(g.max_risk, t))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(risk_color(g.max_risk, t))
+                                                    .child(risk_label(g.max_risk)),
+                                            ),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            SharedString::from(format!("grant-revoke-{ix}")),
+                                            "Revoke",
+                                            t,
+                                            ButtonVariant::Danger,
+                                            Some(StudioIcon::Trash),
+                                            false,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .text_size(px(10.5))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.revoke_scoped_grant(
+                                                    action_class,
+                                                    target_pattern.clone(),
+                                                    session_scoped,
+                                                    cx,
+                                                );
+                                            });
+                                        })),
+                                    )
+                            })),
+                    )
+                    // Decision trace audit trail
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("DECISION & APPROVAL HISTORY"),
+                            )
+                            .when(traces.is_empty(), |sec| {
+                                sec.child(
+                                    div().h(px(110.0)).child(StudioEmptyState::render(
+                                        t,
+                                        StudioIcon::Shield,
+                                        "No decision traces yet",
+                                        "Tool validations, policy checks, and privacy blocks appear here in real time.",
+                                        None,
+                                    )),
+                                )
+                            })
+                            .children(traces.iter().enumerate().map(|(ix, tr)| {
+                                div()
+                                    .id(SharedString::from(format!("decision-trace-{ix}")))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.surface)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(RADIUS_1))
+                                                    .bg(risk_well(tr.risk, t))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(risk_color(tr.risk, t))
+                                                    .child(risk_label(tr.risk)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_bright)
+                                                    .child(tr.action_id.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(RADIUS_1))
+                                                    .bg(t.elevated)
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.ink_secondary)
+                                                    .child(phase_label(tr.phase)),
+                                            )
+                                            .when(tr.privacy_blocked_cloud, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(RADIUS_1))
+                                                        .bg(t.ok_well)
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.5))
+                                                        .text_color(t.ok)
+                                                        .child("BLOCKED CLOUD"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.ink_muted)
+                                                    .child(tr.reason_code.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(10.0))
+                                            .text_color(t.ink_muted)
+                                            .child(tier_label(tr.selected_tier))
+                                            .when_some(tr.latency_ms, |r, ms| {
+                                                r.child(format!("{ms}ms"))
+                                            }),
+                                    )
+                            })),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_scope_and_labels_match_decision_contract() {
+        assert!(is_session_scoped_grant(GrantDecisionDto::AllowSession));
+        assert!(is_session_scoped_grant(GrantDecisionDto::DenySession));
+        assert!(!is_session_scoped_grant(GrantDecisionDto::AllowProject));
+        assert!(!is_session_scoped_grant(GrantDecisionDto::AllowOnce));
+        assert_eq!(risk_label(RiskLevelDto::Critical), "CRIT");
+        assert_eq!(action_class_label(ActionClassDto::FileEdit), "File Edit");
+    }
+}

@@ -381,6 +381,67 @@ impl StudioTheme {
         }
     }
 
+    /// Calibrated 16-color mineral ANSI palette (zero harsh neon defaults).
+    /// Indices 0..=7 are normal colors; 8..=15 are bright variants.
+    pub fn ansi_palette(&self) -> [Rgba; 16] {
+        match self.variant {
+            ThemeVariant::BasaltDark => [
+                rgb(0x1f1d19), // 0 black (basalt deep)
+                rgb(0xc96660), // 1 red (iron oxide)
+                rgb(0x5ea981), // 2 green (celadonite)
+                rgb(0xd49a52), // 3 yellow (pyrite)
+                rgb(0x6b9ac4), // 4 blue (slate blue)
+                rgb(0xa488b8), // 5 magenta (amethyst muted)
+                rgb(0x5fa4a4), // 6 cyan (chrysocolla)
+                rgb(0xc8c2b6), // 7 white (warm quartz)
+                rgb(0x6e685e), // 8 bright black
+                rgb(0xe08078), // 9 bright red
+                rgb(0x7ac79d), // 10 bright green
+                rgb(0xe6b56d), // 11 bright yellow
+                rgb(0x88b4dc), // 12 bright blue
+                rgb(0xbca2cf), // 13 bright magenta
+                rgb(0x7cc0be), // 14 bright cyan
+                rgb(0xf0ede6), // 15 bright white
+            ],
+            ThemeVariant::AlabasterDaylight => [
+                rgb(0x26231e), // 0 black
+                rgb(0x9e2f2a), // 1 red
+                rgb(0x1e6b46), // 2 green
+                rgb(0x8a5600), // 3 yellow
+                rgb(0x265985), // 4 blue
+                rgb(0x6d4785), // 5 magenta
+                rgb(0x1e696b), // 6 cyan
+                rgb(0xd8d2c7), // 7 white (limestone)
+                rgb(0x6c655a), // 8 bright black
+                rgb(0xb83c36), // 9 bright red
+                rgb(0x288558), // 10 bright green
+                rgb(0xa66b12), // 11 bright yellow
+                rgb(0x336fa3), // 12 bright blue
+                rgb(0x8559a1), // 13 bright magenta
+                rgb(0x298082), // 14 bright cyan
+                rgb(0x161411), // 15 bright white (primary ink on light bg)
+            ],
+            ThemeVariant::CordieriteGalaxy => [
+                rgb(0x151526), // 0 black
+                rgb(0xd16b76), // 1 red
+                rgb(0x5ab589), // 2 green
+                rgb(0xd6a55c), // 3 yellow
+                rgb(0x73a4db), // 4 blue
+                rgb(0xa68ad4), // 5 magenta
+                rgb(0x63b0b8), // 6 cyan
+                rgb(0xc6c4dc), // 7 white
+                rgb(0x646284), // 8 bright black
+                rgb(0xe58690), // 9 bright red
+                rgb(0x78cfa4), // 10 bright green
+                rgb(0xe8bd78), // 11 bright yellow
+                rgb(0x93beed), // 12 bright blue
+                rgb(0xbda5e6), // 13 bright magenta
+                rgb(0x82cad1), // 14 bright cyan
+                rgb(0xe4e2f2), // 15 bright white
+            ],
+        }
+    }
+
     /// Compute WCAG 2.1 relative luminance for an sRGB `Rgba` color.
     #[cfg(test)]
     pub fn relative_luminance(c: Rgba) -> f32 {

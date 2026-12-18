@@ -201,9 +201,42 @@ struct ShapedParagraph {
     height: Pixels,
 }
 
+/// Strip any `provider/` prefix so narrow composer triggers show the leaf model ID
+/// while dropdown options keep the full `provider/model` identifier.
+pub fn leaf_model_label(full: &str) -> &str {
+    full.rsplit_once('/').map(|(_, leaf)| leaf).unwrap_or(full)
+}
+
+/// Abbreviate reasoning effort labels cleanly for narrow docks (`compact: true`).
+pub fn compact_reasoning_label(label: &str) -> String {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "minimal" => "Min".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Med".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        "max" => "Max".to_string(),
+        "off" | "none" | "disabled" => "Off".to_string(),
+        "on" | "enabled" => "On".to_string(),
+        _ => label.to_string(),
+    }
+}
+
+/// Recorded footer element bounds for headless non-overlap layout regression verification.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct ComposerFooterBounds {
+    pub row: Option<Bounds<Pixels>>,
+    pub model: Option<Bounds<Pixels>>,
+    pub reasoning: Option<Bounds<Pixels>>,
+    pub context: Option<Bounds<Pixels>>,
+    pub send: Option<Bounds<Pixels>>,
+}
+
 pub struct ComposerView {
     bridge: Entity<RuntimeBridge>,
     focus_handle: FocusHandle,
+    compact: bool,
     content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
@@ -221,16 +254,47 @@ pub struct ComposerView {
     slash_query: String,
     slash_items: Vec<SlashItem>,
     completion_index: usize,
+    #[cfg(test)]
+    pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
 }
 
 impl ComposerView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        Self::new_with_mode(bridge, false, cx)
+    }
+
+    pub fn new_compact(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_with_mode(bridge, true, cx)
+    }
+
+    fn new_with_mode(bridge: Entity<RuntimeBridge>, compact: bool, cx: &mut Context<Self>) -> Self {
+        cx.observe(&bridge, |this, b, cx| {
+            let injected = b.update(cx, |br, _| br.take_composer_context());
+            if let Some(ctx_block) = injected {
+                let current = this.content.to_string();
+                let next = if current.trim().is_empty() {
+                    format!("{ctx_block}\n")
+                } else {
+                    format!("{current}\n\n{ctx_block}\n")
+                };
+                let len = next.len();
+                this.content = next.into();
+                this.selected_range = len..len;
+                this.selection_reversed = false;
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             focus_handle: cx.focus_handle(),
+            compact,
             content: "".into(),
-            placeholder: "Ask Skarn Agents… (@ for files, / for commands)".into(),
+            placeholder: if compact {
+                "Ask Skarn… (@ files, / cmds)".into()
+            } else {
+                "Ask Skarn Agents… (@ for files, / for commands)".into()
+            },
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -246,6 +310,10 @@ impl ComposerView {
             slash_query: String::new(),
             slash_items: Vec::new(),
             completion_index: 0,
+            #[cfg(test)]
+            last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
+                ComposerFooterBounds::default(),
+            )),
         }
     }
 
@@ -1378,7 +1446,7 @@ impl ComposerView {
         let (models, active_id) = self
             .bridge
             .read_with(cx, |b, _| (b.available_models(), b.effective_model_id()));
-        let active_label = active_id
+        let full_label = active_id
             .as_deref()
             .and_then(|id| {
                 models
@@ -1388,16 +1456,25 @@ impl ComposerView {
             })
             .or_else(|| active_id.clone())
             .unwrap_or_else(|| "Select model".to_string());
+        let trigger_label = leaf_model_label(&full_label).to_string();
+
+        #[cfg(test)]
+        let bounds_sink = self.last_footer_bounds.clone();
 
         div()
             .id("composer-model-picker-root")
             .relative()
+            .min_w_0()
+            .flex_shrink(1.0)
             .child(
                 div()
                     .id("composer-model-trigger")
+                    .relative()
                     .h(px(26.0))
-                    .px(px(8.0))
-                    .max_w(px(210.0))
+                    .px(px(if self.compact { 6.0 } else { 8.0 }))
+                    .min_w_0()
+                    .max_w(px(if self.compact { 180.0 } else { 240.0 }))
+                    .overflow_hidden()
                     .rounded(px(RADIUS_SM))
                     .bg(if open { t.surface_3 } else { t.surface })
                     .border_1()
@@ -1406,7 +1483,7 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .text_size(px(11.5))
                     .text_color(t.ink_primary)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1417,11 +1494,31 @@ impl ComposerView {
                         };
                         cx.notify();
                     }))
-                    .child(div().truncate().child(active_label))
+                    .when(cfg!(test), |el| {
+                        #[cfg(test)]
+                        {
+                            el.child(
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        bounds_sink.borrow_mut().model = Some(b);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            el
+                        }
+                    })
+                    .child(div().min_w_0().flex_1().truncate().child(trigger_label))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(9.5))
+                            .text_size(px(9.0))
                             .text_color(t.ink_muted)
                             .child(if open { "▲" } else { "▼" }),
                     ),
@@ -1498,7 +1595,15 @@ impl ComposerView {
                                                 this.active_popover = None;
                                                 cx.notify();
                                             }))
-                                            .child(div().truncate().child(model.display_name))
+                                            .child(div().truncate().child(
+                                                if model.display_name.contains('/') {
+                                                    model.display_name
+                                                } else if model.id.contains('/') {
+                                                    model.id
+                                                } else {
+                                                    model.display_name
+                                                },
+                                            ))
                                             .when(is_selected, |row| {
                                                 row.child(
                                                     div()
@@ -1529,21 +1634,31 @@ impl ComposerView {
         }
 
         let open = self.active_popover == Some(ActivePopover::Reasoning);
-        let active_label = active_effort
+        let raw_label = active_effort
             .as_deref()
             .and_then(|id| options.iter().find(|o| o.id.eq_ignore_ascii_case(id)))
             .map(|o| o.label.clone())
             .unwrap_or_else(|| "Reasoning".to_string());
+        let trigger_label = if self.compact {
+            compact_reasoning_label(&raw_label)
+        } else {
+            format!("Thinking: {raw_label}")
+        };
+
+        #[cfg(test)]
+        let bounds_sink = self.last_footer_bounds.clone();
 
         Some(
             div()
                 .id("composer-reasoning-picker-root")
                 .relative()
+                .flex_shrink_0()
                 .child(
                     div()
                         .id("composer-reasoning-trigger")
+                        .relative()
                         .h(px(26.0))
-                        .px(px(8.0))
+                        .px(px(if self.compact { 6.0 } else { 8.0 }))
                         .rounded(px(RADIUS_SM))
                         .bg(if open { t.surface_3 } else { t.surface })
                         .border_1()
@@ -1551,8 +1666,9 @@ impl ComposerView {
                         .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
                         .cursor_pointer()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .text_size(px(11.5))
                         .text_color(t.ink_secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1564,10 +1680,30 @@ impl ComposerView {
                                 };
                             cx.notify();
                         }))
-                        .child(format!("Thinking: {active_label}"))
+                        .when(cfg!(test), |el| {
+                            #[cfg(test)]
+                            {
+                                el.child(
+                                    gpui::canvas(
+                                        move |b, _, _| {
+                                            bounds_sink.borrow_mut().reasoning = Some(b);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
+                            }
+                            #[cfg(not(test))]
+                            {
+                                el
+                            }
+                        })
+                        .child(trigger_label)
                         .child(
                             div()
-                                .text_size(px(9.5))
+                                .text_size(px(9.0))
                                 .text_color(t.ink_muted)
                                 .child(if open { "▲" } else { "▼" }),
                         ),
@@ -1670,14 +1806,25 @@ impl ComposerView {
             ((metrics.used_tokens as f32) / (metrics.context_window.max(1) as f32)).clamp(0.0, 1.0);
         let can_compact = metrics.can_compact;
 
+        let indicator_color = if metrics.tone == ContextTone::Neutral {
+            t.pyrite
+        } else {
+            tone_color
+        };
+
+        #[cfg(test)]
+        let bounds_sink = self.last_footer_bounds.clone();
+
         div()
             .id("composer-context-root")
             .relative()
+            .flex_shrink_0()
             .child(
                 div()
                     .id("composer-context-trigger")
+                    .relative()
                     .h(px(26.0))
-                    .px(px(8.0))
+                    .px(px(if self.compact { 6.0 } else { 7.0 }))
                     .rounded(px(RADIUS_SM))
                     .bg(if open { t.surface_3 } else { t.surface })
                     .border_1()
@@ -1685,8 +1832,9 @@ impl ComposerView {
                     .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
                     .cursor_pointer()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_popover = if this.active_popover == Some(ActivePopover::Context)
                         {
@@ -1696,25 +1844,52 @@ impl ComposerView {
                         };
                         cx.notify();
                     }))
-                    // Compact micro-meter bar
+                    .when(cfg!(test), |el| {
+                        #[cfg(test)]
+                        {
+                            el.child(
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        bounds_sink.borrow_mut().context = Some(b);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            el
+                        }
+                    })
+                    // Compact 12px mineral ring gauge
                     .child(
                         div()
-                            .w(px(24.0))
-                            .h(px(4.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
                             .rounded(px(RADIUS_PILL))
-                            .bg(t.grid_minor)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(24.0 * fill_pct))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(if metrics.tone == ContextTone::Neutral {
-                                        t.pyrite
-                                    } else {
-                                        tone_color
-                                    }),
-                            ),
+                            .border_2()
+                            .border_color(if fill_pct > 0.01 {
+                                indicator_color
+                            } else {
+                                t.grid_major
+                            })
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(fill_pct > 0.25, |ring| {
+                                let core_sz = (2.0 + fill_pct * 4.0).clamp(2.0, 6.0);
+                                ring.child(
+                                    div()
+                                        .w(px(core_sz))
+                                        .h(px(core_sz))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(indicator_color),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1954,24 +2129,35 @@ impl Render for ComposerView {
         let mention_popover = self.render_mention_popover(t, cx);
         let slash_popover = self.render_slash_popover(t, cx);
 
+        #[cfg(test)]
+        let row_bounds_sink = self.last_footer_bounds.clone();
+        #[cfg(test)]
+        let send_bounds_sink = self.last_footer_bounds.clone();
+
+        let outer_px = if self.compact { 10.0 } else { 24.0 };
+        let outer_pb = if self.compact { 10.0 } else { 16.0 };
+        let card_pad = if self.compact { 8.0 } else { 10.0 };
+
         div()
             .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .bg(t.ground)
-            .px(px(24.0))
-            .pb(px(16.0))
+            .px(px(outer_px))
+            .pb(px(outer_pb))
             .pt(px(8.0))
             .flex()
             .justify_center()
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .max_w(px(820.0))
                     .rounded(px(RADIUS_MD))
                     .bg(t.elevated)
                     .border_1()
                     .border_color(if is_focused { t.pyrite } else { t.grid_major })
-                    .p(px(10.0))
+                    .p(px(card_pad))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -2020,102 +2206,155 @@ impl Render for ComposerView {
                                 composer: cx.entity().clone(),
                             }),
                     )
-                    // Single non-wrapping footer bar
+                    // Strict non-overlapping single-row footer bar
                     .child(
                         div()
+                            .id("composer-footer-row")
+                            .relative()
                             .w_full()
+                            .min_w_0()
                             .h(px(30.0))
                             .flex()
+                            .flex_row()
                             .flex_nowrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
+                            .when(cfg!(test), |el| {
+                                #[cfg(test)]
+                                {
+                                    el.child(
+                                        gpui::canvas(
+                                            move |b, _, _| {
+                                                row_bounds_sink.borrow_mut().row = Some(b);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    el
+                                }
+                            })
                             .child(
                                 div()
                                     .flex()
+                                    .flex_row()
                                     .flex_nowrap()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .child(model_picker)
-                                    .when_some(reasoning_picker, |row, picker| row.child(picker)),
+                                    .when_some(reasoning_picker, |row, picker| row.child(picker))
+                                    .child(context_indicator),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_nowrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .flex_shrink_0()
-                                    .child(context_indicator)
-                                    .when(is_running, |row| {
-                                        row.child(
-                                            div()
-                                                .id("composer-stop-btn")
-                                                .h(px(26.0))
-                                                .px(px(10.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(t.err_well)
-                                                .border_1()
-                                                .border_color(t.err)
-                                                .hover(|s| s.opacity(0.9))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.err)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.bridge
-                                                        .update(cx, |b, cx| b.stop_active_turn(cx));
-                                                }))
-                                                .child(icon(StudioIcon::Stop, 11.0, t.err))
-                                                .child("Stop"),
-                                        )
-                                    })
-                                    .when(!is_running, |row| {
-                                        row.child(
-                                            div()
-                                                .id("composer-send-btn")
-                                                .h(px(26.0))
-                                                .px(px(12.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(if has_text { t.pyrite } else { t.surface_3 })
-                                                .border_1()
-                                                .border_color(if has_text {
-                                                    t.pyrite
-                                                } else {
-                                                    t.grid_minor
-                                                })
-                                                .when(has_text, |btn| {
-                                                    btn.hover(|s| s.opacity(0.92)).cursor_pointer()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if has_text {
-                                                    t.pyrite_ink
-                                                } else {
-                                                    t.ink_disabled
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_current_prompt(window, cx);
-                                                }))
-                                                .child(icon(
-                                                    StudioIcon::Send,
-                                                    11.5,
-                                                    if has_text {
-                                                        t.pyrite_ink
-                                                    } else {
-                                                        t.ink_disabled
-                                                    },
-                                                ))
-                                                .child("Send"),
-                                        )
-                                    }),
-                            ),
+                            .when(is_running, |row| {
+                                row.child(
+                                    div()
+                                        .id("composer-stop-btn")
+                                        .relative()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(t.err_well)
+                                        .border_1()
+                                        .border_color(t.err)
+                                        .hover(|s| s.opacity(0.9))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| b.stop_active_turn(cx));
+                                        }))
+                                        .when(cfg!(test), |el| {
+                                            #[cfg(test)]
+                                            {
+                                                let s = send_bounds_sink.clone();
+                                                el.child(
+                                                    gpui::canvas(
+                                                        move |b, _, _| {
+                                                            s.borrow_mut().send = Some(b);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .size_full(),
+                                                )
+                                            }
+                                            #[cfg(not(test))]
+                                            {
+                                                el
+                                            }
+                                        })
+                                        .child(icon(StudioIcon::Stop, 12.0, t.err)),
+                                )
+                            })
+                            .when(!is_running, |row| {
+                                row.child(
+                                    div()
+                                        .id("composer-send-btn")
+                                        .relative()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(if has_text { t.pyrite } else { t.surface_3 })
+                                        .border_1()
+                                        .border_color(if has_text {
+                                            t.pyrite
+                                        } else {
+                                            t.grid_minor
+                                        })
+                                        .when(has_text, |btn| {
+                                            btn.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_current_prompt(window, cx);
+                                        }))
+                                        .when(cfg!(test), |el| {
+                                            #[cfg(test)]
+                                            {
+                                                let s = send_bounds_sink.clone();
+                                                el.child(
+                                                    gpui::canvas(
+                                                        move |b, _, _| {
+                                                            s.borrow_mut().send = Some(b);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .size_full(),
+                                                )
+                                            }
+                                            #[cfg(not(test))]
+                                            {
+                                                el
+                                            }
+                                        })
+                                        .child(icon(
+                                            StudioIcon::Send,
+                                            12.5,
+                                            if has_text {
+                                                t.pyrite_ink
+                                            } else {
+                                                t.ink_disabled
+                                            },
+                                        )),
+                                )
+                            }),
                     ),
             )
     }
@@ -2160,5 +2399,118 @@ mod tests {
         let filtered = build_slash_items("aud", &skills);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].command, "/skill:skarn-audit");
+    }
+
+    #[test]
+    fn leaf_model_and_compact_reasoning_labels_truncate_cleanly() {
+        assert_eq!(
+            leaf_model_label("moonshotai/kimi-k3.1-pro"),
+            "kimi-k3.1-pro"
+        );
+        assert_eq!(leaf_model_label("gpt-5"), "gpt-5");
+        assert_eq!(compact_reasoning_label("Medium"), "Med");
+        assert_eq!(compact_reasoning_label("Minimal"), "Min");
+        assert_eq!(compact_reasoning_label("High"), "High");
+        assert_eq!(compact_reasoning_label("Max"), "Max");
+    }
+
+    #[gpui::test]
+    async fn compact_composer_footer_has_zero_overlap_at_360px(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let bounds_opt = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(360.0), px(220.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds_opt)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.selected_model_id = Some("moonshotai/kimi-k3.1-pro".to_string());
+                            b.bootstrap.models.push(skarn_protocol::ModelDto {
+                                id: "moonshotai/kimi-k3.1-pro".to_string(),
+                                display_name: "moonshotai/kimi-k3.1-pro".to_string(),
+                                available: true,
+                                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                                context_window: Some(128_000),
+                                reasoning_capability: skarn_protocol::ReasoningCapabilityDto {
+                                    kind: ReasoningKindDto::Levels,
+                                    supported_levels: vec![
+                                        "low".into(),
+                                        "medium".into(),
+                                        "high".into(),
+                                    ],
+                                    default_level: Some("medium".into()),
+                                    mandatory: false,
+                                    supports_custom_passthrough: false,
+                                },
+                                supports_vision: false,
+                            });
+                        });
+                        cx.new(|cx| ComposerView::new_compact(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open 360px composer window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(360.0), px(220.0)),
+            |_, _| gpui::div(),
+        );
+        let root = window.root(&mut vcx).expect("composer root");
+        let captured = root.read_with(&vcx, |view, _| view.last_footer_bounds.borrow().clone());
+
+        let row = captured.row.expect("footer row bounds");
+        let model = captured.model.expect("model bounds");
+        let reasoning = captured.reasoning.expect("reasoning bounds");
+        let context = captured.context.expect("context bounds");
+        let send = captured.send.expect("send bounds");
+
+        // All controls must sit cleanly inside the 360px row with zero horizontal collision.
+        assert!(
+            f32::from(model.right()) <= f32::from(reasoning.left()) + 0.5,
+            "model {:?} overlapped reasoning {:?}",
+            model,
+            reasoning
+        );
+        assert!(
+            f32::from(reasoning.right()) <= f32::from(context.left()) + 0.5,
+            "reasoning {:?} overlapped context {:?}",
+            reasoning,
+            context
+        );
+        assert!(
+            f32::from(context.right()) <= f32::from(send.left()) + 0.5,
+            "context {:?} overlapped send {:?}",
+            context,
+            send
+        );
+        assert!(
+            f32::from(send.right()) <= f32::from(row.right()) + 0.5,
+            "send {:?} overflowed row {:?}",
+            send,
+            row
+        );
+        assert!(
+            f32::from(send.right()) <= 360.0 + 0.5,
+            "send {:?} overflowed 360px viewport",
+            send
+        );
     }
 }

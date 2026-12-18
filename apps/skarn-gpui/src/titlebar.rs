@@ -146,18 +146,27 @@ impl TitlebarView {
 
 impl Render for TitlebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, title, sidebar_open, view_mode, settings_open, changes_open, changed_count) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.theme(),
-                    b.active_session_title(),
-                    b.sidebar_open,
-                    b.view_mode,
-                    b.settings_open,
-                    b.agents_changes_open,
-                    b.git_entries.len(),
-                )
-            });
+        let (
+            t,
+            title,
+            sidebar_open,
+            view_mode,
+            settings_open,
+            changes_open,
+            drawer_open,
+            changed_count,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.active_session_title(),
+                b.sidebar_open,
+                b.view_mode,
+                b.settings_open,
+                b.agents_changes_open,
+                b.agents_bottom_drawer_open,
+                b.git_entries.len(),
+            )
+        });
         let maximized = window.is_maximized();
         let bridge_for_editor = self.bridge.clone();
 
@@ -242,6 +251,27 @@ impl Render for TitlebarView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        StudioButton::icon_only(
+                            "titlebar-terminal-toggle",
+                            t,
+                            StudioIcon::Terminal,
+                            28.0,
+                            if drawer_open {
+                                t.pyrite
+                            } else {
+                                t.ink_secondary
+                            },
+                            t.surface_hover,
+                        )
+                        .bg(if drawer_open { t.elevated } else { t.surface })
+                        .border_1()
+                        .border_color(if drawer_open { t.grid_minor } else { t.surface })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
+                        })),
+                    )
                     .child(
                         StudioButton::new(
                             "titlebar-changes-toggle",

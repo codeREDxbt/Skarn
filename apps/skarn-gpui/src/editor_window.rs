@@ -18,26 +18,35 @@ use skarn_runtime::AppSurface;
 
 use crate::code_editor::CodeEditorView;
 use crate::composer::ComposerView;
+use crate::decisions_pane::DecisionsPaneView;
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use crate::explorer_pane::{ExplorerPaneView, QuickOpenModal};
 use crate::git_pane::GitPaneView;
+use crate::live_browser::LiveBrowserView;
 use crate::open_or_focus_agents_window;
-use crate::runtime_bridge::{EditorLeftTab, EditorTabKind, RuntimeBridge, SettingsTab};
+use crate::runtime_bridge::{
+    BottomDockTab, EditorLeftTab, EditorTabKind, RuntimeBridge, SettingsTab,
+};
 use crate::settings_modal::SettingsModalView;
+use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_PILL, RADIUS_SM,
     TITLEBAR_HEIGHT_PX,
 };
+use crate::toasts::render_toast_stack;
 use crate::transcript::TranscriptView;
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
 };
+use crate::workflows_pane::WorkflowsPaneView;
 
 actions!(
     editor_workspace,
     [
         EditorToggleLeftSidebar,
         EditorToggleRightDock,
+        EditorToggleBottomDock,
+        EditorToggleLiveBrowser,
         EditorOpenQuickOpen,
         EditorCloseTab,
         EditorOpenSettings,
@@ -53,6 +62,13 @@ pub fn register_editor_window_keybindings(cx: &mut App) {
             EditorToggleRightDock,
             Some("EditorWorkspace"),
         ),
+        KeyBinding::new("ctrl-j", EditorToggleBottomDock, Some("EditorWorkspace")),
+        KeyBinding::new("ctrl-`", EditorToggleBottomDock, Some("EditorWorkspace")),
+        KeyBinding::new(
+            "ctrl-shift-l",
+            EditorToggleLiveBrowser,
+            Some("EditorWorkspace"),
+        ),
         KeyBinding::new("ctrl-p", EditorOpenQuickOpen, Some("EditorWorkspace")),
         KeyBinding::new("ctrl-w", EditorCloseTab, Some("EditorWorkspace")),
         KeyBinding::new("ctrl-,", EditorOpenSettings, Some("EditorWorkspace")),
@@ -64,6 +80,7 @@ pub fn register_editor_window_keybindings(cx: &mut App) {
 enum ResizeDrag {
     Left,
     Right,
+    Bottom,
 }
 
 pub struct EditorWindow {
@@ -73,6 +90,10 @@ pub struct EditorWindow {
     code_editor: Entity<CodeEditorView>,
     transcript: Entity<TranscriptView>,
     composer: Entity<ComposerView>,
+    terminal_pane: Entity<TerminalPaneView>,
+    decisions_pane: Entity<DecisionsPaneView>,
+    workflows_pane: Entity<WorkflowsPaneView>,
+    live_browser: Entity<LiveBrowserView>,
     quick_open: Entity<QuickOpenModal>,
     settings_modal: Entity<SettingsModalView>,
     resize_drag: Option<(ResizeDrag, f32, f32)>,
@@ -86,7 +107,12 @@ impl EditorWindow {
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), false, cx));
         let code_editor = cx.new(|cx| CodeEditorView::new(bridge.clone(), cx));
         let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
-        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+        let composer = cx.new(|cx| ComposerView::new_compact(bridge.clone(), cx));
+        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+        let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
+        let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
+        // Strict lazy invariant: LiveBrowserView::new allocates zero WebView2 instances.
+        let live_browser = cx.new(|cx| LiveBrowserView::new(bridge.clone(), cx));
         let quick_open = cx.new(|cx| QuickOpenModal::new(bridge.clone(), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
@@ -106,11 +132,19 @@ impl EditorWindow {
             code_editor,
             transcript,
             composer,
+            terminal_pane,
+            decisions_pane,
+            workflows_pane,
+            live_browser,
             quick_open,
             settings_modal,
             resize_drag: None,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    pub fn has_live_browser_host(&self, cx: &App) -> bool {
+        self.live_browser.read(cx).has_live_host()
     }
 
     fn on_toggle_left(
@@ -131,6 +165,30 @@ impl EditorWindow {
     ) {
         self.bridge
             .update(cx, |b, cx| b.toggle_editor_right_dock(cx));
+    }
+
+    fn on_toggle_bottom(
+        &mut self,
+        _: &EditorToggleBottomDock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
+        let open_term = self.bridge.read_with(cx, |b, _| {
+            b.bottom_dock_open && b.bottom_dock_tab == BottomDockTab::Terminal
+        });
+        if open_term {
+            self.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+        }
+    }
+
+    fn on_toggle_live_browser(
+        &mut self,
+        _: &EditorToggleLiveBrowser,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_live_browser(cx));
     }
 
     fn on_open_quick_open(
@@ -166,18 +224,24 @@ impl EditorWindow {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((kind, start_x, start_w)) = self.resize_drag else {
+        let Some((kind, start_pos, start_dim)) = self.resize_drag else {
             return;
         };
-        let dx = f32::from(event.position.x) - start_x;
         match kind {
             ResizeDrag::Left => {
+                let dx = f32::from(event.position.x) - start_pos;
                 self.bridge
-                    .update(cx, |b, cx| b.set_editor_left_width(start_w + dx, cx));
+                    .update(cx, |b, cx| b.set_editor_left_width(start_dim + dx, cx));
             }
             ResizeDrag::Right => {
+                let dx = f32::from(event.position.x) - start_pos;
                 self.bridge
-                    .update(cx, |b, cx| b.set_editor_right_width(start_w - dx, cx));
+                    .update(cx, |b, cx| b.set_editor_right_width(start_dim - dx, cx));
+            }
+            ResizeDrag::Bottom => {
+                let dy = f32::from(event.position.y) - start_pos;
+                self.bridge
+                    .update(cx, |b, cx| b.set_bottom_dock_height(start_dim - dy, cx));
             }
         }
     }
@@ -192,9 +256,19 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (ws_name, active_label, left_open, right_open, settings_open) =
-            self.bridge.read_with(cx, |b, _| {
-                let label = match &b.active_tab {
+        let (
+            ws_name,
+            active_label,
+            left_open,
+            right_open,
+            bottom_open,
+            browser_open,
+            settings_open,
+        ) = self.bridge.read_with(cx, |b, _| {
+            let label = if b.live_browser_open {
+                "Live Browser".to_string()
+            } else {
+                match &b.active_tab {
                     Some(EditorTabKind::File(id)) => b
                         .buffer_by_id(id)
                         .map(|buf| buf.path.as_str().to_string())
@@ -204,15 +278,18 @@ impl EditorWindow {
                         format!("{} ({side})", path.as_str())
                     }
                     None => b.workspace_display_name(),
-                };
-                (
-                    b.workspace_display_name(),
-                    label,
-                    b.editor_left_sidebar_open,
-                    b.editor_right_dock_open,
-                    b.settings_open,
-                )
-            });
+                }
+            };
+            (
+                b.workspace_display_name(),
+                label,
+                b.editor_left_sidebar_open,
+                b.editor_right_dock_open,
+                b.bottom_dock_open,
+                b.live_browser_open,
+                b.settings_open,
+            )
+        });
         let maximized = window.is_maximized();
         let bridge_for_agents = self.bridge.clone();
 
@@ -319,6 +396,63 @@ impl EditorWindow {
                             if this.bridge.read(cx).quick_open_visible {
                                 this.quick_open
                                     .update(cx, |q, cx| q.focus_input(window, cx));
+                            }
+                        })),
+                    )
+                    // Borderless ghost toggle for on-demand lazy Live Browser
+                    .child(
+                        StudioButton::new(
+                            "editor-live-browser-toggle",
+                            "Live Browser",
+                            t,
+                            ButtonVariant::Ghost,
+                            Some(StudioIcon::Globe),
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .bg(if browser_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
+                        .border_color(if browser_open {
+                            t.grid_minor
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
+                        .text_color(if browser_open {
+                            t.ink_bright
+                        } else {
+                            t.ink_secondary
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.toggle_live_browser(cx));
+                        })),
+                    )
+                    // Terminal / Process bottom dock toggle (Ctrl+J / Ctrl+`)
+                    .child(
+                        StudioButton::icon_only(
+                            "editor-bottom-dock-toggle",
+                            t,
+                            StudioIcon::Terminal,
+                            28.0,
+                            if bottom_open {
+                                t.pyrite
+                            } else {
+                                t.ink_secondary
+                            },
+                            t.surface_hover,
+                        )
+                        .bg(if bottom_open { t.elevated } else { t.surface })
+                        .border_1()
+                        .border_color(if bottom_open { t.grid_minor } else { t.surface })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
+                            if this.bridge.read(cx).bottom_dock_open
+                                && this.bridge.read(cx).bottom_dock_tab == BottomDockTab::Terminal
+                            {
+                                this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
                             }
                         })),
                     )
@@ -552,53 +686,215 @@ impl EditorWindow {
             .into_any_element()
     }
 
+    fn render_bottom_dock(&mut self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (active_tab, height_px, term_count, grant_count, wf_count) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.bottom_dock_tab,
+                    b.bottom_dock_height_px,
+                    b.terminals.len(),
+                    b.scoped_grants.len(),
+                    b.workflow_runs.len() + b.workflow_approvals.len(),
+                )
+            });
+
+        let dock_tab = |id: &'static str,
+                        label: &'static str,
+                        ic: StudioIcon,
+                        tab: BottomDockTab,
+                        badge: Option<usize>,
+                        cx: &mut Context<Self>| {
+            let active = active_tab == tab;
+            div()
+                .id(id)
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(RADIUS_SM))
+                .bg(if active { t.elevated } else { t.surface })
+                .border_1()
+                .border_color(if active { t.grid_minor } else { t.surface })
+                .hover(|s| s.bg(t.surface_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { t.ink_bright } else { t.ink_muted })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.bridge
+                        .update(cx, |b, cx| b.open_bottom_dock_tab(tab, cx));
+                    if tab == BottomDockTab::Terminal {
+                        this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+                    }
+                }))
+                .child(icon(ic, 11.5, if active { t.pyrite } else { t.ink_muted }))
+                .child(label)
+                .when_some(badge, |el, n| {
+                    el.child(
+                        div()
+                            .px(px(4.0))
+                            .rounded(px(RADIUS_1))
+                            .bg(t.tint_accent)
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(9.5))
+                            .text_color(t.pyrite)
+                            .child(n.to_string()),
+                    )
+                })
+        };
+
+        let term_tab = dock_tab(
+            "bottom-tab-terminal",
+            "Terminal",
+            StudioIcon::Terminal,
+            BottomDockTab::Terminal,
+            (term_count > 0).then_some(term_count),
+            cx,
+        );
+        let dec_tab = dock_tab(
+            "bottom-tab-decisions",
+            "Decisions",
+            StudioIcon::Shield,
+            BottomDockTab::Decisions,
+            (grant_count > 0).then_some(grant_count),
+            cx,
+        );
+        let wf_tab = dock_tab(
+            "bottom-tab-workflows",
+            "Workflows",
+            StudioIcon::Workflow,
+            BottomDockTab::Workflows,
+            (wf_count > 0).then_some(wf_count),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(height_px))
+            .bg(t.surface)
+            .border_t_1()
+            .border_color(t.grid_major)
+            .child(
+                div()
+                    .id("editor-bottom-resize-handle")
+                    .w_full()
+                    .h(px(3.0))
+                    .flex_shrink_0()
+                    .cursor_row_resize()
+                    .hover(|s| s.bg(t.pyrite))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            let h = this.bridge.read(cx).bottom_dock_height_px;
+                            this.resize_drag =
+                                Some((ResizeDrag::Bottom, f32::from(ev.position.y), h));
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(30.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(term_tab)
+                            .child(dec_tab)
+                            .child(wf_tab),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "editor-bottom-dock-close",
+                            t,
+                            StudioIcon::Close,
+                            20.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
+                        })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(match active_tab {
+                BottomDockTab::Terminal => self.terminal_pane.clone().into_any_element(),
+                BottomDockTab::Decisions => self.decisions_pane.clone().into_any_element(),
+                BottomDockTab::Workflows => self.workflows_pane.clone().into_any_element(),
+            }))
+    }
+
     fn render_center_workbench(
         &mut self,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (tabs, active_tab, diff_payload) = self.bridge.read_with(cx, |b, _| {
-            let tabs: Vec<(EditorTabKind, String, bool, bool)> = b
-                .open_tabs
-                .iter()
-                .map(|tab| match tab {
-                    EditorTabKind::File(id) => {
-                        let buf = b.buffer_by_id(id);
-                        let label = buf
-                            .map(|bf| {
-                                let p = bf.path.as_str().replace('\\', "/");
-                                p.rsplit_once('/').map(|(_, f)| f.to_string()).unwrap_or(p)
+        let (tabs, active_tab, diff_payload, live_browser_open, bottom_dock_open) =
+            self.bridge.read_with(cx, |b, _| {
+                let tabs: Vec<(EditorTabKind, String, bool, bool)> = b
+                    .open_tabs
+                    .iter()
+                    .map(|tab| match tab {
+                        EditorTabKind::File(id) => {
+                            let buf = b.buffer_by_id(id);
+                            let label = buf
+                                .map(|bf| {
+                                    let p = bf.path.as_str().replace('\\', "/");
+                                    p.rsplit_once('/').map(|(_, f)| f.to_string()).unwrap_or(p)
+                                })
+                                .unwrap_or_else(|| "Untitled".to_string());
+                            let dirty = buf.is_some_and(|bf| bf.dirty);
+                            (tab.clone(), label, dirty, false)
+                        }
+                        EditorTabKind::Diff { path, staged } => {
+                            let p = path.as_str().replace('\\', "/");
+                            let name = p.rsplit_once('/').map(|(_, f)| f.to_string()).unwrap_or(p);
+                            let suffix = if *staged { " · S" } else { " · Δ" };
+                            (tab.clone(), format!("{name}{suffix}"), false, true)
+                        }
+                    })
+                    .collect();
+                let diff_payload = match &b.active_tab {
+                    Some(EditorTabKind::Diff { path, staged }) => {
+                        let rows = b
+                            .diff_for(path.as_str(), *staged)
+                            .map(|d| {
+                                if !d.file_diff.is_empty() || d.file_diff.truncated {
+                                    flatten_file_diff(&d.file_diff)
+                                } else {
+                                    parse_unified_diff(&d.fallback_unified)
+                                }
                             })
-                            .unwrap_or_else(|| "Untitled".to_string());
-                        let dirty = buf.is_some_and(|bf| bf.dirty);
-                        (tab.clone(), label, dirty, false)
+                            .unwrap_or_default();
+                        Some((path.as_str().to_string(), *staged, rows))
                     }
-                    EditorTabKind::Diff { path, staged } => {
-                        let p = path.as_str().replace('\\', "/");
-                        let name = p.rsplit_once('/').map(|(_, f)| f.to_string()).unwrap_or(p);
-                        let suffix = if *staged { " · S" } else { " · Δ" };
-                        (tab.clone(), format!("{name}{suffix}"), false, true)
-                    }
-                })
-                .collect();
-            let diff_payload = match &b.active_tab {
-                Some(EditorTabKind::Diff { path, staged }) => {
-                    let rows = b
-                        .diff_for(path.as_str(), *staged)
-                        .map(|d| {
-                            if !d.file_diff.is_empty() || d.file_diff.truncated {
-                                flatten_file_diff(&d.file_diff)
-                            } else {
-                                parse_unified_diff(&d.fallback_unified)
-                            }
-                        })
-                        .unwrap_or_default();
-                    Some((path.as_str().to_string(), *staged, rows))
-                }
-                _ => None,
-            };
-            (tabs, b.active_tab.clone(), diff_payload)
-        });
+                    _ => None,
+                };
+                (
+                    tabs,
+                    b.active_tab.clone(),
+                    diff_payload,
+                    b.live_browser_open,
+                    b.bottom_dock_open,
+                )
+            });
 
         div()
             .flex_1()
@@ -714,51 +1010,71 @@ impl EditorWindow {
                         )),
                 )
             })
-            // Active editor / diff / empty state
+            // Active editor / diff / lazy live browser / empty state
             .child(
-                div().flex_1().min_h_0().w_full().child(match active_tab {
-                    Some(EditorTabKind::File(_)) => self.code_editor.clone().into_any_element(),
-                    Some(EditorTabKind::Diff { .. }) => {
-                        if let Some((path, staged, rows)) = diff_payload {
-                            render_diff_panel("editor-diff-view", &path, staged, rows, t, None)
-                        } else {
-                            StudioEmptyState::render(
-                                t,
-                                StudioIcon::Diff,
-                                "No diff loaded",
-                                "Select a modified file in Changes to inspect its diff.",
-                                None,
-                            )
-                            .into_any_element()
-                        }
-                    }
-                    None => StudioEmptyState::render(
-                        t,
-                        StudioIcon::Code,
-                        "Skarn Code Editor",
-                        "Select a file in the Explorer or press Ctrl+P to Quick Open.",
-                        Some(
-                            StudioButton::new(
-                                "editor-empty-quick-open-btn",
-                                "Quick Open (Ctrl+P)",
-                                t,
-                                ButtonVariant::Hairline,
-                                Some(StudioIcon::Search),
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
-                                if this.bridge.read(cx).quick_open_visible {
-                                    this.quick_open
-                                        .update(cx, |q, cx| q.focus_input(window, cx));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(if live_browser_open {
+                        self.live_browser.clone().into_any_element()
+                    } else {
+                        match active_tab {
+                            Some(EditorTabKind::File(_)) => {
+                                self.code_editor.clone().into_any_element()
+                            }
+                            Some(EditorTabKind::Diff { .. }) => {
+                                if let Some((path, staged, rows)) = diff_payload {
+                                    render_diff_panel(
+                                        "editor-diff-view",
+                                        &path,
+                                        staged,
+                                        rows,
+                                        t,
+                                        None,
+                                    )
+                                } else {
+                                    StudioEmptyState::render(
+                                        t,
+                                        StudioIcon::Diff,
+                                        "No diff loaded",
+                                        "Select a modified file in Changes to inspect its diff.",
+                                        None,
+                                    )
+                                    .into_any_element()
                                 }
-                            }))
+                            }
+                            None => StudioEmptyState::render(
+                                t,
+                                StudioIcon::Code,
+                                "Skarn Code Editor",
+                                "Select a file in the Explorer or press Ctrl+P to Quick Open.",
+                                Some(
+                                    StudioButton::new(
+                                        "editor-empty-quick-open-btn",
+                                        "Quick Open (Ctrl+P)",
+                                        t,
+                                        ButtonVariant::Hairline,
+                                        Some(StudioIcon::Search),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
+                                        if this.bridge.read(cx).quick_open_visible {
+                                            this.quick_open
+                                                .update(cx, |q, cx| q.focus_input(window, cx));
+                                        }
+                                    }))
+                                    .into_any_element(),
+                                ),
+                            )
                             .into_any_element(),
-                        ),
-                    )
-                    .into_any_element(),
-                }),
+                        }
+                    }),
             )
+            .when(bottom_dock_open, |col| {
+                col.child(self.render_bottom_dock(t, cx))
+            })
     }
 }
 
@@ -770,18 +1086,45 @@ impl Focusable for EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, left_open, right_open, right_w, quick_open_open, settings_open, last_error) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.theme(),
-                    b.editor_left_sidebar_open,
-                    b.editor_right_dock_open,
-                    b.editor_right_width_px,
-                    b.quick_open_visible,
-                    b.settings_open,
-                    b.last_error.clone(),
-                )
-            });
+        let win_active = window.is_window_active();
+        if self.bridge.read(cx).window_focused != win_active {
+            self.bridge
+                .update(cx, |b, _| b.set_window_focused(win_active));
+        }
+
+        let (
+            t,
+            left_open,
+            right_open,
+            right_w,
+            quick_open_open,
+            settings_open,
+            last_error,
+            toast_items,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.editor_left_sidebar_open,
+                b.editor_right_dock_open,
+                b.editor_right_width_px,
+                b.quick_open_visible,
+                b.settings_open,
+                b.last_error.clone(),
+                b.toasts.items().to_vec(),
+            )
+        });
+        let bridge_dismiss = self.bridge.clone();
+        let bridge_hover = self.bridge.clone();
+        let toast_layer = render_toast_stack(
+            &toast_items,
+            t,
+            move |id, _, cx| {
+                bridge_dismiss.update(cx, |b, cx| b.dismiss_toast(id, cx));
+            },
+            move |id, hovered, _, cx| {
+                bridge_hover.update(cx, |b, cx| b.hover_toast(id, hovered, cx));
+            },
+        );
 
         div()
             .id("skarn-editor-root")
@@ -789,6 +1132,8 @@ impl Render for EditorWindow {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_left))
             .on_action(cx.listener(Self::on_toggle_right))
+            .on_action(cx.listener(Self::on_toggle_bottom))
+            .on_action(cx.listener(Self::on_toggle_live_browser))
             .on_action(cx.listener(Self::on_open_quick_open))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_open_settings))
@@ -886,5 +1231,6 @@ impl Render for EditorWindow {
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
             })
+            .when_some(toast_layer, |root, el| root.child(el))
     }
 }

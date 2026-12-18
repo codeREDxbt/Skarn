@@ -46,10 +46,19 @@ pub enum StudioIcon {
     Files,
     Diff,
     Save,
+    Play,
+    Workflow,
+    Globe,
+    ArrowLeft,
+    ArrowRight,
+    Bell,
+    Monitor,
+    Tablet,
+    Mobile,
 }
 
 impl StudioIcon {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 45] = [
         Self::Emblem,
         Self::Sidebar,
         Self::Search,
@@ -86,6 +95,15 @@ impl StudioIcon {
         Self::Files,
         Self::Diff,
         Self::Save,
+        Self::Play,
+        Self::Workflow,
+        Self::Globe,
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::Bell,
+        Self::Monitor,
+        Self::Tablet,
+        Self::Mobile,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -126,6 +144,15 @@ impl StudioIcon {
             Self::Files => "icons/files.svg",
             Self::Diff => "icons/diff.svg",
             Self::Save => "icons/save.svg",
+            Self::Play => "icons/play.svg",
+            Self::Workflow => "icons/workflow.svg",
+            Self::Globe => "icons/globe.svg",
+            Self::ArrowLeft => "icons/arrow-left.svg",
+            Self::ArrowRight => "icons/arrow-right.svg",
+            Self::Bell => "icons/bell.svg",
+            Self::Monitor => "icons/monitor.svg",
+            Self::Tablet => "icons/tablet.svg",
+            Self::Mobile => "icons/mobile.svg",
         }
     }
 
@@ -167,6 +194,15 @@ impl StudioIcon {
             Self::Files => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 4.5 2 L 10.5 2 L 13 4.5 L 13 12 L 4.5 12 Z"/><path d="M 2.5 4.8 L 2.5 14 L 10.5 14"/></svg>"##,
             Self::Diff => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 3 2.5 L 13 2.5 L 13 13.5 L 3 13.5 Z"/><path d="M 8 4.8 L 8 8.8 M 6 6.8 L 10 6.8 M 6 11 L 10 11"/></svg>"##,
             Self::Save => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 2.5 2.5 L 11.2 2.5 L 13.5 4.8 L 13.5 13.5 L 2.5 13.5 Z"/><path d="M 5.2 2.5 L 5.2 6.2 L 10.5 6.2 L 10.5 2.5"/><path d="M 4.8 13.5 L 4.8 9.2 L 11.2 9.2 L 11.2 13.5"/></svg>"##,
+            Self::Play => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 4.5 3 L 12.5 8 L 4.5 13 Z"/></svg>"##,
+            Self::Workflow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="4.5" height="4" rx="1"/><rect x="9.5" y="2.5" width="4.5" height="4" rx="1"/><rect x="5.75" y="9.5" width="4.5" height="4" rx="1"/><path d="M 6.5 4.5 L 9.5 4.5 M 4.25 6.5 L 4.25 8 L 8 8 L 8 9.5 M 11.75 6.5 L 11.75 8 L 8 8"/></svg>"##,
+            Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M 2.3 8 L 13.7 8"/><path d="M 8 2 C 9.8 3.8 10.6 5.9 10.6 8 C 10.6 10.1 9.8 12.2 8 14 C 6.2 12.2 5.4 10.1 5.4 8 C 5.4 5.9 6.2 3.8 8 2 Z"/></svg>"##,
+            Self::ArrowLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 13 8 L 3.5 8 M 7.2 4.2 L 3.2 8 L 7.2 11.8"/></svg>"##,
+            Self::ArrowRight => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 3 8 L 12.5 8 M 8.8 4.2 L 12.8 8 L 8.8 11.8"/></svg>"##,
+            Self::Bell => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 4 6.5 C 4 4.1 5.8 2.2 8 2.2 C 10.2 2.2 12 4.1 12 6.5 L 12 10 L 13.5 11.8 L 2.5 11.8 L 4 10 Z"/><path d="M 6.6 12 C 6.6 13 7.2 13.8 8 13.8 C 8.8 13.8 9.4 13 9.4 12"/></svg>"##,
+            Self::Monitor => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="12" height="8" rx="1"/><path d="M 5.5 13.2 L 10.5 13.2 M 8 10.8 L 8 13.2"/></svg>"##,
+            Self::Tablet => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="1.8" width="9" height="12.4" rx="1.2"/><circle cx="8" cy="12" r="0.6" fill="currentColor" stroke="none"/></svg>"##,
+            Self::Mobile => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.8" y="1.8" width="6.4" height="12.4" rx="1.2"/><path d="M 7.1 12.1 L 8.9 12.1"/></svg>"##,
         }
     }
 }

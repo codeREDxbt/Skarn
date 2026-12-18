@@ -12,20 +12,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
 use skarn_protocol::{
-    AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto, AgentTimelineEventDto,
-    AgentsSnapshotDto, ApiKeyStatusDto, ApprovalNeededDto, BootstrapState, BufferId,
-    BufferSnapshotDto, CommandResultDto, DecisionDto, DiagnosticDto, DiagnosticSeverity,
-    FileTreeDto, FrontendCommand, FrontendEvent, GitStatusDto, LspServerStateDto,
-    MentionCandidateDto, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto, ReasoningKindDto,
-    RequestEnvelope, RequestId, SessionId, SettingsPatchDto, SkillSourceDto, StartupMode,
-    TextChange, TextPosition, WorkspacePath, PROTOCOL_VERSION,
+    ActionClassDto, AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto,
+    AgentTimelineEventDto, AgentsSnapshotDto, ApiKeyStatusDto, ApprovalId, ApprovalNeededDto,
+    BootstrapState, BufferId, BufferSnapshotDto, CommandResultDto, DecisionDto, DecisionTraceDto,
+    DiagnosticDto, DiagnosticSeverity, FileTreeDto, FrontendCommand, FrontendEvent, GitStatusDto,
+    LspServerStateDto, MentionCandidateDto, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto,
+    ReasoningKindDto, RequestEnvelope, RequestId, ScopedGrantDto, SessionId, SettingsPatchDto,
+    SkillSourceDto, StartupMode, TextChange, TextPosition, WorkflowApprovalNeededDto,
+    WorkflowRunDto, WorkflowSpecDto, WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
 };
 use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
 
+use crate::sound::{play_cue, SoundCue};
 use crate::theme::{
     StudioTheme, ThemeVariant, EDITOR_AGENT_DOCK_WIDTH_PX, EDITOR_SIDEBAR_WIDTH_PX,
 };
+use crate::toasts::{ToastQueue, ToastTone};
 
 /// Active tab inside the Editor window's left sidebar.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -33,6 +36,142 @@ pub enum EditorLeftTab {
     #[default]
     Files,
     Changes,
+}
+
+/// Active tab inside the Agents window's left rail (`Sessions` | `Automations`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AgentsSidebarTab {
+    #[default]
+    Sessions,
+    Automations,
+}
+
+/// Active tab inside the Process bottom dock (`Terminal` | `Decisions` | `Workflows`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BottomDockTab {
+    #[default]
+    Terminal,
+    Decisions,
+    Workflows,
+}
+
+pub const BOTTOM_DOCK_DEFAULT_HEIGHT_PX: f32 = 240.0;
+pub const BOTTOM_DOCK_MIN_HEIGHT_PX: f32 = 140.0;
+pub const BOTTOM_DOCK_MAX_HEIGHT_PX: f32 = 540.0;
+pub const MAX_DECISION_TRACES: usize = 200;
+pub const TERMINAL_SCROLLBACK_LINES: usize = 1000;
+
+/// Live terminal session mirrored inside `RuntimeBridge` so tabs persist cleanly
+/// across bottom-dock toggles and peer windows.
+pub struct TerminalSessionBuffer {
+    pub terminal_id: String,
+    pub shell: String,
+    pub cwd: String,
+    pub title: String,
+    pub exit_code: Option<i32>,
+    pub cols: u16,
+    pub rows: u16,
+    pub parser: vt100::Parser,
+    pub scroll_offset: usize,
+}
+
+impl TerminalSessionBuffer {
+    pub fn new(terminal_id: String, shell: String, cwd: String, cols: u16, rows: u16) -> Self {
+        let safe_cols = cols.max(2);
+        let safe_rows = rows.max(1);
+        let nz_cols = std::num::NonZeroU16::new(safe_cols).expect("non-zero cols");
+        let nz_rows = std::num::NonZeroU16::new(safe_rows).expect("non-zero rows");
+        let title = shell.clone();
+        Self {
+            terminal_id,
+            shell,
+            cwd,
+            title,
+            exit_code: None,
+            cols: safe_cols,
+            rows: safe_rows,
+            parser: vt100::Parser::new(nz_rows, nz_cols, TERMINAL_SCROLLBACK_LINES),
+            scroll_offset: 0,
+        }
+    }
+
+    pub fn push_output(&mut self, data: &str) {
+        self.parser.process(data.as_bytes());
+        if let Some(title) = extract_osc_title(data) {
+            self.title = title;
+        }
+        // Keep viewport pinned to bottom if user hasn't scrolled up manually.
+        if self.scroll_offset == 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let safe_cols = cols.max(2);
+        let safe_rows = rows.max(1);
+        if self.cols == safe_cols && self.rows == safe_rows {
+            return;
+        }
+        self.cols = safe_cols;
+        self.rows = safe_rows;
+        let nz_cols = std::num::NonZeroU16::new(safe_cols).expect("non-zero cols");
+        let nz_rows = std::num::NonZeroU16::new(safe_rows).expect("non-zero rows");
+        self.parser.screen_mut().set_size(nz_rows, nz_cols);
+    }
+
+    pub fn scroll_by(&mut self, delta_lines: isize) {
+        let max_scroll = self.parser.screen().scrollback_len();
+        let next = if delta_lines < 0 {
+            self.scroll_offset
+                .saturating_sub(delta_lines.unsigned_abs())
+        } else {
+            self.scroll_offset
+                .saturating_add(delta_lines as usize)
+                .min(max_scroll)
+        };
+        self.scroll_offset = next;
+        self.parser.screen_mut().set_scrollback(next);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        self.parser.screen_mut().set_scrollback(0);
+    }
+}
+
+/// Extract an OSC 0 / OSC 2 window title (`ESC ] 0 ; <title> BEL` or `ESC \`) from PTY output.
+pub fn extract_osc_title(data: &str) -> Option<String> {
+    let mut last_title = None;
+    let mut rest = data;
+    while let Some(pos) = rest.find("\x1b]") {
+        let after = &rest[pos + 2..];
+        let payload = if let Some(s) = after.strip_prefix("0;") {
+            s
+        } else if let Some(s) = after.strip_prefix("2;") {
+            s
+        } else {
+            rest = after;
+            continue;
+        };
+        let end_bel = payload.find('\x07');
+        let end_st = payload.find("\x1b\\");
+        let end = match (end_bel, end_st) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(len) = end {
+            let trimmed = payload[..len].trim();
+            if !trimmed.is_empty() {
+                last_title = Some(trimmed.to_string());
+            }
+            rest = &payload[len..];
+        } else {
+            break;
+        }
+    }
+    last_title
 }
 
 /// Identifies a tab inside the Editor window's center workbench.
@@ -221,6 +360,7 @@ struct GpuiPreferences {
     default_view_mode: String,
     startup_surface: String,
     editor_right_dock_open: bool,
+    sound_cues_enabled: bool,
 }
 
 impl Default for GpuiPreferences {
@@ -229,6 +369,7 @@ impl Default for GpuiPreferences {
             default_view_mode: String::new(),
             startup_surface: String::new(),
             editor_right_dock_open: true,
+            sound_cues_enabled: true,
         }
     }
 }
@@ -1329,9 +1470,33 @@ pub struct RuntimeBridge {
     pub editor_left_width_px: f32,
     pub editor_right_width_px: f32,
 
+    // Stage G5: Integrated terminal, workflows, decisions, toasts, sound cues, lazy live browser
+    pub sound_cues_enabled: bool,
+    pub window_focused: bool,
+    pub toasts: ToastQueue,
+    pub agents_sidebar_tab: AgentsSidebarTab,
+    pub agents_bottom_drawer_open: bool,
+    pub bottom_dock_open: bool,
+    pub bottom_dock_tab: BottomDockTab,
+    pub bottom_dock_height_px: f32,
+    pub terminals: Vec<TerminalSessionBuffer>,
+    pub active_terminal_id: Option<String>,
+    pub last_terminal_cols: u16,
+    pub last_terminal_rows: u16,
+    pub workflow_runs: Vec<WorkflowRunDto>,
+    pub workflow_request_ids: HashMap<String, RequestId>,
+    pub workflow_approvals: Vec<WorkflowApprovalNeededDto>,
+    pub workflow_logs: HashMap<String, Vec<String>>,
+    pub active_workflow_run_id: Option<String>,
+    pub scoped_grants: Vec<ScopedGrantDto>,
+    pub decision_traces: Vec<DecisionTraceDto>,
+    pub live_browser_open: bool,
+    pub pending_composer_context: Option<String>,
+
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
     _connect_task: Task<()>,
+    _toast_task: Task<()>,
 }
 
 impl RuntimeBridge {
@@ -1376,6 +1541,7 @@ impl RuntimeBridge {
                 StartupMode::AgentsStandalone => StartupSurface::Agents,
             });
         let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
+        let sound_cues_enabled = loaded_prefs.sound_cues_enabled;
         let active_session_id = snapshot
             .selected_session_id
             .clone()
@@ -1402,7 +1568,7 @@ impl RuntimeBridge {
                         }
                         if this
                             .update(cx, |bridge, cx| {
-                                bridge.apply_runtime_events(batch);
+                                bridge.apply_runtime_events(batch, cx);
                                 cx.notify();
                             })
                             .is_err()
@@ -1459,6 +1625,33 @@ impl RuntimeBridge {
         let lsp_servers = bootstrap.lsp_servers.clone();
         let (git_is_repo, git_entries, rich_branch) =
             read_git_repo_entries(bootstrap.workspace.root.as_deref());
+        let initial_grants = bootstrap.scoped_grants.clone();
+        let initial_runs: Vec<WorkflowRunDto> = bootstrap
+            .workflows
+            .iter()
+            .map(|w| WorkflowRunDto {
+                run_id: w.run_id.clone(),
+                name: w.name.clone(),
+                status: w.status,
+                phases: w
+                    .phases
+                    .iter()
+                    .map(|name| skarn_protocol::WorkflowPhaseDto {
+                        name: name.clone(),
+                        status: w.status,
+                    })
+                    .collect(),
+                steps: w.steps.clone(),
+                reports: w.reports.clone(),
+                artifacts: w.artifacts.clone(),
+                phase_usage: w.phase_usage.clone(),
+                tokens: w.tokens,
+                cost_usd: w.cost_usd,
+                max_cost_usd: 5.0,
+                error: w.detail.clone(),
+            })
+            .collect();
+        let initial_wf_id = initial_runs.first().map(|r| r.run_id.clone());
 
         Self {
             runtime,
@@ -1503,13 +1696,35 @@ impl RuntimeBridge {
             editor_right_dock_open,
             editor_left_width_px: EDITOR_SIDEBAR_WIDTH_PX,
             editor_right_width_px: EDITOR_AGENT_DOCK_WIDTH_PX,
+            sound_cues_enabled,
+            window_focused: true,
+            toasts: ToastQueue::new(),
+            agents_sidebar_tab: AgentsSidebarTab::Sessions,
+            agents_bottom_drawer_open: false,
+            bottom_dock_open: false,
+            bottom_dock_tab: BottomDockTab::Terminal,
+            bottom_dock_height_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
+            terminals: Vec::new(),
+            active_terminal_id: None,
+            last_terminal_cols: 80,
+            last_terminal_rows: 16,
+            workflow_runs: initial_runs,
+            workflow_request_ids: HashMap::new(),
+            workflow_approvals: Vec::new(),
+            workflow_logs: HashMap::new(),
+            active_workflow_run_id: initial_wf_id,
+            scoped_grants: initial_grants,
+            decision_traces: Vec::new(),
+            live_browser_open: false,
+            pending_composer_context: None,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
+            _toast_task: Task::ready(()),
         }
     }
 
-    fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>) {
+    fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>, cx: &mut Context<Self>) {
         let mut needs_snapshot = false;
         let mut needs_bootstrap = false;
 
@@ -1530,11 +1745,36 @@ impl RuntimeBridge {
                             self.unread_sessions.insert(sid.clone());
                         }
                     }
+                    if !self.window_focused {
+                        self.push_toast(
+                            ToastTone::Ok,
+                            "Agent turn completed",
+                            Some(self.active_session_title()),
+                            Some(SoundCue::TurnComplete),
+                            cx,
+                        );
+                    }
                     needs_snapshot = true;
                 }
-                RuntimeEvent::AgentStateChanged { envelope }
-                | RuntimeEvent::ApprovalRequested { envelope } => {
+                RuntimeEvent::AgentStateChanged { envelope } => {
                     self.projection.apply(envelope);
+                    needs_snapshot = true;
+                }
+                RuntimeEvent::ApprovalRequested { envelope } => {
+                    self.projection.apply(envelope);
+                    let detail = match &envelope.payload {
+                        FrontendEvent::ApprovalNeeded(a) => {
+                            Some(format!("{}: {}", a.tool_name, a.path_or_command))
+                        }
+                        _ => None,
+                    };
+                    self.push_toast(
+                        ToastTone::Warn,
+                        "Approval required",
+                        detail,
+                        Some(SoundCue::ApprovalRequired),
+                        cx,
+                    );
                     needs_snapshot = true;
                 }
                 RuntimeEvent::ModelHandoff { envelope }
@@ -1606,8 +1846,198 @@ impl RuntimeBridge {
                         FrontendEvent::ModelsChanged(_) | FrontendEvent::SkarnStatusChanged(_) => {
                             needs_bootstrap = true;
                         }
+                        FrontendEvent::TerminalCreated(created) => {
+                            let id = created.terminal_id.clone();
+                            let buf = TerminalSessionBuffer::new(
+                                id.clone(),
+                                created.shell.clone(),
+                                created.cwd.clone(),
+                                self.last_terminal_cols,
+                                self.last_terminal_rows,
+                            );
+                            if !self.terminals.iter().any(|t| t.terminal_id == id) {
+                                self.terminals.push(buf);
+                            }
+                            self.active_terminal_id = Some(id);
+                        }
+                        FrontendEvent::TerminalOutput(out) => {
+                            if let Some(term) = self
+                                .terminals
+                                .iter_mut()
+                                .find(|t| t.terminal_id == out.terminal_id)
+                            {
+                                term.push_output(&out.data);
+                            }
+                        }
+                        FrontendEvent::TerminalExited(exited) => {
+                            if let Some(term) = self
+                                .terminals
+                                .iter_mut()
+                                .find(|t| t.terminal_id == exited.terminal_id)
+                            {
+                                term.exit_code = Some(exited.code);
+                            }
+                        }
+                        FrontendEvent::WorkflowStarted(started) => {
+                            self.workflow_request_ids
+                                .insert(started.run_id.clone(), started.request_id.clone());
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == started.run_id)
+                            {
+                                run.status = WorkflowStatus::Running;
+                            } else {
+                                self.workflow_runs.insert(
+                                    0,
+                                    WorkflowRunDto {
+                                        run_id: started.run_id.clone(),
+                                        name: started.name.clone(),
+                                        status: WorkflowStatus::Running,
+                                        phases: Vec::new(),
+                                        steps: Vec::new(),
+                                        reports: Vec::new(),
+                                        artifacts: Vec::new(),
+                                        phase_usage: Vec::new(),
+                                        tokens: 0,
+                                        cost_usd: 0.0,
+                                        max_cost_usd: started.max_cost_usd,
+                                        error: None,
+                                    },
+                                );
+                            }
+                            self.active_workflow_run_id = Some(started.run_id.clone());
+                        }
+                        FrontendEvent::WorkflowPhase(ev) => {
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                if let Some(existing) =
+                                    run.phases.iter_mut().find(|p| p.name == ev.phase.name)
+                                {
+                                    *existing = ev.phase.clone();
+                                } else {
+                                    run.phases.push(ev.phase.clone());
+                                }
+                            }
+                        }
+                        FrontendEvent::WorkflowStep(ev) => {
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                if let Some(existing) =
+                                    run.steps.iter_mut().find(|s| s.id == ev.step.id)
+                                {
+                                    *existing = ev.step.clone();
+                                } else {
+                                    run.steps.push(ev.step.clone());
+                                }
+                            }
+                        }
+                        FrontendEvent::WorkflowReport(ev) => {
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                run.reports.push(ev.report.clone());
+                            }
+                        }
+                        FrontendEvent::WorkflowArtifact(ev) => {
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                run.artifacts.push(ev.artifact.clone());
+                            }
+                        }
+                        FrontendEvent::WorkflowApprovalNeeded(ev) => {
+                            if !self
+                                .workflow_approvals
+                                .iter()
+                                .any(|a| a.approval_id == ev.approval_id)
+                            {
+                                self.workflow_approvals.push(ev.clone());
+                            }
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                run.status = WorkflowStatus::AwaitingApproval;
+                            }
+                            self.push_toast(
+                                ToastTone::Warn,
+                                "Workflow approval needed",
+                                Some(ev.summary.clone()),
+                                Some(SoundCue::ApprovalRequired),
+                                cx,
+                            );
+                        }
+                        FrontendEvent::WorkflowFinished(ev) => {
+                            let mut wf_name = ev.run_id.clone();
+                            if let Some(run) = self
+                                .workflow_runs
+                                .iter_mut()
+                                .find(|r| r.run_id == ev.run_id)
+                            {
+                                wf_name = run.name.clone();
+                                run.status = ev.status;
+                                run.tokens = ev.tokens;
+                                run.cost_usd = ev.cost_usd;
+                                run.max_cost_usd = ev.max_cost_usd;
+                                if !ev.phase_usage.is_empty() {
+                                    run.phase_usage = ev.phase_usage.clone();
+                                }
+                                run.error = ev.error.clone();
+                            }
+                            self.workflow_approvals.retain(|a| a.run_id != ev.run_id);
+                            let (tone, label) = match ev.status {
+                                WorkflowStatus::Completed => (ToastTone::Ok, "Workflow completed"),
+                                WorkflowStatus::Stopped => (ToastTone::Info, "Workflow stopped"),
+                                _ => (ToastTone::Error, "Workflow failed"),
+                            };
+                            self.push_toast(
+                                tone,
+                                label,
+                                Some(ev.error.clone().unwrap_or(wf_name)),
+                                Some(SoundCue::WorkflowFinished),
+                                cx,
+                            );
+                        }
+                        FrontendEvent::ScopedGrantsChanged(changed) => {
+                            self.scoped_grants = changed.grants.clone();
+                        }
+                        FrontendEvent::DecisionTrace(trace) => {
+                            self.decision_traces.insert(0, trace.clone());
+                            if self.decision_traces.len() > MAX_DECISION_TRACES {
+                                self.decision_traces.truncate(MAX_DECISION_TRACES);
+                            }
+                        }
+                        FrontendEvent::Toast(t) => {
+                            let tone = match t.severity {
+                                skarn_protocol::ToastSeverity::Error => ToastTone::Error,
+                                skarn_protocol::ToastSeverity::Warning => ToastTone::Warn,
+                                skarn_protocol::ToastSeverity::Success => ToastTone::Ok,
+                                skarn_protocol::ToastSeverity::Info => ToastTone::Info,
+                            };
+                            let cue = (tone == ToastTone::Error).then_some(SoundCue::Error);
+                            self.push_toast(tone, t.message.clone(), None, cue, cx);
+                        }
                         FrontendEvent::Error(err) => {
                             self.last_error = Some(err.message.clone());
+                            self.push_toast(
+                                ToastTone::Error,
+                                "Runtime error",
+                                Some(err.message.clone()),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
                         }
                         _ => {}
                     }
@@ -1869,6 +2299,7 @@ impl RuntimeBridge {
                 default_view_mode: self.default_view_mode.key().to_string(),
                 startup_surface: self.startup_surface.key().to_string(),
                 editor_right_dock_open: self.editor_right_dock_open,
+                sound_cues_enabled: self.sound_cues_enabled,
             };
             if let Err(err) = prefs.save(path) {
                 self.last_error = Some(format!("Could not save GPUI preferences: {err}"));
@@ -2308,6 +2739,32 @@ impl RuntimeBridge {
         self.git_status = self.bootstrap.git.clone();
         self.diagnostics = self.bootstrap.diagnostics.clone();
         self.lsp_servers = self.bootstrap.lsp_servers.clone();
+        self.scoped_grants = self.bootstrap.scoped_grants.clone();
+        for w in &self.bootstrap.workflows {
+            if !self.workflow_runs.iter().any(|r| r.run_id == w.run_id) {
+                self.workflow_runs.push(WorkflowRunDto {
+                    run_id: w.run_id.clone(),
+                    name: w.name.clone(),
+                    status: w.status,
+                    phases: w
+                        .phases
+                        .iter()
+                        .map(|name| skarn_protocol::WorkflowPhaseDto {
+                            name: name.clone(),
+                            status: w.status,
+                        })
+                        .collect(),
+                    steps: w.steps.clone(),
+                    reports: w.reports.clone(),
+                    artifacts: w.artifacts.clone(),
+                    phase_usage: w.phase_usage.clone(),
+                    tokens: w.tokens,
+                    cost_usd: w.cost_usd,
+                    max_cost_usd: 5.0,
+                    error: w.detail.clone(),
+                });
+            }
+        }
 
         // Keep open diff tabs intact while pruning closed file tabs.
         let valid_ids: HashSet<BufferId> = self
@@ -2555,7 +3012,14 @@ impl RuntimeBridge {
                 true
             }
             Err(err) => {
-                self.last_error = Some(err.message);
+                self.last_error = Some(err.message.clone());
+                self.push_toast(
+                    ToastTone::Error,
+                    "Save failed",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
                 cx.notify();
                 false
             }
@@ -2584,7 +3048,14 @@ impl RuntimeBridge {
                 true
             }
             Err(err) => {
-                self.last_error = Some(err.message);
+                self.last_error = Some(err.message.clone());
+                self.push_toast(
+                    ToastTone::Error,
+                    "Save failed",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
                 cx.notify();
                 false
             }
@@ -2699,7 +3170,14 @@ impl RuntimeBridge {
                 true
             }
             Err(err) => {
-                self.git_feedback = Some(Err(err.message));
+                self.git_feedback = Some(Err(err.message.clone()));
+                self.push_toast(
+                    ToastTone::Error,
+                    "Commit failed",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
                 cx.notify();
                 false
             }
@@ -2821,6 +3299,335 @@ impl RuntimeBridge {
     pub fn set_editor_right_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
         self.editor_right_width_px = width_px.clamp(280.0, 620.0);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage G5: Terminal, Workflows, Decisions, Toasts, Sound & Live Browser
+    // -----------------------------------------------------------------------
+
+    pub fn set_sound_cues_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.sound_cues_enabled = enabled;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+    }
+
+    pub fn push_toast(
+        &mut self,
+        tone: ToastTone,
+        title: impl Into<String>,
+        detail: Option<String>,
+        cue: Option<SoundCue>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        self.toasts.push(tone, title, detail, now);
+        if let Some(c) = cue {
+            play_cue(c, self.sound_cues_enabled);
+        }
+        self.ensure_toast_timer(cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.toasts.dismiss(id);
+        cx.notify();
+    }
+
+    pub fn hover_toast(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
+        self.toasts
+            .set_hovered(id, hovered, std::time::Instant::now());
+        cx.notify();
+    }
+
+    fn ensure_toast_timer(&mut self, cx: &mut Context<Self>) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        self._toast_task = cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+                skarn_runtime::async_rt::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                })
+                .await
+                .ok();
+                let keep_going = this
+                    .update(cx, |bridge, cx| {
+                        if bridge.toasts.tick(std::time::Instant::now()) {
+                            cx.notify();
+                        }
+                        !bridge.toasts.is_empty()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            },
+        );
+    }
+
+    pub fn set_agents_sidebar_tab(&mut self, tab: AgentsSidebarTab, cx: &mut Context<Self>) {
+        self.agents_sidebar_tab = tab;
+        cx.notify();
+    }
+
+    pub fn toggle_bottom_dock(&mut self, cx: &mut Context<Self>) {
+        self.bottom_dock_open = !self.bottom_dock_open;
+        cx.notify();
+    }
+
+    pub fn open_bottom_dock_tab(&mut self, tab: BottomDockTab, cx: &mut Context<Self>) {
+        self.bottom_dock_tab = tab;
+        self.bottom_dock_open = true;
+        cx.notify();
+    }
+
+    pub fn set_bottom_dock_height(&mut self, height_px: f32, cx: &mut Context<Self>) {
+        self.bottom_dock_height_px =
+            height_px.clamp(BOTTOM_DOCK_MIN_HEIGHT_PX, BOTTOM_DOCK_MAX_HEIGHT_PX);
+        cx.notify();
+    }
+
+    pub fn toggle_agents_bottom_drawer(&mut self, cx: &mut Context<Self>) {
+        self.agents_bottom_drawer_open = !self.agents_bottom_drawer_open;
+        cx.notify();
+    }
+
+    pub fn create_terminal(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        let safe_cols = cols.clamp(2, 1000);
+        let safe_rows = rows.clamp(1, 1000);
+        self.last_terminal_cols = safe_cols;
+        self.last_terminal_rows = safe_rows;
+        let req_id = Self::next_request_id();
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::TerminalCreate {
+                request_id: req_id,
+                cols: safe_cols,
+                rows: safe_rows,
+            },
+            None,
+        ));
+        if let Err(err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Could not open terminal",
+                Some(err.message),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn send_terminal_input(&mut self, terminal_id: &str, data: &str) {
+        let _ = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::TerminalInput {
+                terminal_id: terminal_id.to_string(),
+                data: data.to_string(),
+            },
+            None,
+        ));
+    }
+
+    pub fn resize_terminal(&mut self, terminal_id: &str, cols: u16, rows: u16) {
+        let safe_cols = cols.clamp(2, 1000);
+        let safe_rows = rows.clamp(1, 1000);
+        self.last_terminal_cols = safe_cols;
+        self.last_terminal_rows = safe_rows;
+        if let Some(term) = self
+            .terminals
+            .iter_mut()
+            .find(|t| t.terminal_id == terminal_id)
+        {
+            if term.cols == safe_cols && term.rows == safe_rows {
+                return;
+            }
+            term.resize(safe_cols, safe_rows);
+        }
+        let _ = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::TerminalResize {
+                terminal_id: terminal_id.to_string(),
+                cols: safe_cols,
+                rows: safe_rows,
+            },
+            None,
+        ));
+    }
+
+    pub fn close_terminal(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
+        let _ = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::TerminalClose {
+                terminal_id: terminal_id.to_string(),
+            },
+            None,
+        ));
+        if let Some(pos) = self
+            .terminals
+            .iter()
+            .position(|t| t.terminal_id == terminal_id)
+        {
+            self.terminals.remove(pos);
+            if self.active_terminal_id.as_deref() == Some(terminal_id) {
+                self.active_terminal_id = self
+                    .terminals
+                    .get(pos.min(self.terminals.len().saturating_sub(1)))
+                    .map(|t| t.terminal_id.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn select_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
+        self.active_terminal_id = Some(terminal_id);
+        cx.notify();
+    }
+
+    pub fn run_workflow_spec(&mut self, spec: WorkflowSpecDto, cx: &mut Context<Self>) {
+        let req_id = Self::next_request_id();
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::WorkflowRun {
+                request_id: req_id,
+                spec,
+            },
+            None,
+        ));
+        if let Err(err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Workflow could not start",
+                Some(err.message),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn stop_workflow(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(req_id) = self.workflow_request_ids.get(run_id).cloned() else {
+            return;
+        };
+        let res = self.runtime.dispatch_result(
+            self.envelope(FrontendCommand::WorkflowStop { request_id: req_id }, None),
+        );
+        if let Err(err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Could not stop workflow",
+                Some(err.message),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn answer_workflow_approval(
+        &mut self,
+        request_id: RequestId,
+        approval_id: ApprovalId,
+        decision: DecisionDto,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::WorkflowDecision {
+                request_id,
+                approval_id: approval_id.clone(),
+                decision,
+            },
+            None,
+        ));
+        if res.is_ok() {
+            self.workflow_approvals
+                .retain(|a| a.approval_id != approval_id);
+        }
+        cx.notify();
+    }
+
+    pub fn select_workflow_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.active_workflow_run_id = Some(run_id);
+        cx.notify();
+    }
+
+    pub fn revoke_scoped_grant(
+        &mut self,
+        action_class: ActionClassDto,
+        target_pattern: String,
+        session_scoped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = if session_scoped {
+            self.active_session_id.clone()
+        } else {
+            None
+        };
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::RevokeScopedGrant {
+                session_id: sid,
+                action_class,
+                target_pattern: target_pattern.clone(),
+            },
+            self.active_session_id.clone(),
+        ));
+        match res {
+            Ok(_) => {
+                self.scoped_grants.retain(|g| {
+                    !(g.action_class == action_class && g.target_pattern == target_pattern)
+                });
+                self.push_toast(
+                    ToastTone::Ok,
+                    "Grant revoked",
+                    Some(target_pattern),
+                    None,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Could not revoke grant",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+            }
+        }
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn toggle_live_browser(&mut self, cx: &mut Context<Self>) {
+        self.live_browser_open = !self.live_browser_open;
+        cx.notify();
+    }
+
+    pub fn set_live_browser_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.live_browser_open != open {
+            self.live_browser_open = open;
+            cx.notify();
+        }
+    }
+
+    pub fn queue_composer_context(&mut self, context: String, cx: &mut Context<Self>) {
+        if context.trim().is_empty() {
+            return;
+        }
+        self.pending_composer_context = Some(context);
+        self.push_toast(
+            ToastTone::Info,
+            "Console context sent to Agent",
+            Some("Attached to the active session composer.".to_string()),
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn take_composer_context(&mut self) -> Option<String> {
+        self.pending_composer_context.take()
     }
 }
 

@@ -548,13 +548,14 @@ impl SettingsModalView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_theme, default_view_mode, startup_surface, local_only) =
+        let (active_theme, default_view_mode, startup_surface, local_only, sound_cues_enabled) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.theme_variant,
                     b.default_view_mode,
                     b.startup_surface,
                     b.local_only,
+                    b.sound_cues_enabled,
                 )
             });
 
@@ -852,6 +853,76 @@ impl SettingsModalView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| {
                                 b.set_local_only(!local_only, cx);
+                            });
+                        })),
+                    ),
+            )
+            // Optional OS sound cues toggle
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(if sound_cues_enabled {
+                        t.pyrite
+                    } else {
+                        t.grid_minor
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(div().pt(px(2.0)).child(icon(
+                                StudioIcon::Bell,
+                                15.0,
+                                if sound_cues_enabled {
+                                    t.pyrite
+                                } else {
+                                    t.ink_muted
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_bright)
+                                            .child("Notification sound cues"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_secondary)
+                                            .child("Play subtle Windows system cues on turn completion, approvals, and workflow finish."),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        StudioButton::new(
+                            "settings-sound-cues-toggle",
+                            if sound_cues_enabled { "Enabled" } else { "Muted" },
+                            t,
+                            if sound_cues_enabled {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Hairline
+                            },
+                            None,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.set_sound_cues_enabled(!sound_cues_enabled, cx);
                             });
                         })),
                     ),

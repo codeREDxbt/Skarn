@@ -2,18 +2,24 @@
 
 mod code_editor;
 mod composer;
+mod decisions_pane;
 mod diff_view;
 mod editor_window;
 mod explorer_pane;
 mod git_pane;
+mod live_browser;
 mod markdown;
 mod runtime_bridge;
 mod settings_modal;
 mod sidebar;
+mod sound;
+mod terminal_pane;
 mod theme;
 mod titlebar;
+mod toasts;
 mod transcript;
 mod ui;
+mod workflows_pane;
 
 use std::sync::Arc;
 
@@ -25,16 +31,22 @@ use gpui_platform::application;
 use skarn_runtime::{AppSurface, SkarnRuntime};
 
 use composer::ComposerView;
+use decisions_pane::DecisionsPaneView;
 use diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use editor_window::EditorWindow;
 use git_pane::GitPaneView;
-use runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface};
+use runtime_bridge::{BottomDockTab, RuntimeBridge, SettingsTab, StartupSurface};
 use settings_modal::SettingsModalView;
 use sidebar::SidebarView;
-use theme::FONT_UI;
+use terminal_pane::TerminalPaneView;
+use theme::{StudioTheme, FONT_UI, RADIUS_SM};
 use titlebar::TitlebarView;
+use toasts::render_toast_stack;
 use transcript::TranscriptView;
-use ui::{ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon};
+use ui::{
+    icon, ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon,
+};
+use workflows_pane::WorkflowsPaneView;
 
 /// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
 /// Neither `AgentsWindow` nor `EditorWindow` owns the other or calls `cx.quit()`.
@@ -186,6 +198,7 @@ actions!(
     [
         NewSession,
         ToggleSidebar,
+        ToggleBottomDrawer,
         CycleViewMode,
         OpenSettings,
         CloseSettings
@@ -199,6 +212,9 @@ pub struct AgentsWindow {
     transcript: Entity<TranscriptView>,
     composer: Entity<ComposerView>,
     git_pane: Entity<GitPaneView>,
+    terminal_pane: Entity<TerminalPaneView>,
+    decisions_pane: Entity<DecisionsPaneView>,
+    workflows_pane: Entity<WorkflowsPaneView>,
     settings_modal: Entity<SettingsModalView>,
     focus_handle: FocusHandle,
 }
@@ -211,6 +227,9 @@ impl AgentsWindow {
         let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+        let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
+        let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         cx.observe(&bridge, |this, bridge, cx| {
@@ -229,6 +248,9 @@ impl AgentsWindow {
             transcript,
             composer,
             git_pane,
+            terminal_pane,
+            decisions_pane,
+            workflows_pane,
             settings_modal,
             focus_handle: cx.focus_handle(),
         }
@@ -245,6 +267,131 @@ impl AgentsWindow {
         cx: &mut Context<Self>,
     ) {
         self.bridge.update(cx, |b, cx| b.toggle_sidebar(cx));
+    }
+
+    fn on_toggle_bottom_drawer(
+        &mut self,
+        _: &ToggleBottomDrawer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
+        let open_term = self.bridge.read_with(cx, |b, _| {
+            b.agents_bottom_drawer_open && b.bottom_dock_tab == BottomDockTab::Terminal
+        });
+        if open_term {
+            self.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+        }
+    }
+
+    fn render_bottom_drawer(&mut self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (active_tab, height_px) = self
+            .bridge
+            .read_with(cx, |b, _| (b.bottom_dock_tab, b.bottom_dock_height_px));
+        let drawer_tab = |id: &'static str,
+                          label: &'static str,
+                          ic: StudioIcon,
+                          tab: BottomDockTab,
+                          cx: &mut Context<Self>| {
+            let active = active_tab == tab;
+            div()
+                .id(id)
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(RADIUS_SM))
+                .bg(if active { t.elevated } else { t.surface })
+                .border_1()
+                .border_color(if active { t.grid_minor } else { t.surface })
+                .hover(|s| s.bg(t.surface_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.0))
+                .text_color(if active { t.ink_bright } else { t.ink_muted })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.bridge.update(cx, |b, cx| {
+                        b.bottom_dock_tab = tab;
+                        b.agents_bottom_drawer_open = true;
+                        cx.notify();
+                    });
+                    if tab == BottomDockTab::Terminal {
+                        this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+                    }
+                }))
+                .child(icon(ic, 11.5, if active { t.pyrite } else { t.ink_muted }))
+                .child(label)
+        };
+        let term_btn = drawer_tab(
+            "agents-drawer-terminal",
+            "Terminal",
+            StudioIcon::Terminal,
+            BottomDockTab::Terminal,
+            cx,
+        );
+        let dec_btn = drawer_tab(
+            "agents-drawer-decisions",
+            "Decisions",
+            StudioIcon::Shield,
+            BottomDockTab::Decisions,
+            cx,
+        );
+        let wf_btn = drawer_tab(
+            "agents-drawer-workflows",
+            "Workflows",
+            StudioIcon::Workflow,
+            BottomDockTab::Workflows,
+            cx,
+        );
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(height_px))
+            .bg(t.surface)
+            .border_t_1()
+            .border_color(t.grid_major)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(term_btn)
+                            .child(dec_btn)
+                            .child(wf_btn),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "agents-drawer-close",
+                            t,
+                            StudioIcon::Close,
+                            20.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
+                        })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(match active_tab {
+                BottomDockTab::Terminal => self.terminal_pane.clone().into_any_element(),
+                BottomDockTab::Decisions => self.decisions_pane.clone().into_any_element(),
+                BottomDockTab::Workflows => self.workflows_pane.clone().into_any_element(),
+            }))
     }
 
     fn on_cycle_view_mode(
@@ -278,31 +425,59 @@ impl Focusable for AgentsWindow {
 }
 
 impl Render for AgentsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, sidebar_open, changes_open, selected_diff, settings_open, last_error) =
-            self.bridge.read_with(cx, |b, _| {
-                let diff_data = b.agents_selected_diff.as_ref().map(|(path, staged)| {
-                    let rows = b
-                        .diff_for(path, *staged)
-                        .map(|d| {
-                            if !d.file_diff.is_empty() || d.file_diff.truncated {
-                                flatten_file_diff(&d.file_diff)
-                            } else {
-                                parse_unified_diff(&d.fallback_unified)
-                            }
-                        })
-                        .unwrap_or_default();
-                    (path.clone(), *staged, rows)
-                });
-                (
-                    b.theme(),
-                    b.sidebar_open,
-                    b.agents_changes_open,
-                    diff_data,
-                    b.settings_open,
-                    b.last_error.clone(),
-                )
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let win_active = window.is_window_active();
+        if self.bridge.read(cx).window_focused != win_active {
+            self.bridge
+                .update(cx, |b, _| b.set_window_focused(win_active));
+        }
+
+        let (
+            t,
+            sidebar_open,
+            changes_open,
+            drawer_open,
+            selected_diff,
+            settings_open,
+            last_error,
+            toast_items,
+        ) = self.bridge.read_with(cx, |b, _| {
+            let diff_data = b.agents_selected_diff.as_ref().map(|(path, staged)| {
+                let rows = b
+                    .diff_for(path, *staged)
+                    .map(|d| {
+                        if !d.file_diff.is_empty() || d.file_diff.truncated {
+                            flatten_file_diff(&d.file_diff)
+                        } else {
+                            parse_unified_diff(&d.fallback_unified)
+                        }
+                    })
+                    .unwrap_or_default();
+                (path.clone(), *staged, rows)
             });
+            (
+                b.theme(),
+                b.sidebar_open,
+                b.agents_changes_open,
+                b.agents_bottom_drawer_open,
+                diff_data,
+                b.settings_open,
+                b.last_error.clone(),
+                b.toasts.items().to_vec(),
+            )
+        });
+        let bridge_dismiss = self.bridge.clone();
+        let bridge_hover = self.bridge.clone();
+        let toast_layer = render_toast_stack(
+            &toast_items,
+            t,
+            move |id, _, cx| {
+                bridge_dismiss.update(cx, |b, cx| b.dismiss_toast(id, cx));
+            },
+            move |id, hovered, _, cx| {
+                bridge_hover.update(cx, |b, cx| b.hover_toast(id, hovered, cx));
+            },
+        );
 
         div()
             .id("skarn-agents-root")
@@ -310,6 +485,7 @@ impl Render for AgentsWindow {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_session))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_bottom_drawer))
             .on_action(cx.listener(Self::on_cycle_view_mode))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_settings))
@@ -355,7 +531,10 @@ impl Render for AgentsWindow {
                             .flex_col()
                             .overflow_hidden()
                             .child(self.transcript.clone())
-                            .child(self.composer.clone()),
+                            .child(self.composer.clone())
+                            .when(drawer_open, |col| {
+                                col.child(self.render_bottom_drawer(t, cx))
+                            }),
                     )
                     .when(changes_open, |row| {
                         let back_btn = selected_diff.as_ref().map(|_| {
@@ -404,6 +583,7 @@ impl Render for AgentsWindow {
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
             })
+            .when_some(toast_layer, |root, el| root.child(el))
     }
 }
 
@@ -411,6 +591,8 @@ fn register_global_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewSession, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-j", ToggleBottomDrawer, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-o", CycleViewMode, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("AgentsWorkspace")),
         KeyBinding::new("escape", CloseSettings, Some("AgentsWorkspace")),
@@ -419,6 +601,7 @@ fn register_global_keybindings(cx: &mut App) {
     code_editor::register_editor_keybindings(cx);
     editor_window::register_editor_window_keybindings(cx);
     explorer_pane::register_quick_open_keybindings(cx);
+    terminal_pane::register_terminal_keybindings(cx);
     ui::primitives::register_input_keybindings(cx);
 }
 
@@ -873,5 +1056,115 @@ mod tests {
             StartupSurface::from_cli_args(["--agents".to_string()]),
             Some(StartupSurface::Agents)
         );
+    }
+
+    #[gpui::test]
+    async fn g5_lazy_browser_bottom_dock_workflows_decisions_and_toasts_work_headlessly(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let bridge = cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            init_app_globals(Arc::clone(&runtime), false, cx);
+            cx.global::<AppServices>().bridge.clone()
+        });
+
+        cx.update(|cx| {
+            open_or_focus_agents_window(bridge.clone(), cx);
+            open_or_focus_editor_window(bridge.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let (agents_h, editor_h) = cx.update(|cx| {
+            let reg = cx.global::<WindowRegistry>();
+            (
+                reg.agents.expect("agents open"),
+                reg.editor.expect("editor open"),
+            )
+        });
+
+        // Strict lazy invariant: zero WebView2 controllers created on normal boot.
+        let has_host_at_boot = cx
+            .update_window(editor_h.into(), |view, _, cx| {
+                let ed = view.downcast::<EditorWindow>().expect("EditorWindow");
+                ed.read(cx).has_live_browser_host(cx)
+            })
+            .expect("read editor");
+        assert!(!has_host_at_boot);
+
+        // Ctrl+J toggles bottom dock in EditorWindow and drawer in AgentsWindow.
+        let _ = cx.update_window(editor_h.into(), |view, window, cx| {
+            let ed = view.downcast::<EditorWindow>().expect("EditorWindow");
+            let fh = ed.read(cx).focus_handle.clone();
+            fh.dispatch_action(&editor_window::EditorToggleBottomDock, window, cx);
+        });
+        assert!(cx.update(|cx| bridge.read(cx).bottom_dock_open));
+
+        let _ = cx.update_window(agents_h.into(), |view, window, cx| {
+            let ag = view.downcast::<AgentsWindow>().expect("AgentsWindow");
+            let fh = ag.read(cx).focus_handle.clone();
+            fh.dispatch_action(&ToggleBottomDrawer, window, cx);
+        });
+        assert!(cx.update(|cx| bridge.read(cx).agents_bottom_drawer_open));
+
+        // Switch AgentsWindow left rail to Automations and back to Sessions.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_agents_sidebar_tab(runtime_bridge::AgentsSidebarTab::Automations, cx);
+            });
+            assert_eq!(
+                bridge.read(cx).agents_sidebar_tab,
+                runtime_bridge::AgentsSidebarTab::Automations
+            );
+            bridge.update(cx, |b, cx| {
+                b.set_agents_sidebar_tab(runtime_bridge::AgentsSidebarTab::Sessions, cx);
+            });
+        });
+
+        // Live Browser toggle + Console context bridge.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.toggle_live_browser(cx);
+                assert!(b.live_browser_open);
+                b.queue_composer_context("### Console\n- error boom".into(), cx);
+                assert!(!b.toasts.is_empty());
+                b.set_live_browser_open(false, cx);
+                assert!(!b.live_browser_open);
+            });
+        });
+
+        // Decisions grant display & 1-click revoke call path.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.scoped_grants.push(skarn_protocol::ScopedGrantDto {
+                    action_class: skarn_protocol::ActionClassDto::FileEdit,
+                    target_pattern: "src/**/*.rs".into(),
+                    decision: skarn_protocol::GrantDecisionDto::AllowSession,
+                    max_risk: skarn_protocol::RiskLevelDto::Medium,
+                });
+                assert_eq!(b.scoped_grants.len(), 1);
+                b.revoke_scoped_grant(
+                    skarn_protocol::ActionClassDto::FileEdit,
+                    "src/**/*.rs".into(),
+                    true,
+                    cx,
+                );
+                assert!(b.scoped_grants.is_empty());
+            });
+        });
+
+        // Sound cues toggle persists cleanly.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                let prev = b.sound_cues_enabled;
+                b.set_sound_cues_enabled(!prev, cx);
+                assert_eq!(b.sound_cues_enabled, !prev);
+            });
+        });
     }
 }
