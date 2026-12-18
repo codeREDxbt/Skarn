@@ -7935,12 +7935,16 @@ name = "skarn-gpui"
 version = "1.0.1"
 dependencies = [
  "embed-resource",
+ "git2",
  "gpui",
  "gpui_platform",
  "pulldown-cmark",
  "serde",
  "serde_json",
  "skarn-ai",
+ "skarn-core",
+ "skarn-fs",
+ "skarn-git",
  "skarn-protocol",
  "skarn-runtime",
  "skarn-settings",

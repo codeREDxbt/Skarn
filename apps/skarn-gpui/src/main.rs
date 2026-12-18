@@ -1,6 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod code_editor;
 mod composer;
+mod diff_view;
+mod editor_window;
+mod explorer_pane;
+mod git_pane;
 mod markdown;
 mod runtime_bridge;
 mod settings_modal;
@@ -10,20 +15,171 @@ mod titlebar;
 mod transcript;
 mod ui;
 
+use std::sync::Arc;
+
 use gpui::{
     actions, div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    Global, KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
+use skarn_runtime::{AppSurface, SkarnRuntime};
 
 use composer::ComposerView;
-use runtime_bridge::{RuntimeBridge, SettingsTab};
+use diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
+use editor_window::EditorWindow;
+use git_pane::GitPaneView;
+use runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface};
 use settings_modal::SettingsModalView;
 use sidebar::SidebarView;
 use theme::FONT_UI;
 use titlebar::TitlebarView;
 use transcript::TranscriptView;
-use ui::{CalloutTone, StudioAssetSource, StudioCallout};
+use ui::{ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon};
+
+/// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
+/// Neither `AgentsWindow` nor `EditorWindow` owns the other or calls `cx.quit()`.
+#[derive(Clone)]
+pub struct AppServices {
+    #[allow(dead_code)]
+    pub runtime: Arc<SkarnRuntime>,
+    pub bridge: Entity<RuntimeBridge>,
+}
+
+impl Global for AppServices {}
+
+/// Single-process window registry tracking live typed peer handles.
+/// Closing either window clears ONLY its own handle; the application exits only
+/// when the last open window closes.
+#[derive(Default)]
+pub struct WindowRegistry {
+    pub agents: Option<WindowHandle<AgentsWindow>>,
+    pub editor: Option<WindowHandle<EditorWindow>>,
+}
+
+impl Global for WindowRegistry {}
+
+pub fn init_app_globals(runtime: Arc<SkarnRuntime>, run_boot_probe: bool, cx: &mut App) {
+    let rt_for_bridge = Arc::clone(&runtime);
+    let bridge = cx.new(|cx| RuntimeBridge::with_runtime(rt_for_bridge, run_boot_probe, cx));
+    cx.set_global(AppServices { runtime, bridge });
+    cx.set_global(WindowRegistry::default());
+}
+
+fn ensure_registry(cx: &mut App) {
+    if cx.try_global::<WindowRegistry>().is_none() {
+        cx.set_global(WindowRegistry::default());
+    }
+}
+
+pub fn clear_agents_window_handle(cx: &mut App) {
+    if cx.try_global::<WindowRegistry>().is_some() {
+        cx.global_mut::<WindowRegistry>().agents = None;
+    }
+}
+
+pub fn clear_editor_window_handle(cx: &mut App) {
+    if cx.try_global::<WindowRegistry>().is_some() {
+        cx.global_mut::<WindowRegistry>().editor = None;
+    }
+}
+
+fn agents_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Skarn Agents".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(820.0), px(560.0))),
+        app_id: Some("app.skarn.gpui".into()),
+        ..Default::default()
+    }
+}
+
+fn editor_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Skarn Code Editor".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(960.0), px(600.0))),
+        app_id: Some("app.skarn.gpui.editor".into()),
+        ..Default::default()
+    }
+}
+
+/// Open (or focus if already open) the peer `AgentsWindow` inside the same OS process.
+pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    ensure_registry(cx);
+    if let Some(handle) = cx.global::<WindowRegistry>().agents {
+        let focused = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                bridge.read(cx).record_surface_focus(AppSurface::Agents);
+            })
+            .is_ok();
+        if focused {
+            return;
+        }
+        cx.global_mut::<WindowRegistry>().agents = None;
+    }
+    let options = agents_window_options(cx);
+    let task = cx.open_window(options, move |window, cx| {
+        let root = cx.new(|cx| AgentsWindow::new(bridge.clone(), cx));
+        cx.observe_release(&root, |_, cx| clear_agents_window_handle(cx))
+            .detach();
+        let composer = root.read(cx).composer.clone();
+        composer.update(cx, |c, cx| c.focus(window, cx));
+        root
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            cx.update(|cx| {
+                ensure_registry(cx);
+                cx.global_mut::<WindowRegistry>().agents = Some(handle);
+            });
+        }
+    })
+    .detach();
+}
+
+/// Open (or focus if already open) the peer `EditorWindow` inside the same OS process.
+pub fn open_or_focus_editor_window(bridge: Entity<RuntimeBridge>, cx: &mut App) {
+    ensure_registry(cx);
+    if let Some(handle) = cx.global::<WindowRegistry>().editor {
+        let focused = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                bridge.read(cx).record_surface_focus(AppSurface::Editor);
+            })
+            .is_ok();
+        if focused {
+            return;
+        }
+        cx.global_mut::<WindowRegistry>().editor = None;
+    }
+    let options = editor_window_options(cx);
+    let task = cx.open_window(options, move |_, cx| {
+        let root = cx.new(|cx| EditorWindow::new(bridge.clone(), cx));
+        cx.observe_release(&root, |_, cx| clear_editor_window_handle(cx))
+            .detach();
+        root
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            cx.update(|cx| {
+                ensure_registry(cx);
+                cx.global_mut::<WindowRegistry>().editor = Some(handle);
+            });
+        }
+    })
+    .detach();
+}
 
 actions!(
     agents_workspace,
@@ -37,21 +193,24 @@ actions!(
 );
 
 pub struct AgentsWindow {
-    bridge: Entity<RuntimeBridge>,
+    pub bridge: Entity<RuntimeBridge>,
     titlebar: Entity<TitlebarView>,
     sidebar: Entity<SidebarView>,
     transcript: Entity<TranscriptView>,
     composer: Entity<ComposerView>,
+    git_pane: Entity<GitPaneView>,
     settings_modal: Entity<SettingsModalView>,
     focus_handle: FocusHandle,
 }
 
 impl AgentsWindow {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        bridge.read(cx).record_surface_focus(AppSurface::Agents);
         let titlebar = cx.new(|cx| TitlebarView::new(bridge.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(bridge.clone(), cx));
         let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         cx.observe(&bridge, |this, bridge, cx| {
@@ -69,6 +228,7 @@ impl AgentsWindow {
             sidebar,
             transcript,
             composer,
+            git_pane,
             settings_modal,
             focus_handle: cx.focus_handle(),
         }
@@ -119,14 +279,30 @@ impl Focusable for AgentsWindow {
 
 impl Render for AgentsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, sidebar_open, settings_open, last_error) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.theme(),
-                b.sidebar_open,
-                b.settings_open,
-                b.last_error.clone(),
-            )
-        });
+        let (t, sidebar_open, changes_open, selected_diff, settings_open, last_error) =
+            self.bridge.read_with(cx, |b, _| {
+                let diff_data = b.agents_selected_diff.as_ref().map(|(path, staged)| {
+                    let rows = b
+                        .diff_for(path, *staged)
+                        .map(|d| {
+                            if !d.file_diff.is_empty() || d.file_diff.truncated {
+                                flatten_file_diff(&d.file_diff)
+                            } else {
+                                parse_unified_diff(&d.fallback_unified)
+                            }
+                        })
+                        .unwrap_or_default();
+                    (path.clone(), *staged, rows)
+                });
+                (
+                    b.theme(),
+                    b.sidebar_open,
+                    b.agents_changes_open,
+                    diff_data,
+                    b.settings_open,
+                    b.last_error.clone(),
+                )
+            });
 
         div()
             .id("skarn-agents-root")
@@ -180,7 +356,50 @@ impl Render for AgentsWindow {
                             .overflow_hidden()
                             .child(self.transcript.clone())
                             .child(self.composer.clone()),
-                    ),
+                    )
+                    .when(changes_open, |row| {
+                        let back_btn = selected_diff.as_ref().map(|_| {
+                            StudioButton::new(
+                                "agents-diff-back-btn",
+                                "Back",
+                                t,
+                                ButtonVariant::Ghost,
+                                Some(StudioIcon::Close),
+                                false,
+                            )
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.clear_agents_diff(cx));
+                            }))
+                            .into_any_element()
+                        });
+                        row.child(
+                            div()
+                                .id("agents-changes-drawer")
+                                .w(px(340.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(t.surface)
+                                .border_l_1()
+                                .border_color(t.grid_major)
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(if let Some((path, staged, rows)) = selected_diff {
+                                    render_diff_panel(
+                                        "agents-inline-diff",
+                                        &path,
+                                        staged,
+                                        rows,
+                                        t,
+                                        back_btn,
+                                    )
+                                } else {
+                                    self.git_pane.clone().into_any_element()
+                                }),
+                        )
+                    }),
             )
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
@@ -197,41 +416,46 @@ fn register_global_keybindings(cx: &mut App) {
         KeyBinding::new("escape", CloseSettings, Some("AgentsWorkspace")),
     ]);
     composer::register_keybindings(cx);
+    code_editor::register_editor_keybindings(cx);
+    editor_window::register_editor_window_keybindings(cx);
+    explorer_pane::register_quick_open_keybindings(cx);
     ui::primitives::register_input_keybindings(cx);
 }
 
 fn main() {
     skarn_runtime::crash_log::install_panic_hook();
+    let cli_surface = StartupSurface::from_cli_args(std::env::args().skip(1));
 
     application()
         .with_assets(StudioAssetSource)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             if let Err(err) = theme::register_studio_fonts(cx) {
                 eprintln!("skarn-gpui font registration warning: {err:#}");
             }
             register_global_keybindings(cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Skarn Agents".into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                window_min_size: Some(size(px(820.0), px(560.0))),
-                app_id: Some("app.skarn.gpui".into()),
-                ..Default::default()
-            };
+            let runtime = Arc::new(SkarnRuntime::new());
+            if let Some(prefs_path) = runtime
+                .preferences_path()
+                .cloned()
+                .or_else(|| skarn_runtime::agents_preferences::default_path().ok())
+            {
+                let _ = runtime
+                    .agent_preferences()
+                    .get_or_load(&runtime, &prefs_path);
+            }
+            init_app_globals(runtime, true, cx);
 
-            cx.open_window(options, |window, cx| {
-                let bridge = cx.new(RuntimeBridge::new);
-                let root = cx.new(|cx| AgentsWindow::new(bridge, cx));
-                let composer = root.read(cx).composer.clone();
-                composer.update(cx, |c, cx| c.focus(window, cx));
-                root
-            })
-            .detach_and_log_err(cx);
+            let bridge = cx.global::<AppServices>().bridge.clone();
+            let target = cli_surface.unwrap_or_else(|| bridge.read(cx).preferred_startup_surface());
+            match target {
+                StartupSurface::Agents => open_or_focus_agents_window(bridge, cx),
+                StartupSurface::Editor => open_or_focus_editor_window(bridge, cx),
+                StartupSurface::Both => {
+                    open_or_focus_agents_window(bridge.clone(), cx);
+                    open_or_focus_editor_window(bridge, cx);
+                }
+            }
 
             cx.activate(true);
         });
@@ -371,5 +595,283 @@ mod tests {
             assert_ne!(b.active_session_id.as_ref(), Some(&sid_2));
             assert!(b.snapshot.sessions.iter().all(|s| s.session_id != sid_2));
         });
+    }
+
+    #[gpui::test]
+    async fn dual_window_editor_and_agents_share_one_runtime_and_edit_save_git_flow(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspace");
+        std::fs::create_dir_all(ws_root.join("src")).expect("mkdir src");
+        std::fs::write(
+            ws_root.join("src/main.rs"),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        )
+        .expect("write main.rs");
+
+        // Init real git2 repository with initial commit
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main");
+        let repo = git2::Repository::init_opts(&ws_root, &init_opts).expect("git init");
+        {
+            let mut cfg = repo.config().expect("config");
+            cfg.set_str("user.name", "Skarn Test").expect("user.name");
+            cfg.set_str("user.email", "test@skarn.local")
+                .expect("user.email");
+            let mut idx = repo.index().expect("index");
+            idx.add_path(std::path::Path::new("src/main.rs"))
+                .expect("add");
+            idx.write().expect("write idx");
+            let tree_id = idx.write_tree().expect("write tree");
+            let tree = repo.find_tree(tree_id).expect("find tree");
+            let sig = repo.signature().expect("sig");
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+                .expect("commit");
+        }
+        drop(repo);
+
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let runtime_for_win = Arc::clone(&runtime);
+        let agents_window = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                ensure_registry(cx);
+                cx.open_window(Default::default(), move |_, cx| {
+                    let bridge = cx.new(|cx| {
+                        RuntimeBridge::with_runtime(Arc::clone(&runtime_for_win), false, cx)
+                    });
+                    cx.new(|cx| AgentsWindow::new(bridge, cx))
+                })
+            })
+            .await
+            .expect("open agents");
+        cx.update(|cx| {
+            cx.global_mut::<WindowRegistry>().agents = Some(agents_window);
+        });
+
+        let mut vcx = VisualTestContext::from_window(agents_window.into(), cx);
+        let agents_root = agents_window.root(&mut vcx).expect("agents root");
+        let bridge = agents_root.read_with(&vcx, |w, _| w.bridge.clone());
+
+        // Open peer EditorWindow from AgentsWindow and verify single shared runtime & handle reuse
+        vcx.update(|_, cx| {
+            open_or_focus_editor_window(bridge.clone(), cx);
+        });
+        vcx.run_until_parked();
+        let first_editor = vcx.update(|_, cx| cx.global::<WindowRegistry>().editor);
+        assert!(first_editor.is_some());
+
+        // Calling again must reuse/focus the existing handle instead of creating a second one
+        vcx.update(|_, cx| {
+            open_or_focus_editor_window(bridge.clone(), cx);
+        });
+        vcx.run_until_parked();
+        let second_editor = vcx.update(|_, cx| cx.global::<WindowRegistry>().editor);
+        assert_eq!(first_editor, second_editor);
+
+        let editor_handle = first_editor.expect("editor handle");
+        let same_runtime = editor_handle
+            .update(&mut vcx, |ed, _, cx| ed.bridge.read(cx).runtime())
+            .expect("read editor bridge");
+        assert!(Arc::ptr_eq(&runtime, &same_runtime));
+
+        // Open workspace folder & file tab
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_folder_at(ws_root.to_string_lossy().to_string(), cx);
+                b.open_file_tab("src/main.rs", cx);
+            });
+        });
+
+        let buf_id = bridge.read_with(&vcx, |b, _| {
+            assert_eq!(b.open_tabs.len(), 1);
+            b.active_buffer_id.clone().expect("active buffer")
+        });
+
+        // Quick Open toggle & Explorer fuzzy match sanity
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert!(b.quick_open_visible);
+            let root = b.file_tree.root.as_ref().expect("tree root");
+            let files = explorer_pane::collect_workspace_files(root);
+            let hits = skarn_fs::fuzzy::fuzzy_find("mnrs", &files);
+            assert_eq!(hits.len(), 1);
+        });
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_quick_open(cx));
+        });
+
+        // Edit buffer -> dirty -> save -> disk updated & dirty cleared
+        let updated = "fn main() {\n    println!(\"skarn gpui\");\n}\n";
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                assert!(b.apply_buffer_text(&buf_id, updated, cx));
+            });
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert!(b.buffer_by_id(&buf_id).expect("buf").dirty);
+        });
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                assert!(b.save_active_buffer(cx));
+            });
+        });
+        assert_eq!(
+            std::fs::read_to_string(ws_root.join("src/main.rs")).expect("read disk"),
+            updated
+        );
+        bridge.read_with(&vcx, |b, _| {
+            assert!(!b.buffer_by_id(&buf_id).expect("buf").dirty);
+            assert_eq!(b.git_branch.as_deref(), Some("main"));
+            assert_eq!(b.git_entries.len(), 1);
+        });
+
+        // Open working-tree diff -> stage -> verify staged diff -> unstage -> clean toggle
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_git_diff_tab("src/main.rs", false, cx);
+            });
+        });
+        bridge.read_with(&vcx, |b, _| {
+            let diff = b.diff_for("src/main.rs", false).expect("working diff");
+            let rows = diff_view::flatten_file_diff(&diff.file_diff);
+            assert_eq!(diff_view::diff_line_counts(&rows), (1, 1));
+        });
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.git_stage("src/main.rs", cx);
+            });
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert!(b.git_entries[0].is_staged());
+        });
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.git_unstage("src/main.rs", cx);
+            });
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert!(!b.git_entries[0].is_staged());
+        });
+
+        // Theme parity check across all 3 mineral themes
+        for variant in ThemeVariant::ALL {
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| b.set_theme(variant, cx));
+            });
+            bridge.read_with(&vcx, |b, _| {
+                let t = b.theme();
+                assert_ne!(t.diff_add_bg, t.diff_rem_bg);
+                assert_ne!(t.editor_gutter_ink, t.editor_gutter_active);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn peer_windows_close_and_reopen_independently_without_quitting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let bridge = cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            init_app_globals(Arc::clone(&runtime), false, cx);
+            cx.global::<AppServices>().bridge.clone()
+        });
+
+        // 1. Open AgentsWindow alone (zero EditorWindow instantiated)
+        cx.update(|cx| {
+            open_or_focus_agents_window(bridge.clone(), cx);
+        });
+        cx.run_until_parked();
+        let agents_h1 = cx
+            .update(|cx| cx.global::<WindowRegistry>().agents)
+            .expect("agents window open");
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().editor.is_none()));
+
+        // 2. Trigger Open Editor -> both peer windows open simultaneously
+        cx.update(|cx| {
+            open_or_focus_editor_window(bridge.clone(), cx);
+        });
+        cx.run_until_parked();
+        let editor_h1 = cx
+            .update(|cx| cx.global::<WindowRegistry>().editor)
+            .expect("editor window open");
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().agents.is_some()));
+
+        // 3. Close AgentsWindow -> EditorWindow remains open, responsive & receives bridge updates
+        let _ = cx.update_window(agents_h1.into(), |_, window, cx| {
+            clear_agents_window_handle(cx);
+            window.remove_window();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().agents.is_none()));
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().editor.is_some()));
+
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_theme(ThemeVariant::CordieriteGalaxy, cx);
+            });
+        });
+        let theme_seen_in_editor = cx
+            .update_window(editor_h1.into(), |view, _, cx| {
+                let ed = view.downcast::<EditorWindow>().expect("EditorWindow");
+                ed.read(cx).bridge.read(cx).theme_variant
+            })
+            .expect("editor still alive and responsive");
+        assert_eq!(theme_seen_in_editor, ThemeVariant::CordieriteGalaxy);
+
+        // 4. Trigger Agents from EditorWindow -> AgentsWindow reopens cleanly
+        cx.update(|cx| {
+            open_or_focus_agents_window(bridge.clone(), cx);
+        });
+        cx.run_until_parked();
+        let agents_h2 = cx
+            .update(|cx| cx.global::<WindowRegistry>().agents)
+            .expect("agents window reopened");
+        assert_ne!(agents_h1, agents_h2);
+
+        // 5. Close EditorWindow -> AgentsWindow remains open and live
+        let _ = cx.update_window(editor_h1.into(), |_, window, cx| {
+            clear_editor_window_handle(cx);
+            window.remove_window();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().editor.is_none()));
+        assert!(cx.update(|cx| cx.global::<WindowRegistry>().agents.is_some()));
+
+        let theme_seen_in_agents = cx
+            .update_window(agents_h2.into(), |view, _, cx| {
+                let ag = view.downcast::<AgentsWindow>().expect("AgentsWindow");
+                ag.read(cx).bridge.read(cx).theme_variant
+            })
+            .expect("agents still alive and responsive");
+        assert_eq!(theme_seen_in_agents, ThemeVariant::CordieriteGalaxy);
+
+        // Also confirm startup surface + CLI flag parsing
+        assert_eq!(
+            StartupSurface::from_cli_args(["--editor".to_string()]),
+            Some(StartupSurface::Editor)
+        );
+        assert_eq!(
+            StartupSurface::from_cli_args(["--both".to_string()]),
+            Some(StartupSurface::Both)
+        );
+        assert_eq!(
+            StartupSurface::from_cli_args(["--agents".to_string()]),
+            Some(StartupSurface::Agents)
+        );
     }
 }

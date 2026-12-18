@@ -1,0 +1,604 @@
+//! Studio v3 Git Status, Staging, Discard & Commit Pane.
+//!
+//! Backed directly by `skarn-git` (`FileStatus`, `Slot`) and `RuntimeBridge`
+//! commands (`GitStage`, `GitUnstage`, `GitDiscard`, `GitCommit`).
+//! Shared identically between `EditorWindow`'s Left Sidebar (`Changes` tab)
+//! and `AgentsWindow`'s compact right-side Changes drawer.
+
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Render, SharedString, Window,
+};
+
+use crate::runtime_bridge::RuntimeBridge;
+use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::ui::{
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+    StudioTextInput,
+};
+
+/// Grouped git rows matching Studio v3 sections.
+#[derive(Clone, Debug, Default)]
+pub struct GroupedGitEntries {
+    pub staged: Vec<(String, char)>,
+    pub worktree: Vec<(String, char)>,
+    pub untracked: Vec<(String, char)>,
+}
+
+pub fn group_git_entries(entries: &[skarn_git::FileStatus]) -> GroupedGitEntries {
+    let mut out = GroupedGitEntries::default();
+    for entry in entries {
+        let rel = entry.path.to_string_lossy().replace('\\', "/");
+        if entry.is_staged() {
+            out.staged.push((rel.clone(), entry.staged.letter()));
+        }
+        if entry.is_untracked() {
+            out.untracked.push((rel, 'U'));
+        } else if entry.worktree != skarn_git::Slot::Unmodified {
+            out.worktree.push((rel, entry.worktree.letter()));
+        }
+    }
+    out
+}
+
+fn status_color(letter: char, t: StudioTheme) -> gpui::Rgba {
+    match letter {
+        'M' => t.warn,
+        'A' => t.ok,
+        'D' => t.err,
+        'U' | '?' => t.info,
+        'R' => t.pyrite,
+        _ => t.ink_muted,
+    }
+}
+
+/// Interactive Git Changes pane reusable across `EditorWindow` and `AgentsWindow`.
+pub struct GitPaneView {
+    bridge: Entity<RuntimeBridge>,
+    commit_input: Entity<StudioTextInput>,
+    commit_msg: String,
+    confirm_discard_path: Option<String>,
+    open_in_agents_drawer: bool,
+}
+
+impl GitPaneView {
+    pub fn new(
+        bridge: Entity<RuntimeBridge>,
+        open_in_agents_drawer: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let t = bridge.read(cx).theme();
+        let this_weak = cx.entity().downgrade();
+        let commit_input = cx.new(|cx| {
+            StudioTextInput::new("git-commit-input", "Commit message...", t, cx)
+                .with_compact(true)
+                .on_change({
+                    let weak = this_weak.clone();
+                    move |val, _, cx| {
+                        let _ = weak.update(cx, |v, cx| {
+                            v.commit_msg = val.to_string();
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = this_weak.clone();
+                    move |_, _, cx| {
+                        let _ = weak.update(cx, |v, cx| {
+                            v.try_commit(cx);
+                        });
+                    }
+                })
+        });
+
+        cx.observe(&bridge, |this, b, cx| {
+            let t = b.read(cx).theme();
+            this.commit_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            bridge,
+            commit_input,
+            commit_msg: String::new(),
+            confirm_discard_path: None,
+            open_in_agents_drawer,
+        }
+    }
+
+    fn try_commit(&mut self, cx: &mut Context<Self>) {
+        let has_staged = self
+            .bridge
+            .read(cx)
+            .git_entries
+            .iter()
+            .any(|e| e.is_staged());
+        if !has_staged || self.commit_msg.trim().is_empty() {
+            return;
+        }
+        let msg = self.commit_msg.clone();
+        let ok = self.bridge.update(cx, |b, cx| b.git_commit(&msg, cx));
+        if ok {
+            self.commit_msg.clear();
+            self.commit_input
+                .update(cx, |inp, cx| inp.set_value("", cx));
+            cx.notify();
+        }
+    }
+
+    fn render_section(
+        &mut self,
+        title: &'static str,
+        rows: Vec<(String, char)>,
+        kind: GitSectionKind,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if rows.is_empty() {
+            return None;
+        }
+        let count = rows.len();
+        let in_drawer = self.open_in_agents_drawer;
+        let confirm_path = self.confirm_discard_path.clone();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink_muted)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .rounded(px(RADIUS_1))
+                                .bg(t.elevated)
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.0))
+                                .text_color(t.ink_secondary)
+                                .child(count.to_string()),
+                        ),
+                )
+                .children(rows.into_iter().enumerate().map(|(idx, (rel, letter))| {
+                    let file_name = rel
+                        .rsplit_once('/')
+                        .map(|(_, f)| f.to_string())
+                        .unwrap_or_else(|| rel.clone());
+                    let staged_flag = kind == GitSectionKind::Staged;
+                    let is_confirming = confirm_path.as_deref() == Some(rel.as_str());
+                    let rel_open = rel.clone();
+                    let rel_act = rel.clone();
+                    let rel_discard = rel.clone();
+                    let rel_confirm = rel.clone();
+
+                    let row_el = div()
+                        .id(SharedString::from(format!("git-row-{title}-{idx}")))
+                        .group("git-row")
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if in_drawer {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.select_agents_diff(&rel_open, staged_flag, cx);
+                                });
+                            } else {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.open_git_diff_tab(&rel_open, staged_flag, cx);
+                                });
+                            }
+                        }))
+                        .child(icon(StudioIcon::File, 12.0, t.ink_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(t.ink_primary)
+                                .child(file_name),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .when(!staged_flag, |acts| {
+                                    acts.child(
+                                        StudioButton::icon_only(
+                                            SharedString::from(format!(
+                                                "git-discard-{title}-{idx}"
+                                            )),
+                                            t,
+                                            StudioIcon::Undo,
+                                            20.0,
+                                            t.ink_muted,
+                                            t.surface_active,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.confirm_discard_path =
+                                                    Some(rel_discard.clone());
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    StudioButton::icon_only(
+                                        SharedString::from(format!(
+                                            "git-stage-toggle-{title}-{idx}"
+                                        )),
+                                        t,
+                                        if staged_flag {
+                                            StudioIcon::Minus
+                                        } else {
+                                            StudioIcon::Plus
+                                        },
+                                        20.0,
+                                        if staged_flag { t.ink_secondary } else { t.ok },
+                                        t.surface_active,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.bridge.update(cx, |b, cx| {
+                                                if staged_flag {
+                                                    b.git_unstage(&rel_act, cx);
+                                                } else {
+                                                    b.git_stage(&rel_act, cx);
+                                                }
+                                            });
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .text_right()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_color(letter, t))
+                                .child(letter.to_string()),
+                        );
+
+                    if is_confirming {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(row_el)
+                            .child(
+                                div()
+                                    .mx(px(8.0))
+                                    .mb(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.err_well)
+                                    .border_1()
+                                    .border_color(t.err)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_bright)
+                                            .child("Discard changes?"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                StudioButton::new(
+                                                    SharedString::from(format!(
+                                                        "git-discard-cancel-{title}-{idx}"
+                                                    )),
+                                                    "No",
+                                                    t,
+                                                    ButtonVariant::Ghost,
+                                                    None,
+                                                    false,
+                                                )
+                                                .h(px(22.0))
+                                                .px(px(6.0))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_discard_path = None;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                StudioButton::new(
+                                                    SharedString::from(format!(
+                                                        "git-discard-ok-{title}-{idx}"
+                                                    )),
+                                                    "Discard",
+                                                    t,
+                                                    ButtonVariant::Danger,
+                                                    None,
+                                                    false,
+                                                )
+                                                .h(px(22.0))
+                                                .px(px(6.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_discard_path = None;
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.git_discard(&rel_confirm, cx);
+                                                    });
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        row_el.into_any_element()
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GitSectionKind {
+    Staged,
+    Worktree,
+    Untracked,
+}
+
+impl Render for GitPaneView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (t, is_repo, branch, grouped, feedback) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.git_is_repo,
+                b.git_branch.clone(),
+                group_git_entries(&b.git_entries),
+                b.git_feedback.clone(),
+            )
+        });
+
+        let staged_count = grouped.staged.len();
+        let can_commit = staged_count > 0 && !self.commit_msg.trim().is_empty();
+        let is_clean = grouped.staged.is_empty()
+            && grouped.worktree.is_empty()
+            && grouped.untracked.is_empty();
+
+        div()
+            .id("git-pane")
+            .size_full()
+            .bg(t.surface)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Branch header
+            .child(
+                div()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon(StudioIcon::GitBranch, 12.5, t.pyrite))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_bright)
+                                    .child(branch.unwrap_or_else(|| "No repo".to_string())),
+                            ),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "git-refresh-btn",
+                            t,
+                            StudioIcon::Refresh,
+                            22.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.refresh_git(cx));
+                        })),
+                    ),
+            )
+            .when(is_repo, |col| {
+                col.child(
+                    div()
+                        .p(px(8.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(self.commit_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(10.5))
+                                        .text_color(t.ink_muted)
+                                        .child(format!("{staged_count} staged")),
+                                )
+                                .child(
+                                    StudioButton::new(
+                                        "git-commit-btn",
+                                        "Commit",
+                                        t,
+                                        ButtonVariant::Accent,
+                                        Some(StudioIcon::Check),
+                                        !can_commit,
+                                    )
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.try_commit(cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            })
+            .when_some(feedback, |col, fb| {
+                let (tone, text) = match fb {
+                    Ok(ok) => (CalloutTone::Ok, ok),
+                    Err(err) => (CalloutTone::Error, err),
+                };
+                col.child(
+                    div()
+                        .p(px(8.0))
+                        .flex_shrink_0()
+                        .child(StudioCallout::render(
+                            t,
+                            tone,
+                            SharedString::from(text),
+                            None,
+                            None,
+                        )),
+                )
+            })
+            .child(if !is_repo {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(StudioEmptyState::render(
+                        t,
+                        StudioIcon::GitBranch,
+                        "Not a git repository",
+                        "Open a folder initialized with Git to inspect changes.",
+                        None,
+                    ))
+                    .into_any_element()
+            } else if is_clean {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(StudioEmptyState::render(
+                        t,
+                        StudioIcon::Check,
+                        "Working tree clean",
+                        "No staged, modified, or untracked files.",
+                        None,
+                    ))
+                    .into_any_element()
+            } else {
+                let staged_sec = self.render_section(
+                    "STAGED CHANGES",
+                    grouped.staged,
+                    GitSectionKind::Staged,
+                    t,
+                    cx,
+                );
+                let wt_sec = self.render_section(
+                    "CHANGES",
+                    grouped.worktree,
+                    GitSectionKind::Worktree,
+                    t,
+                    cx,
+                );
+                let untracked_sec = self.render_section(
+                    "UNTRACKED",
+                    grouped.untracked,
+                    GitSectionKind::Untracked,
+                    t,
+                    cx,
+                );
+                div()
+                    .id("git-pane-sections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb(px(8.0))
+                    .when_some(staged_sec, |c, s| c.child(s))
+                    .when_some(wt_sec, |c, s| c.child(s))
+                    .when_some(untracked_sec, |c, s| c.child(s))
+                    .into_any_element()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn group_git_entries_splits_staged_worktree_and_untracked() {
+        let entries = vec![
+            skarn_git::FileStatus {
+                path: PathBuf::from("src/a.rs"),
+                abs_path: PathBuf::from("/repo/src/a.rs"),
+                staged: skarn_git::Slot::Modified,
+                worktree: skarn_git::Slot::Unmodified,
+            },
+            skarn_git::FileStatus {
+                path: PathBuf::from("src/b.rs"),
+                abs_path: PathBuf::from("/repo/src/b.rs"),
+                staged: skarn_git::Slot::Modified,
+                worktree: skarn_git::Slot::Modified,
+            },
+            skarn_git::FileStatus {
+                path: PathBuf::from("src/new.rs"),
+                abs_path: PathBuf::from("/repo/src/new.rs"),
+                staged: skarn_git::Slot::Unmodified,
+                worktree: skarn_git::Slot::New,
+            },
+        ];
+
+        let grouped = group_git_entries(&entries);
+        assert_eq!(grouped.staged.len(), 2);
+        assert_eq!(grouped.worktree.len(), 1);
+        assert_eq!(grouped.untracked.len(), 1);
+        assert_eq!(grouped.untracked[0].1, 'U');
+    }
+}

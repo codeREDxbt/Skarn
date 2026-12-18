@@ -1,0 +1,876 @@
+//! Studio v3 Virtualized File Tree Explorer & `Ctrl+P` Quick Open Modal.
+//!
+//! Backed directly by `SkarnRuntime`'s `FileTreeDto`, `skarn_git::FileStatus`
+//! indicators (`M`, `A`, `U`, `D`, `R`), and `skarn_fs::fuzzy::fuzzy_find`.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+
+use gpui::{
+    actions, div, prelude::*, px, uniform_list, Anchor, App, Context, Entity, FocusHandle,
+    Focusable, FontWeight, KeyBinding, Render, SharedString, Window,
+};
+use skarn_protocol::{FileTreeNodeDto, FileTreeNodeKind};
+
+use crate::runtime_bridge::{EditorTabKind, RuntimeBridge};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SIDEBAR_ACCENT_PX,
+};
+use crate::ui::{
+    icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon, StudioModal, StudioPopover,
+    StudioTextInput,
+};
+
+actions!(
+    quick_open,
+    [QuickOpenUp, QuickOpenDown, QuickOpenAccept, QuickOpenCancel]
+);
+
+pub fn register_quick_open_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", QuickOpenUp, Some("QuickOpenModal")),
+        KeyBinding::new("down", QuickOpenDown, Some("QuickOpenModal")),
+        KeyBinding::new("enter", QuickOpenAccept, Some("QuickOpenModal")),
+        KeyBinding::new("escape", QuickOpenCancel, Some("QuickOpenModal")),
+    ]);
+}
+
+/// Flattened visible row in the virtualized explorer tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FlatTreeRow {
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub is_expanded: bool,
+    pub is_ignored: bool,
+    pub git_letter: Option<char>,
+}
+
+/// Flatten `FileTreeNodeDto` into ordered visible rows respecting `expanded`.
+pub fn flatten_file_tree(
+    root: &FileTreeNodeDto,
+    expanded: &HashSet<String>,
+    git_letters: &HashMap<String, char>,
+) -> Vec<FlatTreeRow> {
+    let mut out = Vec::new();
+    for child in &root.children {
+        push_node(child, 0, expanded, git_letters, &mut out);
+    }
+    out
+}
+
+fn push_node(
+    node: &FileTreeNodeDto,
+    depth: usize,
+    expanded: &HashSet<String>,
+    git_letters: &HashMap<String, char>,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    let rel = node.path.as_str().replace('\\', "/");
+    let is_dir = node.kind == FileTreeNodeKind::Directory;
+    let is_expanded = is_dir && expanded.contains(&rel);
+    let is_ignored = is_likely_ignored_name(&node.name);
+    let git_letter = if is_dir {
+        None
+    } else {
+        git_letters.get(&rel).copied()
+    };
+    out.push(FlatTreeRow {
+        path: rel.clone(),
+        name: node.name.clone(),
+        depth,
+        is_dir,
+        is_expanded,
+        is_ignored,
+        git_letter,
+    });
+    if is_expanded {
+        for child in &node.children {
+            push_node(child, depth + 1, expanded, git_letters, out);
+        }
+    }
+}
+
+/// Collect every workspace file `(PathBuf, parent_tag)` for Quick Open fuzzy search.
+pub fn collect_workspace_files(root: &FileTreeNodeDto) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    collect_files_rec(root, &mut out);
+    out
+}
+
+fn collect_files_rec(node: &FileTreeNodeDto, out: &mut Vec<(PathBuf, String)>) {
+    if node.kind == FileTreeNodeKind::File {
+        let rel = node.path.as_str().replace('\\', "/");
+        let tag = rel
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        out.push((PathBuf::from(rel), tag));
+    } else {
+        for child in &node.children {
+            collect_files_rec(child, out);
+        }
+    }
+}
+
+fn is_likely_ignored_name(name: &str) -> bool {
+    matches!(
+        name,
+        "target" | "node_modules" | "dist" | "build" | ".next" | "__pycache__" | ".venv"
+    )
+}
+
+/// Map `skarn_git::FileStatus` entries to compact Explorer badges (`M`, `A`, `U`, `D`, `R`).
+pub fn build_git_letter_map(entries: &[skarn_git::FileStatus]) -> HashMap<String, char> {
+    let mut map = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let rel = entry.path.to_string_lossy().replace('\\', "/");
+        let ch = if entry.is_untracked() {
+            'U'
+        } else {
+            entry.letter()
+        };
+        if ch != ' ' {
+            map.insert(rel, ch);
+        }
+    }
+    map
+}
+
+fn git_badge_color(letter: char, t: StudioTheme) -> gpui::Rgba {
+    match letter {
+        'M' => t.warn,
+        'A' => t.ok,
+        'D' => t.err,
+        'U' | '?' => t.info,
+        'R' => t.pyrite,
+        _ => t.ink_muted,
+    }
+}
+
+/// Virtualized Explorer panel shown inside the Editor window's left sidebar.
+pub struct ExplorerPaneView {
+    bridge: Entity<RuntimeBridge>,
+    expanded: HashSet<String>,
+    switcher_open: bool,
+    path_input: Entity<StudioTextInput>,
+}
+
+impl ExplorerPaneView {
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        let t = bridge.read(cx).theme();
+        let bridge_for_submit = bridge.clone();
+        let path_input = cx.new(|cx| {
+            StudioTextInput::new(
+                "explorer-folder-path-input",
+                "Open folder path (e.g. E:\\Projects\\App)...",
+                t,
+                cx,
+            )
+            .with_monospace(true)
+            .with_compact(true)
+            .on_submit(move |val, _, cx| {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    bridge_for_submit.update(cx, |b, cx| {
+                        b.open_folder_at(trimmed.to_string(), cx);
+                    });
+                }
+            })
+        });
+
+        let mut expanded = HashSet::new();
+        if let Some(root) = &bridge.read(cx).file_tree.root {
+            for child in &root.children {
+                if child.kind == FileTreeNodeKind::Directory && matches!(child.name.as_str(), "src")
+                {
+                    expanded.insert(child.path.as_str().replace('\\', "/"));
+                }
+            }
+        }
+
+        cx.observe(&bridge, |this, b, cx| {
+            let t = b.read(cx).theme();
+            this.path_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            bridge,
+            expanded,
+            switcher_open: false,
+            path_input,
+        }
+    }
+
+    fn toggle_dir(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(path) {
+            self.expanded.insert(path.to_string());
+        }
+        cx.notify();
+    }
+
+    fn render_workspace_header(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (ws_name, recent) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.workspace_display_name(),
+                b.bootstrap.recent_projects.clone(),
+            )
+        });
+        let open = self.switcher_open;
+
+        div()
+            .id("explorer-workspace-header")
+            .relative()
+            .h(px(34.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("explorer-folder-switcher-btn")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(4.0))
+                    .rounded(px(RADIUS_2))
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switcher_open = !this.switcher_open;
+                        cx.notify();
+                    }))
+                    .child(icon(StudioIcon::Folder, 12.5, t.pyrite))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child(ws_name),
+                    )
+                    .child(icon(
+                        if open {
+                            StudioIcon::ChevronUp
+                        } else {
+                            StudioIcon::ChevronDown
+                        },
+                        10.5,
+                        t.ink_muted,
+                    )),
+            )
+            .child(
+                StudioButton::icon_only(
+                    "explorer-refresh-btn",
+                    t,
+                    StudioIcon::Refresh,
+                    22.0,
+                    t.ink_muted,
+                    t.surface_hover,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bridge.update(cx, |b, cx| b.refresh_tree(cx));
+                })),
+            )
+            .when(open, |header| {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.switcher_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .pt(px(4.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("OPEN WORKSPACE FOLDER"),
+                    )
+                    .child(div().px(px(4.0)).child(self.path_input.clone()))
+                    .when(!recent.is_empty(), |col| {
+                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .text_size(px(10.5))
+                                    .text_color(t.ink_muted)
+                                    .child("Recent"),
+                            )
+                            .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                                let p = proj.path.clone();
+                                div()
+                                    .id(("explorer-recent", i))
+                                    .h(px(28.0))
+                                    .px(px(6.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_folder_at(p.clone(), cx);
+                                        });
+                                        this.switcher_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_primary)
+                                            .child(proj.name),
+                                    )
+                            }))
+                    })
+                    .into_any_element();
+
+                header.child(div().mt(px(30.0)).child(StudioPopover::render(
+                    "explorer-switcher-popover",
+                    t,
+                    Anchor::TopLeft,
+                    224.0,
+                    body,
+                )))
+            })
+    }
+}
+
+impl Render for ExplorerPaneView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (t, has_root, rows, active_path) = self.bridge.read_with(cx, |b, _| {
+            let git_letters = build_git_letter_map(&b.git_entries);
+            let rows = b
+                .file_tree
+                .root
+                .as_ref()
+                .map(|r| flatten_file_tree(r, &self.expanded, &git_letters))
+                .unwrap_or_default();
+            let active_path = match &b.active_tab {
+                Some(EditorTabKind::File(id)) => b
+                    .buffer_by_id(id)
+                    .map(|buf| buf.path.as_str().replace('\\', "/")),
+                _ => None,
+            };
+            (b.theme(), b.file_tree.root.is_some(), rows, active_path)
+        });
+
+        let row_count = rows.len();
+
+        div()
+            .id("explorer-pane")
+            .size_full()
+            .bg(t.surface)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_workspace_header(t, cx))
+            .child(if !has_root {
+                div().flex_1().min_h_0().child(StudioEmptyState::render(
+                    t,
+                    StudioIcon::Folder,
+                    "No folder open",
+                    "Use the folder switcher above to browse files.",
+                    Some(
+                        StudioButton::new(
+                            "explorer-empty-open-btn",
+                            "Open folder",
+                            t,
+                            ButtonVariant::Hairline,
+                            Some(StudioIcon::Folder),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.switcher_open = true;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    ),
+                ))
+            } else if rows.is_empty() {
+                div().flex_1().min_h_0().child(StudioEmptyState::render(
+                    t,
+                    StudioIcon::Files,
+                    "Workspace is empty",
+                    "No files were found in this directory.",
+                    None,
+                ))
+            } else {
+                div().flex_1().min_h_0().w_full().py(px(4.0)).child(
+                    uniform_list(
+                        "explorer-tree-list",
+                        row_count,
+                        cx.processor(move |_this, range: Range<usize>, _window, _cx| {
+                            range
+                                .map(|idx| {
+                                    let row = &rows[idx];
+                                    let is_active =
+                                        active_path.as_deref() == Some(row.path.as_str());
+                                    let indent = 8.0 + (row.depth as f32) * 14.0;
+                                    let path_for_click = row.path.clone();
+                                    let is_dir = row.is_dir;
+
+                                    let fg = if row.is_ignored {
+                                        t.ink_disabled
+                                    } else if is_active {
+                                        t.ink_bright
+                                    } else if let Some(letter) = row.git_letter {
+                                        match letter {
+                                            'M' => t.warn,
+                                            'A' => t.ok,
+                                            'D' => t.err,
+                                            _ => t.ink_primary,
+                                        }
+                                    } else if is_dir {
+                                        t.ink_primary
+                                    } else {
+                                        t.ink_secondary
+                                    };
+
+                                    div()
+                                        .id(("explorer-row", idx))
+                                        .relative()
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .bg(if is_active {
+                                            t.surface_active
+                                        } else {
+                                            t.surface
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_click(_cx.listener(move |this, _, _, cx| {
+                                            if is_dir {
+                                                this.toggle_dir(&path_for_click, cx);
+                                            } else {
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.open_file_tab(&path_for_click, cx);
+                                                });
+                                            }
+                                        }))
+                                        .when(is_active, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .w(px(SIDEBAR_ACCENT_PX))
+                                                    .bg(t.pyrite),
+                                            )
+                                        })
+                                        .child(if is_dir {
+                                            icon(
+                                                if row.is_expanded {
+                                                    StudioIcon::ChevronDown
+                                                } else {
+                                                    StudioIcon::ChevronRight
+                                                },
+                                                10.0,
+                                                t.ink_muted,
+                                            )
+                                        } else {
+                                            icon(StudioIcon::File, 12.0, t.ink_muted)
+                                        })
+                                        .when(is_dir, |el| {
+                                            el.child(icon(
+                                                StudioIcon::Folder,
+                                                12.0,
+                                                if row.is_ignored {
+                                                    t.ink_disabled
+                                                } else {
+                                                    t.ink_secondary
+                                                },
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .text_color(fg)
+                                                .child(SharedString::from(row.name.clone())),
+                                        )
+                                        .when_some(row.git_letter, |el, letter| {
+                                            el.child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .font_features(tabular_nums())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(git_badge_color(letter, t))
+                                                    .child(letter.to_string()),
+                                            )
+                                        })
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .size_full(),
+                )
+            })
+    }
+}
+
+/// Fuzzy Quick Open (`Ctrl+P`) modal powered by `skarn_fs::fuzzy::fuzzy_find`.
+pub struct QuickOpenModal {
+    bridge: Entity<RuntimeBridge>,
+    input: Entity<StudioTextInput>,
+    query: String,
+    selected_idx: usize,
+    focus_handle: FocusHandle,
+}
+
+impl QuickOpenModal {
+    pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        let t = bridge.read(cx).theme();
+        let this_weak = cx.entity().downgrade();
+        let input = cx.new(|cx| {
+            StudioTextInput::new("quick-open-input", "Jump to file...", t, cx)
+                .with_monospace(true)
+                .on_change({
+                    let weak = this_weak.clone();
+                    move |val, _, cx| {
+                        let _ = weak.update(cx, |m, cx| {
+                            m.query = val.to_string();
+                            m.selected_idx = 0;
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = this_weak.clone();
+                    move |_, _, cx| {
+                        let _ = weak.update(cx, |m, cx| {
+                            m.accept_selected(cx);
+                        });
+                    }
+                })
+                .on_cancel({
+                    let weak = this_weak.clone();
+                    move |_, cx| {
+                        let _ = weak.update(cx, |m, cx| {
+                            m.bridge.update(cx, |b, cx| b.close_quick_open(cx));
+                        });
+                    }
+                })
+        });
+
+        cx.observe(&bridge, |this, b, cx| {
+            let t = b.read(cx).theme();
+            this.input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            bridge,
+            input,
+            query: String::new(),
+            selected_idx: 0,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.selected_idx = 0;
+        self.input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn filtered_matches(&self, cx: &App) -> Vec<(String, String)> {
+        let Some(root) = self.bridge.read(cx).file_tree.root.as_ref() else {
+            return Vec::new();
+        };
+        let all = collect_workspace_files(root);
+        let q = self.query.trim();
+        if q.is_empty() {
+            return all
+                .into_iter()
+                .take(40)
+                .map(|(p, tag)| (skarn_fs::fuzzy::display_path(&p), tag))
+                .collect();
+        }
+        skarn_fs::fuzzy::fuzzy_find(q, &all)
+            .into_iter()
+            .map(|m| (skarn_fs::fuzzy::display_path(&m.path), m.tag))
+            .collect()
+    }
+
+    fn accept_selected(&mut self, cx: &mut Context<Self>) {
+        let matches = self.filtered_matches(cx);
+        if let Some((path, _)) = matches.get(self.selected_idx).or_else(|| matches.first()) {
+            let target = path.clone();
+            self.bridge.update(cx, |b, cx| {
+                b.open_file_tab(&target, cx);
+                b.close_quick_open(cx);
+            });
+        } else {
+            self.bridge.update(cx, |b, cx| b.close_quick_open(cx));
+        }
+    }
+
+    fn on_up(&mut self, _: &QuickOpenUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_idx = self.selected_idx.saturating_sub(1);
+        cx.notify();
+    }
+
+    fn on_down(&mut self, _: &QuickOpenDown, _window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.filtered_matches(cx).len();
+        if len > 0 {
+            self.selected_idx = (self.selected_idx + 1).min(len - 1);
+        }
+        cx.notify();
+    }
+
+    fn on_accept(&mut self, _: &QuickOpenAccept, _window: &mut Window, cx: &mut Context<Self>) {
+        self.accept_selected(cx);
+    }
+
+    fn on_cancel(&mut self, _: &QuickOpenCancel, _window: &mut Window, cx: &mut Context<Self>) {
+        self.bridge.update(cx, |b, cx| b.close_quick_open(cx));
+    }
+}
+
+impl Focusable for QuickOpenModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for QuickOpenModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.bridge.read(cx).theme();
+        let matches = self.filtered_matches(cx);
+        let selected_idx = self.selected_idx.min(matches.len().saturating_sub(1));
+        let bridge_for_backdrop = self.bridge.clone();
+
+        let body = div()
+            .id("quick-open-modal-body")
+            .key_context("QuickOpenModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
+            .on_action(cx.listener(Self::on_accept))
+            .on_action(cx.listener(Self::on_cancel))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(12.0))
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(StudioIcon::Search, 14.0, t.ink_muted))
+                    .child(div().flex_1().child(self.input.clone()))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_1))
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(t.ink_muted)
+                            .child("ESC"),
+                    ),
+            )
+            .child(if matches.is_empty() {
+                div().flex_1().child(StudioEmptyState::render(
+                    t,
+                    StudioIcon::Search,
+                    "No matching files",
+                    "Try a different filename or path fragment.",
+                    None,
+                ))
+            } else {
+                let count = matches.len();
+                div().flex_1().min_h_0().p(px(6.0)).child(
+                    uniform_list(
+                        "quick-open-results",
+                        count,
+                        cx.processor(move |_this, range: Range<usize>, _window, _cx| {
+                            range
+                                .map(|idx| {
+                                    let (path, dir_tag) = &matches[idx];
+                                    let is_selected = idx == selected_idx;
+                                    let target = path.clone();
+                                    let file_name = path
+                                        .rsplit_once('/')
+                                        .map(|(_, f)| f.to_string())
+                                        .unwrap_or_else(|| path.clone());
+                                    div()
+                                        .id(("quick-open-row", idx))
+                                        .w_full()
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(if is_selected {
+                                            t.surface_active
+                                        } else {
+                                            t.surface_floating
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_click(_cx.listener(move |this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.open_file_tab(&target, cx);
+                                                b.close_quick_open(cx);
+                                            });
+                                        }))
+                                        .child(icon(
+                                            StudioIcon::File,
+                                            12.5,
+                                            if is_selected { t.pyrite } else { t.ink_muted },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_selected {
+                                                    t.ink_bright
+                                                } else {
+                                                    t.ink_primary
+                                                })
+                                                .child(file_name),
+                                        )
+                                        .when(!dir_tag.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_muted)
+                                                    .child(dir_tag.clone()),
+                                            )
+                                        })
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .size_full(),
+                )
+            });
+
+        StudioModal::render(
+            "quick-open-modal",
+            t,
+            560.0,
+            400.0,
+            body.into_any_element(),
+            move |_, _, cx| {
+                bridge_for_backdrop.update(cx, |b, cx| b.close_quick_open(cx));
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skarn_protocol::WorkspacePath;
+
+    fn sample_tree() -> FileTreeNodeDto {
+        FileTreeNodeDto {
+            path: WorkspacePath::new("src").expect("ws"),
+            name: "root".into(),
+            kind: FileTreeNodeKind::Directory,
+            children: vec![
+                FileTreeNodeDto {
+                    path: WorkspacePath::new("src").expect("ws"),
+                    name: "src".into(),
+                    kind: FileTreeNodeKind::Directory,
+                    children: vec![FileTreeNodeDto {
+                        path: WorkspacePath::new("src/main.rs").expect("ws"),
+                        name: "main.rs".into(),
+                        kind: FileTreeNodeKind::File,
+                        children: vec![],
+                    }],
+                },
+                FileTreeNodeDto {
+                    path: WorkspacePath::new("README.md").expect("ws"),
+                    name: "README.md".into(),
+                    kind: FileTreeNodeKind::File,
+                    children: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn flatten_respects_expanded_dirs_and_git_badges() {
+        let root = sample_tree();
+        let mut expanded = HashSet::new();
+        let mut git = HashMap::new();
+        git.insert("src/main.rs".to_string(), 'M');
+
+        let collapsed = flatten_file_tree(&root, &expanded, &git);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].name, "src");
+        assert!(!collapsed[0].is_expanded);
+
+        expanded.insert("src".to_string());
+        let open = flatten_file_tree(&root, &expanded, &git);
+        assert_eq!(open.len(), 3);
+        assert_eq!(open[1].path, "src/main.rs");
+        assert_eq!(open[1].depth, 1);
+        assert_eq!(open[1].git_letter, Some('M'));
+    }
+
+    #[test]
+    fn collect_and_fuzzy_find_matches_nested_file() {
+        let root = sample_tree();
+        let files = collect_workspace_files(&root);
+        let hits = skarn_fs::fuzzy::fuzzy_find("mnrs", &files);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(skarn_fs::fuzzy::display_path(&hits[0].path), "src/main.rs");
+    }
+}

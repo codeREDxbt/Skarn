@@ -13,6 +13,9 @@ skarn-runtime.workspace = true
 skarn-protocol.workspace = true
 skarn-ai.workspace = true
 skarn-settings.workspace = true
+skarn-core.workspace = true
+skarn-fs.workspace = true
+skarn-git.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +29,7 @@ embed-resource = "3"
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
 skarn-runtime = { path = "../../crates/skarn-runtime", features = ["test-support"] }
+git2.workspace = true
 tempfile = "3"
 
 [[bin]]

@@ -267,6 +267,68 @@ impl StudioCallout {
 }
 
 // ---------------------------------------------------------------------------
+// StudioEmptyState
+// ---------------------------------------------------------------------------
+
+/// Quiet matte empty state used in the Editor workbench, Diff viewer, Explorer, and Git pane.
+pub struct StudioEmptyState;
+
+impl StudioEmptyState {
+    pub fn render(
+        theme: StudioTheme,
+        icon_kind: StudioIcon,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+        action: Option<AnyElement>,
+    ) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .px(px(24.0))
+            .child(
+                div()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(icon_kind, 18.0, theme.ink_muted)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink_primary)
+                            .child(title.into()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(340.0))
+                            .text_center()
+                            .text_size(px(12.0))
+                            .text_color(theme.ink_muted)
+                            .child(subtitle.into()),
+                    ),
+            )
+            .when_some(action, |col, act| col.child(div().pt(px(4.0)).child(act)))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // StudioModal
 // ---------------------------------------------------------------------------
 

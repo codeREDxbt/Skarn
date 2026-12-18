@@ -561,7 +561,7 @@ pub enum SyntaxKind {
     Attr,
 }
 
-fn syntax_color(kind: SyntaxKind, theme: StudioTheme) -> gpui::Rgba {
+pub fn syntax_color(kind: SyntaxKind, theme: StudioTheme) -> gpui::Rgba {
     match kind {
         SyntaxKind::Default => theme.syn_default,
         SyntaxKind::Keyword => theme.syn_keyword,

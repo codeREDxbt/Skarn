@@ -27,6 +27,8 @@ pub const RADIUS_PILL: f32 = 999.0;
 /// Chrome geometry constants (`tokens.css` §8 + Studio v3 Standalone Agents rail).
 pub const TITLEBAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 260.0;
+pub const EDITOR_SIDEBAR_WIDTH_PX: f32 = 240.0;
+pub const EDITOR_AGENT_DOCK_WIDTH_PX: f32 = 380.0;
 pub const SIDEBAR_ACCENT_PX: f32 = 2.0;
 
 /// Supported Studio v3 calibrated mineral themes.
@@ -144,7 +146,7 @@ pub struct StudioTheme {
     // Backdrop scrim (single sanctioned overlay dim)
     pub scrim: Rgba, // --scrim
 
-    // Syntax palette for fenced code blocks
+    // Syntax palette for fenced code blocks & native code editor
     pub syn_default: Rgba,
     pub syn_keyword: Rgba,
     pub syn_fn: Rgba,
@@ -154,6 +156,18 @@ pub struct StudioTheme {
     pub syn_comment: Rgba,
     pub syn_punct: Rgba,
     pub syn_attr: Rgba,
+
+    // Code editor & unified diff mineral tokens (matte, zero neon)
+    pub editor_active_line: Rgba,
+    pub editor_gutter_ink: Rgba,
+    pub editor_gutter_active: Rgba,
+    pub editor_selection: Rgba,
+    pub diff_add_bg: Rgba,
+    pub diff_add_gutter: Rgba,
+    pub diff_rem_bg: Rgba,
+    pub diff_rem_gutter: Rgba,
+    pub diff_hunk_bg: Rgba,
+    pub diff_hunk_ink: Rgba,
 }
 
 impl StudioTheme {
@@ -213,6 +227,17 @@ impl StudioTheme {
             syn_comment: rgb(0x8f897e),
             syn_punct: rgb(0xa49e93),
             syn_attr: rgb(0xc7b9a5),
+
+            editor_active_line: rgba(0xf0ede608),
+            editor_gutter_ink: rgb(0x706a60),
+            editor_gutter_active: rgb(0xddd8ce),
+            editor_selection: rgba(0xd99b5238),
+            diff_add_bg: rgba(0x4ebf8b1c),
+            diff_add_gutter: rgba(0x4ebf8b30),
+            diff_rem_bg: rgba(0xe06c651c),
+            diff_rem_gutter: rgba(0xe06c6530),
+            diff_hunk_bg: rgb(0x1b1f24),
+            diff_hunk_ink: rgb(0x8fa9c2),
         }
     }
 
@@ -272,6 +297,17 @@ impl StudioTheme {
             syn_comment: rgb(0x686156),
             syn_punct: rgb(0x575147),
             syn_attr: rgb(0x4f4539),
+
+            editor_active_line: rgba(0x16141108),
+            editor_gutter_ink: rgb(0x8e877b),
+            editor_gutter_active: rgb(0x26231e),
+            editor_selection: rgba(0x8f5b1429),
+            diff_add_bg: rgba(0x1b6e471a),
+            diff_add_gutter: rgba(0x1b6e472c),
+            diff_rem_bg: rgba(0xa82a241a),
+            diff_rem_gutter: rgba(0xa82a242c),
+            diff_hunk_bg: rgb(0xe8edf3),
+            diff_hunk_ink: rgb(0x3b5875),
         }
     }
 
@@ -331,6 +367,17 @@ impl StudioTheme {
             syn_comment: rgb(0x8381a2),
             syn_punct: rgb(0x9694b2),
             syn_attr: rgb(0xb7b3d6),
+
+            editor_active_line: rgba(0xdce0f50a),
+            editor_gutter_ink: rgb(0x6a688a),
+            editor_gutter_active: rgb(0xe4e2f2),
+            editor_selection: rgba(0xd4a35938),
+            diff_add_bg: rgba(0x56c28f1c),
+            diff_add_gutter: rgba(0x56c28f30),
+            diff_rem_bg: rgba(0xe2737d1e),
+            diff_rem_gutter: rgba(0xe2737d32),
+            diff_hunk_bg: rgb(0x16172a),
+            diff_hunk_ink: rgb(0x8faed4),
         }
     }
 

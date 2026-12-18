@@ -6,7 +6,7 @@
 
 use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedString, Window};
 
-use crate::runtime_bridge::{RuntimeBridge, SettingsTab, TranscriptViewMode};
+use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
 use crate::theme::{StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioModal,
@@ -548,9 +548,15 @@ impl SettingsModalView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_theme, default_view_mode, local_only) = self.bridge.read_with(cx, |b, _| {
-            (b.theme_variant, b.default_view_mode, b.local_only)
-        });
+        let (active_theme, default_view_mode, startup_surface, local_only) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.theme_variant,
+                    b.default_view_mode,
+                    b.startup_surface,
+                    b.local_only,
+                )
+            });
 
         div()
             .id("settings-appearance-scroll")
@@ -658,6 +664,77 @@ impl SettingsModalView {
                                             .text_size(px(11.0))
                                             .text_color(t.ink_muted)
                                             .child(variant.subtitle()),
+                                    )
+                            })),
+                    ),
+            )
+            // Startup surface selector (Agents | Editor | Both)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("STARTUP SURFACE"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .children(StartupSurface::ALL.into_iter().map(|surface| {
+                                let selected = surface == startup_surface;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "startup-surface-{}",
+                                        surface.key()
+                                    )))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(10.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if selected { t.surface_active } else { t.surface })
+                                    .border_1()
+                                    .border_color(if selected { t.pyrite } else { t.grid_minor })
+                                    .hover(|s| s.border_color(t.grid_intersect))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.set_startup_surface(surface, cx);
+                                        });
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if selected {
+                                                        t.ink_bright
+                                                    } else {
+                                                        t.ink_primary
+                                                    })
+                                                    .child(surface.label()),
+                                            )
+                                            .when(selected, |r| {
+                                                r.child(icon(StudioIcon::Check, 11.5, t.pyrite))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.ink_muted)
+                                            .child(surface.subtitle()),
                                     )
                             })),
                     ),

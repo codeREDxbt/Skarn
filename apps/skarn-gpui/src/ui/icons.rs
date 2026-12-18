@@ -39,10 +39,17 @@ pub enum StudioIcon {
     Send,
     Stop,
     Shield,
+    Code,
+    Minus,
+    Undo,
+    Refresh,
+    Files,
+    Diff,
+    Save,
 }
 
 impl StudioIcon {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 36] = [
         Self::Emblem,
         Self::Sidebar,
         Self::Search,
@@ -72,6 +79,13 @@ impl StudioIcon {
         Self::Send,
         Self::Stop,
         Self::Shield,
+        Self::Code,
+        Self::Minus,
+        Self::Undo,
+        Self::Refresh,
+        Self::Files,
+        Self::Diff,
+        Self::Save,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -105,6 +119,13 @@ impl StudioIcon {
             Self::Send => "icons/send.svg",
             Self::Stop => "icons/stop.svg",
             Self::Shield => "icons/shield.svg",
+            Self::Code => "icons/code.svg",
+            Self::Minus => "icons/minus.svg",
+            Self::Undo => "icons/undo.svg",
+            Self::Refresh => "icons/refresh.svg",
+            Self::Files => "icons/files.svg",
+            Self::Diff => "icons/diff.svg",
+            Self::Save => "icons/save.svg",
         }
     }
 
@@ -139,6 +160,13 @@ impl StudioIcon {
             Self::Send => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 8 13 L 8 3 M 3.8 7.2 L 8 3 L 12.2 7.2"/></svg>"##,
             Self::Stop => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><rect x="4.5" y="4.5" width="7" height="7" rx="1"/></svg>"##,
             Self::Shield => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 8 1.8 L 13.5 3.8 L 13.5 7.8 C 13.5 11.2 11 13.4 8 14.3 C 5 13.4 2.5 11.2 2.5 7.8 L 2.5 3.8 L 8 1.8 Z"/><path d="M 8 5.2 L 8 8.3"/><circle cx="8" cy="10.4" r="0.85" fill="currentColor" stroke="none"/></svg>"##,
+            Self::Code => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 5.4 4.5 L 2 8 L 5.4 11.5"/><path d="M 10.6 4.5 L 14 8 L 10.6 11.5"/><path d="M 9.2 3.2 L 6.8 12.8"/></svg>"##,
+            Self::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M 3 8 L 13 8"/></svg>"##,
+            Self::Undo => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 3 6.5 L 6 3.5 M 3 6.5 L 6 9.5"/><path d="M 3 6.5 L 9.5 6.5 C 11.5 6.5 13 8 13 10 C 13 12 11.5 13.5 9.5 13.5 L 6.5 13.5"/></svg>"##,
+            Self::Refresh => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 13.2 8 A 5.2 5.2 0 1 1 11.7 4.3"/><path d="M 13.2 2.5 L 13.2 5.5 L 10.2 5.5"/></svg>"##,
+            Self::Files => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 4.5 2 L 10.5 2 L 13 4.5 L 13 12 L 4.5 12 Z"/><path d="M 2.5 4.8 L 2.5 14 L 10.5 14"/></svg>"##,
+            Self::Diff => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 3 2.5 L 13 2.5 L 13 13.5 L 3 13.5 Z"/><path d="M 8 4.8 L 8 8.8 M 6 6.8 L 10 6.8 M 6 11 L 10 11"/></svg>"##,
+            Self::Save => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 2.5 2.5 L 11.2 2.5 L 13.5 4.8 L 13.5 13.5 L 2.5 13.5 Z"/><path d="M 5.2 2.5 L 5.2 6.2 L 10.5 6.2 L 10.5 2.5"/><path d="M 4.8 13.5 L 4.8 9.2 L 11.2 9.2 L 11.2 13.5"/></svg>"##,
         }
     }
 }

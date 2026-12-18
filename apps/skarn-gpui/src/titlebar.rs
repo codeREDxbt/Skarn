@@ -9,9 +9,10 @@ use gpui::{
     div, prelude::*, px, Anchor, Context, Entity, FontWeight, Render, Window, WindowControlArea,
 };
 
+use crate::open_or_focus_editor_window;
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, TranscriptViewMode};
 use crate::theme::{StudioTheme, FONT_MONO, RADIUS_SM, TITLEBAR_HEIGHT_PX};
-use crate::ui::{icon, StudioButton, StudioIcon, StudioPopover};
+use crate::ui::{icon, ButtonVariant, StudioButton, StudioIcon, StudioPopover};
 
 pub struct TitlebarView {
     bridge: Entity<RuntimeBridge>,
@@ -145,7 +146,7 @@ impl TitlebarView {
 
 impl Render for TitlebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, title, sidebar_open, view_mode, settings_open) =
+        let (t, title, sidebar_open, view_mode, settings_open, changes_open, changed_count) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.theme(),
@@ -153,9 +154,12 @@ impl Render for TitlebarView {
                     b.sidebar_open,
                     b.view_mode,
                     b.settings_open,
+                    b.agents_changes_open,
+                    b.git_entries.len(),
                 )
             });
         let maximized = window.is_maximized();
+        let bridge_for_editor = self.bridge.clone();
 
         div()
             .id("studio-titlebar")
@@ -232,12 +236,58 @@ impl Render for TitlebarView {
                             .child(title),
                     ),
             )
-            // Zone 3: View mode switcher + Settings gear + hairline divider + native window controls
+            // Zone 3: Changes toggle + Open Editor peer button + View mode switcher + Settings + native window controls
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        StudioButton::new(
+                            "titlebar-changes-toggle",
+                            if changed_count > 0 {
+                                format!("Changes ({changed_count})")
+                            } else {
+                                "Changes".to_string()
+                            },
+                            t,
+                            ButtonVariant::Ghost,
+                            Some(StudioIcon::Diff),
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .bg(if changes_open { t.elevated } else { t.surface })
+                        .border_color(if changes_open {
+                            t.grid_major
+                        } else {
+                            t.surface
+                        })
+                        .text_color(if changes_open {
+                            t.ink_bright
+                        } else {
+                            t.ink_secondary
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.toggle_agents_changes(cx));
+                        })),
+                    )
+                    // Single hairline-bordered peer button opening/focusing EditorWindow in the same process
+                    .child(
+                        StudioButton::new(
+                            "titlebar-open-editor-btn",
+                            "Open Editor",
+                            t,
+                            ButtonVariant::Hairline,
+                            Some(StudioIcon::Code),
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .on_click(move |_, _, cx| {
+                            open_or_focus_editor_window(bridge_for_editor.clone(), cx);
+                        }),
+                    )
                     .child(self.render_view_mode_switcher(view_mode, t, cx))
                     .child(
                         StudioButton::icon_only(
@@ -306,7 +356,10 @@ impl Render for TitlebarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(|_, window, _| window.remove_window())
+                            .on_click(|_, window, cx| {
+                                crate::clear_agents_window_handle(cx);
+                                window.remove_window();
+                            })
                             .child(icon(StudioIcon::Close, 13.0, t.ink_secondary)),
                     ),
             )

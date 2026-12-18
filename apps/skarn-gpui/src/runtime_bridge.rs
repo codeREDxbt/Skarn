@@ -13,15 +13,138 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
 use skarn_protocol::{
     AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto, AgentTimelineEventDto,
-    AgentsSnapshotDto, ApiKeyStatusDto, ApprovalNeededDto, BootstrapState, CommandResultDto,
-    DecisionDto, FrontendCommand, FrontendEvent, MentionCandidateDto, ModelDto, ProtocolErrorDto,
-    ReasoningCapabilityDto, ReasoningKindDto, RequestEnvelope, RequestId, SessionId,
-    SettingsPatchDto, SkillSourceDto, PROTOCOL_VERSION,
+    AgentsSnapshotDto, ApiKeyStatusDto, ApprovalNeededDto, BootstrapState, BufferId,
+    BufferSnapshotDto, CommandResultDto, DecisionDto, DiagnosticDto, DiagnosticSeverity,
+    FileTreeDto, FrontendCommand, FrontendEvent, GitStatusDto, LspServerStateDto,
+    MentionCandidateDto, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto, ReasoningKindDto,
+    RequestEnvelope, RequestId, SessionId, SettingsPatchDto, SkillSourceDto, StartupMode,
+    TextChange, TextPosition, WorkspacePath, PROTOCOL_VERSION,
 };
-use skarn_runtime::{AgentsProjection, RuntimeEvent, SkarnRuntime};
+use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
 
-use crate::theme::{StudioTheme, ThemeVariant};
+use crate::theme::{
+    StudioTheme, ThemeVariant, EDITOR_AGENT_DOCK_WIDTH_PX, EDITOR_SIDEBAR_WIDTH_PX,
+};
+
+/// Active tab inside the Editor window's left sidebar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EditorLeftTab {
+    #[default]
+    Files,
+    Changes,
+}
+
+/// Identifies a tab inside the Editor window's center workbench.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum EditorTabKind {
+    File(BufferId),
+    Diff { path: WorkspacePath, staged: bool },
+}
+
+/// Cached structured diff for a file (`skarn_git::FileDiff` + unified text fallback).
+#[derive(Clone, Debug)]
+pub struct ActiveDiffState {
+    pub path: WorkspacePath,
+    pub staged: bool,
+    pub file_diff: skarn_git::FileDiff,
+    pub fallback_unified: String,
+}
+
+/// Compute a minimal single `TextChange` (0-based line, UTF-16 column) converting `old` -> `new`.
+pub fn compute_minimal_text_change(old: &str, new: &str) -> Option<TextChange> {
+    if old == new {
+        return None;
+    }
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let mut old_suffix = old_bytes.len();
+    let mut new_suffix = new_bytes.len();
+    while old_suffix > prefix
+        && new_suffix > prefix
+        && old_bytes[old_suffix - 1] == new_bytes[new_suffix - 1]
+    {
+        old_suffix -= 1;
+        new_suffix -= 1;
+    }
+    while old_suffix < old_bytes.len() && !old.is_char_boundary(old_suffix) {
+        old_suffix += 1;
+        new_suffix += 1;
+    }
+    while new_suffix < new_bytes.len() && !new.is_char_boundary(new_suffix) {
+        new_suffix += 1;
+    }
+
+    let start = byte_offset_to_text_position(old, prefix);
+    let end = byte_offset_to_text_position(old, old_suffix);
+    let replacement = new[prefix..new_suffix].to_string();
+    Some(TextChange {
+        start,
+        end,
+        replacement,
+    })
+}
+
+fn byte_offset_to_text_position(text: &str, byte_offset: usize) -> TextPosition {
+    let clamped = byte_offset.min(text.len());
+    let slice = &text[..clamped];
+    let line = slice.bytes().filter(|&b| b == b'\n').count() as u32;
+    let line_start = slice.rfind('\n').map_or(0, |i| i + 1);
+    let utf16_column = slice[line_start..].encode_utf16().count() as u32;
+    TextPosition { line, utf16_column }
+}
+
+/// Apply a protocol `TextChange` list directly to a string for event hydration.
+fn apply_text_changes_to_string(base: &mut String, changes: &[TextChange]) {
+    for change in changes {
+        let start = text_position_to_byte_offset(base, change.start);
+        let end = text_position_to_byte_offset(base, change.end);
+        let (a, b) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        base.replace_range(a..b, &change.replacement);
+    }
+}
+
+fn text_position_to_byte_offset(text: &str, pos: TextPosition) -> usize {
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if line == pos.line {
+            break;
+        }
+        if b == b'\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if line < pos.line {
+        return text.len();
+    }
+    let rest = &text[line_start..];
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let line_str = &rest[..line_end];
+    let mut utf16 = 0u32;
+    for (byte_idx, ch) in line_str.char_indices() {
+        if utf16 >= pos.utf16_column {
+            return line_start + byte_idx;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    line_start + line_str.len()
+}
 
 /// Active tab inside the Settings workstation modal.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,11 +154,83 @@ pub enum SettingsTab {
     Appearance,
 }
 
+/// Preferred initial window(s) for `skarn-gpui` (`gpui-preferences.json` & CLI flags).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StartupSurface {
+    #[default]
+    Agents,
+    Editor,
+    Both,
+}
+
+impl StartupSurface {
+    pub const ALL: [Self; 3] = [Self::Agents, Self::Editor, Self::Both];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Editor => "editor",
+            Self::Both => "both",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "Agents",
+            Self::Editor => "Editor",
+            Self::Both => "Both",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Agents => "Standalone Agents only",
+            Self::Editor => "Code Editor + inline Agent dock",
+            Self::Both => "Open both peer windows together",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agents" | "agents_standalone" => Some(Self::Agents),
+            "editor" | "editor_split" => Some(Self::Editor),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// Parse explicit `--agents`, `--editor`, or `--both` CLI overrides.
+    pub fn from_cli_args(args: impl IntoIterator<Item = String>) -> Option<Self> {
+        let mut chosen = None;
+        for arg in args {
+            match arg.as_str() {
+                "--agents" => chosen = Some(Self::Agents),
+                "--editor" => chosen = Some(Self::Editor),
+                "--both" => chosen = Some(Self::Both),
+                _ => {}
+            }
+        }
+        chosen
+    }
+}
+
 /// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 struct GpuiPreferences {
     default_view_mode: String,
+    startup_surface: String,
+    editor_right_dock_open: bool,
+}
+
+impl Default for GpuiPreferences {
+    fn default() -> Self {
+        Self {
+            default_view_mode: String::new(),
+            startup_surface: String::new(),
+            editor_right_dock_open: true,
+        }
+    }
 }
 
 impl GpuiPreferences {
@@ -1100,6 +1295,7 @@ pub struct RuntimeBridge {
     pub local_only: bool,
     pub view_mode: TranscriptViewMode,
     pub default_view_mode: TranscriptViewMode,
+    pub startup_surface: StartupSurface,
     pub sidebar_open: bool,
     pub sidebar_search: String,
     pub settings_open: bool,
@@ -1109,6 +1305,30 @@ pub struct RuntimeBridge {
     pub selected_model_id: Option<String>,
     pub permission_mode: AgentModeDto,
     pub last_error: Option<String>,
+
+    // Dual-window IDE workbench state (shared across AgentsWindow & EditorWindow)
+    pub file_tree: FileTreeDto,
+    pub open_buffers: Vec<BufferSnapshotDto>,
+    pub active_buffer_id: Option<BufferId>,
+    pub open_tabs: Vec<EditorTabKind>,
+    pub active_tab: Option<EditorTabKind>,
+    pub git_status: GitStatusDto,
+    pub git_entries: Vec<skarn_git::FileStatus>,
+    pub git_branch: Option<String>,
+    pub git_is_repo: bool,
+    pub git_feedback: Option<Result<String, String>>,
+    pub diffs: HashMap<(String, bool), ActiveDiffState>,
+    pub diagnostics: Vec<DiagnosticDto>,
+    pub lsp_servers: Vec<LspServerStateDto>,
+    pub quick_open_visible: bool,
+    pub agents_changes_open: bool,
+    pub agents_selected_diff: Option<(String, bool)>,
+    pub editor_left_sidebar_open: bool,
+    pub editor_left_tab: EditorLeftTab,
+    pub editor_right_dock_open: bool,
+    pub editor_left_width_px: f32,
+    pub editor_right_width_px: f32,
+
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
     _connect_task: Task<()>,
@@ -1139,11 +1359,23 @@ impl RuntimeBridge {
         let theme_variant = ThemeVariant::from_settings_key(&bootstrap.settings.theme);
         let local_only = bootstrap.settings.local_only;
         let gpui_prefs_path = default_gpui_prefs_path(&runtime);
-        let default_view_mode = gpui_prefs_path
+        let loaded_prefs = gpui_prefs_path
             .as_deref()
             .map(GpuiPreferences::load)
-            .map(|p| TranscriptViewMode::from_key(&p.default_view_mode))
-            .unwrap_or(TranscriptViewMode::Normal);
+            .unwrap_or_default();
+        let default_view_mode = TranscriptViewMode::from_key(&loaded_prefs.default_view_mode);
+        let startup_surface = StartupSurface::from_key(&loaded_prefs.startup_surface)
+            .unwrap_or_else(|| match runtime.startup_mode() {
+                StartupMode::EditorSplit => StartupSurface::Editor,
+                StartupMode::RestoreLast => {
+                    match AppSurface::from_persisted(&runtime.last_active_surface()) {
+                        AppSurface::Editor => StartupSurface::Editor,
+                        AppSurface::Agents => StartupSurface::Agents,
+                    }
+                }
+                StartupMode::AgentsStandalone => StartupSurface::Agents,
+            });
+        let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
         let active_session_id = snapshot
             .selected_session_id
             .clone()
@@ -1210,6 +1442,24 @@ impl RuntimeBridge {
             Task::ready(())
         };
 
+        let file_tree = bootstrap.file_tree.clone();
+        let open_buffers = bootstrap.buffers.clone();
+        let active_buffer_id = bootstrap.active_buffer_id.clone();
+        let open_tabs: Vec<EditorTabKind> = open_buffers
+            .iter()
+            .map(|b| EditorTabKind::File(b.buffer_id.clone()))
+            .collect();
+        let active_tab = active_buffer_id
+            .clone()
+            .map(EditorTabKind::File)
+            .or_else(|| open_tabs.first().cloned());
+        let git_status = bootstrap.git.clone();
+        let git_branch = git_status.branch.clone();
+        let diagnostics = bootstrap.diagnostics.clone();
+        let lsp_servers = bootstrap.lsp_servers.clone();
+        let (git_is_repo, git_entries, rich_branch) =
+            read_git_repo_entries(bootstrap.workspace.root.as_deref());
+
         Self {
             runtime,
             gpui_prefs_path,
@@ -1222,6 +1472,7 @@ impl RuntimeBridge {
             local_only,
             view_mode: default_view_mode,
             default_view_mode,
+            startup_surface,
             sidebar_open: true,
             sidebar_search: String::new(),
             settings_open: false,
@@ -1231,6 +1482,27 @@ impl RuntimeBridge {
             selected_model_id,
             permission_mode: AgentModeDto::AskBeforeChanges,
             last_error: None,
+            file_tree,
+            open_buffers,
+            active_buffer_id,
+            open_tabs,
+            active_tab,
+            git_status,
+            git_entries,
+            git_branch: rich_branch.or(git_branch),
+            git_is_repo,
+            git_feedback: None,
+            diffs: HashMap::new(),
+            diagnostics,
+            lsp_servers,
+            quick_open_visible: false,
+            agents_changes_open: false,
+            agents_selected_diff: None,
+            editor_left_sidebar_open: true,
+            editor_left_tab: EditorLeftTab::Files,
+            editor_right_dock_open,
+            editor_left_width_px: EDITOR_SIDEBAR_WIDTH_PX,
+            editor_right_width_px: EDITOR_AGENT_DOCK_WIDTH_PX,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
@@ -1276,7 +1548,60 @@ impl RuntimeBridge {
                     match &envelope.payload {
                         FrontendEvent::BootstrapState(bs) => {
                             self.bootstrap = (**bs).clone();
+                            self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
+                        }
+                        FrontendEvent::FileTreeChanged(tree) => {
+                            self.file_tree = tree.clone();
+                        }
+                        FrontendEvent::BufferSnapshot(buf) => {
+                            self.upsert_buffer_snapshot(buf.clone());
+                        }
+                        FrontendEvent::BufferChanged(changed) => {
+                            if let Some(existing) = self
+                                .open_buffers
+                                .iter_mut()
+                                .find(|b| b.buffer_id == changed.buffer_id)
+                            {
+                                apply_text_changes_to_string(&mut existing.text, &changed.changes);
+                                existing.version = changed.version;
+                                existing.dirty = true;
+                            }
+                        }
+                        FrontendEvent::GitStatusChanged(status) => {
+                            self.git_status = status.clone();
+                            if status.branch.is_some() {
+                                self.git_branch = status.branch.clone();
+                            }
+                            self.reload_git_repo_entries();
+                        }
+                        FrontendEvent::GitDiffReady(diff) => {
+                            let key = (diff.path.as_str().to_string(), false);
+                            self.diffs
+                                .entry(key)
+                                .and_modify(|d| {
+                                    d.fallback_unified = diff.unified_diff.clone();
+                                })
+                                .or_insert_with(|| ActiveDiffState {
+                                    path: diff.path.clone(),
+                                    staged: false,
+                                    file_diff: skarn_git::FileDiff::default(),
+                                    fallback_unified: diff.unified_diff.clone(),
+                                });
+                        }
+                        FrontendEvent::DiagnosticsChanged(diags) => {
+                            self.diagnostics = diags.clone();
+                        }
+                        FrontendEvent::LspServerStateChanged(state) => {
+                            if let Some(existing) = self
+                                .lsp_servers
+                                .iter_mut()
+                                .find(|s| s.language == state.language)
+                            {
+                                *existing = state.clone();
+                            } else {
+                                self.lsp_servers.push(state.clone());
+                            }
                         }
                         FrontendEvent::ModelsChanged(_) | FrontendEvent::SkarnStatusChanged(_) => {
                             needs_bootstrap = true;
@@ -1299,6 +1624,7 @@ impl RuntimeBridge {
             self.bootstrap = self.runtime.bootstrap();
             self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
             self.local_only = self.bootstrap.settings.local_only;
+            self.sync_workspace_from_bootstrap();
         }
         if needs_snapshot {
             self.snapshot = self.runtime.agents_snapshot();
@@ -1325,6 +1651,7 @@ impl RuntimeBridge {
         self.bootstrap = self.runtime.bootstrap();
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
+        self.sync_workspace_from_bootstrap();
         self.snapshot = self.runtime.agents_snapshot();
         self.active_session_id = self
             .snapshot
@@ -1536,17 +1863,29 @@ impl RuntimeBridge {
         cx.notify();
     }
 
+    fn save_gpui_preferences(&mut self) {
+        if let Some(path) = &self.gpui_prefs_path {
+            let prefs = GpuiPreferences {
+                default_view_mode: self.default_view_mode.key().to_string(),
+                startup_surface: self.startup_surface.key().to_string(),
+                editor_right_dock_open: self.editor_right_dock_open,
+            };
+            if let Err(err) = prefs.save(path) {
+                self.last_error = Some(format!("Could not save GPUI preferences: {err}"));
+            }
+        }
+    }
+
     pub fn set_default_view_mode(&mut self, mode: TranscriptViewMode, cx: &mut Context<Self>) {
         self.default_view_mode = mode;
         self.view_mode = mode;
-        if let Some(path) = &self.gpui_prefs_path {
-            let prefs = GpuiPreferences {
-                default_view_mode: mode.key().to_string(),
-            };
-            if let Err(err) = prefs.save(path) {
-                self.last_error = Some(format!("Could not save view mode preference: {err}"));
-            }
-        }
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn set_startup_surface(&mut self, surface: StartupSurface, cx: &mut Context<Self>) {
+        self.startup_surface = surface;
+        self.save_gpui_preferences();
         cx.notify();
     }
 
@@ -1932,6 +2271,570 @@ impl RuntimeBridge {
         self.resync_from_runtime();
         cx.notify();
     }
+
+    // -----------------------------------------------------------------------
+    // Dual-Window IDE Workspace, Explorer, Editor, Git & LSP Methods
+    // -----------------------------------------------------------------------
+
+    pub fn runtime(&self) -> Arc<SkarnRuntime> {
+        Arc::clone(&self.runtime)
+    }
+
+    pub fn preferred_startup_surface(&self) -> StartupSurface {
+        self.startup_surface
+    }
+
+    pub fn record_surface_focus(&self, surface: AppSurface) {
+        self.runtime.record_surface_focus(surface);
+    }
+
+    pub fn workspace_root(&self) -> Option<&str> {
+        self.bootstrap.workspace.root.as_deref()
+    }
+
+    pub fn workspace_display_name(&self) -> String {
+        let name = self.bootstrap.workspace.display_name.trim();
+        if name.is_empty() {
+            "No workspace".to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn sync_workspace_from_bootstrap(&mut self) {
+        self.file_tree = self.bootstrap.file_tree.clone();
+        self.open_buffers = self.bootstrap.buffers.clone();
+        self.active_buffer_id = self.bootstrap.active_buffer_id.clone();
+        self.git_status = self.bootstrap.git.clone();
+        self.diagnostics = self.bootstrap.diagnostics.clone();
+        self.lsp_servers = self.bootstrap.lsp_servers.clone();
+
+        // Keep open diff tabs intact while pruning closed file tabs.
+        let valid_ids: HashSet<BufferId> = self
+            .open_buffers
+            .iter()
+            .map(|b| b.buffer_id.clone())
+            .collect();
+        self.open_tabs.retain(|tab| match tab {
+            EditorTabKind::File(id) => valid_ids.contains(id),
+            EditorTabKind::Diff { .. } => true,
+        });
+        for buf in &self.open_buffers {
+            let tab = EditorTabKind::File(buf.buffer_id.clone());
+            if !self.open_tabs.contains(&tab) {
+                self.open_tabs.push(tab);
+            }
+        }
+        if let Some(active) = &self.active_tab {
+            if !self.open_tabs.contains(active) {
+                self.active_tab = self
+                    .active_buffer_id
+                    .clone()
+                    .map(EditorTabKind::File)
+                    .or_else(|| self.open_tabs.first().cloned());
+            }
+        } else {
+            self.active_tab = self
+                .active_buffer_id
+                .clone()
+                .map(EditorTabKind::File)
+                .or_else(|| self.open_tabs.first().cloned());
+        }
+
+        self.reload_git_repo_entries();
+    }
+
+    fn upsert_buffer_snapshot(&mut self, buf: BufferSnapshotDto) {
+        if let Some(existing) = self
+            .open_buffers
+            .iter_mut()
+            .find(|b| b.buffer_id == buf.buffer_id)
+        {
+            *existing = buf.clone();
+        } else {
+            self.open_buffers.push(buf.clone());
+        }
+        let tab = EditorTabKind::File(buf.buffer_id);
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+    }
+
+    pub fn reload_git_repo_entries(&mut self) {
+        let (is_repo, entries, branch) =
+            read_git_repo_entries(self.bootstrap.workspace.root.as_deref());
+        self.git_is_repo = is_repo;
+        self.git_entries = entries;
+        if branch.is_some() {
+            self.git_branch = branch;
+        } else if self.git_status.branch.is_some() {
+            self.git_branch = self.git_status.branch.clone();
+        } else if !is_repo {
+            self.git_branch = None;
+        }
+    }
+
+    pub fn buffer_by_id(&self, id: &BufferId) -> Option<&BufferSnapshotDto> {
+        self.open_buffers.iter().find(|b| &b.buffer_id == id)
+    }
+
+    pub fn active_buffer(&self) -> Option<&BufferSnapshotDto> {
+        match &self.active_tab {
+            Some(EditorTabKind::File(id)) => self.buffer_by_id(id),
+            _ => self
+                .active_buffer_id
+                .as_ref()
+                .and_then(|id| self.buffer_by_id(id)),
+        }
+    }
+
+    pub fn diagnostics_for_path(&self, rel_path: &str) -> Vec<&DiagnosticDto> {
+        let norm = rel_path.replace('\\', "/");
+        self.diagnostics
+            .iter()
+            .filter(|d| d.path.as_str().replace('\\', "/") == norm)
+            .collect()
+    }
+
+    pub fn diagnostic_counts(&self, rel_path: Option<&str>) -> (usize, usize) {
+        let norm = rel_path.map(|p| p.replace('\\', "/"));
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for d in &self.diagnostics {
+            if let Some(target) = &norm {
+                if d.path.as_str().replace('\\', "/") != *target {
+                    continue;
+                }
+            }
+            match d.severity {
+                DiagnosticSeverity::Error => errors += 1,
+                DiagnosticSeverity::Warning => warnings += 1,
+                _ => {}
+            }
+        }
+        (errors, warnings)
+    }
+
+    pub fn open_folder_at(&mut self, root: String, cx: &mut Context<Self>) {
+        let env = self.envelope(FrontendCommand::OpenFolderAt { root }, None);
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.open_tabs.clear();
+        self.active_tab = None;
+        self.diffs.clear();
+        self.agents_selected_diff = None;
+        self.git_feedback = None;
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let env = self.envelope(FrontendCommand::RefreshTree, None);
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn open_file_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized.clone()) else {
+            self.last_error = Some(format!("Invalid workspace path: {normalized}"));
+            cx.notify();
+            return;
+        };
+        let env = self.envelope(FrontendCommand::OpenFile { path: ws_path }, None);
+        let res = self.runtime.dispatch_result(env);
+        if let Err(err) = res {
+            self.last_error = Some(err.message);
+            cx.notify();
+            return;
+        }
+        self.last_error = None;
+        self.resync_from_runtime();
+        if let Some(buf) = self
+            .open_buffers
+            .iter()
+            .find(|b| b.path.as_str().replace('\\', "/") == normalized)
+        {
+            let id = buf.buffer_id.clone();
+            self.active_buffer_id = Some(id.clone());
+            self.active_tab = Some(EditorTabKind::File(id.clone()));
+            let _ = self.runtime.dispatch_result(
+                self.envelope(FrontendCommand::SetActiveBuffer { buffer_id: id }, None),
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn set_active_tab(&mut self, tab: EditorTabKind, cx: &mut Context<Self>) {
+        if let EditorTabKind::File(ref id) = tab {
+            self.active_buffer_id = Some(id.clone());
+            let _ = self.runtime.dispatch_result(self.envelope(
+                FrontendCommand::SetActiveBuffer {
+                    buffer_id: id.clone(),
+                },
+                None,
+            ));
+        }
+        self.active_tab = Some(tab);
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, tab: &EditorTabKind, cx: &mut Context<Self>) {
+        if let Some(idx) = self.open_tabs.iter().position(|t| t == tab) {
+            self.open_tabs.remove(idx);
+            if let EditorTabKind::File(id) = tab {
+                let _ = self.runtime.dispatch_result(self.envelope(
+                    FrontendCommand::CloseBuffer {
+                        buffer_id: id.clone(),
+                    },
+                    None,
+                ));
+                self.open_buffers.retain(|b| &b.buffer_id != id);
+            } else if let EditorTabKind::Diff { path, staged } = tab {
+                self.diffs.remove(&(path.as_str().to_string(), *staged));
+            }
+            if self.active_tab.as_ref() == Some(tab) {
+                let next = if self.open_tabs.is_empty() {
+                    None
+                } else {
+                    let pick = idx.min(self.open_tabs.len() - 1);
+                    Some(self.open_tabs[pick].clone())
+                };
+                self.active_tab = next.clone();
+                if let Some(EditorTabKind::File(id)) = next {
+                    self.active_buffer_id = Some(id);
+                } else {
+                    self.active_buffer_id = None;
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_tab.clone() {
+            self.close_tab(&active, cx);
+        }
+    }
+
+    pub fn apply_buffer_text(
+        &mut self,
+        buffer_id: &BufferId,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((version, change)) = self
+            .buffer_by_id(buffer_id)
+            .and_then(|b| compute_minimal_text_change(&b.text, new_text).map(|c| (b.version, c)))
+        else {
+            return false;
+        };
+        let env = self.envelope(
+            FrontendCommand::ApplyEditorChange {
+                buffer_id: buffer_id.clone(),
+                version,
+                changes: vec![change.clone()],
+            },
+            None,
+        );
+        match self.runtime.dispatch_result(env) {
+            Ok(_) => {
+                if let Some(buf) = self
+                    .open_buffers
+                    .iter_mut()
+                    .find(|b| &b.buffer_id == buffer_id)
+                {
+                    buf.text = new_text.to_string();
+                    buf.version = version.saturating_add(1);
+                    buf.dirty = true;
+                }
+                self.last_error = None;
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn save_buffer(&mut self, buffer_id: &BufferId, cx: &mut Context<Self>) -> bool {
+        let env = self.envelope(
+            FrontendCommand::SaveBuffer {
+                buffer_id: buffer_id.clone(),
+            },
+            None,
+        );
+        match self.runtime.dispatch_result(env) {
+            Ok(_) => {
+                self.last_error = None;
+                if let Some(buf) = self
+                    .open_buffers
+                    .iter_mut()
+                    .find(|b| &b.buffer_id == buffer_id)
+                {
+                    buf.dirty = false;
+                }
+                self.resync_from_runtime();
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn save_active_buffer(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(EditorTabKind::File(id)) = self.active_tab.clone() else {
+            return false;
+        };
+        self.save_buffer(&id, cx)
+    }
+
+    pub fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.reload_git_repo_entries();
+        self.resync_from_runtime();
+        // Refresh any open diff tabs so stage/unstage/edit changes show immediately.
+        let open_diff_keys: Vec<(WorkspacePath, bool)> = self
+            .diffs
+            .values()
+            .map(|d| (d.path.clone(), d.staged))
+            .collect();
+        for (path, staged) in open_diff_keys {
+            self.load_git_diff_into_cache(&path, staged);
+        }
+        cx.notify();
+    }
+
+    pub fn git_stage(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized) else {
+            self.git_feedback = Some(Err(format!("Invalid path: {rel_path}")));
+            cx.notify();
+            return;
+        };
+        let res = self
+            .runtime
+            .dispatch_result(self.envelope(FrontendCommand::GitStage { path: ws_path }, None));
+        match res {
+            Ok(_) => {
+                self.git_feedback = None;
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.git_feedback = Some(Err(err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn git_unstage(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized) else {
+            self.git_feedback = Some(Err(format!("Invalid path: {rel_path}")));
+            cx.notify();
+            return;
+        };
+        let res = self
+            .runtime
+            .dispatch_result(self.envelope(FrontendCommand::GitUnstage { path: ws_path }, None));
+        match res {
+            Ok(_) => {
+                self.git_feedback = None;
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.git_feedback = Some(Err(err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn git_discard(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized.clone()) else {
+            self.git_feedback = Some(Err(format!("Invalid path: {rel_path}")));
+            cx.notify();
+            return;
+        };
+        let res = self
+            .runtime
+            .dispatch_result(self.envelope(FrontendCommand::GitDiscard { path: ws_path }, None));
+        match res {
+            Ok(_) => {
+                self.git_feedback = Some(Ok(format!("Discarded changes in {normalized}.")));
+                self.refresh_git(cx);
+            }
+            Err(err) => {
+                self.git_feedback = Some(Err(err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn git_commit(&mut self, message: &str, cx: &mut Context<Self>) -> bool {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            self.git_feedback = Some(Err("Commit message cannot be empty.".to_string()));
+            cx.notify();
+            return false;
+        }
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::GitCommit {
+                message: trimmed.to_string(),
+            },
+            None,
+        ));
+        match res {
+            Ok(_) => {
+                self.git_feedback = Some(Ok(format!("Committed: {trimmed}")));
+                self.refresh_git(cx);
+                true
+            }
+            Err(err) => {
+                self.git_feedback = Some(Err(err.message));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn load_git_diff_into_cache(&mut self, path: &WorkspacePath, staged: bool) {
+        let mut file_diff = skarn_git::FileDiff::default();
+        if let Some(root) = self.bootstrap.workspace.root.as_deref() {
+            if let Ok(repo) = skarn_git::GitRepo::open(Path::new(root)) {
+                let rel = Path::new(path.as_str());
+                let res = if staged {
+                    repo.diff_index(rel)
+                } else {
+                    repo.diff_workdir(rel)
+                };
+                if let Ok(d) = res {
+                    file_diff = d;
+                }
+            }
+        }
+        let fallback_unified = file_diff.to_unified();
+        self.diffs.insert(
+            (path.as_str().to_string(), staged),
+            ActiveDiffState {
+                path: path.clone(),
+                staged,
+                file_diff,
+                fallback_unified,
+            },
+        );
+    }
+
+    pub fn open_git_diff_tab(&mut self, rel_path: &str, staged: bool, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized.clone()) else {
+            self.git_feedback = Some(Err(format!("Invalid diff path: {normalized}")));
+            cx.notify();
+            return;
+        };
+        self.load_git_diff_into_cache(&ws_path, staged);
+        let tab = EditorTabKind::Diff {
+            path: ws_path,
+            staged,
+        };
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab.clone());
+        }
+        self.active_tab = Some(tab);
+        self.agents_selected_diff = Some((normalized, staged));
+        cx.notify();
+    }
+
+    pub fn select_agents_diff(&mut self, rel_path: &str, staged: bool, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        let Ok(ws_path) = WorkspacePath::new(normalized.clone()) else {
+            return;
+        };
+        self.load_git_diff_into_cache(&ws_path, staged);
+        self.agents_selected_diff = Some((normalized, staged));
+        cx.notify();
+    }
+
+    pub fn clear_agents_diff(&mut self, cx: &mut Context<Self>) {
+        self.agents_selected_diff = None;
+        cx.notify();
+    }
+
+    pub fn diff_for(&self, rel_path: &str, staged: bool) -> Option<&ActiveDiffState> {
+        let normalized = rel_path.replace('\\', "/");
+        self.diffs.get(&(normalized, staged))
+    }
+
+    pub fn toggle_quick_open(&mut self, cx: &mut Context<Self>) {
+        self.quick_open_visible = !self.quick_open_visible;
+        cx.notify();
+    }
+
+    pub fn close_quick_open(&mut self, cx: &mut Context<Self>) {
+        if self.quick_open_visible {
+            self.quick_open_visible = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_agents_changes(&mut self, cx: &mut Context<Self>) {
+        self.agents_changes_open = !self.agents_changes_open;
+        if self.agents_changes_open {
+            self.reload_git_repo_entries();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_editor_left_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.editor_left_sidebar_open = !self.editor_left_sidebar_open;
+        cx.notify();
+    }
+
+    pub fn set_editor_left_tab(&mut self, tab: EditorLeftTab, cx: &mut Context<Self>) {
+        self.editor_left_tab = tab;
+        self.editor_left_sidebar_open = true;
+        if tab == EditorLeftTab::Changes {
+            self.reload_git_repo_entries();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_editor_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.editor_right_dock_open = !self.editor_right_dock_open;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn set_editor_left_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
+        self.editor_left_width_px = width_px.clamp(180.0, 460.0);
+        cx.notify();
+    }
+
+    pub fn set_editor_right_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
+        self.editor_right_width_px = width_px.clamp(280.0, 620.0);
+        cx.notify();
+    }
+}
+
+fn read_git_repo_entries(root: Option<&str>) -> (bool, Vec<skarn_git::FileStatus>, Option<String>) {
+    let Some(root_str) = root.filter(|s| !s.trim().is_empty()) else {
+        return (false, Vec::new(), None);
+    };
+    let Ok(repo) = skarn_git::GitRepo::open(Path::new(root_str)) else {
+        return (false, Vec::new(), None);
+    };
+    match repo.status() {
+        Ok(status) => (true, status.entries, status.branch),
+        Err(_) => (true, Vec::new(), None),
+    }
 }
 
 #[cfg(test)]
@@ -2046,5 +2949,19 @@ mod tests {
 
         let blocked = compute_context_metrics(Some(&usage), None, true);
         assert!(!blocked.can_compact);
+    }
+
+    #[test]
+    fn minimal_text_change_handles_ascii_and_multibyte_utf16() {
+        assert!(compute_minimal_text_change("same", "same").is_none());
+
+        let mut s = "line1\n🦀 hello\nline3".to_string();
+        let target = "line1\n🦀 world\nline3";
+        let change = compute_minimal_text_change(&s, target).expect("change");
+        assert_eq!(change.start.line, 1);
+        assert_eq!(change.start.utf16_column, 3); // 🦀 (2 UTF-16) + space (1)
+        assert_eq!(change.replacement, "world");
+        apply_text_changes_to_string(&mut s, &[change]);
+        assert_eq!(s, target);
     }
 }

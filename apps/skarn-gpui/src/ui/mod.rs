@@ -5,6 +5,6 @@ pub mod primitives;
 
 pub use icons::{icon, StudioAssetSource, StudioIcon};
 pub use primitives::{
-    ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioModal, StudioPopover,
-    StudioTextInput,
+    ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioModal,
+    StudioPopover, StudioTextInput,
 };
