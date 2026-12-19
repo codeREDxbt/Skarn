@@ -9,18 +9,20 @@
 //! - Inline Approval Cards visibly outside collapsed drawers (`Approve` / `Deny`)
 //! - First-run onboarding `StudioCallout` when zero providers are configured
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
-    div, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight,
-    ListAlignment, ListState, Render, SharedString, Task, Window,
+    div, img, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight,
+    ListAlignment, ListState, ObjectFit, Render, SharedString, Task, Window,
 };
 use skarn_protocol::{
-    ApprovalNeededDto, DecisionDto, RiskLevelDto, SessionId, SubagentPolicyDto,
-    SubagentTerminalStatus,
+    ApprovalNeededDto, DecisionDto, MessageImageAttachmentDto, RiskLevelDto, SessionId,
+    SubagentPolicyDto, SubagentTerminalStatus,
 };
 
+use crate::image_attachments::{format_byte_size, preview_from_message_dto};
+use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{parse_markdown, render_markdown_blocks};
 use crate::runtime_bridge::{
     build_transcript_items_with_timings, extract_subagent_id_from_tool_result, now_unix_ms,
@@ -28,7 +30,7 @@ use crate::runtime_bridge::{
     TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::ui::{icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon};
 
@@ -39,6 +41,7 @@ pub struct TranscriptView {
     last_item_count: usize,
     last_tail_fingerprint: usize,
     expanded_turns: HashSet<String>,
+    image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
     _copy_reset_task: Task<()>,
 }
@@ -58,6 +61,7 @@ impl TranscriptView {
             last_item_count: 0,
             last_tail_fingerprint: 0,
             expanded_turns: HashSet::new(),
+            image_cache: HashMap::new(),
             copied_key: None,
             _copy_reset_task: Task::ready(()),
         };
@@ -101,6 +105,127 @@ impl TranscriptView {
         })
     }
 
+    fn get_or_decode_image(&mut self, dto: &MessageImageAttachmentDto) -> Option<PreviewImageData> {
+        if let Some(cached) = self.image_cache.get(&dto.id) {
+            return Some(cached.clone());
+        }
+        let decoded = preview_from_message_dto(dto).ok()?;
+        // Bound cache softly if an unusually huge session loads hundreds of images.
+        if self.image_cache.len() >= 128 {
+            if let Some(first_key) = self.image_cache.keys().next().cloned() {
+                self.image_cache.remove(&first_key);
+            }
+        }
+        self.image_cache.insert(dto.id.clone(), decoded.clone());
+        Some(decoded)
+    }
+
+    fn render_user_images(
+        &mut self,
+        images: &[MessageImageAttachmentDto],
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if images.is_empty() {
+            return None;
+        }
+        let mut decoded_items = Vec::with_capacity(images.len());
+        for dto in images {
+            if let Some(preview) = self.get_or_decode_image(dto) {
+                decoded_items.push(preview);
+            }
+        }
+        if decoded_items.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.0))
+                .children(decoded_items.into_iter().map(|preview| {
+                    let id = preview.id.clone();
+                    let click_data = preview.clone();
+                    let popout_data = preview.clone();
+                    let meta_lbl = format!(
+                        "{}×{} · {}",
+                        preview.width,
+                        preview.height,
+                        format_byte_size(preview.byte_size)
+                    );
+                    let group_name = SharedString::from(format!("tx-img-{id}"));
+
+                    div()
+                        .group(group_name.clone())
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tx-thumb-{id}")))
+                                .relative()
+                                .w(px(88.0))
+                                .h(px(66.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(t.well)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .hover(|s| s.border_color(t.pyrite))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let data = click_data.clone();
+                                    this.bridge.update(cx, |b, cx| b.open_lightbox(data, cx));
+                                }))
+                                .child(
+                                    img(preview.render_image.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("tx-popout-{id}")))
+                                        .opacity(0.0)
+                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                        .absolute()
+                                        .top(px(3.0))
+                                        .right(px(3.0))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(RADIUS_1))
+                                        .bg(t.elevated)
+                                        .border_1()
+                                        .border_color(t.grid_major)
+                                        .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let bridge = this.bridge.clone();
+                                            let data = popout_data.clone();
+                                            open_image_preview_window(data, bridge, cx);
+                                        }))
+                                        .child(icon(StudioIcon::PopOut, 10.0, t.ink_bright)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(9.5))
+                                .text_color(t.ink_muted)
+                                .child(meta_lbl),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn tail_fingerprint(items: &[TranscriptItem]) -> usize {
         match items.last() {
             Some(TranscriptItem::AssistantTurn {
@@ -122,7 +247,9 @@ impl TranscriptView {
                     + usize::from(*is_streaming) * 13
                     + error.as_ref().map_or(0, String::len)
             }
-            Some(TranscriptItem::UserMessage { text, .. }) => text.len(),
+            Some(TranscriptItem::UserMessage { text, images, .. }) => {
+                text.len() + images.len() * 17
+            }
             Some(TranscriptItem::ApprovalCard { approval, .. }) => {
                 approval.approval_id.as_str().len()
             }
@@ -930,18 +1057,19 @@ impl TranscriptView {
     }
 
     fn render_item(
-        &self,
+        &mut self,
         item: &TranscriptItem,
         mode: TranscriptViewMode,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let inner: AnyElement = match item {
-            TranscriptItem::UserMessage { id, text } => {
+            TranscriptItem::UserMessage { id, text, images } => {
                 let copy_key = format!("user-{id}");
                 let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
                 let copy_text = text.clone();
                 let group_name = SharedString::from(format!("user-msg-{id}"));
+                let rendered_images = self.render_user_images(images, t, cx);
 
                 div()
                     .w_full()
@@ -955,19 +1083,22 @@ impl TranscriptView {
                             .flex_col()
                             .items_end()
                             .gap(px(4.0))
-                            .child(
-                                div()
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .rounded(px(RADIUS_MD))
-                                    .bg(t.elevated)
-                                    .border_1()
-                                    .border_color(t.grid_minor)
-                                    .text_size(px(13.5))
-                                    .line_height(px(20.0))
-                                    .text_color(t.ink_bright)
-                                    .child(text.clone()),
-                            )
+                            .when_some(rendered_images, |el, strip| el.child(strip))
+                            .when(!text.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(t.elevated)
+                                        .border_1()
+                                        .border_color(t.grid_minor)
+                                        .text_size(px(13.5))
+                                        .line_height(px(20.0))
+                                        .text_color(t.ink_bright)
+                                        .child(text.clone()),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("copy-user-{id}")))

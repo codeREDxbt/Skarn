@@ -1784,6 +1784,39 @@ impl SessionEngine {
         self.store_for_project_root(root.as_deref()).map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_pending_image_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        mime_type: &str,
+        data_base64: &str,
+        name: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<(), String> {
+        let Some(store) = self.store() else {
+            return Ok(());
+        };
+        store
+            .save_image_attachment(
+                session_id,
+                attachment_id,
+                mime_type,
+                data_base64,
+                name,
+                width,
+                height,
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn remove_pending_image_attachment(&self, session_id: &str, attachment_id: &str) {
+        if let Some(store) = self.store() {
+            store.remove_image_attachment(session_id, attachment_id);
+        }
+    }
+
     /// Append one live transcript record. A transient keyring failure queues
     /// the record instead of dropping it; the next successful store access
     /// retries the whole queue in arrival order.
@@ -4281,6 +4314,25 @@ impl SessionEngine {
         let validated_images = validate_attachments(&payload.attachments)?;
         let api_key = self.fetch_api_key()?;
         let mut model = self.resolve_model_for_dispatch(payload.model_id.as_deref())?;
+        let base_url = self.base_url();
+        if !validated_images.is_empty() {
+            if self.trust.effective_local_only() && !is_loopback_base_url(&base_url) {
+                return Err(ProtocolErrorDto {
+                    code: "local_only_blocked".into(),
+                    message: "Local-only mode blocks sending images to cloud endpoints. Switch to a local Ollama vision endpoint or disable local-only mode.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            }
+            if !model.supports_vision && !skarn_ai::infer_vision_support(&model.id) {
+                return Err(ProtocolErrorDto {
+                    code: "vision_unsupported".into(),
+                    message: "Selected model does not support images — switch to a vision model or remove attachments.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            }
+        }
         let workspace_root_opt = self
             .workspace_root
             .lock()
@@ -4292,7 +4344,6 @@ impl SessionEngine {
             .as_ref()
             .and_then(|root| skarn_git::open_repo(root).ok())
             .and_then(|repo| repo.current_branch());
-        let base_url = self.base_url();
         let catalog_snapshot = self.catalog_models();
         let previous_cap = model.tool_capability;
         let check_result = ensure_tool_capability_ready(
@@ -13987,6 +14038,25 @@ mod tests {
             .expect_err(">4 images rejected");
         assert_eq!(err.code, "invalid_attachment");
 
+        state.sessions().set_models_and_connection(
+            vec![Model {
+                id: "test-model".into(),
+                display_name: "Test Vision Model".into(),
+                context_window: Some(128_000),
+                price_per_1k_input: 0.0,
+                price_per_1k_output: 0.0,
+                supports_streaming: true,
+                tool_capability: ToolCapability::Supported,
+                tool_support_status: ToolSupportStatus::Verified,
+                model_category: ModelCategory::Chat,
+                reasoning_capability: skarn_ai::ReasoningCapability::default(),
+                supports_vision: true,
+                available: true,
+                family: "test".into(),
+            }],
+            ConnectionStatus::Connected,
+            Some("test-model".into()),
+        );
         let mut valid_img = send_agent("req-good-img", sess_a.as_str(), "describe image");
         if let FrontendCommand::SendAgent { request, .. } = &mut valid_img {
             request.attachments.push(skarn_protocol::AttachmentDto {
@@ -15327,5 +15397,95 @@ mod tests {
             "Refactor runtime_bridge.rs"
         );
         assert_eq!(derive_session_title("   "), "Image prompt");
+    }
+
+    #[test]
+    fn image_send_blocks_text_only_models_and_cloud_endpoints_under_local_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let mut settings = gateway_settings("https://api.openai.com/v1".into());
+        settings.agent.local_only = true;
+        write_settings_file(&settings_path, &settings);
+
+        let state = desktop_with_settings_path(settings_path.clone());
+        seed_supported_test_model(&state);
+        let sess_id = match state
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
+            .expect("new session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        let img_att = skarn_protocol::AttachmentDto {
+            path: None,
+            kind: AttachmentKindDto::Image,
+            selection: None,
+            label: Some("shot.png".into()),
+            mime_type: Some("image/png".into()),
+            data_base64: Some("iVBORw0KGgo=".into()),
+            name: Some("shot.png".into()),
+            width: Some(1),
+            height: Some(1),
+        };
+
+        // 1. local_only blocks non-loopback cloud image sends immediately.
+        let cloud_err = state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::SendAgent {
+                    request_id: RequestId::new("req-img-local-block").unwrap(),
+                    request: AgentRequestDto {
+                        session_id: sess_id.clone(),
+                        prompt: "describe this".into(),
+                        model_id: Some("test-model".into()),
+                        mode: AgentModeDto::AskBeforeChanges,
+                        reasoning_effort: None,
+                        system_instructions: None,
+                        temperature: None,
+                        editor_context: None,
+                        attachments: vec![img_att.clone()],
+                        context_mentions: Vec::new(),
+                    },
+                },
+            ))
+            .expect_err("local_only must block cloud image send");
+        assert_eq!(cloud_err.code, "local_only_blocked");
+
+        // 2. Local loopback Ollama endpoint is allowed by local_only, so vision check runs.
+        let mut local_settings = gateway_settings("http://127.0.0.1:11434/api/chat".into());
+        local_settings.agent.local_only = true;
+        write_settings_file(&settings_path, &local_settings);
+        let local_state = desktop_with_settings_path(settings_path);
+        seed_supported_test_model(&local_state);
+        let local_sess = match local_state
+            .dispatch_result(envelope(&local_state, FrontendCommand::NewSession))
+            .expect("new local session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        let vision_err = local_state
+            .dispatch(envelope(
+                &local_state,
+                FrontendCommand::SendAgent {
+                    request_id: RequestId::new("req-img-vision-block").unwrap(),
+                    request: AgentRequestDto {
+                        session_id: local_sess,
+                        prompt: "describe this".into(),
+                        model_id: Some("test-model".into()),
+                        mode: AgentModeDto::AskBeforeChanges,
+                        reasoning_effort: None,
+                        system_instructions: None,
+                        temperature: None,
+                        editor_context: None,
+                        attachments: vec![img_att],
+                        context_mentions: Vec::new(),
+                    },
+                },
+            ))
+            .expect_err("text-only model must block image send");
+        assert_eq!(vision_err.code, "vision_unsupported");
     }
 }

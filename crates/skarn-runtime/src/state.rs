@@ -3062,6 +3062,33 @@ impl SkarnRuntime {
 
     /// Update `last_active_surface` in memory immediately and persist to `settings.json`
     /// off the event-loop thread when `persist_settings` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_pending_image_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        mime_type: &str,
+        data_base64: &str,
+        name: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<(), String> {
+        self.sessions.save_pending_image_attachment(
+            session_id,
+            attachment_id,
+            mime_type,
+            data_base64,
+            name,
+            width,
+            height,
+        )
+    }
+
+    pub fn remove_pending_image_attachment(&self, session_id: &str, attachment_id: &str) {
+        self.sessions
+            .remove_pending_image_attachment(session_id, attachment_id);
+    }
+
     pub fn record_surface_focus(&self, surface: AppSurface) {
         let target = surface.as_str().to_owned();
         {

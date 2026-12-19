@@ -54,10 +54,12 @@ pub enum StudioIcon {
     Monitor,
     Tablet,
     Mobile,
+    Image,
+    PopOut,
 }
 
 impl StudioIcon {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 47] = [
         Self::Emblem,
         Self::Sidebar,
         Self::Search,
@@ -103,6 +105,8 @@ impl StudioIcon {
         Self::Monitor,
         Self::Tablet,
         Self::Mobile,
+        Self::Image,
+        Self::PopOut,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -152,6 +156,8 @@ impl StudioIcon {
             Self::Monitor => "icons/monitor.svg",
             Self::Tablet => "icons/tablet.svg",
             Self::Mobile => "icons/mobile.svg",
+            Self::Image => "icons/image.svg",
+            Self::PopOut => "icons/pop-out.svg",
         }
     }
 
@@ -202,6 +208,8 @@ impl StudioIcon {
             Self::Monitor => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="12" height="8" rx="1"/><path d="M 5.5 13.2 L 10.5 13.2 M 8 10.8 L 8 13.2"/></svg>"##,
             Self::Tablet => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="1.8" width="9" height="12.4" rx="1.2"/><circle cx="8" cy="12" r="0.6" fill="currentColor" stroke="none"/></svg>"##,
             Self::Mobile => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.8" y="1.8" width="6.4" height="12.4" rx="1.2"/><path d="M 7.1 12.1 L 8.9 12.1"/></svg>"##,
+            Self::Image => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.2"/><circle cx="5.5" cy="6" r="1.2"/><path d="M 2.5 11.5 L 6.2 7.8 L 9 10.6 L 11 8.6 L 13.5 11.5"/></svg>"##,
+            Self::PopOut => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 9.5 2.5 L 13.5 2.5 L 13.5 6.5"/><path d="M 7 9 L 13.5 2.5"/><path d="M 12 9 L 12 12.5 C 12 13.05 11.55 13.5 11 13.5 L 3.5 13.5 C 2.95 13.5 2.5 13.05 2.5 12.5 L 2.5 5 C 2.5 4.45 2.95 4 3.5 4 L 7 4"/></svg>"##,
         }
     }
 }

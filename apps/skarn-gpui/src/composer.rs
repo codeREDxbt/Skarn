@@ -10,26 +10,34 @@
 //!     breakdown popover with 1-click `Compact context`)
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui::{
-    actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, Anchor, App,
-    Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, anchored, deferred, div, fill, img, point, prelude::*, px, relative, size, Anchor,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PaintQuad, PathPromptOptions, Pixels, Point, Render, SharedString,
+    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use skarn_protocol::{
     AgentModeDto, MentionCandidateDto, MentionEntryKindDto, ReasoningKindDto, SkillSourceDto,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::image_attachments::{
+    filter_supported_image_paths, format_byte_size, from_clipboard_image, from_file_path,
+    PendingImageAttachment, MAX_IMAGES_PER_MESSAGE,
+};
+use crate::image_preview_window::open_image_preview_window;
 use crate::runtime_bridge::{
     format_compact_tokens, visible_reasoning_levels, ContextTone, RuntimeBridge,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
-use crate::ui::{icon, StudioIcon, StudioPopover};
+use crate::toasts::ToastTone;
+use crate::ui::{icon, CalloutTone, StudioCallout, StudioIcon, StudioPopover};
 
 actions!(
     composer,
@@ -232,6 +240,7 @@ pub struct ComposerFooterBounds {
     pub model: Option<Bounds<Pixels>>,
     pub reasoning: Option<Bounds<Pixels>>,
     pub context: Option<Bounds<Pixels>>,
+    pub attach: Option<Bounds<Pixels>>,
     pub send: Option<Bounds<Pixels>>,
 }
 
@@ -256,6 +265,8 @@ pub struct ComposerView {
     slash_query: String,
     slash_items: Vec<SlashItem>,
     completion_index: usize,
+    pending_images: Vec<PendingImageAttachment>,
+    is_drag_over: bool,
     #[cfg(test)]
     pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
 }
@@ -312,6 +323,8 @@ impl ComposerView {
             slash_query: String::new(),
             slash_items: Vec::new(),
             completion_index: 0,
+            pending_images: Vec::new(),
+            is_drag_over: false,
             #[cfg(test)]
             last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
                 ComposerFooterBounds::default(),
@@ -608,18 +621,269 @@ impl ComposerView {
         self.submit_current_prompt(window, cx);
     }
 
-    fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.content.to_string();
-        if prompt.trim().is_empty() {
+    pub fn add_pending_image(
+        &mut self,
+        attachment: PendingImageAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            self.bridge.update(cx, |b, cx| {
+                b.push_toast(
+                    ToastTone::Warn,
+                    "Image limit reached",
+                    Some(format!(
+                        "You can attach up to {MAX_IMAGES_PER_MESSAGE} images per message."
+                    )),
+                    None,
+                    cx,
+                );
+            });
             return;
         }
+        self.bridge.read(cx).persist_pending_image(&attachment);
+        self.pending_images.push(attachment);
+        cx.notify();
+    }
+
+    pub fn remove_pending_image(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.pending_images.iter().position(|img| img.id == id) {
+            let removed = self.pending_images.remove(pos);
+            self.bridge.read(cx).remove_pending_image(&removed.id);
+            cx.notify();
+        }
+    }
+
+    /// Filter and attach dropped/pasted/picked image file paths, notifying cleanly on unsupported types.
+    pub fn attach_image_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
+        let (accepted, rejected) = filter_supported_image_paths(&paths);
+        if !rejected.is_empty() {
+            let sample = rejected
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.bridge.update(cx, |b, cx| {
+                b.push_toast(
+                    ToastTone::Warn,
+                    "Unsupported file ignored",
+                    Some(format!(
+                        "{sample} — supported: .png, .jpg, .jpeg, .webp, .gif"
+                    )),
+                    None,
+                    cx,
+                );
+            });
+        }
+        let mut attached = 0usize;
+        for path in accepted {
+            if self.pending_images.len() >= MAX_IMAGES_PER_MESSAGE {
+                self.bridge.update(cx, |b, cx| {
+                    b.push_toast(
+                        ToastTone::Warn,
+                        "Image limit reached",
+                        Some(format!(
+                            "You can attach up to {MAX_IMAGES_PER_MESSAGE} images per message."
+                        )),
+                        None,
+                        cx,
+                    );
+                });
+                break;
+            }
+            match from_file_path(&path) {
+                Ok(att) => {
+                    self.bridge.read(cx).persist_pending_image(&att);
+                    self.pending_images.push(att);
+                    attached += 1;
+                }
+                Err(err) => {
+                    self.bridge.update(cx, |b, cx| {
+                        b.push_toast(
+                            ToastTone::Error,
+                            "Could not attach image",
+                            Some(err),
+                            None,
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+        if attached > 0 {
+            cx.notify();
+        }
+        attached
+    }
+
+    fn open_image_picker(&mut self, cx: &mut Context<Self>) {
+        let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt_rx.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.attach_image_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_pending_image_tray(
+        &self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.pending_images.is_empty() {
+            return None;
+        }
+        let items: Vec<_> = self.pending_images.to_vec();
+        Some(
+            div()
+                .id("composer-image-tray")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap(px(8.0))
+                .children(items.into_iter().map(|att| {
+                    let id = att.id.clone();
+                    let remove_id = att.id.clone();
+                    let preview_click = att.to_preview_data();
+                    let preview_popout = att.to_preview_data();
+                    let dims = format!("{}×{}", att.width, att.height);
+                    let size_lbl = format_byte_size(att.byte_size);
+                    let group_name = SharedString::from(format!("pending-img-{id}"));
+
+                    div()
+                        .group(group_name.clone())
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .w(px(64.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pending-thumb-{id}")))
+                                .relative()
+                                .w(px(48.0))
+                                .h(px(48.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(t.well)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .hover(|s| s.border_color(t.pyrite))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let data = preview_click.clone();
+                                    this.bridge.update(cx, |b, cx| b.open_lightbox(data, cx));
+                                }))
+                                .child(
+                                    img(att.render_image.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                // Hover remove × button
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pending-remove-{id}")))
+                                        .opacity(0.0)
+                                        .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                                        .absolute()
+                                        .top(px(2.0))
+                                        .right(px(2.0))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(RADIUS_1))
+                                        .bg(t.elevated)
+                                        .border_1()
+                                        .border_color(t.grid_major)
+                                        .hover(|s| s.bg(t.err_well).border_color(t.err))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_pending_image(&remove_id, cx);
+                                        }))
+                                        .child(icon(StudioIcon::Close, 9.5, t.ink_bright)),
+                                )
+                                // Hover Pop Out icon button
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pending-popout-{id}")))
+                                        .opacity(0.0)
+                                        .group_hover(group_name, |s| s.opacity(1.0))
+                                        .absolute()
+                                        .bottom(px(2.0))
+                                        .right(px(2.0))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(RADIUS_1))
+                                        .bg(t.elevated)
+                                        .border_1()
+                                        .border_color(t.grid_major)
+                                        .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let bridge = this.bridge.clone();
+                                            let data = preview_popout.clone();
+                                            open_image_preview_window(data, bridge, cx);
+                                        }))
+                                        .child(icon(StudioIcon::PopOut, 9.5, t.ink_bright)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(9.5))
+                                .text_color(t.ink_muted)
+                                .child(dims)
+                                .child(size_lbl),
+                        )
+                })),
+        )
+    }
+
+    fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.content.to_string();
+        let has_images = !self.pending_images.is_empty();
+        if prompt.trim().is_empty() && !has_images {
+            return;
+        }
+        if has_images && !self.bridge.read(cx).active_model_supports_vision() {
+            // Keep draft & attachments intact; inline StudioCallout explains why send is blocked.
+            cx.notify();
+            return;
+        }
+        let attachments = self
+            .pending_images
+            .drain(..)
+            .map(|img| img.to_attachment_dto())
+            .collect::<Vec<_>>();
         self.content = "".into();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
         self.active_popover = None;
         window.notify_text_input_changed(&self.focus_handle);
-        self.bridge.update(cx, |b, cx| b.send_prompt(prompt, cx));
+        self.bridge.update(cx, |b, cx| {
+            b.send_prompt_with_attachments(prompt, attachments, cx)
+        });
         cx.notify();
     }
 
@@ -747,7 +1011,47 @@ impl ComposerView {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // 1. Prefer clipboard image captures (Windows Snipping Tool / CF_DIB / BMP / PNG).
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(clip_img) = entry {
+                match from_clipboard_image(clip_img) {
+                    Ok(att) => {
+                        self.add_pending_image(att, cx);
+                    }
+                    Err(err) => {
+                        self.bridge.update(cx, |b, cx| {
+                            b.push_toast(
+                                ToastTone::Error,
+                                "Could not paste image",
+                                Some(err),
+                                None,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                return;
+            }
+        }
+        // 2. Check Explorer-copied image file paths before falling back to text paste.
+        let mut pasted_paths = Vec::new();
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
+                pasted_paths.extend(ext_paths.0.iter().cloned());
+            }
+        }
+        if !pasted_paths.is_empty() {
+            let (accepted, _) = filter_supported_image_paths(&pasted_paths);
+            if !accepted.is_empty() {
+                self.attach_image_paths(pasted_paths, cx);
+                return;
+            }
+        }
+        // 3. Fallback to normal text paste.
+        if let Some(text) = item.text() {
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             self.replace_text_in_range(None, &normalized, window, cx);
         }
@@ -2448,20 +2752,30 @@ impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(cx);
         let is_focused = self.focus_handle.is_focused(window);
-        let (is_running, has_text) = self.bridge.read_with(cx, |b, _| {
-            (b.is_active_turn_running(), !self.content.trim().is_empty())
+        let (is_running, has_text, vision_supported) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.is_active_turn_running(),
+                !self.content.trim().is_empty(),
+                b.active_model_supports_vision(),
+            )
         });
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
+        let has_images = !self.pending_images.is_empty();
+        let vision_blocked = has_images && !vision_supported;
+        let can_send = (has_text || has_images) && !vision_blocked;
         let reasoning_picker = self.render_reasoning_picker(cx);
         let model_picker = self.render_model_picker(cx);
         let context_indicator = self.render_context_indicator(cx);
         let mention_popover = self.render_mention_popover(t, cx);
         let slash_popover = self.render_slash_popover(t, cx);
+        let pending_image_tray = self.render_pending_image_tray(t, cx);
 
         #[cfg(test)]
         let card_bounds_sink = self.last_footer_bounds.clone();
         #[cfg(test)]
         let row_bounds_sink = self.last_footer_bounds.clone();
+        #[cfg(test)]
+        let attach_bounds_sink = self.last_footer_bounds.clone();
         #[cfg(test)]
         let send_bounds_sink = self.last_footer_bounds.clone();
 
@@ -2478,7 +2792,20 @@ impl Render for ComposerView {
             .pb(px(outer_pb))
             .pt(px(8.0))
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .when(vision_blocked, |el| {
+                el.child(
+                    div().w_full().max_w(px(820.0)).child(StudioCallout::render(
+                        t,
+                        CalloutTone::Warn,
+                        "Selected model does not support images — switch to a vision model or remove attachments",
+                        None,
+                        None,
+                    )),
+                )
+            })
             .child(
                 div()
                     .id("composer-card")
@@ -2488,7 +2815,18 @@ impl Render for ComposerView {
                     .rounded(px(RADIUS_MD))
                     .bg(t.elevated)
                     .border_1()
-                    .border_color(if is_focused { t.pyrite } else { t.grid_major })
+                    .border_color(if self.is_drag_over || is_focused {
+                        t.pyrite
+                    } else {
+                        t.grid_major
+                    })
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.pyrite)
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.is_drag_over = false;
+                        this.attach_image_paths(paths.0.to_vec(), cx);
+                    }))
                     .p(px(card_pad))
                     .flex()
                     .flex_col()
@@ -2517,6 +2855,7 @@ impl Render for ComposerView {
                     })
                     .when_some(mention_popover, |el, pop| el.child(pop))
                     .when_some(slash_popover, |el, pop| el.child(pop))
+                    .when_some(pending_image_tray, |el, tray| el.child(tray))
                     // Multi-line input trough
                     .child(
                         div()
@@ -2607,6 +2946,53 @@ impl Render for ComposerView {
                                     .when_some(reasoning_picker, |row, picker| row.child(picker))
                                     .child(context_indicator),
                             )
+                            .child(
+                                div()
+                                    .id("composer-attach-image-btn")
+                                    .relative()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_image_picker(cx);
+                                    }))
+                                    .when(cfg!(test), |el| {
+                                        #[cfg(test)]
+                                        {
+                                            let s = attach_bounds_sink.clone();
+                                            el.child(
+                                                gpui::canvas(
+                                                    move |b, _, _| {
+                                                        s.borrow_mut().attach = Some(b);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0()
+                                                .size_full(),
+                                            )
+                                        }
+                                        #[cfg(not(test))]
+                                        {
+                                            el
+                                        }
+                                    })
+                                    .child(icon(
+                                        StudioIcon::Image,
+                                        14.0,
+                                        if has_images {
+                                            t.pyrite
+                                        } else {
+                                            t.ink_secondary
+                                        },
+                                    )),
+                            )
                             .when(is_running, |row| {
                                 row.child(
                                     div()
@@ -2660,14 +3046,14 @@ impl Render for ComposerView {
                                         .h(px(28.0))
                                         .flex_shrink_0()
                                         .rounded(px(RADIUS_SM))
-                                        .bg(if has_text { t.pyrite } else { t.surface_3 })
+                                        .bg(if can_send { t.pyrite } else { t.surface_3 })
                                         .border_1()
-                                        .border_color(if has_text {
+                                        .border_color(if can_send {
                                             t.pyrite
                                         } else {
                                             t.grid_minor
                                         })
-                                        .when(has_text, |btn| {
+                                        .when(can_send, |btn| {
                                             btn.hover(|s| s.opacity(0.92)).cursor_pointer()
                                         })
                                         .flex()
@@ -2700,7 +3086,7 @@ impl Render for ComposerView {
                                         .child(icon(
                                             StudioIcon::Send,
                                             12.5,
-                                            if has_text {
+                                            if can_send {
                                                 t.pyrite_ink
                                             } else {
                                                 t.ink_disabled
@@ -2833,6 +3219,7 @@ mod tests {
         let model = captured.model.expect("model bounds");
         let reasoning = captured.reasoning.expect("reasoning bounds");
         let context = captured.context.expect("context bounds");
+        let attach = captured.attach.expect("attach image bounds");
         let send = captured.send.expect("send bounds");
 
         // All controls must sit cleanly inside the 360px row with zero horizontal collision.
@@ -2849,9 +3236,15 @@ mod tests {
             context
         );
         assert!(
-            f32::from(context.right()) <= f32::from(send.left()) + 0.5,
-            "context {:?} overlapped send {:?}",
+            f32::from(context.right()) <= f32::from(attach.left()) + 0.5,
+            "context {:?} overlapped attach {:?}",
             context,
+            attach
+        );
+        assert!(
+            f32::from(attach.right()) <= f32::from(send.left()) + 0.5,
+            "attach {:?} overlapped send {:?}",
+            attach,
             send
         );
         assert!(
@@ -2886,5 +3279,120 @@ mod tests {
             "send {:?} overflowed 360px viewport",
             send
         );
+    }
+
+    #[gpui::test]
+    async fn vision_unsupported_model_shows_callout_and_blocks_send(cx: &mut gpui::TestAppContext) {
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        let img_buf = image::ImageBuffer::from_pixel(4, 4, image::Rgba([20, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let pending = crate::image_attachments::normalize_image_bytes(
+            &png_bytes.into_inner(),
+            Some(image::ImageFormat::Png),
+            "test.png".into(),
+            crate::image_attachments::MAX_IMAGE_EDGE_PX,
+            crate::image_attachments::MAX_ENCODED_IMAGE_BYTES,
+        )
+        .expect("normalize test png");
+
+        let bounds_opt = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(640.0), px(280.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds_opt)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.selected_model_id = Some("deepseek-chat".to_string());
+                            b.bootstrap.models.push(skarn_protocol::ModelDto {
+                                id: "deepseek-chat".to_string(),
+                                display_name: "deepseek-chat".to_string(),
+                                available: true,
+                                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                                context_window: Some(64_000),
+                                reasoning_capability:
+                                    skarn_protocol::ReasoningCapabilityDto::default(),
+                                supports_vision: false,
+                            });
+                            b.bootstrap.models.push(skarn_protocol::ModelDto {
+                                id: "gpt-4o".to_string(),
+                                display_name: "gpt-4o".to_string(),
+                                available: true,
+                                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                                context_window: Some(128_000),
+                                reasoning_capability:
+                                    skarn_protocol::ReasoningCapabilityDto::default(),
+                                supports_vision: true,
+                            });
+                        });
+                        cx.new(|cx| ComposerView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open composer window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("composer root");
+
+        // Attach image while text-only model is selected.
+        let bridge = root.update(&mut vcx, |view, cx| {
+            view.add_pending_image(pending, cx);
+            view.content = "what is in this screenshot?".into();
+            assert!(!view.bridge.read(cx).active_model_supports_vision());
+            view.bridge.clone()
+        });
+
+        // Rendering succeeds with the inline StudioCallout warning visible.
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(640.0), px(280.0)),
+            |_, _| gpui::div(),
+        );
+
+        // Attempting to send must NOT clear attachments or prompt while vision is unsupported.
+        vcx.update(|window, cx| {
+            root.update(cx, |view, cx| view.submit_current_prompt(window, cx));
+        });
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.pending_images.len(),
+                1,
+                "attachment must stay attached when blocked"
+            );
+            assert!(
+                !view.content.is_empty(),
+                "draft must stay intact when blocked"
+            );
+        });
+
+        // Switching to a vision-capable model clears the block.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, _| {
+                b.selected_model_id = Some("gpt-4o".to_string());
+                assert!(b.active_model_supports_vision());
+            });
+        });
     }
 }

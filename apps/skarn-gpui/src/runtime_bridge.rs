@@ -14,13 +14,14 @@ use serde::{Deserialize, Serialize};
 use skarn_protocol::{
     ActionClassDto, AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto,
     AgentTimelineEventDto, AgentsSnapshotDto, ApiKeyStatusDto, ApprovalId, ApprovalNeededDto,
-    BootstrapState, BufferId, BufferSnapshotDto, CommandResultDto, DecisionDto, DecisionTraceDto,
-    DiagnosticDto, DiagnosticSeverity, FileTreeDto, FrontendCommand, FrontendEvent, GitStatusDto,
-    LspServerStateDto, MentionCandidateDto, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto,
-    ReasoningKindDto, RequestEnvelope, RequestId, ScopedGrantDto, SessionId, SettingsPatchDto,
-    SkillSourceDto, StartupMode, SubagentActivityDto, SubagentPolicyDto, SubagentTerminalStatus,
-    TextChange, TextPosition, WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto,
-    WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
+    AttachmentDto, BootstrapState, BufferId, BufferSnapshotDto, CommandResultDto, DecisionDto,
+    DecisionTraceDto, DiagnosticDto, DiagnosticSeverity, FileTreeDto, FrontendCommand,
+    FrontendEvent, GitStatusDto, LspServerStateDto, MentionCandidateDto, MessageImageAttachmentDto,
+    ModelDto, ProtocolErrorDto, ReasoningCapabilityDto, ReasoningKindDto, RequestEnvelope,
+    RequestId, ScopedGrantDto, SessionId, SettingsPatchDto, SkillSourceDto, StartupMode,
+    SubagentActivityDto, SubagentPolicyDto, SubagentTerminalStatus, TextChange, TextPosition,
+    WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto, WorkflowStatus, WorkspacePath,
+    PROTOCOL_VERSION,
 };
 pub use skarn_runtime::sessions::{derive_session_title, is_placeholder_session_title};
 use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
@@ -1285,6 +1286,7 @@ pub enum TranscriptItem {
     UserMessage {
         id: String,
         text: String,
+        images: Vec<MessageImageAttachmentDto>,
     },
     AssistantTurn {
         id: String,
@@ -1322,6 +1324,7 @@ pub fn build_transcript_items_with_timings(
     struct UserTurnSlot {
         user_id: String,
         user_text: String,
+        images: Vec<MessageImageAttachmentDto>,
         durable_assistant: Vec<(String, String)>,
         events: Vec<AgentTimelineEventDto>,
     }
@@ -1336,6 +1339,7 @@ pub fn build_transcript_items_with_timings(
                 slots.push(UserTurnSlot {
                     user_id: msg.message_id.as_str().to_string(),
                     user_text: msg.text.clone(),
+                    images: msg.images.clone(),
                     durable_assistant: Vec::new(),
                     events: Vec::new(),
                 });
@@ -1767,6 +1771,7 @@ pub fn build_transcript_items_with_timings(
         items.push(TranscriptItem::UserMessage {
             id: slot.user_id.clone(),
             text: slot.user_text,
+            images: slot.images,
         });
         let is_last_slot = idx + 1 == slot_count && trailing_events.is_empty();
         if let Some(item) = build_single_assistant_turn(
@@ -2333,11 +2338,10 @@ pub struct RuntimeBridge {
     pub decision_traces: Vec<DecisionTraceDto>,
     pub live_browser_open: bool,
     pub pending_composer_context: Option<String>,
-    /// Cumulative wall-clock timing per `(session_id, turn_id)` so multi-round turns
-    /// tick continuously rather than resetting per round.
     pub turn_timings: HashMap<SessionId, HashMap<String, TurnTiming>>,
     active_turn_anchor: HashMap<SessionId, (String, u64)>,
     pending_turn_start_ms: HashMap<SessionId, u64>,
+    pub lightbox_image: Option<crate::image_preview_window::PreviewImageData>,
 
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
@@ -2675,6 +2679,7 @@ impl RuntimeBridge {
             turn_timings: HashMap::new(),
             active_turn_anchor: HashMap::new(),
             pending_turn_start_ms: HashMap::new(),
+            lightbox_image: None,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
@@ -3470,6 +3475,53 @@ impl RuntimeBridge {
         self.available_models().into_iter().find(|m| m.id == id)
     }
 
+    /// True when the active model supports multimodal image inputs.
+    /// Honors explicit provider metadata (`ModelDto::supports_vision`) when
+    /// available and falls back to `skarn_ai::reasoning::infer_vision_support`.
+    pub fn active_model_supports_vision(&self) -> bool {
+        if let Some(model) = self.active_model() {
+            return model.supports_vision || skarn_ai::reasoning::infer_vision_support(&model.id);
+        }
+        self.effective_model_id()
+            .is_some_and(|id| skarn_ai::reasoning::infer_vision_support(&id))
+    }
+
+    pub fn open_lightbox(
+        &mut self,
+        data: crate::image_preview_window::PreviewImageData,
+        cx: &mut Context<Self>,
+    ) {
+        self.lightbox_image = Some(data);
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox_image.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn persist_pending_image(&self, att: &crate::image_attachments::PendingImageAttachment) {
+        if let Some(sid) = self.active_session_id.as_ref() {
+            let _ = self.runtime.save_pending_image_attachment(
+                sid.as_str(),
+                &att.id,
+                &att.mime_type,
+                &att.data_base64,
+                Some(att.name.clone()),
+                Some(att.width),
+                Some(att.height),
+            );
+        }
+    }
+
+    pub fn remove_pending_image(&self, attachment_id: &str) {
+        if let Some(sid) = self.active_session_id.as_ref() {
+            self.runtime
+                .remove_pending_image_attachment(sid.as_str(), attachment_id);
+        }
+    }
+
     pub fn effective_model_id(&self) -> Option<String> {
         self.active_session()
             .and_then(|s| s.model_id.clone())
@@ -3852,8 +3904,30 @@ impl RuntimeBridge {
     }
 
     pub fn send_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.send_prompt_with_attachments(prompt, Vec::new(), cx);
+    }
+
+    pub fn send_prompt_with_attachments(
+        &mut self,
+        prompt: String,
+        attachments: Vec<AttachmentDto>,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = prompt.trim();
-        if trimmed.is_empty() {
+        let has_images = attachments
+            .iter()
+            .any(|a| a.kind == skarn_protocol::AttachmentKindDto::Image);
+        if trimmed.is_empty() && !has_images {
+            return;
+        }
+        if has_images && !self.active_model_supports_vision() {
+            self.push_toast(
+                ToastTone::Warn,
+                "Model does not support images",
+                Some("Switch to a vision model or remove attachments.".to_string()),
+                None,
+                cx,
+            );
             return;
         }
         let session_id = match self.active_session_id.clone() {
@@ -3898,7 +3972,7 @@ impl RuntimeBridge {
                     system_instructions: None,
                     temperature: None,
                     editor_context: None,
-                    attachments: Vec::new(),
+                    attachments,
                     context_mentions: Vec::new(),
                 },
             },

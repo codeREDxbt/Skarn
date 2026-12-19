@@ -7,6 +7,8 @@ mod diff_view;
 mod editor_window;
 mod explorer_pane;
 mod git_pane;
+mod image_attachments;
+mod image_preview_window;
 mod inspector_pane;
 mod live_browser;
 mod markdown;
@@ -26,8 +28,9 @@ mod workflows_pane;
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    Global, KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, img, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClipboardItem, Context,
+    Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Global, KeyBinding, ObjectFit,
+    Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
 use skarn_runtime::{AppSurface, SkarnRuntime};
@@ -36,16 +39,19 @@ use composer::ComposerView;
 use decisions_pane::DecisionsPaneView;
 use editor_window::EditorWindow;
 use git_pane::GitPaneView;
+use image_preview_window::{open_image_preview_window, ImagePreviewWindow, PreviewImageData};
 use inspector_pane::InspectorPaneView;
 use runtime_bridge::{BottomDockTab, RuntimeBridge, SettingsTab, StartupSurface};
 use settings_modal::SettingsModalView;
 use sidebar::SidebarView;
 use terminal_pane::TerminalPaneView;
-use theme::{StudioTheme, FONT_UI, RADIUS_SM};
+use theme::{tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_SM};
 use titlebar::TitlebarView;
 use toasts::render_toast_stack;
 use transcript::TranscriptView;
-use ui::{icon, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon};
+use ui::{
+    icon, ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon,
+};
 use workflows_pane::WorkflowsPaneView;
 
 /// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
@@ -66,6 +72,7 @@ impl Global for AppServices {}
 pub struct WindowRegistry {
     pub agents: Option<WindowHandle<AgentsWindow>>,
     pub editor: Option<WindowHandle<EditorWindow>>,
+    pub preview_windows: Vec<WindowHandle<ImagePreviewWindow>>,
 }
 
 impl Global for WindowRegistry {}
@@ -92,6 +99,14 @@ pub fn clear_agents_window_handle(cx: &mut App) {
 pub fn clear_editor_window_handle(cx: &mut App) {
     if cx.try_global::<WindowRegistry>().is_some() {
         cx.global_mut::<WindowRegistry>().editor = None;
+    }
+}
+
+pub fn remove_preview_window_handle(handle: AnyWindowHandle, cx: &mut App) {
+    if cx.try_global::<WindowRegistry>().is_some() {
+        cx.global_mut::<WindowRegistry>()
+            .preview_windows
+            .retain(|existing| AnyWindowHandle::from(*existing) != handle);
     }
 }
 
@@ -431,7 +446,181 @@ impl AgentsWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bridge.read(cx).lightbox_image.is_some() {
+            self.bridge.update(cx, |b, cx| b.close_lightbox(cx));
+            return;
+        }
         self.bridge.update(cx, |b, cx| b.close_settings(cx));
+    }
+
+    fn render_lightbox_overlay(
+        &mut self,
+        data: PreviewImageData,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let meta = data.metadata_label();
+        let filename = data.filename.clone();
+        let popout_data = data.clone();
+        let copy_data = data.clone();
+
+        div()
+            .id("agents-image-lightbox")
+            .absolute()
+            .inset_0()
+            .bg(t.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(28.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| b.close_lightbox(cx));
+            }))
+            .child(
+                div()
+                    .id("agents-image-lightbox-card")
+                    .w_full()
+                    .max_w(px(920.0))
+                    .max_h(px(720.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_major)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .bg(t.surface)
+                            .border_b_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(icon(StudioIcon::Image, 13.0, t.ink_muted))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.ink_bright)
+                                            .child(filename),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(10.5))
+                                            .text_color(t.ink_muted)
+                                            .child(meta),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        StudioButton::new(
+                                            "lightbox-copy-btn",
+                                            "Copy Image",
+                                            t,
+                                            ButtonVariant::Ghost,
+                                            Some(StudioIcon::Copy),
+                                            false,
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_image(
+                                                    &copy_data.to_clipboard_image(),
+                                                ));
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.push_toast(
+                                                        toasts::ToastTone::Ok,
+                                                        "Image copied",
+                                                        None,
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "lightbox-popout-btn",
+                                            "Pop Out",
+                                            t,
+                                            ButtonVariant::Accent,
+                                            Some(StudioIcon::PopOut),
+                                            false,
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let bridge = this.bridge.clone();
+                                                let data = popout_data.clone();
+                                                this.bridge
+                                                    .update(cx, |b, cx| b.close_lightbox(cx));
+                                                open_image_preview_window(data, bridge, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("lightbox-close-btn")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bridge
+                                                    .update(cx, |b, cx| b.close_lightbox(cx));
+                                            }))
+                                            .child(icon(StudioIcon::Close, 12.0, t.ink_secondary)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(px(240.0))
+                            .max_h(px(640.0))
+                            .bg(t.well)
+                            .p(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(data.render_image.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -456,18 +645,27 @@ impl Render for AgentsWindow {
             });
         }
 
-        let (t, sidebar_open, inspector_open, drawer_open, settings_open, last_error, toast_items) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.theme(),
-                    b.sidebar_open,
-                    b.inspector_open,
-                    b.agents_bottom_drawer_open,
-                    b.settings_open,
-                    b.last_error.clone(),
-                    b.toasts.items().to_vec(),
-                )
-            });
+        let (
+            t,
+            sidebar_open,
+            inspector_open,
+            drawer_open,
+            settings_open,
+            last_error,
+            toast_items,
+            lightbox_image,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme(),
+                b.sidebar_open,
+                b.inspector_open,
+                b.agents_bottom_drawer_open,
+                b.settings_open,
+                b.last_error.clone(),
+                b.toasts.items().to_vec(),
+                b.lightbox_image.clone(),
+            )
+        });
         let bridge_dismiss = self.bridge.clone();
         let bridge_hover = self.bridge.clone();
         let toast_layer = render_toast_stack(
@@ -528,12 +726,23 @@ impl Render for AgentsWindow {
                     .when(sidebar_open, |row| row.child(self.sidebar.clone()))
                     .child(
                         div()
+                            .id("agents-chat-drop-surface")
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
+                            .border_1()
+                            .border_color(t.ground)
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                style.border_color(t.pyrite)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                let dropped = paths.0.to_vec();
+                                this.composer
+                                    .update(cx, |c, cx| c.attach_image_paths(dropped, cx));
+                            }))
                             .child(self.transcript.clone())
                             .child(self.composer.clone())
                             .when(drawer_open, |col| {
@@ -544,6 +753,9 @@ impl Render for AgentsWindow {
             )
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
+            })
+            .when_some(lightbox_image, |root, data| {
+                root.child(self.render_lightbox_overlay(data, t, cx))
             })
             .when_some(toast_layer, |root, el| root.child(el))
     }
@@ -562,6 +774,7 @@ fn register_global_keybindings(cx: &mut App) {
         KeyBinding::new("escape", CloseSettings, Some("AgentsWorkspace")),
     ]);
     composer::register_keybindings(cx);
+    image_preview_window::register_keybindings(cx);
     code_editor::register_editor_keybindings(cx);
     editor_window::register_editor_window_keybindings(cx);
     explorer_pane::register_quick_open_keybindings(cx);
@@ -1477,5 +1690,106 @@ mod tests {
             bridge_ref = Some(bridge);
         });
         assert!(bridge_ref.is_some());
+    }
+
+    #[gpui::test]
+    async fn opening_and_closing_image_preview_window_leaves_agents_window_open(
+        cx: &mut TestAppContext,
+    ) {
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        let img_buf = image::ImageBuffer::from_pixel(8, 8, image::Rgba([90, 150, 210, 255]));
+        image::DynamicImage::ImageRgba8(img_buf)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let preview = image_attachments::normalize_image_bytes(
+            &png_bytes.into_inner(),
+            Some(image::ImageFormat::Png),
+            "popout.png".into(),
+            image_attachments::MAX_IMAGE_EDGE_PX,
+            image_attachments::MAX_ENCODED_IMAGE_BYTES,
+        )
+        .expect("normalize")
+        .to_preview_data();
+
+        let (bridge, agents_handle) = cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            init_app_globals(runtime, false, cx);
+            let bridge = cx.global::<AppServices>().bridge.clone();
+            let bridge_for_win = bridge.clone();
+            let handle = cx.open_window(Default::default(), move |_, cx| {
+                let root = cx.new(|cx| AgentsWindow::new(bridge_for_win, cx));
+                cx.observe_release(&root, |_, cx| clear_agents_window_handle(cx))
+                    .detach();
+                root
+            });
+            (bridge, handle)
+        });
+        let agents_window = agents_handle.await.expect("open agents window");
+        cx.update(|cx| {
+            cx.global_mut::<WindowRegistry>().agents = Some(agents_window);
+        });
+
+        let preview_handle = cx
+            .update(|cx| {
+                let options = image_preview_window::preview_window_options(&preview, cx);
+                let bridge_for_prev = bridge.clone();
+                let data = preview.clone();
+                cx.open_window(options, move |window, cx| {
+                    let root = cx.new(|cx| ImagePreviewWindow::new(data, bridge_for_prev, cx));
+                    let any = window.window_handle();
+                    cx.observe_release(&root, move |_, cx| {
+                        remove_preview_window_handle(any, cx);
+                    })
+                    .detach();
+                    root
+                })
+            })
+            .await
+            .expect("open preview window");
+
+        cx.update(|cx| {
+            image_preview_window::register_preview_handle(preview_handle, cx);
+            let reg = cx.global::<WindowRegistry>();
+            assert!(reg.agents.is_some());
+            assert_eq!(reg.preview_windows.len(), 1);
+        });
+
+        // Closing the preview window removes ONLY its handle; AgentsWindow remains alive & responsive.
+        cx.update(|cx| {
+            let _ = preview_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let reg = cx.global::<WindowRegistry>();
+            assert!(
+                reg.preview_windows.is_empty(),
+                "preview window handle must be cleared on close"
+            );
+            assert!(
+                reg.agents.is_some(),
+                "closing ImagePreviewWindow must never close AgentsWindow"
+            );
+        });
+
+        // Confirm AgentsWindow is still responsive.
+        let agents_alive = cx.update(|cx| {
+            agents_window
+                .update(cx, |win, _, cx| {
+                    win.bridge.update(cx, |b, cx| b.toggle_sidebar(cx));
+                })
+                .is_ok()
+        });
+        assert!(agents_alive, "AgentsWindow must remain responsive");
     }
 }

@@ -27,9 +27,12 @@ uuid.workspace = true
 unicode-segmentation = "1.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 vt100 = "0.18"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]
 wry = "0.58"
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

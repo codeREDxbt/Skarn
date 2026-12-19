@@ -898,6 +898,18 @@ impl AgentSessionStore {
         Some(validated.to_data_url())
     }
 
+    /// Remove a previously persisted image attachment file (best-effort cleanup
+    /// when a pending composer attachment is removed before sending).
+    pub fn remove_image_attachment(&self, session_id: &str, attachment_id: &str) {
+        if validate_safe_id("attachment", attachment_id).is_err() {
+            return;
+        }
+        if let Ok(dir) = self.session_dir(session_id) {
+            let path = dir.join("attachments").join(format!("{attachment_id}.b64"));
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// Load one session, or `None` when it does not exist.
     pub fn load(&self, session_id: &str) -> Result<Option<LoadedAgentSession>, SkarnError> {
         let Some(mut state) = self.load_state(session_id)? else {
