@@ -62,17 +62,14 @@ apps/
 crates/
   skarn-core/          Ropey text buffer, positions, and core error/path primitives
   skarn-fs/            Gitignore-aware file tree, fuzzy finder, and workspace search
-  skarn-editor/        Native editor state and text-manipulation primitives
   skarn-lsp/           Async LSP actor client (Rust & TypeScript)
   skarn-git/           Vendored libgit2 (git2) status, diffs, branches, and staging
   skarn-ai/            BYOK streaming client, agent turn loop, compaction, and catalogs
   skarn-decision/      Deterministic decision FSM, risk gating, CAS checkpoints, and rules
   skarn-workflow/      Sandboxed JS workflow runner with phase/token/cost accounting
-  skarn-protocol/      Versioned Rust <-> TypeScript IPC contracts and DTOs
+  skarn-protocol/      Versioned backend DTOs and command/event contracts
   skarn-settings/      Config persistence and Windows Credential Manager keyring store
-  skarn-tokens/        Typed Rust mirror of the Studio v3 design token system
-  skarn-ui/            Native egui UI layer
-  skarn-app/           Shared desktop runtime wiring and state management
+  skarn-runtime/       Shell-agnostic runtime host powering skarn-gpui
 installer/             Inno Setup script (skarn.iss) and staging batch scripts
 scripts/               Release metadata and CI validation helpers
 ```

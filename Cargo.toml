@@ -3,14 +3,10 @@ resolver = "2"
 members = [
     "crates/skarn-core",
     "crates/skarn-fs",
-    "crates/skarn-editor",
     "crates/skarn-lsp",
     "crates/skarn-git",
     "crates/skarn-ai",
     "crates/skarn-settings",
-    "crates/skarn-tokens",
-    "crates/skarn-ui",
-    "crates/skarn-app",
     "crates/skarn-protocol",
     "crates/skarn-workflow",
     "crates/skarn-decision",
@@ -25,8 +21,6 @@ license = "MIT"
 repository = "https://github.com/codeREDxbt/Skarn"
 
 [workspace.dependencies]
-egui = "0.36"
-eframe = "0.36"
 # Buffer rope + shared types (skarn-core).
 ropey = "1.6"
 thiserror = "2"
@@ -62,13 +56,10 @@ portable-pty = "0.9"
 
 skarn-core = { path = "crates/skarn-core" }
 skarn-fs = { path = "crates/skarn-fs" }
-skarn-editor = { path = "crates/skarn-editor" }
 skarn-lsp = { path = "crates/skarn-lsp" }
 skarn-git = { path = "crates/skarn-git" }
 skarn-ai = { path = "crates/skarn-ai" }
 skarn-settings = { path = "crates/skarn-settings" }
-skarn-tokens = { path = "crates/skarn-tokens" }
-skarn-ui = { path = "crates/skarn-ui" }
 skarn-workflow = { path = "crates/skarn-workflow" }
 skarn-decision = { path = "crates/skarn-decision" }
 skarn-runtime = { path = "crates/skarn-runtime" }

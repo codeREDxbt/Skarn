@@ -9,7 +9,7 @@
 //! Layout:
 //! - [`settings`] — the [`Settings`] struct (ARCHITECTURE.md §8.1 schema,
 //!   `_v: 1`) and `load` / `save`.
-//! - [`keybind`] — [`Keybind::parse`] and the egui shortcut matcher.
+//! - [`keybind`] — [`Keybind::parse`] and the UI-agnostic shortcut matcher.
 //! - [`detect`] — the `which`-style PATH lookup used by the Settings dialog's
 //!   "Auto-detect" buttons.
 //! - [`keyring`] — the API-key get/set/delete against the Windows
@@ -27,7 +27,7 @@ pub mod keyring;
 mod settings;
 
 pub use detect::{find_in_dirs, find_on_path};
-pub use keybind::{keybind_matches, Keybind};
+pub use keybind::{keybind_matches, Key, Keybind, KeyboardShortcut, Modifiers};
 pub use settings::{
     env_var_with_legacy_fallback, env_var_with_legacy_source, is_known_provider,
     legacy_settings_dir_if_active, load_from_with_legacy_fallback, migrate_legacy_settings_dir,

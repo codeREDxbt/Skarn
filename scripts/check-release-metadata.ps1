@@ -17,7 +17,7 @@
         their repository URL from CARGO_PKG_REPOSITORY;
       * every crate Cargo.toml under crates/ and apps/ inherits the workspace
         repository URL;
-      * no retired apps/skarn-desktop/ directory remains.
+      * no retired apps/skarn-desktop/ or legacy egui crate directories remain.
 
 .PARAMETER Tag
     The release tag to validate (e.g. v0.1.0).
@@ -271,17 +271,6 @@ else {
     Add-Fail 'apps/skarn-gpui/src/updates.rs is missing'
 }
 
-$aboutRustPath = Join-Path $RepoRoot 'crates\skarn-ui\src\dialogs\about.rs'
-if (Test-Path -LiteralPath $aboutRustPath -PathType Leaf) {
-    $aboutRustText = Get-Content -LiteralPath $aboutRustPath -Raw
-    if ($aboutRustText -match 'env!\("CARGO_PKG_REPOSITORY"\)') {
-        Add-Pass 'crates/skarn-ui About dialog derives its repo URL from CARGO_PKG_REPOSITORY'
-    }
-    else {
-        Add-Fail 'crates/skarn-ui/src/dialogs/about.rs hard-codes the repository URL'
-    }
-}
-
 # --- Workspace repository inheritance -----------------------------------
 
 $crateManifests = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'crates') -Filter 'Cargo.toml' -Recurse -ErrorAction SilentlyContinue)
@@ -303,14 +292,22 @@ else {
     Add-Fail "crate manifests hard-code repository; use 'repository.workspace = true': $($literalRepoManifests -join ', ')"
 }
 
-# --- Retired Tauri desktop check ----------------------------------------
+# --- Retired legacy desktop / egui crate checks -------------------------
 
-$retiredDesktopDir = Join-Path $RepoRoot 'apps\skarn-desktop'
-if (Test-Path -LiteralPath $retiredDesktopDir) {
-    Add-Fail 'retired apps/skarn-desktop directory still exists'
-}
-else {
-    Add-Pass 'apps/skarn-desktop is fully retired'
+$retiredPaths = @(
+    'apps\skarn-desktop',
+    'crates\skarn-editor',
+    'crates\skarn-tokens',
+    'crates\skarn-ui',
+    'crates\skarn-app'
+)
+foreach ($rel in $retiredPaths) {
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot $rel)) {
+        Add-Fail "retired directory still exists: $rel"
+    }
+    else {
+        Add-Pass "$rel is fully retired"
+    }
 }
 
 # --- Summary ------------------------------------------------------------

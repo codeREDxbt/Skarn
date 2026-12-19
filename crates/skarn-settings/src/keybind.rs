@@ -1,20 +1,115 @@
 //! Keybind parsing (ARCHITECTURE.md §8.1 `keybinds`, UI_SPEC.md §15).
 //!
-//! The keybinds map stores human strings (`"Ctrl+Shift+P"`). The shell parses
-//! them once with [`Keybind::parse`] and routes egui shortcuts through
-//! [`Keybind::matches`] (or the free-function form
-//! [`crate::keybind_matches`]).
+//! Pure-Rust, UI-agnostic keybind parser and matcher (zero `egui` dependency).
+//! The keybinds map stores human strings (`"Ctrl+Shift+P"`). Callers parse them
+//! once with [`Keybind::parse`] and match shortcuts with [`Keybind::matches`]
+//! (or [`crate::keybind_matches`]).
 
 use std::fmt;
 
-use egui::{Key, KeyboardShortcut, Modifiers};
+/// Minimal UI-agnostic keyboard modifiers matching `Keybind::parse`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub alt: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub mac_cmd: bool,
+    pub command: bool,
+}
+
+/// Minimal UI-agnostic keyboard shortcut pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyboardShortcut {
+    pub modifiers: Modifiers,
+    pub logical_key: Key,
+}
+
+impl KeyboardShortcut {
+    pub const fn new(modifiers: Modifiers, logical_key: Key) -> Self {
+        Self {
+            modifiers,
+            logical_key,
+        }
+    }
+}
+
+/// Logical key identifiers supported by Skarn keybind strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Num0,
+    Num1,
+    Num2,
+    Num3,
+    Num4,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Enter,
+    Escape,
+    Tab,
+    Space,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Comma,
+    Period,
+    Slash,
+    Minus,
+    Backslash,
+}
 
 /// A parsed keybind: modifier set plus one key. Modifier-less bindings
 /// (`"Tab"` for accept-ghost-text, per UI_SPEC.md §15) are valid.
 ///
-/// `Ctrl` here is egui's "command" sense: the Control key on Windows/Linux
-/// (egui sets both `ctrl` and `command` there) and the ⌘ key on macOS. The
-/// physical Mac ⌃ is not addressable — Windows-first (PLAN.md §1).
+/// `Ctrl` collapses `ctrl` and `command` (Control on Windows/Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Keybind {
     pub ctrl: bool,
@@ -281,7 +376,6 @@ fn key_label(key: Key) -> &'static str {
         Key::Slash => "Slash",
         Key::Minus => "Minus",
         Key::Backslash => "Backslash",
-        other => other.name(),
     }
 }
 
