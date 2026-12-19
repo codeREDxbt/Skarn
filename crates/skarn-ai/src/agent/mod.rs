@@ -55,12 +55,13 @@ pub use subagent::{
     wait_tool_result, wait_tool_spec, ArtifactRef, CancelToken, ChildId, ChildOutcome, ChildState,
     CompletionDisposition, SpawnError, SpawnRequest, SubagentActivity, SubagentActivityKind,
     SubagentCard, SubagentCompletion, SubagentControlError, SubagentEvent, SubagentHandle,
-    SubagentPolicy, SubagentRunState, SubagentRuntime, WaitError, WaitOutcome,
-    DEFAULT_WAIT_TIMEOUT, MAX_WAIT_TIMEOUT, WAIT_TOOL_NAME,
+    SubagentPolicy, SubagentProgress, SubagentRunState, SubagentRuntime, SubagentTerminalStatus,
+    WaitError, WaitOutcome, DEFAULT_WAIT_TIMEOUT, MAX_WAIT_TIMEOUT, WAIT_TOOL_NAME,
 };
 pub use subagent_turn::{
-    format_subagent_completion, question_answer_result, run_subagent_turn,
-    run_subagent_turn_blocking, spawn_child_turn, SubagentBackend, SubagentSession,
+    format_subagent_completion, format_tool_activity_ticker, question_answer_result,
+    run_subagent_turn, run_subagent_turn_blocking, spawn_child_turn, strip_think_blocks,
+    SubagentBackend, SubagentSession,
 };
 pub use tools::bash::BashAbortHandle;
 pub use turn::{

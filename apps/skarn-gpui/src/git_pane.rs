@@ -374,15 +374,17 @@ enum GitSectionKind {
 
 impl Render for GitPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, is_repo, branch, grouped, feedback) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.theme(),
-                b.git_is_repo,
-                b.git_branch.clone(),
-                group_git_entries(&b.git_entries),
-                b.git_feedback.clone(),
-            )
-        });
+        let (t, is_scratch, is_repo, branch, grouped, feedback) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.theme(),
+                    b.is_scratch_mode(),
+                    b.git_is_repo,
+                    b.git_branch.clone(),
+                    group_git_entries(&b.git_entries),
+                    b.git_feedback.clone(),
+                )
+            });
 
         let staged_count = grouped.staged.len();
         let can_commit = staged_count > 0 && !self.commit_msg.trim().is_empty();
@@ -507,7 +509,35 @@ impl Render for GitPaneView {
                         )),
                 )
             })
-            .child(if !is_repo {
+            .child(if is_scratch {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(10.0))
+                    .child(StudioCallout::render(
+                        t,
+                        CalloutTone::Info,
+                        "No project open — open a folder to edit files",
+                        Some("Git status, staging, and diffs require an attached folder.".into()),
+                        Some(
+                            StudioButton::new(
+                                "git-empty-open-btn",
+                                "Open Folder…",
+                                t,
+                                ButtonVariant::Hairline,
+                                Some(StudioIcon::Folder),
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                            }))
+                            .into_any_element(),
+                        ),
+                    ))
+                    .into_any_element()
+            } else if !is_repo {
                 div()
                     .flex_1()
                     .min_h_0()

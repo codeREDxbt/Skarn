@@ -1,6 +1,7 @@
 use skarn_protocol::{
     AgentSessionLiveDto, AgentStateDto, AgentTimelineEntryDto, AgentTimelineEventDto, ApprovalId,
-    ApprovalNeededDto, SessionId, SubagentActivityDto, SubagentRunState, SubagentSnapshotDto,
+    ApprovalNeededDto, SessionId, SubagentActivityDto, SubagentPolicyDto, SubagentRunState,
+    SubagentSnapshotDto, SubagentTerminalStatus,
 };
 use skarn_protocol::{EventEnvelope, FrontendEvent};
 use std::collections::BTreeMap;
@@ -40,6 +41,35 @@ pub enum RuntimeEvent {
     Protocol {
         envelope: EventEnvelope<FrontendEvent>,
     },
+    /// Structured subagent lifecycle start telemetry.
+    SubagentStarted {
+        id: String,
+        parent_session_id: SessionId,
+        mission: String,
+        policy: SubagentPolicyDto,
+        max_steps: u32,
+        started_at_ms: u64,
+    },
+    /// Structured subagent step/tool progress telemetry.
+    SubagentProgress {
+        id: String,
+        parent_session_id: SessionId,
+        step: u32,
+        max_steps: u32,
+        active_tool: Option<String>,
+        summary_line: Option<String>,
+        elapsed_ms: u64,
+    },
+    /// Structured subagent terminal telemetry (never reports cap-reached or errors as Completed).
+    SubagentFinished {
+        id: String,
+        parent_session_id: SessionId,
+        status: SubagentTerminalStatus,
+        steps_used: u32,
+        max_steps: u32,
+        elapsed_ms: u64,
+        summary: String,
+    },
     /// Cross-surface agent preferences synchronization (`skarn://agent-preferences`).
     AgentPreferencesUpdated(AgentPreferences),
 }
@@ -74,7 +104,10 @@ impl RuntimeEvent {
             | Self::ApprovalRequested { envelope }
             | Self::SessionUpdated { envelope }
             | Self::Protocol { envelope } => Some(envelope),
-            Self::AgentPreferencesUpdated(_) => None,
+            Self::SubagentStarted { .. }
+            | Self::SubagentProgress { .. }
+            | Self::SubagentFinished { .. }
+            | Self::AgentPreferencesUpdated(_) => None,
         }
     }
 
@@ -87,7 +120,10 @@ impl RuntimeEvent {
             | Self::ApprovalRequested { envelope }
             | Self::SessionUpdated { envelope }
             | Self::Protocol { envelope } => Some(envelope),
-            Self::AgentPreferencesUpdated(_) => None,
+            Self::SubagentStarted { .. }
+            | Self::SubagentProgress { .. }
+            | Self::SubagentFinished { .. }
+            | Self::AgentPreferencesUpdated(_) => None,
         }
     }
 }
@@ -500,5 +536,35 @@ mod tests {
         let rt_event = RuntimeEvent::from_envelope(env.clone());
         assert!(matches!(rt_event, RuntimeEvent::TurnDelta { .. }));
         assert_eq!(rt_event.envelope().unwrap().sequence, 1);
+
+        let started = RuntimeEvent::SubagentStarted {
+            id: "sub-1".into(),
+            parent_session_id: session_id.clone(),
+            mission: "Audit auth".into(),
+            policy: SubagentPolicyDto::ReadOnly,
+            max_steps: 25,
+            started_at_ms: 1000,
+        };
+        assert!(started.envelope().is_none());
+        let progress = RuntimeEvent::SubagentProgress {
+            id: "sub-1".into(),
+            parent_session_id: session_id.clone(),
+            step: 7,
+            max_steps: 25,
+            active_tool: Some("web_search".into()),
+            summary_line: Some("web_search \"kimi k3.1 benchmarks\"".into()),
+            elapsed_ms: 14_200,
+        };
+        assert!(progress.envelope().is_none());
+        let finished = RuntimeEvent::SubagentFinished {
+            id: "sub-1".into(),
+            parent_session_id: session_id,
+            status: SubagentTerminalStatus::IterationCapReached,
+            steps_used: 25,
+            max_steps: 25,
+            elapsed_ms: 48_000,
+            summary: "partial result".into(),
+        };
+        assert!(finished.envelope().is_none());
     }
 }

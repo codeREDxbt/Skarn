@@ -42,18 +42,19 @@ pub use agent::{
     ParkedCard, PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanState, PlanStatus, PlanStore,
     QuestionCard, QuestionOption, RouterToolRunner, SessionErrorInfo, SpawnError, SpawnRequest,
     SubagentActivity, SubagentActivityKind, SubagentBackend, SubagentCard, SubagentCompletion,
-    SubagentControlError, SubagentEvent, SubagentHandle, SubagentPolicy, SubagentRunState,
-    SubagentRuntime, SubagentSession, TodoItem, TodoStatus, ToolContext, ToolDecisionTrace,
-    ToolOutcome, ToolRunner, TranscriptContextMention, TranscriptEntry, TranscriptImageAttachment,
-    TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput, WaitError, WaitOutcome,
-    AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
-    CONTEXT_COMPACTION_THRESHOLD_RATIO, DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT,
-    DENIED_MESSAGE, MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE,
-    SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE, WAIT_TOOL_NAME,
+    SubagentControlError, SubagentEvent, SubagentHandle, SubagentPolicy, SubagentProgress,
+    SubagentRunState, SubagentRuntime, SubagentSession, SubagentTerminalStatus, TodoItem,
+    TodoStatus, ToolContext, ToolDecisionTrace, ToolOutcome, ToolRunner, TranscriptContextMention,
+    TranscriptEntry, TranscriptImageAttachment, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd,
+    TurnInput, WaitError, WaitOutcome, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
+    COMPACTION_THRESHOLD, CONTEXT_COMPACTION_THRESHOLD_RATIO, DEFAULT_QUESTION_TIMEOUT_SECS,
+    DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE, MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT,
+    QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
+    WAIT_TOOL_NAME,
 };
 pub use agent::{
-    format_subagent_completion, question_answer_result, run_subagent_turn,
-    run_subagent_turn_blocking, spawn_child_turn,
+    format_subagent_completion, format_tool_activity_ticker, question_answer_result,
+    run_subagent_turn, run_subagent_turn_blocking, spawn_child_turn, strip_think_blocks,
 };
 pub use chat_types::{ToolCall, ToolCallAccumulator, ToolCallId, ToolResult, ToolSpec};
 pub use client::{

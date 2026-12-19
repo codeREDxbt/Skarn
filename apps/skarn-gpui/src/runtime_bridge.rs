@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{AsyncApp, Context, Task, WeakEntity};
+use gpui::{AsyncApp, Context, PathPromptOptions, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
 use skarn_protocol::{
     ActionClassDto, AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentSessionSummaryDto,
@@ -18,8 +18,9 @@ use skarn_protocol::{
     DiagnosticDto, DiagnosticSeverity, FileTreeDto, FrontendCommand, FrontendEvent, GitStatusDto,
     LspServerStateDto, MentionCandidateDto, ModelDto, ProtocolErrorDto, ReasoningCapabilityDto,
     ReasoningKindDto, RequestEnvelope, RequestId, ScopedGrantDto, SessionId, SettingsPatchDto,
-    SkillSourceDto, StartupMode, TextChange, TextPosition, WorkflowApprovalNeededDto,
-    WorkflowRunDto, WorkflowSpecDto, WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
+    SkillSourceDto, StartupMode, SubagentActivityDto, SubagentPolicyDto, SubagentTerminalStatus,
+    TextChange, TextPosition, WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto,
+    WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
 };
 use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
@@ -48,6 +49,191 @@ pub enum AgentsSidebarTab {
     #[default]
     Sessions,
     Automations,
+}
+
+/// Active tab inside the `AgentsWindow` right-side Inspector (`Agents` | `Tasks` | `Changes` | `Files`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InspectorTab {
+    #[default]
+    Agents,
+    Tasks,
+    Changes,
+    Files,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 4] = [Self::Agents, Self::Tasks, Self::Changes, Self::Files];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "Agents",
+            Self::Tasks => "Tasks",
+            Self::Changes => "Changes",
+            Self::Files => "Files",
+        }
+    }
+}
+
+pub const INSPECTOR_DEFAULT_WIDTH_PX: f32 = 380.0;
+pub const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
+pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
+pub const INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX: f32 = 1280.0;
+pub const MAX_SUBAGENT_LOG_ENTRIES: usize = 120;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubagentLogKind {
+    Status,
+    ToolCall,
+    ToolResult,
+    Summary,
+}
+
+/// Compact rolling log entry retained per subagent for click-to-inspect drill-down.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentLogEntry {
+    pub kind: SubagentLogKind,
+    pub label: String,
+    pub detail: Option<String>,
+    pub is_err: bool,
+}
+
+/// Materialized live telemetry card for a single subagent in `RuntimeBridge`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentCardState {
+    pub id: String,
+    pub parent_session_id: SessionId,
+    pub mission: String,
+    pub policy: SubagentPolicyDto,
+    /// `None` while running; `Some(...)` once terminal.
+    pub status: Option<SubagentTerminalStatus>,
+    pub step: u32,
+    pub max_steps: u32,
+    pub active_tool: Option<String>,
+    pub summary_line: Option<String>,
+    pub summary: Option<String>,
+    pub started_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub logs: Vec<SubagentLogEntry>,
+    pub stop_requested: bool,
+}
+
+impl SubagentCardState {
+    pub fn is_running(&self) -> bool {
+        self.status.is_none()
+    }
+
+    pub const fn policy_label(&self) -> &'static str {
+        match self.policy {
+            SubagentPolicyDto::ReadOnly => "Read-Only",
+            SubagentPolicyDto::Full => "Write",
+        }
+    }
+
+    pub const fn status_label(&self) -> &'static str {
+        match self.status {
+            None if self.stop_requested => "Stopping",
+            None => "Running",
+            Some(status) => status.label(),
+        }
+    }
+
+    /// Tabular-nums telemetry line (e.g. `Step 7/25 · 14.2s`).
+    pub fn telemetry_label(&self) -> String {
+        let secs = (self.elapsed_ms as f64) / 1000.0;
+        let step_part = if self.max_steps > 0 {
+            if self.is_running() {
+                format!("Step {}/{}", self.step, self.max_steps)
+            } else {
+                format!("{}/{}", self.step, self.max_steps)
+            }
+        } else if self.is_running() {
+            format!("Step {}", self.step)
+        } else {
+            format!("{} steps", self.step)
+        };
+        if self.elapsed_ms > 0 {
+            format!("{step_part} · {secs:.1}s")
+        } else {
+            step_part
+        }
+    }
+
+    /// Compact step ratio (`7/25`) for inline transcript chips.
+    pub fn step_ratio(&self) -> String {
+        if self.max_steps > 0 {
+            format!("{}/{}", self.step, self.max_steps)
+        } else {
+            format!("{}", self.step)
+        }
+    }
+
+    pub fn push_log(&mut self, entry: SubagentLogEntry) {
+        if self.logs.len() >= MAX_SUBAGENT_LOG_ENTRIES {
+            let overflow = self.logs.len() + 1 - MAX_SUBAGENT_LOG_ENTRIES;
+            self.logs.drain(0..overflow);
+        }
+        self.logs.push(entry);
+    }
+}
+
+/// Sanitize a subagent mission into a single calm headline (never raw JSON, no `<think>`, no UUID).
+pub fn sanitize_mission_headline(raw: &str) -> String {
+    let stripped = skarn_ai::strip_think_blocks(raw);
+    let first_line = stripped
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Subagent task");
+    let compact: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return "Subagent task".to_string();
+    }
+    if compact.chars().count() > 80 {
+        let clipped: String = compact.chars().take(79).collect();
+        format!("{clipped}…")
+    } else {
+        compact
+    }
+}
+
+/// Parse `(mission, policy)` from `spawn_subagent` tool call JSON arguments.
+pub fn parse_spawn_subagent_args(args_json: &str) -> (String, SubagentPolicyDto) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) {
+        let mission_raw = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| val.get("mission").and_then(|v| v.as_str()))
+            .unwrap_or("Subagent task");
+        let policy = match val
+            .get("policy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("full") => SubagentPolicyDto::Full,
+            _ => SubagentPolicyDto::ReadOnly,
+        };
+        return (sanitize_mission_headline(mission_raw), policy);
+    }
+    (
+        sanitize_mission_headline(args_json),
+        SubagentPolicyDto::ReadOnly,
+    )
+}
+
+/// Extract a subagent child id from a `spawn_subagent` tool result (`subagent `<id>` ...`).
+pub fn extract_subagent_id_from_tool_result(summary: &str) -> Option<String> {
+    let marker = "subagent `";
+    let start = summary.find(marker)? + marker.len();
+    let rest = &summary[start..];
+    let end = rest.find('`')?;
+    let id = rest[..end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
 }
 
 /// Active tab inside the Process bottom dock (`Terminal` | `Decisions` | `Workflows`).
@@ -358,6 +544,26 @@ impl StartupSurface {
     }
 }
 
+/// Explicit active workspace representation (`None` = `Scratch / No Project` mode).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceProject {
+    pub root: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub is_git_repo: bool,
+}
+
+/// Clean entry for the Workspace Switcher recent projects menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecentWorkspaceEntry {
+    pub path: String,
+    pub name: String,
+    pub is_active: bool,
+}
+
+/// Test/host hook overriding the OS folder picker dialog.
+pub type FolderPickerHook = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
 /// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -367,6 +573,8 @@ struct GpuiPreferences {
     editor_right_dock_open: bool,
     sound_cues_enabled: bool,
     check_updates_on_startup: bool,
+    recent_workspaces: Vec<String>,
+    last_workspace: Option<PathBuf>,
 }
 
 impl Default for GpuiPreferences {
@@ -377,6 +585,8 @@ impl Default for GpuiPreferences {
             editor_right_dock_open: true,
             sound_cues_enabled: true,
             check_updates_on_startup: true,
+            recent_workspaces: Vec::new(),
+            last_workspace: None,
         }
     }
 }
@@ -566,7 +776,8 @@ fn normalize_project_path(path: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = trimmed.replace('\\', "/");
+    let clean = skarn_fs::strip_verbatim_prefix(trimmed);
+    let normalized = clean.replace('\\', "/");
     let stripped = normalized.trim_end_matches('/');
     if stripped.is_empty() {
         Some(normalized)
@@ -1444,6 +1655,9 @@ pub struct RuntimeBridge {
     pub view_mode: TranscriptViewMode,
     pub default_view_mode: TranscriptViewMode,
     pub startup_surface: StartupSurface,
+    pub recent_workspaces: Vec<String>,
+    pub last_workspace: Option<PathBuf>,
+    folder_picker_hook: Option<FolderPickerHook>,
     pub sidebar_open: bool,
     pub sidebar_search: String,
     pub settings_open: bool,
@@ -1470,6 +1684,14 @@ pub struct RuntimeBridge {
     pub lsp_servers: Vec<LspServerStateDto>,
     pub quick_open_visible: bool,
     pub agents_changes_open: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub inspector_width_px: f32,
+    pub inspector_pinned_closed_sessions: HashSet<SessionId>,
+    pub auto_surface_inspector_pending: bool,
+    pub focused_subagent_id: Option<String>,
+    pub subagents: BTreeMap<String, SubagentCardState>,
+    pub subagent_order: Vec<String>,
     pub agents_selected_diff: Option<(String, bool)>,
     pub editor_left_sidebar_open: bool,
     pub editor_left_tab: EditorLeftTab,
@@ -1530,15 +1752,61 @@ impl RuntimeBridge {
         run_boot_probe: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let bootstrap = runtime.bootstrap();
-        let snapshot = runtime.agents_snapshot();
-        let theme_variant = ThemeVariant::from_settings_key(&bootstrap.settings.theme);
-        let local_only = bootstrap.settings.local_only;
         let gpui_prefs_path = default_gpui_prefs_path(&runtime);
         let loaded_prefs = gpui_prefs_path
             .as_deref()
             .map(GpuiPreferences::load)
             .unwrap_or_default();
+        let mut recent_workspaces: Vec<String> = Vec::new();
+        for raw in &loaded_prefs.recent_workspaces {
+            let clean = skarn_fs::strip_verbatim_prefix(raw.trim()).into_owned();
+            if !clean.is_empty()
+                && !recent_workspaces
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&clean))
+            {
+                recent_workspaces.push(clean);
+            }
+        }
+        let mut last_workspace = loaded_prefs
+            .last_workspace
+            .as_deref()
+            .map(skarn_fs::strip_verbatim_path)
+            .filter(|p| !p.as_os_str().is_empty());
+
+        // Restore the user's actual last project ONLY if no explicit workspace
+        // was already attached (e.g. via SKARN_WORKSPACE_ROOT) and the saved
+        // folder still exists. Otherwise stay explicitly in Scratch (No Project).
+        if runtime.bootstrap().workspace.root.is_none() {
+            if let Some(ref saved) = last_workspace {
+                if saved.is_dir() {
+                    let env = RequestEnvelope {
+                        protocol_version: PROTOCOL_VERSION,
+                        request_id: Self::next_request_id(),
+                        core_instance_id: Some(runtime.core_instance_id()),
+                        workspace_id: None,
+                        session_id: None,
+                        payload: FrontendCommand::OpenFolderAt {
+                            root: skarn_fs::display_path(saved),
+                        },
+                    };
+                    let _ = runtime.dispatch_result(env);
+                } else {
+                    last_workspace = None;
+                }
+            }
+        }
+        let bootstrap = runtime.bootstrap();
+        if let Some(ref active_root) = bootstrap.workspace.root {
+            let clean = skarn_fs::strip_verbatim_prefix(active_root).into_owned();
+            recent_workspaces.retain(|p| !p.eq_ignore_ascii_case(&clean));
+            recent_workspaces.insert(0, clean.clone());
+            recent_workspaces.truncate(skarn_settings::MAX_RECENT_PROJECTS);
+            last_workspace = Some(PathBuf::from(clean));
+        }
+        let snapshot = runtime.agents_snapshot();
+        let theme_variant = ThemeVariant::from_settings_key(&bootstrap.settings.theme);
+        let local_only = bootstrap.settings.local_only;
         let default_view_mode = TranscriptViewMode::from_key(&loaded_prefs.default_view_mode);
         let startup_surface = StartupSurface::from_key(&loaded_prefs.startup_surface)
             .unwrap_or_else(|| match runtime.startup_mode() {
@@ -1725,6 +1993,9 @@ impl RuntimeBridge {
             view_mode: default_view_mode,
             default_view_mode,
             startup_surface,
+            recent_workspaces,
+            last_workspace,
+            folder_picker_hook: None,
             sidebar_open: true,
             sidebar_search: String::new(),
             settings_open: false,
@@ -1749,6 +2020,14 @@ impl RuntimeBridge {
             lsp_servers,
             quick_open_visible: false,
             agents_changes_open: false,
+            inspector_open: false,
+            inspector_tab: InspectorTab::Agents,
+            inspector_width_px: INSPECTOR_DEFAULT_WIDTH_PX,
+            inspector_pinned_closed_sessions: HashSet::new(),
+            auto_surface_inspector_pending: false,
+            focused_subagent_id: None,
+            subagents: BTreeMap::new(),
+            subagent_order: Vec::new(),
             agents_selected_diff: None,
             editor_left_sidebar_open: true,
             editor_left_tab: EditorLeftTab::Files,
@@ -2091,6 +2370,9 @@ impl RuntimeBridge {
                             let cue = (tone == ToastTone::Error).then_some(SoundCue::Error);
                             self.push_toast(tone, t.message.clone(), None, cue, cx);
                         }
+                        FrontendEvent::SubagentActivity(activity) => {
+                            self.record_subagent_activity_log(activity);
+                        }
                         FrontendEvent::Error(err) => {
                             self.last_error = Some(err.message.clone());
                             self.push_toast(
@@ -2102,6 +2384,175 @@ impl RuntimeBridge {
                             );
                         }
                         _ => {}
+                    }
+                }
+                RuntimeEvent::SubagentStarted {
+                    id,
+                    parent_session_id,
+                    mission,
+                    policy,
+                    max_steps,
+                    started_at_ms,
+                } => {
+                    let clean_mission = sanitize_mission_headline(mission);
+                    if !self.subagent_order.iter().any(|existing| existing == id) {
+                        self.subagent_order.push(id.clone());
+                    }
+                    let entry =
+                        self.subagents
+                            .entry(id.clone())
+                            .or_insert_with(|| SubagentCardState {
+                                id: id.clone(),
+                                parent_session_id: parent_session_id.clone(),
+                                mission: clean_mission.clone(),
+                                policy: *policy,
+                                status: None,
+                                step: 0,
+                                max_steps: *max_steps,
+                                active_tool: None,
+                                summary_line: Some("Starting…".to_string()),
+                                summary: None,
+                                started_at_ms: *started_at_ms,
+                                elapsed_ms: 0,
+                                logs: Vec::new(),
+                                stop_requested: false,
+                            });
+                    entry.mission = clean_mission;
+                    entry.policy = *policy;
+                    if *max_steps > 0 {
+                        entry.max_steps = *max_steps;
+                    }
+                    if *started_at_ms > 0 {
+                        entry.started_at_ms = *started_at_ms;
+                    }
+                    entry.push_log(SubagentLogEntry {
+                        kind: SubagentLogKind::Status,
+                        label: "Started".to_string(),
+                        detail: Some(entry.mission.clone()),
+                        is_err: false,
+                    });
+                    if self.active_session_id.as_ref() == Some(parent_session_id)
+                        && !self
+                            .inspector_pinned_closed_sessions
+                            .contains(parent_session_id)
+                    {
+                        self.auto_surface_inspector_pending = true;
+                    }
+                }
+                RuntimeEvent::SubagentProgress {
+                    id,
+                    parent_session_id,
+                    step,
+                    max_steps,
+                    active_tool,
+                    summary_line,
+                    elapsed_ms,
+                } => {
+                    let entry = self.subagents.entry(id.clone()).or_insert_with(|| {
+                        if !self.subagent_order.iter().any(|existing| existing == id) {
+                            self.subagent_order.push(id.clone());
+                        }
+                        SubagentCardState {
+                            id: id.clone(),
+                            parent_session_id: parent_session_id.clone(),
+                            mission: "Subagent task".to_string(),
+                            policy: SubagentPolicyDto::ReadOnly,
+                            status: None,
+                            step: 0,
+                            max_steps: *max_steps,
+                            active_tool: None,
+                            summary_line: None,
+                            summary: None,
+                            started_at_ms: 0,
+                            elapsed_ms: 0,
+                            logs: Vec::new(),
+                            stop_requested: false,
+                        }
+                    });
+                    entry.step = entry.step.max(*step);
+                    if *max_steps > 0 {
+                        entry.max_steps = *max_steps;
+                    }
+                    entry.elapsed_ms = entry.elapsed_ms.max(*elapsed_ms);
+                    entry.active_tool = active_tool.clone();
+                    if let Some(line) = summary_line.as_ref().filter(|l| !l.trim().is_empty()) {
+                        let clean = skarn_ai::strip_think_blocks(line);
+                        if !clean.is_empty() {
+                            entry.summary_line = Some(clean);
+                        }
+                    }
+                }
+                RuntimeEvent::SubagentFinished {
+                    id,
+                    parent_session_id,
+                    status,
+                    steps_used,
+                    max_steps,
+                    elapsed_ms,
+                    summary,
+                } => {
+                    let clean_summary = skarn_ai::strip_think_blocks(summary);
+                    let entry = self.subagents.entry(id.clone()).or_insert_with(|| {
+                        if !self.subagent_order.iter().any(|existing| existing == id) {
+                            self.subagent_order.push(id.clone());
+                        }
+                        SubagentCardState {
+                            id: id.clone(),
+                            parent_session_id: parent_session_id.clone(),
+                            mission: "Subagent task".to_string(),
+                            policy: SubagentPolicyDto::ReadOnly,
+                            status: None,
+                            step: 0,
+                            max_steps: *max_steps,
+                            active_tool: None,
+                            summary_line: None,
+                            summary: None,
+                            started_at_ms: 0,
+                            elapsed_ms: 0,
+                            logs: Vec::new(),
+                            stop_requested: false,
+                        }
+                    });
+                    entry.status = Some(*status);
+                    entry.stop_requested = false;
+                    entry.active_tool = None;
+                    if *steps_used > 0 {
+                        entry.step = entry.step.max(*steps_used);
+                    }
+                    if *max_steps > 0 {
+                        entry.max_steps = *max_steps;
+                    }
+                    entry.elapsed_ms = entry.elapsed_ms.max(*elapsed_ms);
+                    if !clean_summary.is_empty() {
+                        entry.summary_line = clean_summary
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(str::to_string);
+                        entry.summary = Some(clean_summary.clone());
+                    }
+                    entry.push_log(SubagentLogEntry {
+                        kind: SubagentLogKind::Summary,
+                        label: status.label().to_string(),
+                        detail: (!clean_summary.is_empty()).then_some(clean_summary),
+                        is_err: matches!(status, SubagentTerminalStatus::Failed),
+                    });
+                    let toast_mission = entry.mission.clone();
+                    if !matches!(status, SubagentTerminalStatus::Completed)
+                        && self.active_session_id.as_ref() == Some(parent_session_id)
+                        && !self.window_focused
+                    {
+                        self.push_toast(
+                            if matches!(status, SubagentTerminalStatus::Failed) {
+                                ToastTone::Error
+                            } else {
+                                ToastTone::Warn
+                            },
+                            format!("Subagent {}", status.label().to_ascii_lowercase()),
+                            Some(toast_mission),
+                            None,
+                            cx,
+                        );
                     }
                 }
                 RuntimeEvent::AgentPreferencesUpdated(prefs) => {
@@ -2363,6 +2814,15 @@ impl RuntimeBridge {
                 editor_right_dock_open: self.editor_right_dock_open,
                 sound_cues_enabled: self.sound_cues_enabled,
                 check_updates_on_startup: self.check_updates_on_startup,
+                recent_workspaces: self
+                    .recent_workspaces
+                    .iter()
+                    .map(|p| skarn_fs::strip_verbatim_prefix(p).into_owned())
+                    .collect(),
+                last_workspace: self
+                    .last_workspace
+                    .as_deref()
+                    .map(skarn_fs::strip_verbatim_path),
             };
             if let Err(err) = prefs.save(path) {
                 self.last_error = Some(format!("Could not save GPUI preferences: {err}"));
@@ -2799,13 +3259,99 @@ impl RuntimeBridge {
         self.bootstrap.workspace.root.as_deref()
     }
 
-    pub fn workspace_display_name(&self) -> String {
-        let name = self.bootstrap.workspace.display_name.trim();
-        if name.is_empty() {
-            "No workspace".to_string()
-        } else {
-            name.to_string()
+    /// Explicit workspace representation: `None` means `Scratch (No Project)` mode.
+    pub fn active_project(&self) -> Option<WorkspaceProject> {
+        let raw_root = self.bootstrap.workspace.root.as_deref()?.trim();
+        if raw_root.is_empty() {
+            return None;
         }
+        let root = skarn_fs::strip_verbatim_prefix(raw_root).into_owned();
+        let raw_name = self.bootstrap.workspace.display_name.trim();
+        let name = if raw_name.is_empty() || raw_name == "No workspace open" {
+            skarn_settings::project_basename(Path::new(&root))
+        } else {
+            raw_name.to_string()
+        };
+        Some(WorkspaceProject {
+            root,
+            name,
+            branch: self.git_branch.clone(),
+            is_git_repo: self.git_is_repo,
+        })
+    }
+
+    pub fn is_scratch_mode(&self) -> bool {
+        self.active_project().is_none()
+    }
+
+    pub fn workspace_display_name(&self) -> String {
+        self.active_project()
+            .map(|p| p.name)
+            .unwrap_or_else(|| "Scratch".to_string())
+    }
+
+    /// Compact grounding label for composer badge & workspace switchers.
+    pub fn workspace_badge_label(&self) -> String {
+        match self.active_project() {
+            Some(proj) => match proj.branch.as_deref().filter(|b| !b.is_empty()) {
+                Some(branch) => format!("{} · {branch}", proj.name),
+                None => proj.name,
+            },
+            None => "Scratch · No Project".to_string(),
+        }
+    }
+
+    /// Deduplicated, verbatim-stripped recent project list ordered newest-first.
+    pub fn recent_workspace_entries(&self) -> Vec<RecentWorkspaceEntry> {
+        let active_key = self.active_project().map(|p| project_key(Some(&p.root)));
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push_path = |raw: &str, name_hint: Option<&str>| {
+            let clean = skarn_fs::strip_verbatim_prefix(raw.trim()).into_owned();
+            if clean.is_empty() {
+                return;
+            }
+            let key = project_key(Some(&clean));
+            if !seen.insert(key.clone()) {
+                return;
+            }
+            let name = name_hint
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && *n != "No workspace open")
+                .map(str::to_string)
+                .unwrap_or_else(|| skarn_settings::project_basename(Path::new(&clean)));
+            out.push(RecentWorkspaceEntry {
+                is_active: active_key.as_deref() == Some(key.as_str()),
+                path: clean,
+                name,
+            });
+        };
+        for p in &self.recent_workspaces {
+            push_path(p, None);
+        }
+        for p in &self.bootstrap.recent_projects {
+            push_path(&p.path, Some(&p.name));
+        }
+        out.truncate(skarn_settings::MAX_RECENT_PROJECTS);
+        out
+    }
+
+    pub fn set_folder_picker_hook(&mut self, hook: FolderPickerHook) {
+        self.folder_picker_hook = Some(hook);
+    }
+
+    fn record_recent_workspace(&mut self, clean_root: &str) {
+        let clean = skarn_fs::strip_verbatim_prefix(clean_root.trim()).into_owned();
+        if clean.is_empty() {
+            return;
+        }
+        let key = project_key(Some(&clean));
+        self.recent_workspaces
+            .retain(|p| project_key(Some(p)) != key);
+        self.recent_workspaces.insert(0, clean.clone());
+        self.recent_workspaces
+            .truncate(skarn_settings::MAX_RECENT_PROJECTS);
+        self.last_workspace = Some(PathBuf::from(clean));
     }
 
     fn sync_workspace_from_bootstrap(&mut self) {
@@ -2949,8 +3495,10 @@ impl RuntimeBridge {
     }
 
     pub fn open_folder_at(&mut self, root: String, cx: &mut Context<Self>) {
-        let env = self.envelope(FrontendCommand::OpenFolderAt { root }, None);
+        let clean_root = skarn_fs::strip_verbatim_prefix(root.trim()).into_owned();
+        let env = self.envelope(FrontendCommand::OpenFolderAt { root: clean_root }, None);
         let res = self.runtime.dispatch_result(env);
+        let ok = res.is_ok();
         self.record_result(res);
         self.open_tabs.clear();
         self.active_tab = None;
@@ -2958,7 +3506,134 @@ impl RuntimeBridge {
         self.agents_selected_diff = None;
         self.git_feedback = None;
         self.resync_from_runtime();
+        if ok {
+            if let Some(ws_root) = self.workspace_root().map(str::to_string) {
+                self.record_recent_workspace(&ws_root);
+                self.save_gpui_preferences();
+            }
+        }
         cx.notify();
+    }
+
+    /// Detach the active workspace and return cleanly to `Scratch (No Project)`
+    /// mode without closing open peer windows or wiping chat history.
+    pub fn close_project(&mut self, cx: &mut Context<Self>) {
+        let env = self.envelope(FrontendCommand::CloseFolder, None);
+        let res = self.runtime.dispatch_result(env);
+        let ok = res.is_ok();
+        self.record_result(res);
+        self.open_tabs.clear();
+        self.active_tab = None;
+        self.open_buffers.clear();
+        self.active_buffer_id = None;
+        self.diffs.clear();
+        self.agents_selected_diff = None;
+        self.git_feedback = None;
+        self.git_entries.clear();
+        self.git_branch = None;
+        self.git_is_repo = false;
+        self.resync_from_runtime();
+        if ok {
+            self.last_workspace = None;
+            self.save_gpui_preferences();
+            self.push_toast(
+                ToastTone::Info,
+                "Project closed",
+                Some("Returned to Scratch (No Project) mode.".into()),
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Open the native OS directory picker via GPUI `cx.prompt_for_paths`,
+    /// or invoke the registered headless hook when running in tests.
+    pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(hook) = self.folder_picker_hook.clone() {
+            if let Some(path) = hook() {
+                self.open_folder_at(skarn_fs::display_path(&path), cx);
+            }
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Project Folder".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let clean = skarn_fs::display_path(&path);
+                    let _ = this.update(cx, |bridge, cx| {
+                        bridge.open_folder_at(clean, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Create and attach an isolated Git worktree for a parallel session so
+    /// concurrent sessions do not collide on the main checkout.
+    pub fn new_session_in_worktree(&mut self, cx: &mut Context<Self>) {
+        let Some(root_str) = self.workspace_root().map(str::to_string) else {
+            self.push_toast(
+                ToastTone::Warn,
+                "No project open",
+                Some("Open a Git repository before creating a worktree session.".into()),
+                None,
+                cx,
+            );
+            return;
+        };
+        let root_path = PathBuf::from(&root_str);
+        let repo = match skarn_git::GitRepo::open(&root_path) {
+            Ok(repo) => repo,
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Not a Git repository",
+                    Some(err.to_string()),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+                return;
+            }
+        };
+        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let repo_name = skarn_settings::project_basename(&root_path);
+        let wt_name = format!("{repo_name}-wt-{short_id}");
+        let branch_name = format!("skarn/session-{short_id}");
+        let parent_dir = root_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root_path.clone());
+        let target_dir = parent_dir.join(".skarn-worktrees").join(&wt_name);
+        match repo.create_worktree(&wt_name, &branch_name, &target_dir) {
+            Ok(wt_path) => {
+                let display_wt = skarn_fs::display_path(&wt_path);
+                self.open_folder_at(display_wt.clone(), cx);
+                self.new_session(cx);
+                self.push_toast(
+                    ToastTone::Ok,
+                    format!("Worktree created: {branch_name}"),
+                    Some(display_wt),
+                    None,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Could not create worktree",
+                    Some(skarn_fs::scrub_verbatim_prefixes(&err.to_string())),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+            }
+        }
     }
 
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
@@ -3340,11 +4015,240 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_agents_changes(&mut self, cx: &mut Context<Self>) {
-        self.agents_changes_open = !self.agents_changes_open;
-        if self.agents_changes_open {
-            self.reload_git_repo_entries();
+        if self.inspector_open && self.inspector_tab == InspectorTab::Changes {
+            self.close_inspector(cx);
+        } else {
+            self.set_inspector_tab(InspectorTab::Changes, cx);
+        }
+    }
+
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_open {
+            self.close_inspector(cx);
+        } else {
+            self.inspector_open = true;
+            self.agents_changes_open = true;
+            if let Some(sid) = self.active_session_id.clone() {
+                self.inspector_pinned_closed_sessions.remove(&sid);
+            }
+            if self.inspector_tab == InspectorTab::Changes {
+                self.reload_git_repo_entries();
+            } else if self.inspector_tab == InspectorTab::Files {
+                self.refresh_tree(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = false;
+        self.agents_changes_open = false;
+        self.auto_surface_inspector_pending = false;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.insert(sid);
         }
         cx.notify();
+    }
+
+    pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.inspector_tab = tab;
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        if tab == InspectorTab::Changes {
+            self.reload_git_repo_entries();
+        } else if tab == InspectorTab::Files && self.file_tree.root.is_none() {
+            self.refresh_tree(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_inspector_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
+        self.inspector_width_px = width_px.clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
+        cx.notify();
+    }
+
+    pub fn focus_subagent(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.inspector_tab = InspectorTab::Agents;
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        self.focused_subagent_id = Some(id.to_owned());
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_focused_subagent(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.focused_subagent_id.as_deref() == Some(id) {
+            self.focused_subagent_id = None;
+        } else {
+            self.focused_subagent_id = Some(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Cancel a single running subagent without stopping the parent turn or siblings.
+    pub fn cancel_subagent(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.runtime.cancel_subagent(id);
+        if let Some(card) = self.subagents.get_mut(id) {
+            if card.is_running() {
+                card.stop_requested = true;
+                card.active_tool = None;
+                card.summary_line = Some("Stopping…".to_string());
+                card.push_log(SubagentLogEntry {
+                    kind: SubagentLogKind::Status,
+                    label: "Stop requested".to_string(),
+                    detail: Some(if cancelled {
+                        "Cancellation signal sent to subagent.".to_string()
+                    } else {
+                        "Subagent already finishing or untracked.".to_string()
+                    }),
+                    is_err: false,
+                });
+            }
+        }
+        cx.notify();
+        cancelled
+    }
+
+    /// Consume any pending fan-out auto-surface request on wide viewports.
+    pub fn maybe_auto_surface_inspector(&mut self, viewport_width_px: f32) -> bool {
+        if !self.auto_surface_inspector_pending {
+            return false;
+        }
+        self.auto_surface_inspector_pending = false;
+        if viewport_width_px < INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX {
+            return false;
+        }
+        if let Some(sid) = self.active_session_id.as_ref() {
+            if self.inspector_pinned_closed_sessions.contains(sid) {
+                return false;
+            }
+        }
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        self.inspector_tab = InspectorTab::Agents;
+        true
+    }
+
+    /// Subagents belonging to the active session, in spawn order.
+    pub fn session_subagents(&self) -> Vec<&SubagentCardState> {
+        let Some(active) = self.active_session_id.as_ref() else {
+            return Vec::new();
+        };
+        self.subagent_order
+            .iter()
+            .filter_map(|id| self.subagents.get(id))
+            .filter(|s| &s.parent_session_id == active)
+            .collect()
+    }
+
+    pub fn running_subagents_count(&self) -> usize {
+        self.session_subagents()
+            .into_iter()
+            .filter(|s| s.is_running())
+            .count()
+    }
+
+    /// Match a `spawn_subagent` transcript tool call to its live `SubagentCardState`.
+    pub fn find_subagent_for_tool(&self, tool: &ToolWorkItem) -> Option<&SubagentCardState> {
+        if let Some(summary) = tool.result_summary.as_deref() {
+            if let Some(id) = extract_subagent_id_from_tool_result(summary) {
+                if let Some(state) = self.subagents.get(&id) {
+                    return Some(state);
+                }
+            }
+        }
+        let (mission, _) = parse_spawn_subagent_args(&tool.args_summary);
+        self.session_subagents()
+            .into_iter()
+            .find(|s| s.mission == mission)
+    }
+
+    fn record_subagent_activity_log(&mut self, activity: &SubagentActivityDto) {
+        match activity {
+            SubagentActivityDto::ToolCallStarted {
+                child_id,
+                parent_session_id,
+                tool_name,
+                args_json,
+                ..
+            } => {
+                let ticker = skarn_ai::format_tool_activity_ticker(tool_name, args_json);
+                let entry = self.subagents.entry(child_id.clone()).or_insert_with(|| {
+                    if !self
+                        .subagent_order
+                        .iter()
+                        .any(|existing| existing == child_id)
+                    {
+                        self.subagent_order.push(child_id.clone());
+                    }
+                    SubagentCardState {
+                        id: child_id.clone(),
+                        parent_session_id: parent_session_id.clone(),
+                        mission: "Subagent task".to_string(),
+                        policy: SubagentPolicyDto::ReadOnly,
+                        status: None,
+                        step: 0,
+                        max_steps: 0,
+                        active_tool: Some(tool_name.clone()),
+                        summary_line: Some(ticker.clone()),
+                        summary: None,
+                        started_at_ms: 0,
+                        elapsed_ms: 0,
+                        logs: Vec::new(),
+                        stop_requested: false,
+                    }
+                });
+                entry.summary_line = Some(ticker.clone());
+                entry.active_tool = Some(tool_name.clone());
+                entry.push_log(SubagentLogEntry {
+                    kind: SubagentLogKind::ToolCall,
+                    label: ticker,
+                    detail: None,
+                    is_err: false,
+                });
+            }
+            SubagentActivityDto::ToolResult {
+                child_id,
+                result_summary,
+                is_err,
+                ..
+            } => {
+                if let Some(entry) = self.subagents.get_mut(child_id) {
+                    let clean = skarn_ai::strip_think_blocks(result_summary);
+                    let snippet = if clean.chars().count() > 220 {
+                        let clipped: String = clean.chars().take(219).collect();
+                        format!("{clipped}…")
+                    } else {
+                        clean
+                    };
+                    entry.push_log(SubagentLogEntry {
+                        kind: SubagentLogKind::ToolResult,
+                        label: if *is_err {
+                            "Tool error".to_string()
+                        } else {
+                            "Tool result".to_string()
+                        },
+                        detail: (!snippet.is_empty()).then_some(snippet),
+                        is_err: *is_err,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ingest_runtime_events_for_test(
+        &mut self,
+        events: Vec<RuntimeEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_runtime_events(events, cx);
     }
 
     pub fn toggle_editor_left_sidebar(&mut self, cx: &mut Context<Self>) {

@@ -24,11 +24,12 @@ use tokio::sync::mpsc;
 
 use super::subagent::{
     ChildOutcome, SpawnError, SpawnRequest, SubagentActivity, SubagentActivityKind, SubagentCard,
-    SubagentHandle, SubagentPolicy, SubagentRunState, SubagentRuntime,
+    SubagentHandle, SubagentPolicy, SubagentProgress, SubagentRunState, SubagentRuntime,
+    SubagentTerminalStatus,
 };
 use super::turn::{
     run_agent_turn, AgentEvent, AgentTurnReport, AgentTurnState, ChatRoundFuture,
-    ToolApprovedFuture, ToolRunFuture, TurnDecision,
+    ToolApprovedFuture, ToolRunFuture, TurnDecision, TurnEnd,
 };
 use super::{ChatStream, ToolRunner, TurnCaps, TurnInput};
 use crate::chat_types::{ToolCall, ToolResult};
@@ -265,20 +266,28 @@ pub fn spawn_child_turn(
             mission: request.mission.clone(),
         },
     );
+    let max_steps = caps.max_tool_iterations;
+    let started_at_ms = super::session::now_millis();
+    let started_instant = std::time::Instant::now();
     let runtime_for_task = runtime.clone();
     runtime.spawn_background(request, async move {
+        runtime_for_task.record_start_telemetry(&child_id, max_steps, started_at_ms);
         // One Started per spawned child, before the first gateway/tool event.
         runtime_for_task.emit_activity(started);
         let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
         runtime_for_task.register_steering(&child_id, steer_tx);
         let mut conversation = conversation;
-        let mut transcript = ChildActivity::default();
+        let mut transcript = ChildActivity::new(max_steps, started_instant);
         loop {
             let (chat, tools) = match (backend.chat(), backend.tools(policy)) {
                 (Ok(chat), Ok(tools)) => (chat, tools),
                 (Err(message), _) | (_, Err(message)) => {
                     runtime_for_task.forget_steering(&child_id);
-                    return ChildOutcome::failed(message);
+                    return ChildOutcome::failed(message).with_telemetry(
+                        transcript.step,
+                        max_steps,
+                        started_instant.elapsed().as_millis() as u64,
+                    );
                 }
             };
             let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -325,23 +334,42 @@ pub fn spawn_child_turn(
             runtime_for_task.forget_child_cards(&child_id);
             conversation = report.conversation;
             let end = report.end;
+            let elapsed_ms = started_instant.elapsed().as_millis() as u64;
+            let steps_used = transcript.step;
             if !end.is_completed() {
                 runtime_for_task.forget_steering(&child_id);
-                let mut outcome = ChildOutcome::failed(end.toast());
-                outcome.final_message = report.final_message;
-                return outcome;
+                let cleaned_final = strip_think_blocks(&report.final_message);
+                let outcome = match end {
+                    TurnEnd::IterationCap { .. } => {
+                        ChildOutcome::iteration_cap(end.toast(), cleaned_final)
+                    }
+                    TurnEnd::StoppedByUser => {
+                        let mut o = ChildOutcome::failed(end.toast())
+                            .with_terminal_status(SubagentTerminalStatus::Cancelled);
+                        o.final_message = cleaned_final;
+                        o
+                    }
+                    _ => {
+                        let mut o = ChildOutcome::failed(end.toast());
+                        o.final_message = cleaned_final;
+                        o
+                    }
+                };
+                return outcome.with_telemetry(steps_used, max_steps, elapsed_ms);
             }
             match steer_rx.try_recv() {
                 Ok(text) => conversation.push(ChatMessage::user(text)),
                 Err(_) => {
                     runtime_for_task.forget_steering(&child_id);
-                    let final_message = conversation
+                    let raw_final = conversation
                         .iter()
                         .rev()
                         .find(|message| message.role == crate::types::Role::Assistant)
                         .map(|message| message.content.clone())
                         .unwrap_or_default();
-                    return ChildOutcome::success(final_message);
+                    let cleaned_final = strip_think_blocks(&raw_final);
+                    return ChildOutcome::success(cleaned_final)
+                        .with_telemetry(steps_used, max_steps, elapsed_ms);
                 }
             }
         }
@@ -350,10 +378,24 @@ pub fn spawn_child_turn(
 
 /// Per-child live transcript state. A new `Thinking` round mints a new
 /// assistant message; the delta sequence stays monotonic across turns.
-#[derive(Default)]
 struct ChildActivity {
     message_id: Option<String>,
     sequence: u64,
+    step: u32,
+    max_steps: u32,
+    started_instant: std::time::Instant,
+}
+
+impl ChildActivity {
+    fn new(max_steps: u32, started_instant: std::time::Instant) -> Self {
+        Self {
+            message_id: None,
+            sequence: 0,
+            step: 0,
+            max_steps,
+            started_instant,
+        }
+    }
 }
 
 fn relay_event(
@@ -384,16 +426,46 @@ fn relay_event(
                 text,
             }
         }
-        AgentEvent::ToolCallStarted(call) => SubagentActivityKind::ToolCallStarted {
-            call_id: call.id,
-            tool_name: call.name,
-            args_json: call.arguments,
-        },
-        AgentEvent::ToolResult(result) => SubagentActivityKind::ToolResult {
-            call_id: result.id,
-            result_summary: result.content,
-            is_err: !result.ok,
-        },
+        AgentEvent::ToolCallStarted(call) => {
+            transcript.step = transcript.step.saturating_add(1);
+            let summary_line = format_tool_activity_ticker(&call.name, &call.arguments);
+            runtime.emit_progress(SubagentProgress {
+                child_id: child_id.to_owned(),
+                parent_session: parent_session.to_owned(),
+                step: transcript.step,
+                max_steps: transcript.max_steps,
+                active_tool: Some(call.name.clone()),
+                summary_line: Some(summary_line),
+                elapsed_ms: transcript.started_instant.elapsed().as_millis() as u64,
+            });
+            SubagentActivityKind::ToolCallStarted {
+                call_id: call.id,
+                tool_name: call.name,
+                args_json: call.arguments,
+            }
+        }
+        AgentEvent::ToolResult(result) => {
+            let clean_summary = strip_think_blocks(&result.content);
+            let first_line = clean_summary
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| truncate_ellipsis(line, 96));
+            runtime.emit_progress(SubagentProgress {
+                child_id: child_id.to_owned(),
+                parent_session: parent_session.to_owned(),
+                step: transcript.step,
+                max_steps: transcript.max_steps,
+                active_tool: None,
+                summary_line: first_line,
+                elapsed_ms: transcript.started_instant.elapsed().as_millis() as u64,
+            });
+            SubagentActivityKind::ToolResult {
+                call_id: result.id,
+                result_summary: result.content,
+                is_err: !result.ok,
+            }
+        }
         AgentEvent::ApprovalNeeded { approval_id, card } => {
             runtime.register_decision(child_id, approval_id, decisions.clone());
             runtime.emit_child_card(SubagentCard {
@@ -411,6 +483,79 @@ fn relay_event(
         parent_session.to_owned(),
         activity,
     ));
+}
+
+/// Produce a single compact human-readable activity ticker line for a tool call
+/// (e.g. `web_search "kimi k3.1 benchmarks"` or `read_file crates/skarn-ai/src/lib.rs`).
+pub fn format_tool_activity_ticker(tool_name: &str, args_json: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(args_json) {
+        for key in ["query", "path", "filePath", "command", "url", "pattern"] {
+            if let Some(raw) = value.get(key).and_then(|v| v.as_str()) {
+                let compact = plain_line(raw);
+                if !compact.is_empty() {
+                    let arg = if key == "query" {
+                        format!("\"{}\"", truncate_ellipsis(&compact, 64))
+                    } else {
+                        truncate_ellipsis(&compact, 68)
+                    };
+                    return format!("{tool_name} {arg}");
+                }
+            }
+        }
+    }
+    tool_name.to_owned()
+}
+
+/// Strip raw `<think>...</think>` and `<thinking>...</thinking>` blocks
+/// (including unclosed trailing blocks) from text before storing or surfacing
+/// summaries to the UI.
+pub fn strip_think_blocks(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    while cursor < content.len() {
+        let rest = &content[cursor..];
+        let lower = rest.to_ascii_lowercase();
+        let next_think = lower
+            .find("<think>")
+            .map(|i| (i, "<think>".len(), "</think>"));
+        let next_thinking = lower
+            .find("<thinking>")
+            .map(|i| (i, "<thinking>".len(), "</thinking>"));
+        let picked = match (next_think, next_thinking) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((rel_start, open_len, close_tag)) = picked else {
+            out.push_str(rest);
+            break;
+        };
+        // Guard against any byte-length change under ASCII lowercasing.
+        if !rest.is_char_boundary(rel_start) || !rest.is_char_boundary(rel_start + open_len) {
+            out.push_str(rest);
+            break;
+        }
+        out.push_str(&rest[..rel_start]);
+        let after_open = &rest[rel_start + open_len..];
+        let after_open_lower = after_open.to_ascii_lowercase();
+        if let Some(end_rel) = after_open_lower.find(close_tag) {
+            if after_open.is_char_boundary(end_rel + close_tag.len()) {
+                cursor += rel_start + open_len + end_rel + close_tag.len();
+                continue;
+            }
+        }
+        // Unclosed trailing `<think>` block: drop the rest so raw reasoning never leaks.
+        break;
+    }
+    let collapsed: Vec<&str> = out.lines().map(str::trim_end).collect();
+    collapsed.join("\n").trim().to_owned()
 }
 
 fn activity_state(state: &AgentTurnState) -> (SubagentRunState, Option<String>) {
@@ -793,6 +938,99 @@ mod tests {
             .unwrap()
             .contains("iteration cap (0)"));
         assert_eq!(completion.final_message, "partial findings");
+        assert_eq!(
+            completion.resolved_status(),
+            SubagentTerminalStatus::IterationCapReached
+        );
+        assert_ne!(
+            completion.resolved_status(),
+            SubagentTerminalStatus::Completed
+        );
+    }
+
+    #[derive(Default)]
+    struct ThinkThenCapChat;
+
+    impl ChatStream for ThinkThenCapChat {
+        fn stream_round(
+            &mut self,
+            _request: ChatRequest,
+            events: mpsc::UnboundedSender<ChatEvent>,
+        ) -> ChatRoundFuture<'_> {
+            Box::pin(async move {
+                let _ = events.send(ChatEvent::Delta(
+                    "<think>internal chain of thought</think>\n\npublic summary<think>unclosed"
+                        .into(),
+                ));
+                let _ = events.send(ChatEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-cap-1".into()),
+                    name: Some("read_file".into()),
+                    arguments: r#"{"path":"src/main.rs"}"#.into(),
+                });
+                Ok(receipt())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_child_strips_think_blocks_and_reports_iteration_cap_status() {
+        let runtime = SubagentRuntime::new();
+        spawn_child_turn(
+            &runtime,
+            SpawnRequest::new(
+                "parent-cap",
+                "child-cap",
+                SubagentPolicy::ReadOnly,
+                "Inspect code",
+            ),
+            Arc::new(Backend::<ThinkThenCapChat> {
+                chat: std::marker::PhantomData,
+            }),
+            model(),
+            TurnCaps {
+                max_tool_iterations: 0,
+                ..TurnCaps::spec_defaults(128000)
+            },
+        )
+        .unwrap();
+        let completion = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runtime.wait_for_child("child-cap"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!completion.ok);
+        assert_eq!(
+            completion.resolved_status(),
+            SubagentTerminalStatus::IterationCapReached
+        );
+        assert_eq!(completion.final_message, "public summary");
+        assert!(!completion.final_message.contains("<think>"));
+        assert!(!completion
+            .final_message
+            .contains("internal chain of thought"));
+    }
+
+    #[test]
+    fn strip_think_blocks_and_ticker_helpers_clean_ui_strings() {
+        assert_eq!(
+            strip_think_blocks("<think>secret</think>\n\nVisible answer."),
+            "Visible answer."
+        );
+        assert_eq!(
+            strip_think_blocks("Prefix <THINK>hidden</THINK> suffix"),
+            "Prefix  suffix"
+        );
+        assert_eq!(
+            strip_think_blocks("Answer<think>trailing unclosed"),
+            "Answer"
+        );
+        assert_eq!(
+            format_tool_activity_ticker("web_search", r#"{"query":"kimi k3.1 benchmarks"}"#),
+            "web_search \"kimi k3.1 benchmarks\""
+        );
     }
 
     #[tokio::test]
@@ -861,7 +1099,7 @@ mod tests {
         let runtime = SubagentRuntime::new();
         let mut events = runtime.subscribe();
         let (decisions, _decision_rx) = mpsc::unbounded_channel();
-        let mut transcript = ChildActivity::default();
+        let mut transcript = ChildActivity::new(0, std::time::Instant::now());
         for event in [
             AgentEvent::State(AgentTurnState::Thinking),
             AgentEvent::Delta("a".into()),
@@ -891,17 +1129,19 @@ mod tests {
                 &mut transcript,
             );
         }
-        let activities = activities(&[
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-            events.try_recv().unwrap(),
-        ]);
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            received.push(event);
+        }
+        let progress_count = received
+            .iter()
+            .filter(|e| matches!(e, super::super::subagent::SubagentEvent::Progress(_)))
+            .count();
+        assert_eq!(
+            progress_count, 2,
+            "expected progress on tool start and result"
+        );
+        let activities = activities(&received);
         let deltas: Vec<_> = activities
             .iter()
             .filter_map(|activity| match &activity.kind {

@@ -16,11 +16,15 @@ use gpui::{
     div, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight,
     ListAlignment, ListState, Render, SharedString, Task, Window,
 };
-use skarn_protocol::{ApprovalNeededDto, DecisionDto, RiskLevelDto, SessionId};
+use skarn_protocol::{
+    ApprovalNeededDto, DecisionDto, RiskLevelDto, SessionId, SubagentPolicyDto,
+    SubagentTerminalStatus,
+};
 
 use crate::markdown::{parse_markdown, render_markdown_blocks};
 use crate::runtime_bridge::{
-    build_transcript_items, RuntimeBridge, SettingsTab, ToolWorkItem, TranscriptItem,
+    build_transcript_items, extract_subagent_id_from_tool_result, parse_spawn_subagent_args,
+    RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem, TranscriptItem,
     TranscriptViewMode, TurnWorkSummaryData,
 };
 use crate::theme::{
@@ -149,7 +153,15 @@ impl TranscriptView {
         }
     }
 
-    fn render_tool_row(&self, tool: &ToolWorkItem, t: StudioTheme) -> AnyElement {
+    fn render_tool_row(
+        &self,
+        tool: &ToolWorkItem,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if tool.tool_name == "spawn_subagent" {
+            return self.render_subagent_chip(tool, t, cx);
+        }
         let status_color = if tool.policy_blocked || tool.is_err {
             t.err
         } else if tool.finished {
@@ -244,6 +256,188 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    fn render_subagent_chip(
+        &self,
+        tool: &ToolWorkItem,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (parsed_mission, parsed_policy) = parse_spawn_subagent_args(&tool.args_summary);
+        let live: Option<SubagentCardState> = self
+            .bridge
+            .read_with(cx, |b, _| b.find_subagent_for_tool(tool).cloned());
+        let extracted_id = tool
+            .result_summary
+            .as_deref()
+            .and_then(extract_subagent_id_from_tool_result);
+
+        let mission = live
+            .as_ref()
+            .map(|s| s.mission.clone())
+            .unwrap_or(parsed_mission);
+        let policy = live.as_ref().map(|s| s.policy).unwrap_or(parsed_policy);
+        let policy_label = match policy {
+            SubagentPolicyDto::ReadOnly => "Read-Only",
+            SubagentPolicyDto::Full => "Write",
+        };
+
+        // Determine honest terminal/live status matching SubagentTerminalStatus.
+        let status_opt: Option<SubagentTerminalStatus> = if let Some(state) = live.as_ref() {
+            state.status
+        } else if tool.is_err || tool.policy_blocked {
+            Some(SubagentTerminalStatus::Failed)
+        } else if let Some(summary) = tool.result_summary.as_deref() {
+            let lower = summary.to_ascii_lowercase();
+            if lower.contains("iteration cap") {
+                Some(SubagentTerminalStatus::IterationCapReached)
+            } else if lower.contains("ended without completing") {
+                Some(SubagentTerminalStatus::Failed)
+            } else if lower.contains("started in the background") {
+                None
+            } else if tool.finished {
+                Some(SubagentTerminalStatus::Completed)
+            } else {
+                None
+            }
+        } else if tool.finished {
+            Some(SubagentTerminalStatus::Completed)
+        } else {
+            None
+        };
+
+        let (status_icon, status_label, status_color, status_bg, border_color) = match status_opt {
+            None => (
+                StudioIcon::Spinner,
+                "Running",
+                t.pyrite,
+                t.faint,
+                t.grid_major,
+            ),
+            Some(SubagentTerminalStatus::Completed) => {
+                (StudioIcon::Check, "Done", t.ok, t.ok_well, t.grid_minor)
+            }
+            Some(SubagentTerminalStatus::IterationCapReached) => (
+                StudioIcon::Warning,
+                "Cap Reached",
+                t.warn,
+                t.warn_well,
+                t.warn.alpha(0.45),
+            ),
+            Some(SubagentTerminalStatus::Failed) => (
+                StudioIcon::Error,
+                "Failed",
+                t.err,
+                t.err_well,
+                t.err.alpha(0.45),
+            ),
+            Some(SubagentTerminalStatus::Cancelled) => (
+                StudioIcon::Minus,
+                "Cancelled",
+                t.ink_muted,
+                t.faint,
+                t.grid_minor,
+            ),
+        };
+
+        let step_ratio = live
+            .as_ref()
+            .filter(|s| s.step > 0 || s.max_steps > 0)
+            .map(SubagentCardState::step_ratio);
+        let focus_target = live.as_ref().map(|s| s.id.clone()).or(extracted_id);
+
+        div()
+            .id(SharedString::from(format!(
+                "subagent-chip-{}",
+                tool.call_id
+            )))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.surface)
+            .border_1()
+            .border_color(border_color)
+            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let target = focus_target.clone();
+                this.bridge.update(cx, |b, cx| {
+                    if let Some(id) = target {
+                        b.focus_subagent(&id, cx);
+                    } else {
+                        b.set_inspector_tab(crate::runtime_bridge::InspectorTab::Agents, cx);
+                    }
+                });
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon(StudioIcon::Spark, 12.0, t.pyrite))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.ink_bright)
+                            .child(mission),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(t.faint)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(t.ink_secondary)
+                            .child(policy_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .when_some(step_ratio, |row, ratio| {
+                        row.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.5))
+                                .text_color(t.ink_muted)
+                                .child(ratio),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(status_bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(icon(status_icon, 10.0, status_color))
+                            .child(status_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_reasoning_steps(&self, steps: &[String], t: StudioTheme) -> AnyElement {
         div()
             .w_full()
@@ -288,7 +482,11 @@ impl TranscriptView {
                 .when(!work.steps.is_empty(), |el| {
                     el.child(self.render_reasoning_steps(&work.steps, t))
                 })
-                .children(work.tools.iter().map(|tool| self.render_tool_row(tool, t)))
+                .children(
+                    work.tools
+                        .iter()
+                        .map(|tool| self.render_tool_row(tool, t, cx)),
+                )
                 .into_any_element();
         }
 
@@ -482,7 +680,11 @@ impl TranscriptView {
                         .when(include_reasoning && !work.steps.is_empty(), |body| {
                             body.child(self.render_reasoning_steps(&work.steps, t))
                         })
-                        .children(work.tools.iter().map(|tool| self.render_tool_row(tool, t))),
+                        .children(
+                            work.tools
+                                .iter()
+                                .map(|tool| self.render_tool_row(tool, t, cx)),
+                        ),
                 )
             })
             .into_any_element()

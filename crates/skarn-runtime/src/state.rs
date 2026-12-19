@@ -2631,15 +2631,16 @@ impl SkarnRuntime {
         let old_path = skarn_settings::legacy_settings_dir_if_active()
             .map(|dir| dir.join(skarn_settings::SETTINGS_FILE_NAME));
         let state = Self::from_settings_path_with_fallback(new_path, old_path);
-        // Z4: attach a real workspace at boot — `SKARN_WORKSPACE_ROOT` (with
-        // legacy fallback) when set, otherwise the process working directory.
+        // Attach a workspace at boot ONLY when `SKARN_WORKSPACE_ROOT` (with
+        // legacy fallback) is explicitly provided. Never fall back to the
+        // executable folder or current working directory — stay in explicit
+        // Scratch (No Project) mode instead.
         let boot_root = skarn_settings::env_var_with_legacy_fallback(
             "SKARN_WORKSPACE_ROOT",
             "SELORA_WORKSPACE_ROOT", // skarn-v1-migration-compat
         )
         .map(|root| PathBuf::from(root.trim()))
-        .filter(|root| !root.as_os_str().is_empty() && root.is_dir())
-        .or_else(|| std::env::current_dir().ok());
+        .filter(|root| !root.as_os_str().is_empty() && root.is_dir());
         if let Some(root) = boot_root {
             if state.attach_workspace(root).is_ok() {
                 // Recover unsaved edits before the window asks for its first
@@ -2960,7 +2961,7 @@ impl SkarnRuntime {
                     .recent_projects
                     .iter()
                     .map(|p| RecentProjectDto {
-                        path: p.path.clone(),
+                        path: skarn_fs::strip_verbatim_prefix(&p.path).into_owned(),
                         name: p.name.clone(),
                         last_opened_at: p.last_opened_at,
                     })
@@ -3506,7 +3507,7 @@ impl SkarnRuntime {
         let now_ms = skarn_ai::now_millis();
         let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let name = skarn_settings::project_basename(&canonical);
-        let path_str = canonical.to_string_lossy().into_owned();
+        let path_str = skarn_fs::display_path(&canonical);
         if self.preferences_path.is_some() {
             if let Ok(mut settings) = self.layout_store.load_settings() {
                 settings.record_recent_project(&canonical, now_ms);
@@ -3514,7 +3515,7 @@ impl SkarnRuntime {
                     .recent_projects
                     .iter()
                     .map(|p| RecentProjectDto {
-                        path: p.path.clone(),
+                        path: skarn_fs::strip_verbatim_prefix(&p.path).into_owned(),
                         name: p.name.clone(),
                         last_opened_at: p.last_opened_at,
                     })
@@ -3951,6 +3952,11 @@ impl SkarnRuntime {
     }
     pub fn sessions(&self) -> Arc<SessionEngine> {
         Arc::clone(&self.sessions)
+    }
+
+    /// Cancel a single running subagent by ID without killing its siblings or parent turn.
+    pub fn cancel_subagent(&self, id: &str) -> bool {
+        self.sessions.cancel_subagent(id)
     }
 
     /// Apply the process-wide active-model selection.
@@ -4471,7 +4477,7 @@ impl SkarnRuntime {
                     skarn_protocol::WorkspaceDto {
                         id: workspace_id_for(open.root()),
                         core_instance_id: self.log.core_instance_id(),
-                        root: Some(open.root().to_string_lossy().to_string()),
+                        root: Some(skarn_fs::display_path(open.root())),
                         display_name: open.display_name(),
                     },
                     buffers,
@@ -12684,10 +12690,9 @@ mod tests {
             epoch + 1,
             "stale events from the old root are invalidated"
         );
-        let second_root = std::fs::canonicalize(second.path())
-            .expect("canonicalize second")
-            .to_string_lossy()
-            .to_string();
+        let second_root = skarn_fs::display_path(
+            &std::fs::canonicalize(second.path()).expect("canonicalize second"),
+        );
         assert_eq!(
             state.bootstrap().workspace.root.as_deref(),
             Some(second_root.as_str())

@@ -94,17 +94,7 @@ struct Shared {
 /// stores, compares or sends through the manager is normalized so keys match
 /// the URIs a server echoes back. Other platforms are unchanged.
 fn strip_verbatim(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.as_os_str().to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
+    skarn_fs::strip_verbatim_path(path)
 }
 
 /// Normalize to a plain canonical path: strip Windows verbatim `\\?\` /

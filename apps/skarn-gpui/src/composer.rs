@@ -85,6 +85,7 @@ enum ActivePopover {
     Context,
     Mention,
     Slash,
+    Workspace,
 }
 
 #[derive(Clone, Debug)]
@@ -1196,6 +1197,248 @@ impl Element for ComposerTextElement {
 }
 
 impl ComposerView {
+    fn render_workspace_grounding_strip(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (active_project, badge_label, recent) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.active_project(),
+                b.workspace_badge_label(),
+                b.recent_workspace_entries(),
+            )
+        });
+        let is_scratch = active_project.is_none();
+        let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
+        let open = self.active_popover == Some(ActivePopover::Workspace);
+
+        div()
+            .id("composer-grounding-strip")
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .pb(px(4.0))
+            .child(
+                div()
+                    .id("composer-workspace-badge")
+                    .max_w(px(320.0))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if open { t.elevated } else { t.surface })
+                    .border_1()
+                    .border_color(if open { t.pyrite } else { t.grid_minor })
+                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_popover =
+                            if this.active_popover == Some(ActivePopover::Workspace) {
+                                None
+                            } else {
+                                Some(ActivePopover::Workspace)
+                            };
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if is_git_repo {
+                            StudioIcon::GitBranch
+                        } else {
+                            StudioIcon::Folder
+                        },
+                        11.0,
+                        if is_scratch { t.ink_muted } else { t.pyrite },
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(if is_scratch {
+                                t.ink_muted
+                            } else {
+                                t.ink_secondary
+                            })
+                            .child(badge_label),
+                    )
+                    .child(icon(
+                        if open {
+                            StudioIcon::ChevronDown
+                        } else {
+                            StudioIcon::ChevronUp
+                        },
+                        9.5,
+                        t.ink_muted,
+                    )),
+            )
+            .when(open, |strip| {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if this.active_popover == Some(ActivePopover::Workspace) {
+                            this.active_popover = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("composer-ws-open-folder")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_popover = None;
+                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(t.ink_bright)
+                                    .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
+                                    .child("Open Folder…"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(t.ink_muted)
+                                    .child("Ctrl+Shift+O"),
+                            ),
+                    )
+                    .when(is_git_repo, |col| {
+                        col.child(
+                            div()
+                                .id("composer-ws-new-worktree")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(t.ink_primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_popover = None;
+                                    this.bridge
+                                        .update(cx, |b, cx| b.new_session_in_worktree(cx));
+                                    cx.notify();
+                                }))
+                                .child(icon(StudioIcon::GitBranch, 11.5, t.ink_secondary))
+                                .child("New Session in Worktree"),
+                        )
+                    })
+                    .when(!recent.is_empty(), |col| {
+                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("RECENT PROJECTS"),
+                            )
+                            .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                                let target_path = proj.path.clone();
+                                div()
+                                    .id(("composer-ws-recent", i))
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if proj.is_active {
+                                        t.surface_active
+                                    } else {
+                                        t.surface_floating
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_popover = None;
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_folder_at(target_path.clone(), cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(if proj.is_active {
+                                                t.ink_bright
+                                            } else {
+                                                t.ink_primary
+                                            })
+                                            .child(proj.name),
+                                    )
+                                    .when(proj.is_active, |row| {
+                                        row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
+                                    })
+                            }))
+                    })
+                    .when(!is_scratch, |col| {
+                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .id("composer-ws-close-project")
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
+                                        cx.notify();
+                                    }))
+                                    .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
+                                    .child("Close Project"),
+                            )
+                    })
+                    .into_any_element();
+
+                strip.child(div().absolute().bottom(px(26.0)).left_0().child(
+                    StudioPopover::render(
+                        "composer-workspace-popover",
+                        t,
+                        Anchor::BottomLeft,
+                        240.0,
+                        body,
+                    ),
+                ))
+            })
+    }
+
     fn render_mention_popover(
         &mut self,
         t: StudioTheme,
@@ -2123,6 +2366,7 @@ impl Render for ComposerView {
         let (is_running, has_text) = self.bridge.read_with(cx, |b, _| {
             (b.is_active_turn_running(), !self.content.trim().is_empty())
         });
+        let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let reasoning_picker = self.render_reasoning_picker(cx);
         let model_picker = self.render_model_picker(cx);
         let context_indicator = self.render_context_indicator(cx);
@@ -2153,208 +2397,225 @@ impl Render for ComposerView {
                     .w_full()
                     .min_w_0()
                     .max_w(px(820.0))
-                    .rounded(px(RADIUS_MD))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(if is_focused { t.pyrite } else { t.grid_major })
-                    .p(px(card_pad))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .relative()
-                    .when_some(mention_popover, |el, pop| el.child(pop))
-                    .when_some(slash_popover, |el, pop| el.child(pop))
-                    // Multi-line input trough
+                    .child(grounding_strip)
                     .child(
                         div()
-                            .id("composer-input-area")
-                            .key_context("Composer")
-                            .track_focus(&self.focus_handle)
-                            .cursor(CursorStyle::IBeam)
-                            .on_action(cx.listener(Self::send_prompt))
-                            .on_action(cx.listener(Self::accept_completion))
-                            .on_action(cx.listener(Self::insert_newline))
-                            .on_action(cx.listener(Self::cancel_turn))
-                            .on_action(cx.listener(Self::backspace))
-                            .on_action(cx.listener(Self::delete))
-                            .on_action(cx.listener(Self::left))
-                            .on_action(cx.listener(Self::right))
-                            .on_action(cx.listener(Self::up))
-                            .on_action(cx.listener(Self::down))
-                            .on_action(cx.listener(Self::select_left))
-                            .on_action(cx.listener(Self::select_right))
-                            .on_action(cx.listener(Self::select_all))
-                            .on_action(cx.listener(Self::home))
-                            .on_action(cx.listener(Self::end))
-                            .on_action(cx.listener(Self::paste))
-                            .on_action(cx.listener(Self::copy))
-                            .on_action(cx.listener(Self::cut))
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                            .on_mouse_move(cx.listener(Self::on_mouse_move))
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(t.well)
-                            .border_1()
-                            .border_color(t.grid_minor)
-                            .text_size(px(13.5))
-                            .line_height(px(20.0))
-                            .child(ComposerTextElement {
-                                composer: cx.entity().clone(),
-                            }),
-                    )
-                    // Strict non-overlapping single-row footer bar
-                    .child(
-                        div()
-                            .id("composer-footer-row")
-                            .relative()
                             .w_full()
                             .min_w_0()
-                            .h(px(30.0))
+                            .rounded(px(RADIUS_MD))
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(if is_focused { t.pyrite } else { t.grid_major })
+                            .p(px(card_pad))
                             .flex()
-                            .flex_row()
-                            .flex_nowrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .when(cfg!(test), |el| {
-                                #[cfg(test)]
-                                {
-                                    el.child(
-                                        gpui::canvas(
-                                            move |b, _, _| {
-                                                row_bounds_sink.borrow_mut().row = Some(b);
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full(),
-                                    )
-                                }
-                                #[cfg(not(test))]
-                                {
-                                    el
-                                }
-                            })
+                            .flex_col()
+                            .gap(px(8.0))
+                            .relative()
+                            .when_some(mention_popover, |el, pop| el.child(pop))
+                            .when_some(slash_popover, |el, pop| el.child(pop))
+                            // Multi-line input trough
                             .child(
                                 div()
+                                    .id("composer-input-area")
+                                    .key_context("Composer")
+                                    .track_focus(&self.focus_handle)
+                                    .cursor(CursorStyle::IBeam)
+                                    .on_action(cx.listener(Self::send_prompt))
+                                    .on_action(cx.listener(Self::accept_completion))
+                                    .on_action(cx.listener(Self::insert_newline))
+                                    .on_action(cx.listener(Self::cancel_turn))
+                                    .on_action(cx.listener(Self::backspace))
+                                    .on_action(cx.listener(Self::delete))
+                                    .on_action(cx.listener(Self::left))
+                                    .on_action(cx.listener(Self::right))
+                                    .on_action(cx.listener(Self::up))
+                                    .on_action(cx.listener(Self::down))
+                                    .on_action(cx.listener(Self::select_left))
+                                    .on_action(cx.listener(Self::select_right))
+                                    .on_action(cx.listener(Self::select_all))
+                                    .on_action(cx.listener(Self::home))
+                                    .on_action(cx.listener(Self::end))
+                                    .on_action(cx.listener(Self::paste))
+                                    .on_action(cx.listener(Self::copy))
+                                    .on_action(cx.listener(Self::cut))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::on_mouse_down),
+                                    )
+                                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(Self::on_mouse_up),
+                                    )
+                                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.well)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .text_size(px(13.5))
+                                    .line_height(px(20.0))
+                                    .child(ComposerTextElement {
+                                        composer: cx.entity().clone(),
+                                    }),
+                            )
+                            // Strict non-overlapping single-row footer bar
+                            .child(
+                                div()
+                                    .id("composer-footer-row")
+                                    .relative()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(30.0))
                                     .flex()
                                     .flex_row()
                                     .flex_nowrap()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(6.0))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(model_picker)
-                                    .when_some(reasoning_picker, |row, picker| row.child(picker))
-                                    .child(context_indicator),
-                            )
-                            .when(is_running, |row| {
-                                row.child(
-                                    div()
-                                        .id("composer-stop-btn")
-                                        .relative()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(RADIUS_SM))
-                                        .bg(t.err_well)
-                                        .border_1()
-                                        .border_color(t.err)
-                                        .hover(|s| s.opacity(0.9))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.bridge.update(cx, |b, cx| b.stop_active_turn(cx));
-                                        }))
-                                        .when(cfg!(test), |el| {
-                                            #[cfg(test)]
-                                            {
-                                                let s = send_bounds_sink.clone();
-                                                el.child(
-                                                    gpui::canvas(
-                                                        move |b, _, _| {
-                                                            s.borrow_mut().send = Some(b);
-                                                        },
-                                                        |_, _, _, _| {},
-                                                    )
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .size_full(),
+                                    .when(cfg!(test), |el| {
+                                        #[cfg(test)]
+                                        {
+                                            el.child(
+                                                gpui::canvas(
+                                                    move |b, _, _| {
+                                                        row_bounds_sink.borrow_mut().row = Some(b);
+                                                    },
+                                                    |_, _, _, _| {},
                                                 )
-                                            }
-                                            #[cfg(not(test))]
-                                            {
-                                                el
-                                            }
-                                        })
-                                        .child(icon(StudioIcon::Stop, 12.0, t.err)),
-                                )
-                            })
-                            .when(!is_running, |row| {
-                                row.child(
-                                    div()
-                                        .id("composer-send-btn")
-                                        .relative()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(RADIUS_SM))
-                                        .bg(if has_text { t.pyrite } else { t.surface_3 })
-                                        .border_1()
-                                        .border_color(if has_text {
-                                            t.pyrite
-                                        } else {
-                                            t.grid_minor
-                                        })
-                                        .when(has_text, |btn| {
-                                            btn.hover(|s| s.opacity(0.92)).cursor_pointer()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_current_prompt(window, cx);
-                                        }))
-                                        .when(cfg!(test), |el| {
-                                            #[cfg(test)]
-                                            {
-                                                let s = send_bounds_sink.clone();
-                                                el.child(
-                                                    gpui::canvas(
-                                                        move |b, _, _| {
-                                                            s.borrow_mut().send = Some(b);
-                                                        },
-                                                        |_, _, _, _| {},
-                                                    )
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .size_full(),
-                                                )
-                                            }
-                                            #[cfg(not(test))]
-                                            {
-                                                el
-                                            }
-                                        })
-                                        .child(icon(
-                                            StudioIcon::Send,
-                                            12.5,
-                                            if has_text {
-                                                t.pyrite_ink
-                                            } else {
-                                                t.ink_disabled
-                                            },
-                                        )),
-                                )
-                            }),
+                                                .absolute()
+                                                .inset_0()
+                                                .size_full(),
+                                            )
+                                        }
+                                        #[cfg(not(test))]
+                                        {
+                                            el
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_nowrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(model_picker)
+                                            .when_some(reasoning_picker, |row, picker| {
+                                                row.child(picker)
+                                            })
+                                            .child(context_indicator),
+                                    )
+                                    .when(is_running, |row| {
+                                        row.child(
+                                            div()
+                                                .id("composer-stop-btn")
+                                                .relative()
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err)
+                                                .hover(|s| s.opacity(0.9))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bridge
+                                                        .update(cx, |b, cx| b.stop_active_turn(cx));
+                                                }))
+                                                .when(cfg!(test), |el| {
+                                                    #[cfg(test)]
+                                                    {
+                                                        let s = send_bounds_sink.clone();
+                                                        el.child(
+                                                            gpui::canvas(
+                                                                move |b, _, _| {
+                                                                    s.borrow_mut().send = Some(b);
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .size_full(),
+                                                        )
+                                                    }
+                                                    #[cfg(not(test))]
+                                                    {
+                                                        el
+                                                    }
+                                                })
+                                                .child(icon(StudioIcon::Stop, 12.0, t.err)),
+                                        )
+                                    })
+                                    .when(!is_running, |row| {
+                                        row.child(
+                                            div()
+                                                .id("composer-send-btn")
+                                                .relative()
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(if has_text { t.pyrite } else { t.surface_3 })
+                                                .border_1()
+                                                .border_color(if has_text {
+                                                    t.pyrite
+                                                } else {
+                                                    t.grid_minor
+                                                })
+                                                .when(has_text, |btn| {
+                                                    btn.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_current_prompt(window, cx);
+                                                }))
+                                                .when(cfg!(test), |el| {
+                                                    #[cfg(test)]
+                                                    {
+                                                        let s = send_bounds_sink.clone();
+                                                        el.child(
+                                                            gpui::canvas(
+                                                                move |b, _, _| {
+                                                                    s.borrow_mut().send = Some(b);
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .size_full(),
+                                                        )
+                                                    }
+                                                    #[cfg(not(test))]
+                                                    {
+                                                        el
+                                                    }
+                                                })
+                                                .child(icon(
+                                                    StudioIcon::Send,
+                                                    12.5,
+                                                    if has_text {
+                                                        t.pyrite_ink
+                                                    } else {
+                                                        t.ink_disabled
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            ),
                     ),
             )
     }

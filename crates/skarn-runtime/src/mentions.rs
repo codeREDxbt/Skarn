@@ -292,10 +292,10 @@ fn scan_skills_dir(
             }
             canonical_skill
                 .strip_prefix(ws_root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| skill_file.to_string_lossy().replace('\\', "/"))
+                .map(skarn_fs::fuzzy::display_path)
+                .unwrap_or_else(|_| skarn_fs::fuzzy::display_path(&skill_file))
         } else {
-            skill_file.to_string_lossy().replace('\\', "/")
+            skarn_fs::fuzzy::display_path(&skill_file)
         };
 
         let fallback_name = subdir
@@ -696,12 +696,8 @@ fn read_workspace_diff_summary(root: &Path) -> Option<String> {
     }
     let mut out = String::new();
     for entry in status.entries.iter().take(12) {
-        let rel = entry
-            .abs_path
-            .strip_prefix(root)
-            .unwrap_or(&entry.abs_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = entry.abs_path.strip_prefix(root).unwrap_or(&entry.abs_path);
+        let rel = skarn_fs::fuzzy::display_path(rel);
         if let Ok(diff) = repo.diff_workdir(&entry.abs_path) {
             let unified = diff.to_unified();
             if !unified.trim().is_empty() {

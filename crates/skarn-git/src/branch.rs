@@ -4,7 +4,8 @@
 //! safe form only: the checked-out branch is refused and an unmerged branch is
 //! refused, so the operation can never orphan commits.
 
-use crate::{branch_name, GitError, GitRepo};
+use crate::{branch_name, path, GitError, GitRepo};
+use std::path::{Path, PathBuf};
 
 /// One local branch, as the branch picker shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +142,49 @@ impl GitRepo {
         branch.delete()?;
         Ok(())
     }
+
+    /// Create a linked git worktree checked out on a fresh local branch rooted
+    /// at HEAD, purely through libgit2 (no shell).
+    pub fn create_worktree(
+        &self,
+        worktree_name: &str,
+        branch_name: &str,
+        target_dir: &Path,
+    ) -> Result<PathBuf, GitError> {
+        validate_branch_name(branch_name)?;
+        if worktree_name.trim().is_empty()
+            || worktree_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            return Err(GitError::InvalidName {
+                kind: "worktree",
+                name: worktree_name.to_owned(),
+                reason: "name is empty or contains invalid path characters".to_owned(),
+            });
+        }
+        let head_commit = self
+            .repo
+            .head()
+            .map_err(|_| {
+                GitError::Other(
+                    "cannot create a worktree before the repository has a first commit".to_owned(),
+                )
+            })?
+            .peel_to_commit()?;
+        let branch = self.repo.branch(branch_name, &head_commit, false)?;
+        let branch_ref = branch.into_reference();
+        if let Some(parent) = target_dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                GitError::Other(format!(
+                    "cannot create worktree parent directory `{}`: {err}",
+                    path::normalize(parent).display()
+                ))
+            })?;
+        }
+        let mut opts = git2::WorktreeAddOptions::new();
+        opts.reference(Some(&branch_ref));
+        let wt = self.repo.worktree(worktree_name, target_dir, Some(&opts))?;
+        Ok(path::normalize(wt.path()))
+    }
 }
 
 /// Branch names are validated twice: once by libgit2's own refname rules and
@@ -200,5 +244,34 @@ mod tests {
         for good in ["main", "feature/git", "release-1.2", "user_name"] {
             assert!(validate_branch_name(good).is_ok(), "{good:?} should pass");
         }
+    }
+
+    #[test]
+    fn create_worktree_creates_linked_checkout_on_new_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main");
+        let raw = git2::Repository::init_opts(&repo_dir, &init_opts).expect("init");
+        let mut cfg = raw.config().expect("cfg");
+        cfg.set_str("user.name", "Skarn Test").expect("name");
+        cfg.set_str("user.email", "test@example.com")
+            .expect("email");
+        std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write");
+        let repo = GitRepo::open(&repo_dir).expect("open");
+        repo.stage(&repo_dir.join("README.md")).expect("stage");
+        repo.commit("init").expect("commit");
+
+        let wt_target = dir.path().join(".skarn-worktrees").join("wt-abc");
+        let wt_path = repo
+            .create_worktree("wt-abc", "skarn/session-abc", &wt_target)
+            .expect("create worktree");
+        assert!(wt_path.join("README.md").is_file());
+        let wt_repo = GitRepo::open(&wt_path).expect("open worktree");
+        assert_eq!(
+            wt_repo.current_branch().as_deref(),
+            Some("skarn/session-abc")
+        );
     }
 }

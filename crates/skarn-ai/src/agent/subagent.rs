@@ -148,6 +148,31 @@ impl ArtifactRef {
     }
 }
 
+/// Honest terminal status for a subagent run. A child that stops because of
+/// hitting its tool-iteration cap is NEVER reported as `Completed`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTerminalStatus {
+    Completed,
+    IterationCapReached,
+    Failed,
+    Cancelled,
+}
+
+/// Live step/progress telemetry snapshot emitted as a child executes tools.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentProgress {
+    pub child_id: ChildId,
+    pub parent_session: String,
+    pub step: u32,
+    pub max_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_line: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 /// What a child conversation returns when it finishes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildOutcome {
@@ -159,6 +184,14 @@ pub struct ChildOutcome {
     pub final_message: String,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_status: Option<SubagentTerminalStatus>,
+    #[serde(default)]
+    pub steps_used: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 impl ChildOutcome {
@@ -168,6 +201,10 @@ impl ChildOutcome {
             error: None,
             final_message: final_message.into(),
             artifacts: Vec::new(),
+            terminal_status: Some(SubagentTerminalStatus::Completed),
+            steps_used: 0,
+            max_steps: 0,
+            elapsed_ms: 0,
         }
     }
 
@@ -178,6 +215,53 @@ impl ChildOutcome {
             error: Some(error),
             final_message: String::new(),
             artifacts: Vec::new(),
+            terminal_status: Some(SubagentTerminalStatus::Failed),
+            steps_used: 0,
+            max_steps: 0,
+            elapsed_ms: 0,
+        }
+    }
+
+    pub fn iteration_cap(error: impl Into<String>, final_message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(error.into()),
+            final_message: final_message.into(),
+            artifacts: Vec::new(),
+            terminal_status: Some(SubagentTerminalStatus::IterationCapReached),
+            steps_used: 0,
+            max_steps: 0,
+            elapsed_ms: 0,
+        }
+    }
+
+    pub fn with_telemetry(mut self, steps_used: u32, max_steps: u32, elapsed_ms: u64) -> Self {
+        self.steps_used = steps_used;
+        self.max_steps = max_steps;
+        self.elapsed_ms = elapsed_ms;
+        self
+    }
+
+    pub fn with_terminal_status(mut self, status: SubagentTerminalStatus) -> Self {
+        self.terminal_status = Some(status);
+        self.ok = matches!(status, SubagentTerminalStatus::Completed);
+        self
+    }
+
+    pub fn resolved_status(&self) -> SubagentTerminalStatus {
+        if let Some(status) = self.terminal_status {
+            return status;
+        }
+        if self.ok {
+            SubagentTerminalStatus::Completed
+        } else if self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("iteration cap"))
+        {
+            SubagentTerminalStatus::IterationCapReached
+        } else {
+            SubagentTerminalStatus::Failed
         }
     }
 
@@ -201,10 +285,46 @@ pub struct SubagentCompletion {
     pub final_message: String,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_status: Option<SubagentTerminalStatus>,
+    #[serde(default)]
+    pub steps_used: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 impl SubagentCompletion {
+    pub fn resolved_status(&self) -> SubagentTerminalStatus {
+        if let Some(status) = self.terminal_status {
+            return status;
+        }
+        if self.ok {
+            SubagentTerminalStatus::Completed
+        } else if self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("iteration cap"))
+        {
+            SubagentTerminalStatus::IterationCapReached
+        } else {
+            SubagentTerminalStatus::Failed
+        }
+    }
+
     fn from_outcome(record: &ChildRecord, outcome: ChildOutcome) -> Self {
+        let terminal_status = outcome.resolved_status();
+        let steps_used = if outcome.steps_used > 0 {
+            outcome.steps_used
+        } else {
+            record.steps_used
+        };
+        let max_steps = if outcome.max_steps > 0 {
+            outcome.max_steps
+        } else {
+            record.max_steps
+        };
         Self {
             child_id: record.request.child_id.clone(),
             parent_session: record.request.parent_session.clone(),
@@ -221,6 +341,10 @@ impl SubagentCompletion {
             },
             final_message: outcome.final_message,
             artifacts: outcome.artifacts,
+            terminal_status: Some(terminal_status),
+            steps_used,
+            max_steps,
+            elapsed_ms: outcome.elapsed_ms,
         }
     }
 }
@@ -236,6 +360,7 @@ pub enum SubagentEvent {
     Completed(SubagentCompletion),
     ApprovalNeeded(SubagentCard),
     Activity(SubagentActivity),
+    Progress(SubagentProgress),
     Cancelled {
         child_id: ChildId,
         parent_session: String,
@@ -547,6 +672,9 @@ struct ChildRecord {
     result: Option<SubagentCompletion>,
     generation: u64,
     task: Option<tokio::task::AbortHandle>,
+    started_at_ms: u64,
+    max_steps: u32,
+    steps_used: u32,
 }
 
 #[derive(Default)]
@@ -809,6 +937,46 @@ impl SubagentRuntime {
         self.emit(SubagentEvent::ApprovalNeeded(card));
     }
 
+    /// Record the step budget and start timestamp for a child run.
+    pub fn record_start_telemetry(&self, child_id: &str, max_steps: u32, started_at_ms: u64) {
+        let mut state = self.inner.state.lock().expect("subagent state lock");
+        if let Some(record) = state.children.get_mut(child_id) {
+            record.max_steps = max_steps;
+            record.started_at_ms = started_at_ms;
+        }
+    }
+
+    /// Return `(steps_used, max_steps, started_at_ms)` for a tracked child.
+    pub fn child_telemetry(&self, child_id: &str) -> Option<(u32, u32, u64)> {
+        self.inner
+            .state
+            .lock()
+            .expect("subagent state lock")
+            .children
+            .get(child_id)
+            .map(|record| (record.steps_used, record.max_steps, record.started_at_ms))
+    }
+
+    /// Emit one live child progress telemetry update. Progress events are
+    /// best-effort: a full bounded sink must NOT cancel a healthy child just
+    /// because telemetry lagged behind.
+    pub fn emit_progress(&self, progress: SubagentProgress) {
+        {
+            let mut state = self.inner.state.lock().expect("subagent state lock");
+            if let Some(record) = state.children.get_mut(&progress.child_id) {
+                record.steps_used = record.steps_used.max(progress.step);
+                if progress.max_steps > 0 {
+                    record.max_steps = progress.max_steps;
+                }
+            }
+        }
+        let event = SubagentEvent::Progress(progress);
+        if let Some(sink) = self.inner.sink.lock().expect("subagent sink lock").as_ref() {
+            let _ = sink.try_send(event.clone());
+        }
+        let _ = self.inner.events.send(event);
+    }
+
     /// Emit one live child transcript step.
     pub fn emit_activity(&self, activity: SubagentActivity) {
         self.emit(SubagentEvent::Activity(activity));
@@ -850,6 +1018,9 @@ impl SubagentRuntime {
                 result: None,
                 generation,
                 task: None,
+                started_at_ms: 0,
+                max_steps: 0,
+                steps_used: 0,
             },
         );
         self.bump(&state);

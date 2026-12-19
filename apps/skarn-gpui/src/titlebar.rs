@@ -152,8 +152,9 @@ impl Render for TitlebarView {
             sidebar_open,
             view_mode,
             settings_open,
-            changes_open,
+            inspector_open,
             drawer_open,
+            running_subagents,
             changed_count,
         ) = self.bridge.read_with(cx, |b, _| {
             (
@@ -162,8 +163,9 @@ impl Render for TitlebarView {
                 b.sidebar_open,
                 b.view_mode,
                 b.settings_open,
-                b.agents_changes_open,
+                b.inspector_open,
                 b.agents_bottom_drawer_open,
+                b.running_subagents_count(),
                 b.git_entries.len(),
             )
         });
@@ -274,32 +276,44 @@ impl Render for TitlebarView {
                     )
                     .child(
                         StudioButton::new(
-                            "titlebar-changes-toggle",
-                            if changed_count > 0 {
-                                format!("Changes ({changed_count})")
+                            "titlebar-inspector-toggle",
+                            if running_subagents > 0 {
+                                format!("Agents ({running_subagents})")
+                            } else if changed_count > 0 {
+                                format!("Inspector ({changed_count})")
                             } else {
-                                "Changes".to_string()
+                                "Inspector".to_string()
                             },
                             t,
                             ButtonVariant::Ghost,
-                            Some(StudioIcon::Diff),
+                            Some(if running_subagents > 0 {
+                                StudioIcon::Spinner
+                            } else {
+                                StudioIcon::Spark
+                            }),
                             false,
                         )
                         .h(px(26.0))
                         .px(px(8.0))
-                        .bg(if changes_open { t.elevated } else { t.surface })
-                        .border_color(if changes_open {
+                        .bg(if inspector_open {
+                            t.elevated
+                        } else {
+                            t.surface
+                        })
+                        .border_color(if inspector_open {
                             t.grid_major
                         } else {
                             t.surface
                         })
-                        .text_color(if changes_open {
+                        .text_color(if inspector_open {
                             t.ink_bright
+                        } else if running_subagents > 0 {
+                            t.pyrite
                         } else {
                             t.ink_secondary
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| b.toggle_agents_changes(cx));
+                            this.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
                         })),
                     )
                     // Single hairline-bordered peer button opening/focusing EditorWindow in the same process

@@ -43,6 +43,7 @@ use crate::workflows_pane::WorkflowsPaneView;
 actions!(
     editor_workspace,
     [
+        EditorOpenFolder,
         EditorToggleLeftSidebar,
         EditorToggleRightDock,
         EditorToggleBottomDock,
@@ -56,6 +57,7 @@ actions!(
 
 pub fn register_editor_window_keybindings(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("ctrl-shift-o", EditorOpenFolder, Some("EditorWorkspace")),
         KeyBinding::new("ctrl-b", EditorToggleLeftSidebar, Some("EditorWorkspace")),
         KeyBinding::new(
             "ctrl-shift-a",
@@ -145,6 +147,10 @@ impl EditorWindow {
 
     pub fn has_live_browser_host(&self, cx: &App) -> bool {
         self.live_browser.read(cx).has_live_host()
+    }
+
+    fn on_open_folder(&mut self, _: &EditorOpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
     }
 
     fn on_toggle_left(
@@ -1130,6 +1136,7 @@ impl Render for EditorWindow {
             .id("skarn-editor-root")
             .key_context("EditorWorkspace")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_toggle_left))
             .on_action(cx.listener(Self::on_toggle_right))
             .on_action(cx.listener(Self::on_toggle_bottom))

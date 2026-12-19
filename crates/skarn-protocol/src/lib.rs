@@ -2924,6 +2924,70 @@ pub enum SubagentActivityDto {
     },
 }
 
+/// Honest terminal outcome for a subagent run. A child that stops due to
+/// hitting its tool-iteration cap is NEVER reported as `Completed`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTerminalStatus {
+    Completed,
+    IterationCapReached,
+    Failed,
+    Cancelled,
+}
+
+impl SubagentTerminalStatus {
+    /// Human-readable status badge label matching Studio v3 UI copy.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Done",
+            Self::IterationCapReached => "Cap Reached",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// Typed lifecycle payload emitted when a subagent starts running.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentStartedDto {
+    pub id: String,
+    pub parent_session_id: SessionId,
+    pub mission: String,
+    pub policy: SubagentPolicyDto,
+    pub max_steps: u32,
+    pub started_at_ms: u64,
+}
+
+/// Typed progress telemetry emitted as a subagent advances through tool steps.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentProgressDto {
+    pub id: String,
+    pub parent_session_id: SessionId,
+    pub step: u32,
+    pub max_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_line: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Typed terminal telemetry emitted when a subagent finishes, caps out, fails, or is cancelled.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubagentFinishedDto {
+    pub id: String,
+    pub parent_session_id: SessionId,
+    pub status: SubagentTerminalStatus,
+    pub steps_used: u32,
+    pub max_steps: u32,
+    pub elapsed_ms: u64,
+    pub summary: String,
+}
+
 /// Cancellation is a lifecycle signal, never a successful child result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SubagentCancelledDto {
@@ -2944,6 +3008,35 @@ pub struct SubagentCompletedDto {
     pub final_message: String,
     #[serde(default, alias = "artifact_refs")]
     pub artifacts: Vec<SubagentArtifactDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_status: Option<SubagentTerminalStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+impl SubagentCompletedDto {
+    /// Resolve the honest terminal status, falling back gracefully for legacy payloads.
+    pub fn resolved_status(&self) -> SubagentTerminalStatus {
+        if let Some(status) = self.terminal_status {
+            return status;
+        }
+        if self.ok {
+            return SubagentTerminalStatus::Completed;
+        }
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("iteration cap"))
+        {
+            SubagentTerminalStatus::IterationCapReached
+        } else {
+            SubagentTerminalStatus::Failed
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4580,6 +4673,10 @@ mod tests {
                 kind: "diff".into(),
                 path: "src/lib.rs".into(),
             }],
+            terminal_status: None,
+            steps_used: None,
+            max_steps: None,
+            elapsed_ms: None,
         });
         assert_eq!(
             serde_json::to_string(&event).unwrap(),

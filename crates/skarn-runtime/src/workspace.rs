@@ -279,13 +279,19 @@ impl Workspace {
             };
             WorkspaceError::new(
                 code,
-                format!("cannot open workspace root '{}': {err}", root.display()),
+                format!(
+                    "cannot open workspace root '{}': {err}",
+                    skarn_fs::display_path(&root)
+                ),
             )
         })?;
         if !metadata.is_dir() {
             return Err(WorkspaceError::new(
                 "not_a_directory",
-                format!("workspace root '{}' is not a directory", root.display()),
+                format!(
+                    "workspace root '{}' is not a directory",
+                    skarn_fs::display_path(&root)
+                ),
             ));
         }
         let root = fs::canonicalize(&root).map_err(|err| {
@@ -293,7 +299,7 @@ impl Workspace {
                 "io_error",
                 format!(
                     "cannot canonicalize workspace root '{}': {err}",
-                    root.display()
+                    skarn_fs::display_path(&root)
                 ),
             )
         })?;
@@ -355,11 +361,12 @@ impl Workspace {
 
     /// The workspace folder name, or the full path when it has no file name.
     pub fn display_name(&self) -> String {
-        self.root
+        let plain = skarn_fs::strip_verbatim_path(&self.root);
+        plain
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| self.root.to_string_lossy().into_owned())
+            .unwrap_or_else(|| skarn_fs::display_path(&plain))
     }
 
     /// Build the workspace tree, with relative slash-separated paths.
@@ -1354,17 +1361,7 @@ impl Workspace {
 /// The root with the Windows verbatim prefix removed, so a path returned by
 /// git can be matched against the workspace root.
 fn plain_root_of(root: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = root.as_os_str().to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    root.to_path_buf()
+    skarn_fs::strip_verbatim_path(root)
 }
 
 /// `path` relative to `root`, in the forward-slash form the protocol uses.

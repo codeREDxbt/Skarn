@@ -83,7 +83,8 @@ pub fn fuzzy_find(needle: &str, items: &[(PathBuf, String)]) -> Vec<Match> {
 /// separators normalized to `/` so matching and display agree regardless of
 /// platform (the user types `/`, not `\`).
 pub fn display_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let raw = path.to_string_lossy();
+    crate::strip_verbatim_prefix(&raw).replace('\\', "/")
 }
 
 #[cfg(test)]

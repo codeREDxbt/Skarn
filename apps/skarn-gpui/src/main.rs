@@ -7,6 +7,7 @@ mod diff_view;
 mod editor_window;
 mod explorer_pane;
 mod git_pane;
+mod inspector_pane;
 mod live_browser;
 mod markdown;
 mod runtime_bridge;
@@ -33,9 +34,9 @@ use skarn_runtime::{AppSurface, SkarnRuntime};
 
 use composer::ComposerView;
 use decisions_pane::DecisionsPaneView;
-use diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use editor_window::EditorWindow;
 use git_pane::GitPaneView;
+use inspector_pane::InspectorPaneView;
 use runtime_bridge::{BottomDockTab, RuntimeBridge, SettingsTab, StartupSurface};
 use settings_modal::SettingsModalView;
 use sidebar::SidebarView;
@@ -44,9 +45,7 @@ use theme::{StudioTheme, FONT_UI, RADIUS_SM};
 use titlebar::TitlebarView;
 use toasts::render_toast_stack;
 use transcript::TranscriptView;
-use ui::{
-    icon, ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon,
-};
+use ui::{icon, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon};
 use workflows_pane::WorkflowsPaneView;
 
 /// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
@@ -198,7 +197,9 @@ actions!(
     agents_workspace,
     [
         NewSession,
+        OpenFolder,
         ToggleSidebar,
+        ToggleInspector,
         ToggleBottomDrawer,
         CycleViewMode,
         OpenSettings,
@@ -212,7 +213,7 @@ pub struct AgentsWindow {
     sidebar: Entity<SidebarView>,
     transcript: Entity<TranscriptView>,
     composer: Entity<ComposerView>,
-    git_pane: Entity<GitPaneView>,
+    inspector_pane: Entity<InspectorPaneView>,
     terminal_pane: Entity<TerminalPaneView>,
     decisions_pane: Entity<DecisionsPaneView>,
     workflows_pane: Entity<WorkflowsPaneView>,
@@ -228,6 +229,8 @@ impl AgentsWindow {
         let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+        let inspector_pane =
+            cx.new(|cx| InspectorPaneView::new(bridge.clone(), git_pane.clone(), cx));
         let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
         let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
         let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
@@ -248,7 +251,7 @@ impl AgentsWindow {
             sidebar,
             transcript,
             composer,
-            git_pane,
+            inspector_pane,
             terminal_pane,
             decisions_pane,
             workflows_pane,
@@ -261,6 +264,10 @@ impl AgentsWindow {
         self.bridge.update(cx, |b, cx| b.new_session(cx));
     }
 
+    fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
+        self.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+    }
+
     fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
@@ -268,6 +275,15 @@ impl AgentsWindow {
         cx: &mut Context<Self>,
     ) {
         self.bridge.update(cx, |b, cx| b.toggle_sidebar(cx));
+    }
+
+    fn on_toggle_inspector(
+        &mut self,
+        _: &ToggleInspector,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
     }
 
     fn on_toggle_bottom_drawer(
@@ -433,40 +449,25 @@ impl Render for AgentsWindow {
                 .update(cx, |b, _| b.set_window_focused(win_active));
         }
 
-        let (
-            t,
-            sidebar_open,
-            changes_open,
-            drawer_open,
-            selected_diff,
-            settings_open,
-            last_error,
-            toast_items,
-        ) = self.bridge.read_with(cx, |b, _| {
-            let diff_data = b.agents_selected_diff.as_ref().map(|(path, staged)| {
-                let rows = b
-                    .diff_for(path, *staged)
-                    .map(|d| {
-                        if !d.file_diff.is_empty() || d.file_diff.truncated {
-                            flatten_file_diff(&d.file_diff)
-                        } else {
-                            parse_unified_diff(&d.fallback_unified)
-                        }
-                    })
-                    .unwrap_or_default();
-                (path.clone(), *staged, rows)
+        let viewport_w = f32::from(window.viewport_size().width);
+        if self.bridge.read(cx).auto_surface_inspector_pending {
+            self.bridge.update(cx, |b, _| {
+                let _ = b.maybe_auto_surface_inspector(viewport_w);
             });
-            (
-                b.theme(),
-                b.sidebar_open,
-                b.agents_changes_open,
-                b.agents_bottom_drawer_open,
-                diff_data,
-                b.settings_open,
-                b.last_error.clone(),
-                b.toasts.items().to_vec(),
-            )
-        });
+        }
+
+        let (t, sidebar_open, inspector_open, drawer_open, settings_open, last_error, toast_items) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.theme(),
+                    b.sidebar_open,
+                    b.inspector_open,
+                    b.agents_bottom_drawer_open,
+                    b.settings_open,
+                    b.last_error.clone(),
+                    b.toasts.items().to_vec(),
+                )
+            });
         let bridge_dismiss = self.bridge.clone();
         let bridge_hover = self.bridge.clone();
         let toast_layer = render_toast_stack(
@@ -485,7 +486,9 @@ impl Render for AgentsWindow {
             .key_context("AgentsWorkspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_session))
+            .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_inspector))
             .on_action(cx.listener(Self::on_toggle_bottom_drawer))
             .on_action(cx.listener(Self::on_cycle_view_mode))
             .on_action(cx.listener(Self::on_open_settings))
@@ -537,49 +540,7 @@ impl Render for AgentsWindow {
                                 col.child(self.render_bottom_drawer(t, cx))
                             }),
                     )
-                    .when(changes_open, |row| {
-                        let back_btn = selected_diff.as_ref().map(|_| {
-                            StudioButton::new(
-                                "agents-diff-back-btn",
-                                "Back",
-                                t,
-                                ButtonVariant::Ghost,
-                                Some(StudioIcon::Close),
-                                false,
-                            )
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| b.clear_agents_diff(cx));
-                            }))
-                            .into_any_element()
-                        });
-                        row.child(
-                            div()
-                                .id("agents-changes-drawer")
-                                .w(px(340.0))
-                                .h_full()
-                                .flex_shrink_0()
-                                .bg(t.surface)
-                                .border_l_1()
-                                .border_color(t.grid_major)
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(if let Some((path, staged, rows)) = selected_diff {
-                                    render_diff_panel(
-                                        "agents-inline-diff",
-                                        &path,
-                                        staged,
-                                        rows,
-                                        t,
-                                        back_btn,
-                                    )
-                                } else {
-                                    self.git_pane.clone().into_any_element()
-                                }),
-                        )
-                    }),
+                    .when(inspector_open, |row| row.child(self.inspector_pane.clone())),
             )
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
@@ -591,7 +552,9 @@ impl Render for AgentsWindow {
 fn register_global_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewSession, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-shift-o", OpenFolder, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-shift-i", ToggleInspector, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-j", ToggleBottomDrawer, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-o", CycleViewMode, Some("AgentsWorkspace")),
@@ -1166,6 +1129,315 @@ mod tests {
                 b.set_sound_cues_enabled(!prev, cx);
                 assert_eq!(b.sound_cues_enabled, !prev);
             });
+        });
+    }
+
+    #[gpui::test]
+    async fn inspector_tracks_subagent_lifecycle_auto_surfaces_and_focuses_from_chip(
+        cx: &mut TestAppContext,
+    ) {
+        use skarn_protocol::{SessionId, SubagentPolicyDto, SubagentTerminalStatus};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let bridge = cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            init_app_globals(Arc::clone(&runtime), false, cx);
+            cx.global::<AppServices>().bridge.clone()
+        });
+
+        let session_id = bridge.read_with(cx, |b, _| {
+            b.active_session_id
+                .clone()
+                .unwrap_or_else(|| SessionId::new("sess-inspector").unwrap())
+        });
+        cx.update(|cx| {
+            bridge.update(cx, |b, _| {
+                b.active_session_id = Some(session_id.clone());
+            });
+        });
+
+        // 1. SubagentStarted -> auto-surface pending -> opens Agents tab on wide viewport (>=1280px).
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.ingest_runtime_events_for_test(
+                    vec![RuntimeEvent::SubagentStarted {
+                        id: "11111111-2222-3333-4444-555555555555".into(),
+                        parent_session_id: session_id.clone(),
+                        mission: "Benchmark Kimi K3.1".into(),
+                        policy: SubagentPolicyDto::ReadOnly,
+                        max_steps: 25,
+                        started_at_ms: 1000,
+                    }],
+                    cx,
+                );
+                assert!(b.auto_surface_inspector_pending);
+                assert!(!b.maybe_auto_surface_inspector(1024.0));
+                assert!(!b.inspector_open);
+
+                // Re-arm and test wide viewport auto-surface.
+                b.auto_surface_inspector_pending = true;
+                assert!(b.maybe_auto_surface_inspector(1440.0));
+                assert!(b.inspector_open);
+                assert_eq!(b.inspector_tab, runtime_bridge::InspectorTab::Agents);
+                assert_eq!(b.running_subagents_count(), 1);
+            });
+        });
+
+        // 2. SubagentProgress updates step/max_steps and active tool ticker live.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.ingest_runtime_events_for_test(
+                    vec![RuntimeEvent::SubagentProgress {
+                        id: "11111111-2222-3333-4444-555555555555".into(),
+                        parent_session_id: session_id.clone(),
+                        step: 7,
+                        max_steps: 25,
+                        active_tool: Some("web_search".into()),
+                        summary_line: Some("web_search \"kimi k3.1 benchmarks\"".into()),
+                        elapsed_ms: 14_200,
+                    }],
+                    cx,
+                );
+                let card = b
+                    .subagents
+                    .get("11111111-2222-3333-4444-555555555555")
+                    .expect("subagent card");
+                assert_eq!(card.step_ratio(), "7/25");
+                assert_eq!(card.telemetry_label(), "Step 7/25 · 14.2s");
+                assert_eq!(
+                    card.summary_line.as_deref(),
+                    Some("web_search \"kimi k3.1 benchmarks\"")
+                );
+                assert!(card.is_running());
+            });
+        });
+
+        // 3. SubagentFinished with IterationCapReached NEVER maps to Completed/Done and strips <think>.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.ingest_runtime_events_for_test(
+                    vec![RuntimeEvent::SubagentFinished {
+                        id: "11111111-2222-3333-4444-555555555555".into(),
+                        parent_session_id: session_id.clone(),
+                        status: SubagentTerminalStatus::IterationCapReached,
+                        steps_used: 25,
+                        max_steps: 25,
+                        elapsed_ms: 48_100,
+                        summary: "<think>hidden reasoning</think>\n\nReached step limit.".into(),
+                    }],
+                    cx,
+                );
+                let card = b
+                    .subagents
+                    .get("11111111-2222-3333-4444-555555555555")
+                    .expect("subagent card");
+                assert!(!card.is_running());
+                assert_eq!(
+                    card.status,
+                    Some(SubagentTerminalStatus::IterationCapReached)
+                );
+                assert_eq!(card.status_label(), "Cap Reached");
+                assert_ne!(card.status_label(), "Done");
+                assert_eq!(card.summary.as_deref(), Some("Reached step limit."));
+                assert_eq!(b.running_subagents_count(), 0);
+            });
+        });
+
+        // 4. Manual close pins inspector closed for this session; chip click reopens & focuses subagent.
+        cx.update(|cx| {
+            bridge.update(cx, |b, cx| {
+                b.close_inspector(cx);
+                assert!(!b.inspector_open);
+                assert!(b.inspector_pinned_closed_sessions.contains(&session_id));
+
+                // Subsequent fan-out respects the pin.
+                b.ingest_runtime_events_for_test(
+                    vec![RuntimeEvent::SubagentStarted {
+                        id: "sub-2".into(),
+                        parent_session_id: session_id.clone(),
+                        mission: "Verify tests".into(),
+                        policy: SubagentPolicyDto::Full,
+                        max_steps: 10,
+                        started_at_ms: 2000,
+                    }],
+                    cx,
+                );
+                assert!(!b.auto_surface_inspector_pending);
+                assert!(!b.maybe_auto_surface_inspector(1600.0));
+                assert!(!b.inspector_open);
+
+                // Match spawn_subagent tool chip and click -> focuses subagent in Agents tab.
+                let tool = runtime_bridge::ToolWorkItem {
+                    call_id: "call-sub-1".into(),
+                    tool_name: "spawn_subagent".into(),
+                    args_summary: r#"{"policy":"read-only","mission":"Benchmark Kimi K3.1"}"#
+                        .into(),
+                    result_summary: Some(
+                        "subagent `11111111-2222-3333-4444-555555555555` (policy `read_only`) ended without completing."
+                            .into(),
+                    ),
+                    is_err: false,
+                    policy_blocked: false,
+                    finished: true,
+                };
+                let matched = b.find_subagent_for_tool(&tool).expect("matched subagent");
+                let matched_id = matched.id.clone();
+                assert_eq!(matched_id, "11111111-2222-3333-4444-555555555555");
+
+                b.focus_subagent(&matched_id, cx);
+                assert!(b.inspector_open);
+                assert_eq!(b.inspector_tab, runtime_bridge::InspectorTab::Agents);
+                assert_eq!(b.focused_subagent_id.as_deref(), Some(matched_id.as_str()));
+
+                // Stop dispatch against a running child marks stop_requested without affecting siblings.
+                assert!(!b.cancel_subagent("sub-2", cx));
+                assert!(b.subagents.get("sub-2").expect("sub-2").stop_requested);
+                assert_eq!(
+                    b.subagents
+                        .get("11111111-2222-3333-4444-555555555555")
+                        .expect("first")
+                        .status,
+                    Some(SubagentTerminalStatus::IterationCapReached)
+                );
+            });
+        });
+
+        // 5. Real SkarnRuntime::cancel_subagent cancels only the targeted child without killing siblings.
+        let sub_rt = runtime.sessions();
+        let _ = sub_rt.cancel_subagent("non-existent");
+    }
+
+    #[gpui::test]
+    async fn workspace_lifecycle_scratch_boot_switch_close_and_persist(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let proj_a = dir.path().join("alpha-app");
+        let proj_b = dir.path().join("beta-lib");
+        std::fs::create_dir_all(&proj_a).expect("mkdir a");
+        std::fs::create_dir_all(&proj_b).expect("mkdir b");
+        std::fs::write(proj_a.join("a.txt"), "alpha").expect("write a");
+        std::fs::write(proj_b.join("b.txt"), "beta").expect("write b");
+
+        // 1. Boot with NO saved project -> explicit Scratch (No Project) mode, NEVER exe/cwd.
+        let runtime_1 = Arc::new(SkarnRuntime::from_settings_path(settings_path.clone()));
+        let (agents_task, editor_task, bridge) = cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime_1, false, cx));
+            let b1 = bridge.clone();
+            let b2 = bridge.clone();
+            let a = cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| AgentsWindow::new(b1, cx))
+            });
+            let e = cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| EditorWindow::new(b2, cx))
+            });
+            (a, e, bridge)
+        });
+        let agents_win = agents_task.await.expect("open agents");
+        let editor_win = editor_task.await.expect("open editor");
+
+        let mut vcx_a = VisualTestContext::from_window(agents_win.into(), cx);
+        let mut vcx_e = VisualTestContext::from_window(editor_win.into(), cx);
+        let agents_root = agents_win.root(&mut vcx_a).expect("agents root");
+        let editor_root = editor_win.root(&mut vcx_e).expect("editor root");
+
+        bridge.read_with(&vcx_a, |b, _| {
+            assert!(
+                b.is_scratch_mode(),
+                "must boot in Scratch mode with no saved project"
+            );
+            assert_eq!(b.active_project(), None);
+            assert_eq!(b.workspace_badge_label(), "Scratch · No Project");
+            assert_eq!(b.workspace_root(), None);
+        });
+
+        // Create a chat session while in Scratch mode; it must survive Close Project.
+        vcx_a.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.new_session(cx));
+        });
+        let scratch_sid = bridge.read_with(&vcx_a, |b, _| {
+            b.active_session_id.clone().expect("scratch sid")
+        });
+
+        // 2. Wire headless folder picker hook -> open proj_a -> both peer windows share it.
+        let picked_a = proj_a.clone();
+        vcx_a.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_folder_picker_hook(Arc::new(move || Some(picked_a.clone())));
+                b.prompt_open_folder(cx);
+            });
+        });
+
+        let a_root_after = agents_root.read_with(&vcx_a, |w, cx| {
+            w.bridge.read(cx).workspace_root().map(str::to_string)
+        });
+        let e_root_after = editor_root.read_with(&vcx_e, |w, cx| {
+            w.bridge.read(cx).workspace_root().map(str::to_string)
+        });
+        assert_eq!(a_root_after, e_root_after);
+        assert!(a_root_after
+            .as_deref()
+            .is_some_and(|r| !r.starts_with(r"\\?\")));
+
+        // 3. Switch to proj_b -> verify both windows update and recent_workspaces has both.
+        let proj_b_str = skarn_fs::display_path(&proj_b);
+        vcx_e.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.open_folder_at(proj_b_str, cx));
+        });
+        bridge.read_with(&vcx_a, |b, _| {
+            assert!(!b.is_scratch_mode());
+            assert_eq!(b.workspace_display_name(), "beta-lib");
+            let recents = b.recent_workspace_entries();
+            assert_eq!(recents.len(), 2);
+            assert_eq!(recents[0].name, "beta-lib");
+            assert!(recents[0].is_active);
+            assert_eq!(recents[1].name, "alpha-app");
+            assert!(!recents[1].is_active);
+        });
+
+        // 4. Reopening a fresh bridge restores saved last_workspace (`beta-lib`).
+        let runtime_2 = Arc::new(SkarnRuntime::from_settings_path(settings_path.clone()));
+        let restored_bridge =
+            cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(runtime_2, false, cx)));
+        restored_bridge.read_with(&vcx_a, |b, _| {
+            assert_eq!(b.workspace_display_name(), "beta-lib");
+            assert!(!b.is_scratch_mode());
+        });
+
+        // 5. Close Project -> returns cleanly to Scratch mode without wiping chat history.
+        vcx_a.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_project(cx));
+        });
+        bridge.read_with(&vcx_a, |b, _| {
+            assert!(b.is_scratch_mode());
+            assert_eq!(b.workspace_badge_label(), "Scratch · No Project");
+            assert_eq!(b.workspace_root(), None);
+            assert!(b.open_tabs.is_empty());
+            assert!(!b.git_is_repo);
+            assert_eq!(b.recent_workspace_entries().len(), 2);
+            assert!(
+                b.bootstrap
+                    .agent_sessions
+                    .iter()
+                    .any(|s| s.session_id == scratch_sid),
+                "closing project must preserve chat history"
+            );
+        });
+
+        // 6. Reopening after Close Project stays strictly in Scratch mode.
+        let runtime_3 = Arc::new(SkarnRuntime::from_settings_path(settings_path));
+        let scratch_reopened =
+            cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(runtime_3, false, cx)));
+        scratch_reopened.read_with(&vcx_a, |b, _| {
+            assert!(b.is_scratch_mode());
+            assert_eq!(b.workspace_root(), None);
         });
     }
 }

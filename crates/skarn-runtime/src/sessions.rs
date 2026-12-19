@@ -74,9 +74,10 @@ use skarn_protocol::{
     RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto,
     SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto, SubagentActivityDto,
     SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
-    SubagentRunState, TaskMutationOp, ToastDto, ToastSeverity, TodoDto, TodoStatusDto, TodosDto,
-    ToolCallStartedDto, ToolCapabilityDto, ToolResultDto, ToolSupportStatusDto,
-    TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto, WorkflowApprovalDto,
+    SubagentRunState, SubagentTerminalStatus, TaskMutationOp, ToastDto, ToastSeverity, TodoDto,
+    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
+    ToolSupportStatusDto, TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto,
+    WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -1404,7 +1405,7 @@ impl SessionEngine {
                 if !text.trim().is_empty() {
                     instructions = text.trim().to_owned();
                     sources.push(RuleSourceDto {
-                        path: global_path.to_string_lossy().into_owned(),
+                        path: skarn_fs::display_path(&global_path),
                         scope: RuleScopeDto::Global,
                         active: true,
                         inactive_reason: None,
@@ -1730,7 +1731,7 @@ impl SessionEngine {
             .clone();
         match root {
             Some(path) => (
-                Some(path.to_string_lossy().into_owned()),
+                Some(skarn_fs::display_path(&path)),
                 Some(skarn_settings::project_basename(&path)),
             ),
             None => (None, None),
@@ -4621,6 +4622,12 @@ impl SessionEngine {
     /// The host-facing spawn tool (Phase 9c) calls this seam; keeping the
     /// relay here means every consumer gets the same event contract.
     #[allow(dead_code)]
+    /// Cancel a single running subagent without stopping its siblings or parent turn.
+    pub fn cancel_subagent(&self, child_id: &str) -> bool {
+        self.subagents.cancel_child(child_id)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn spawn_background_subagent<F>(
         self: &Arc<Self>,
         log: Arc<EventLog>,
@@ -6046,7 +6053,10 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
                         call_id: redact_with_keys(&result.id, &keys),
-                        result_summary: redact_with_keys(&result.content, &keys),
+                        result_summary: skarn_fs::scrub_verbatim_prefixes(&redact_with_keys(
+                            &result.content,
+                            &keys,
+                        )),
                         is_err: !result.ok,
                         policy_blocked: result.policy_blocked,
                     }),
@@ -6694,12 +6704,53 @@ async fn subagent_relay(ctx: SubagentRelayCtx) {
                 };
                 let mut dto = subagent_completed_dto(completion);
                 dto.error = dto.error.map(|text| redact_with_keys(&text, &keys));
-                dto.final_message = redact_with_keys(&dto.final_message, &keys);
+                dto.final_message =
+                    redact_with_keys(&skarn_ai::strip_think_blocks(&dto.final_message), &keys);
                 for artifact in &mut dto.artifacts {
                     artifact.kind = redact_with_keys(&artifact.kind, &keys);
                     artifact.path = redact_with_keys(&artifact.path, &keys);
                 }
+                let status = dto.resolved_status();
+                let steps_used = dto.steps_used.unwrap_or(0);
+                let max_steps = dto.max_steps.unwrap_or(0);
+                let elapsed_ms = dto.elapsed_ms.unwrap_or(0);
+                let summary = if dto.final_message.trim().is_empty() {
+                    dto.error.clone().unwrap_or_default()
+                } else {
+                    dto.final_message.clone()
+                };
+                let finished_event = crate::events::RuntimeEvent::SubagentFinished {
+                    id: dto.child_id.clone(),
+                    parent_session_id: parent.clone(),
+                    status,
+                    steps_used,
+                    max_steps,
+                    elapsed_ms,
+                    summary,
+                };
                 log.record_session(FrontendEvent::SubagentCompleted(dto), None, parent);
+                log.emit_runtime_event(finished_event);
+            }
+            skarn_ai::SubagentEvent::Progress(progress) => {
+                let Ok(parent) = SessionId::new(progress.parent_session.clone()) else {
+                    continue;
+                };
+                let active_tool = progress
+                    .active_tool
+                    .map(|tool| redact_with_keys(&tool, &keys));
+                let summary_line = progress
+                    .summary_line
+                    .map(|line| redact_with_keys(&skarn_ai::strip_think_blocks(&line), &keys))
+                    .filter(|line| !line.is_empty());
+                log.emit_runtime_event(crate::events::RuntimeEvent::SubagentProgress {
+                    id: progress.child_id,
+                    parent_session_id: parent,
+                    step: progress.step,
+                    max_steps: progress.max_steps,
+                    active_tool,
+                    summary_line,
+                    elapsed_ms: progress.elapsed_ms,
+                });
             }
             skarn_ai::SubagentEvent::Activity(activity) => {
                 if let skarn_ai::SubagentActivityKind::Delta {
@@ -6727,11 +6778,37 @@ async fn subagent_relay(ctx: SubagentRelayCtx) {
                 let Some(activity) = subagent_activity_dto(activity, &keys) else {
                     continue;
                 };
+                let started_event = match &activity {
+                    SubagentActivityDto::Started {
+                        child_id,
+                        parent_session_id,
+                        mission,
+                        policy,
+                        ..
+                    } => {
+                        let (_, max_steps, started_at_ms) = engine
+                            .subagents
+                            .child_telemetry(child_id)
+                            .unwrap_or((0, 0, skarn_ai::now_millis()));
+                        Some(crate::events::RuntimeEvent::SubagentStarted {
+                            id: child_id.clone(),
+                            parent_session_id: parent_session_id.clone(),
+                            mission: mission.clone(),
+                            policy: *policy,
+                            max_steps,
+                            started_at_ms,
+                        })
+                    }
+                    _ => None,
+                };
                 log.record_session(
                     FrontendEvent::SubagentActivity(activity),
                     RequestId::new(child_id).ok(),
                     parent,
                 );
+                if let Some(ev) = started_event {
+                    log.emit_runtime_event(ev);
+                }
             }
             skarn_ai::SubagentEvent::Cancelled {
                 child_id,
@@ -6751,14 +6828,32 @@ async fn subagent_relay(ctx: SubagentRelayCtx) {
                 let Ok(parent) = SessionId::new(parent_session) else {
                     continue;
                 };
+                let (steps_used, max_steps, started_at_ms) = engine
+                    .subagents
+                    .child_telemetry(&child_id)
+                    .unwrap_or((0, 0, 0));
+                let elapsed_ms = if started_at_ms > 0 {
+                    skarn_ai::now_millis().saturating_sub(started_at_ms)
+                } else {
+                    0
+                };
                 log.record_session(
                     FrontendEvent::SubagentCancelled(SubagentCancelledDto {
                         child_id: child_id.clone(),
                         parent_session_id: parent.clone(),
                     }),
-                    RequestId::new(child_id).ok(),
-                    parent,
+                    RequestId::new(child_id.clone()).ok(),
+                    parent.clone(),
                 );
+                log.emit_runtime_event(crate::events::RuntimeEvent::SubagentFinished {
+                    id: child_id,
+                    parent_session_id: parent,
+                    status: SubagentTerminalStatus::Cancelled,
+                    steps_used,
+                    max_steps,
+                    elapsed_ms,
+                    summary: "Cancelled by user.".into(),
+                });
             }
             skarn_ai::SubagentEvent::ApprovalNeeded(child_card) => {
                 if matches!(
@@ -7159,7 +7254,7 @@ fn system_prompt_for_scope_with_mentions(
     };
 
     let workspace_line = match root {
-        Some(path) => format!("Workspace Root: {}", path.display()),
+        Some(path) => format!("Workspace Root: {}", skarn_fs::display_path(path)),
         None => "Workspace Mode: No Project attached (Scratch Mode). Do not assume workspace files exist; web_search, web_fetch, reasoning, todo tools, planning, and copyable fenced code blocks work normally. If a task requires reading or modifying local project files, ask the user to attach or select a project folder first.".to_owned(),
     };
 
@@ -8317,6 +8412,11 @@ fn fallback_tool_name(card: &ApprovalCard) -> String {
 /// Map the runtime's completion onto the wire DTO (one shape for every
 /// consumer; the frontend dedupes by `child_id`).
 fn subagent_completed_dto(completion: skarn_ai::SubagentCompletion) -> SubagentCompletedDto {
+    let terminal_status = subagent_terminal_status_dto(completion.resolved_status());
+    let steps_used = completion.steps_used;
+    let max_steps = completion.max_steps;
+    let elapsed_ms = completion.elapsed_ms;
+    let clean_final = skarn_ai::strip_think_blocks(&completion.final_message);
     SubagentCompletedDto {
         child_id: completion.child_id,
         parent_session_id: SessionId::new(completion.parent_session)
@@ -8324,7 +8424,7 @@ fn subagent_completed_dto(completion: skarn_ai::SubagentCompletion) -> SubagentC
         policy: subagent_policy_dto(completion.policy),
         ok: completion.ok,
         error: completion.error,
-        final_message: completion.final_message,
+        final_message: clean_final,
         artifacts: completion
             .artifacts
             .into_iter()
@@ -8333,6 +8433,23 @@ fn subagent_completed_dto(completion: skarn_ai::SubagentCompletion) -> SubagentC
                 path: artifact.path,
             })
             .collect(),
+        terminal_status: Some(terminal_status),
+        steps_used: Some(steps_used),
+        max_steps: Some(max_steps),
+        elapsed_ms: Some(elapsed_ms),
+    }
+}
+
+fn subagent_terminal_status_dto(
+    status: skarn_ai::SubagentTerminalStatus,
+) -> SubagentTerminalStatus {
+    match status {
+        skarn_ai::SubagentTerminalStatus::Completed => SubagentTerminalStatus::Completed,
+        skarn_ai::SubagentTerminalStatus::IterationCapReached => {
+            SubagentTerminalStatus::IterationCapReached
+        }
+        skarn_ai::SubagentTerminalStatus::Failed => SubagentTerminalStatus::Failed,
+        skarn_ai::SubagentTerminalStatus::Cancelled => SubagentTerminalStatus::Cancelled,
     }
 }
 
@@ -14830,6 +14947,18 @@ mod tests {
         assert!(date_line.contains('(') && date_line.contains(')'));
         // Date-only granularity keeps prompt identical across turns on the same day.
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn system_prompt_strips_windows_verbatim_prefix_from_workspace_root() {
+        let payload = agent_payload(None);
+        let win_prompt = system_prompt(&payload, Path::new(r"\\?\E:\Projects\Skarn"), "");
+        assert!(win_prompt.contains(r"Workspace Root: E:\Projects\Skarn"));
+        assert!(!win_prompt.contains(r"\\?\"));
+
+        let unc_prompt = system_prompt(&payload, Path::new(r"\\?\UNC\server\share\repo"), "");
+        assert!(unc_prompt.contains(r"Workspace Root: \\server\share\repo"));
+        assert!(!unc_prompt.contains(r"\\?\"));
     }
 
     #[test]
