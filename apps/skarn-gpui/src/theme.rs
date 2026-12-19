@@ -1,9 +1,8 @@
 //! Skarn Studio v3 — Multi-Theme Mineral Palettes, Typography & Concentric Geometry.
 //!
-//! Direct typed mapping from `apps/skarn-desktop/frontend/src/styles/tokens.css`,
-//! `palette.css` (`[data-theme="light"]`), and `theme-galaxy.css` (`[data-theme="galaxy"]`)
-//! into GPUI color/radius/font tokens. Strictly matte surfaces, 1px architectural
-//! hairlines, zero neon glows, and zero glass blur.
+//! Direct typed mapping from Skarn Studio v3 design tokens (mineral dark,
+//! light, and galaxy themes) into GPUI color/radius/font tokens. Strictly
+//! matte surfaces, 1px architectural hairlines, zero neon glows, and zero glass blur.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -476,45 +475,33 @@ pub fn tabular_nums() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
 }
 
-/// Embedded Studio v3 fonts (`Schibsted Grotesk` + `CommitMono`) loaded directly from repo assets.
+/// Embedded Studio v3 fonts (`Schibsted Grotesk` + `CommitMono`) loaded directly from crate assets.
 pub fn embedded_font_bytes() -> Vec<Cow<'static, [u8]>> {
     vec![
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-Regular.ttf"
+            "../assets/fonts/SchibstedGrotesk-Regular.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-Italic.ttf"
+            "../assets/fonts/SchibstedGrotesk-Italic.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-Medium.ttf"
+            "../assets/fonts/SchibstedGrotesk-Medium.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-MediumItalic.ttf"
+            "../assets/fonts/SchibstedGrotesk-MediumItalic.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-SemiBold.ttf"
+            "../assets/fonts/SchibstedGrotesk-SemiBold.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/SchibstedGrotesk-SemiBoldItalic.ttf"
+            "../assets/fonts/SchibstedGrotesk-SemiBoldItalic.ttf"
         )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-400-Regular.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-400-Italic.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-450-Regular.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-450-Italic.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-700-Regular.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../skarn-desktop/frontend/src/assets/fonts/CommitMono-700-Italic.ttf"
-        )),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-400-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-400-Italic.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-450-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-450-Italic.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-700-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/CommitMono-700-Italic.ttf")),
     ]
 }
 

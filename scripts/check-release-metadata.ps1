@@ -1,46 +1,36 @@
 <#
 .SYNOPSIS
-    Validates the release metadata that ci.yml and release.yml depend on.
+    Validates release metadata for the pure-Rust Skarn GPUI desktop application.
 
 .DESCRIPTION
     Checks, without building anything:
 
-      * the workspace version (Cargo.toml [workspace.package]) equals the
-        Tauri config version and the frontend package version;
-      * an optional -Tag vX.Y.Z matches that version and is numeric;
-      * CHANGELOG.md has a "## [<version>]" section;
-      * the repository slug agrees across Cargo.toml, package.json,
-        installer/skarn.iss, and docs/mkdocs.yml when the docs tree is
-        present (the public tree intentionally ships without docs/);
-      * the About dialog and update check derive their URLs from those
-        manifests instead of hard-coding a slug (a stale slug is how the
-        update check returns 404);
-      * the Tauri CSP still allows https://api.github.com for the update check.
-
-    The release workflow used to inline the version checks in PowerShell and
-    the slug lived in seven places. This script is the single gate: ci.yml
-    runs it on every push, release.yml runs it with -Tag before building.
+      * [workspace.package].version in root Cargo.toml is numeric X.Y.Z;
+      * apps/skarn-gpui/Cargo.toml inherits version.workspace = true and
+        repository.workspace = true;
+      * an optional -Tag vX.Y.Z matches the workspace version and is numeric;
+      * CHANGELOG.md has a "## [<version>]" section (when -RequireChangelog or -Tag);
+      * installer/skarn.iss defines RepoUrl matching Cargo.toml, sets
+        AppVersion and VersionInfoVersion cleanly, packages skarn-gpui.exe as
+        Skarn.exe, and contains no WebView2 bootstrapper logic;
+      * crates/skarn-ai/src/updates.rs and apps/skarn-gpui/src/updates.rs derive
+        their repository URL from CARGO_PKG_REPOSITORY;
+      * every crate Cargo.toml under crates/ and apps/ inherits the workspace
+        repository URL;
+      * no retired apps/skarn-desktop/ directory remains.
 
 .PARAMETER Tag
-    The release tag to validate (e.g. v0.1.0). When set, the tag must match
-    the manifests and CHANGELOG.md must have a section for that version.
+    The release tag to validate (e.g. v0.1.0).
 
 .PARAMETER RequireChangelog
     Require a CHANGELOG.md section for the current version even when no tag is
-    supplied. ci.yml passes this on tag pushes only.
+    supplied.
 
 .PARAMETER RepoRoot
     Repository root. Defaults to the parent directory of this script.
 
-.EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-release-metadata.ps1
-
-.EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-release-metadata.ps1 -Tag v0.1.0
-
 .NOTES
-    PowerShell 5.1 compatible. No ternary operator, no PS7-only cmdlets.
-    Exit code 0 means every check passed; 1 means at least one failed.
+    PowerShell 5.1 compatible.
 #>
 [CmdletBinding()]
 param(
@@ -74,44 +64,6 @@ function Add-Fail {
     Write-Host "[FAIL] $Message" -ForegroundColor Red
 }
 
-function Read-JsonFile {
-    param([string]$RelativePath)
-
-    $path = Join-Path $RepoRoot $RelativePath
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-        Add-Fail "$RelativePath is missing"
-        return $null
-    }
-    try {
-        return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)
-    }
-    catch {
-        Add-Fail "$RelativePath is not valid JSON: $($_.Exception.Message)"
-        return $null
-    }
-}
-
-function Get-RepositoryUrl {
-    param($Document)
-
-    if ($null -eq $Document) {
-        return ''
-    }
-    $property = $Document.PSObject.Properties.Match('repository')
-    if ($property.Count -eq 0 -or $null -eq $Document.repository) {
-        return ''
-    }
-    $value = $Document.repository
-    if ($value -is [string]) {
-        return $value
-    }
-    $urlProperty = $value.PSObject.Properties.Match('url')
-    if ($urlProperty.Count -eq 0) {
-        return ''
-    }
-    return [string]$value.url
-}
-
 function Normalize-RepositoryUrl {
     param([string]$Url)
 
@@ -136,28 +88,30 @@ catch {
 if (-not $cargoVersion) {
     Add-Fail 'could not read [workspace.package].version from Cargo.toml'
 }
+elseif ($cargoVersion -notmatch '^\d+\.\d+\.\d+$') {
+    Add-Fail "Cargo.toml [workspace.package].version '$cargoVersion' is not numeric X.Y.Z"
+}
 else {
     Add-Pass "Cargo.toml [workspace.package].version is $cargoVersion"
 }
 
-$tauri = Read-JsonFile 'apps\skarn-desktop\src-tauri\tauri.conf.json'
-$frontend = Read-JsonFile 'apps\skarn-desktop\frontend\package.json'
-
-if ($null -ne $tauri) {
-    if ($tauri.version -eq $cargoVersion -and $cargoVersion) {
-        Add-Pass "tauri.conf.json version is $($tauri.version)"
-    }
-    else {
-        Add-Fail "tauri.conf.json version is '$($tauri.version)' but Cargo.toml is '$cargoVersion'"
-    }
+$gpuiManifestPath = Join-Path $RepoRoot 'apps\skarn-gpui\Cargo.toml'
+if (-not (Test-Path -LiteralPath $gpuiManifestPath -PathType Leaf)) {
+    Add-Fail 'apps/skarn-gpui/Cargo.toml is missing'
 }
-
-if ($null -ne $frontend) {
-    if ($frontend.version -eq $cargoVersion -and $cargoVersion) {
-        Add-Pass "frontend/package.json version is $($frontend.version)"
+else {
+    $gpuiText = Get-Content -LiteralPath $gpuiManifestPath -Raw
+    if ($gpuiText -match '(?m)^\s*version\.workspace\s*=\s*true\s*$') {
+        Add-Pass 'apps/skarn-gpui/Cargo.toml inherits version.workspace = true'
     }
     else {
-        Add-Fail "frontend/package.json version is '$($frontend.version)' but Cargo.toml is '$cargoVersion'"
+        Add-Fail 'apps/skarn-gpui/Cargo.toml must use version.workspace = true'
+    }
+    if ($gpuiText -match '(?m)^\s*repository\.workspace\s*=\s*true\s*$') {
+        Add-Pass 'apps/skarn-gpui/Cargo.toml inherits repository.workspace = true'
+    }
+    else {
+        Add-Fail 'apps/skarn-gpui/Cargo.toml must use repository.workspace = true'
     }
 }
 
@@ -168,10 +122,10 @@ if (-not [string]::IsNullOrWhiteSpace($Tag)) {
         Add-Fail "tag '$Tag' is not numeric vX.Y.Z (Inno Setup's AppVersion must be numeric)"
     }
     elseif ($cargoVersion -and $tagVersion -ne $cargoVersion) {
-        Add-Fail "tag '$Tag' is v$tagVersion but the manifests are $cargoVersion"
+        Add-Fail "tag '$Tag' is v$tagVersion but Cargo.toml is $cargoVersion"
     }
     else {
-        Add-Pass "tag $Tag matches the manifest version"
+        Add-Pass "tag $Tag matches the workspace version"
     }
     $releaseVersion = $tagVersion
 }
@@ -188,7 +142,7 @@ if ($RequireChangelog -or -not [string]::IsNullOrWhiteSpace($Tag)) {
             Add-Pass "CHANGELOG.md has a '## [$releaseVersion]' section"
         }
         else {
-            Add-Fail "CHANGELOG.md has no '## [$releaseVersion]' section; move the Unreleased entries into a versioned section before tagging"
+            Add-Fail "CHANGELOG.md has no '## [$releaseVersion]' section"
         }
     }
 }
@@ -207,11 +161,6 @@ if (-not $cargoRepo) {
     Add-Fail 'Cargo.toml has no [workspace.package] repository URL'
 }
 
-$frontendRepo = Get-RepositoryUrl -Document $frontend
-if (-not $frontendRepo) {
-    Add-Fail 'apps/skarn-desktop/frontend/package.json has no repository URL'
-}
-
 $issPath = Join-Path $RepoRoot 'installer\skarn.iss'
 $issRepo = ''
 if (Test-Path -LiteralPath $issPath -PathType Leaf) {
@@ -219,14 +168,32 @@ if (Test-Path -LiteralPath $issPath -PathType Leaf) {
     if ($issText -match '#define\s+RepoUrl\s+"(?<url>[^"]+)"') {
         $issRepo = $Matches['url']
     }
+    if ($issText -match 'AppVersion=\{#MyAppVersion\}' -and $issText -match 'VersionInfoVersion=\{#MyAppVersion\}\.0') {
+        Add-Pass 'installer/skarn.iss sets AppVersion and VersionInfoVersion from MyAppVersion'
+    }
+    else {
+        Add-Fail 'installer/skarn.iss must set AppVersion={#MyAppVersion} and VersionInfoVersion={#MyAppVersion}.0'
+    }
+    if ($issText -match 'skarn-gpui\.exe' -and $issText -match 'DestName:\s*"Skarn\.exe"') {
+        Add-Pass 'installer/skarn.iss packages skarn-gpui.exe as Skarn.exe'
+    }
+    else {
+        Add-Fail 'installer/skarn.iss must package skarn-gpui.exe as DestName: "Skarn.exe"'
+    }
+    if ($issText -match 'MicrosoftEdgeWebview2Setup\.exe|WebView2Available|InstallWebView2') {
+        Add-Fail 'installer/skarn.iss must not include WebView2 bootstrapper logic'
+    }
+    else {
+        Add-Pass 'installer/skarn.iss is free of WebView2 bootstrapper logic'
+    }
+}
+else {
+    Add-Fail 'installer/skarn.iss is missing'
 }
 if (-not $issRepo) {
     Add-Fail 'installer/skarn.iss has no #define RepoUrl'
 }
 
-# The public tree deliberately omits docs/ (STABILITY_PLAN.md Decisions), so
-# this check only runs when the docs tree is present. A missing mkdocs.yml is
-# not a release blocker; a present one with the wrong slug still is.
 $mkdocsPath = Join-Path $RepoRoot 'docs\mkdocs.yml'
 $mkdocsRepo = ''
 if (Test-Path -LiteralPath $mkdocsPath -PathType Leaf) {
@@ -242,7 +209,6 @@ if (Test-Path -LiteralPath $mkdocsPath -PathType Leaf) {
 $normalized = @{}
 foreach ($pair in @(
         @{ Name = 'Cargo.toml'; Url = $cargoRepo },
-        @{ Name = 'frontend/package.json'; Url = $frontendRepo },
         @{ Name = 'installer/skarn.iss'; Url = $issRepo },
         @{ Name = 'docs/mkdocs.yml'; Url = $mkdocsRepo })) {
     if ([string]::IsNullOrWhiteSpace($pair.Url)) {
@@ -271,15 +237,15 @@ if ($canonical) {
         }
     }
     if ($mismatched.Count -eq 0) {
-        Add-Pass "repository slug agrees across the manifests and installer ($canonical)"
+        Add-Pass "repository slug agrees across Cargo.toml and installer ($canonical)"
     }
     else {
         Add-Fail "repository slug mismatch: expected $canonical; found $($mismatched -join ', ')"
     }
 }
 
-# The update check and the About dialog must derive from the manifests, not
-# repeat a literal slug that can drift after the repository is renamed.
+# --- Update-check single-source derivation ------------------------------
+
 $updatesPath = Join-Path $RepoRoot 'crates\skarn-ai\src\updates.rs'
 if (Test-Path -LiteralPath $updatesPath -PathType Leaf) {
     $updatesText = Get-Content -LiteralPath $updatesPath -Raw
@@ -289,6 +255,20 @@ if (Test-Path -LiteralPath $updatesPath -PathType Leaf) {
     else {
         Add-Fail 'crates/skarn-ai/src/updates.rs hard-codes the repository; use env!("CARGO_PKG_REPOSITORY")'
     }
+}
+
+$gpuiUpdatesPath = Join-Path $RepoRoot 'apps\skarn-gpui\src\updates.rs'
+if (Test-Path -LiteralPath $gpuiUpdatesPath -PathType Leaf) {
+    $gpuiUpdatesText = Get-Content -LiteralPath $gpuiUpdatesPath -Raw
+    if ($gpuiUpdatesText -match 'env!\("CARGO_PKG_REPOSITORY"\)') {
+        Add-Pass 'apps/skarn-gpui update check derives its slug from CARGO_PKG_REPOSITORY'
+    }
+    else {
+        Add-Fail 'apps/skarn-gpui/src/updates.rs must derive REPOSITORY_URL from env!("CARGO_PKG_REPOSITORY")'
+    }
+}
+else {
+    Add-Fail 'apps/skarn-gpui/src/updates.rs is missing'
 }
 
 $aboutRustPath = Join-Path $RepoRoot 'crates\skarn-ui\src\dialogs\about.rs'
@@ -302,19 +282,8 @@ if (Test-Path -LiteralPath $aboutRustPath -PathType Leaf) {
     }
 }
 
-$aboutTsxPath = Join-Path $RepoRoot 'apps\skarn-desktop\frontend\src\components\AboutDialog.tsx'
-if (Test-Path -LiteralPath $aboutTsxPath -PathType Leaf) {
-    $aboutTsxText = Get-Content -LiteralPath $aboutTsxPath -Raw
-    if ($aboutTsxText -match '__REPOSITORY_URL__') {
-        Add-Pass 'frontend About dialog derives its repo URL from package.json (Vite __REPOSITORY_URL__)'
-    }
-    else {
-        Add-Fail 'apps/skarn-desktop/frontend/src/components/AboutDialog.tsx hard-codes the repository URL'
-    }
-}
+# --- Workspace repository inheritance -----------------------------------
 
-# Crate manifests must inherit the workspace repository. A literal URL in one
-# crate is another place a rename can leave a stale slug.
 $crateManifests = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'crates') -Filter 'Cargo.toml' -Recurse -ErrorAction SilentlyContinue)
 $crateManifests += @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'apps') -Filter 'Cargo.toml' -Recurse -ErrorAction SilentlyContinue)
 $literalRepoManifests = @()
@@ -334,16 +303,14 @@ else {
     Add-Fail "crate manifests hard-code repository; use 'repository.workspace = true': $($literalRepoManifests -join ', ')"
 }
 
-# --- Update-check CSP ---------------------------------------------------
+# --- Retired Tauri desktop check ----------------------------------------
 
-if ($null -ne $tauri) {
-    $csp = [string]$tauri.app.security.csp
-    if ($csp -and ($csp -match 'connect-src[^;]*https://api\.github\.com')) {
-        Add-Pass 'tauri.conf.json CSP allows https://api.github.com for the update check'
-    }
-    else {
-        Add-Fail 'tauri.conf.json CSP connect-src does not include https://api.github.com; the update check will be blocked'
-    }
+$retiredDesktopDir = Join-Path $RepoRoot 'apps\skarn-desktop'
+if (Test-Path -LiteralPath $retiredDesktopDir) {
+    Add-Fail 'retired apps/skarn-desktop directory still exists'
+}
+else {
+    Add-Pass 'apps/skarn-desktop is fully retired'
 }
 
 # --- Summary ------------------------------------------------------------

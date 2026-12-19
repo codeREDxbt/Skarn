@@ -15,16 +15,14 @@ members = [
     "crates/skarn-workflow",
     "crates/skarn-decision",
     "crates/skarn-runtime",
-    "apps/skarn-desktop/src-tauri",
     "apps/skarn-gpui",
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/codeREDxbt/Skarn"
-homepage = "https://github.com/codeREDxbt/Skarn"
 
 [workspace.dependencies]
 egui = "0.36"
@@ -71,7 +69,6 @@ skarn-ai = { path = "crates/skarn-ai" }
 skarn-settings = { path = "crates/skarn-settings" }
 skarn-tokens = { path = "crates/skarn-tokens" }
 skarn-ui = { path = "crates/skarn-ui" }
-skarn-app = { path = "crates/skarn-app" }
 skarn-workflow = { path = "crates/skarn-workflow" }
 skarn-decision = { path = "crates/skarn-decision" }
 skarn-runtime = { path = "crates/skarn-runtime" }

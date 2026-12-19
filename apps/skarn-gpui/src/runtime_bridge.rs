@@ -29,6 +29,10 @@ use crate::theme::{
     StudioTheme, ThemeVariant, EDITOR_AGENT_DOCK_WIDTH_PX, EDITOR_SIDEBAR_WIDTH_PX,
 };
 use crate::toasts::{ToastQueue, ToastTone};
+use crate::updates::{
+    check_for_update, download_and_verify_update, launch_installer, UpdateCheckResult, UpdateError,
+    UpdateStatus,
+};
 
 /// Active tab inside the Editor window's left sidebar.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -291,6 +295,7 @@ pub enum SettingsTab {
     #[default]
     Providers,
     Appearance,
+    Updates,
 }
 
 /// Preferred initial window(s) for `skarn-gpui` (`gpui-preferences.json` & CLI flags).
@@ -361,6 +366,7 @@ struct GpuiPreferences {
     startup_surface: String,
     editor_right_dock_open: bool,
     sound_cues_enabled: bool,
+    check_updates_on_startup: bool,
 }
 
 impl Default for GpuiPreferences {
@@ -370,6 +376,7 @@ impl Default for GpuiPreferences {
             startup_surface: String::new(),
             editor_right_dock_open: true,
             sound_cues_enabled: true,
+            check_updates_on_startup: true,
         }
     }
 }
@@ -1472,6 +1479,9 @@ pub struct RuntimeBridge {
 
     // Stage G5: Integrated terminal, workflows, decisions, toasts, sound cues, lazy live browser
     pub sound_cues_enabled: bool,
+    // Stage G6: Native GPUI auto-updater preferences & state
+    pub check_updates_on_startup: bool,
+    pub update_status: UpdateStatus,
     pub window_focused: bool,
     pub toasts: ToastQueue,
     pub agents_sidebar_tab: AgentsSidebarTab,
@@ -1497,6 +1507,7 @@ pub struct RuntimeBridge {
     _boot_probe_task: Task<()>,
     _connect_task: Task<()>,
     _toast_task: Task<()>,
+    _update_task: Task<()>,
 }
 
 impl RuntimeBridge {
@@ -1542,6 +1553,17 @@ impl RuntimeBridge {
             });
         let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
         let sound_cues_enabled = loaded_prefs.sound_cues_enabled;
+        let check_updates_on_startup = loaded_prefs.check_updates_on_startup;
+        let initial_update_status = if local_only {
+            UpdateStatus::BlockedLocalOnly
+        } else if !crate::updates::UPDATES_ENABLED {
+            UpdateStatus::Disabled(
+                "In-app updates are disabled in this build (release channel not configured yet)."
+                    .into(),
+            )
+        } else {
+            UpdateStatus::Idle
+        };
         let active_session_id = snapshot
             .selected_session_id
             .clone()
@@ -1653,6 +1675,43 @@ impl RuntimeBridge {
             .collect();
         let initial_wf_id = initial_runs.first().map(|r| r.run_id.clone());
 
+        let startup_update_task = if run_boot_probe
+            && check_updates_on_startup
+            && !local_only
+            && crate::updates::UPDATES_ENABLED
+        {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = skarn_runtime::async_rt::spawn(check_for_update(false)).await;
+                let _ = this.update(cx, |bridge, cx| {
+                    if bridge.local_only {
+                        bridge.update_status = UpdateStatus::BlockedLocalOnly;
+                        cx.notify();
+                        return;
+                    }
+                    if let Ok(Ok(info)) = res {
+                        if info.newer {
+                            let tag = info.latest_tag.clone();
+                            bridge.update_status = UpdateStatus::UpdateAvailable(info);
+                            bridge.push_toast(
+                                ToastTone::Info,
+                                format!("Update available: {tag}"),
+                                Some("Open Settings -> Updates to review and install.".into()),
+                                None,
+                                cx,
+                            );
+                        } else {
+                            bridge.update_status = UpdateStatus::UpToDate {
+                                checked_version: crate::updates::CURRENT_VERSION.to_string(),
+                            };
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+        } else {
+            Task::ready(())
+        };
+
         Self {
             runtime,
             gpui_prefs_path,
@@ -1697,6 +1756,8 @@ impl RuntimeBridge {
             editor_left_width_px: EDITOR_SIDEBAR_WIDTH_PX,
             editor_right_width_px: EDITOR_AGENT_DOCK_WIDTH_PX,
             sound_cues_enabled,
+            check_updates_on_startup,
+            update_status: initial_update_status,
             window_focused: true,
             toasts: ToastQueue::new(),
             agents_sidebar_tab: AgentsSidebarTab::Sessions,
@@ -1721,6 +1782,7 @@ impl RuntimeBridge {
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
             _toast_task: Task::ready(()),
+            _update_task: startup_update_task,
         }
     }
 
@@ -2300,6 +2362,7 @@ impl RuntimeBridge {
                 startup_surface: self.startup_surface.key().to_string(),
                 editor_right_dock_open: self.editor_right_dock_open,
                 sound_cues_enabled: self.sound_cues_enabled,
+                check_updates_on_startup: self.check_updates_on_startup,
             };
             if let Err(err) = prefs.save(path) {
                 self.last_error = Some(format!("Could not save GPUI preferences: {err}"));
@@ -2335,6 +2398,19 @@ impl RuntimeBridge {
 
     pub fn set_local_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.local_only = enabled;
+        if enabled {
+            self._update_task = Task::ready(());
+            self.update_status = UpdateStatus::BlockedLocalOnly;
+        } else if matches!(self.update_status, UpdateStatus::BlockedLocalOnly) {
+            self.update_status = if crate::updates::UPDATES_ENABLED {
+                UpdateStatus::Idle
+            } else {
+                UpdateStatus::Disabled(
+                    "In-app updates are disabled in this build (release channel not configured yet)."
+                        .into(),
+                )
+            };
+        }
         let patch = SettingsPatchDto {
             local_only: Some(enabled),
             ..Default::default()
@@ -3628,6 +3704,190 @@ impl RuntimeBridge {
 
     pub fn take_composer_context(&mut self) -> Option<String> {
         self.pending_composer_context.take()
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage G6: Native GPUI auto-updater
+    // -----------------------------------------------------------------------
+
+    pub fn set_check_updates_on_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.check_updates_on_startup = enabled;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.local_only {
+            self._update_task = Task::ready(());
+            self.update_status = UpdateStatus::BlockedLocalOnly;
+            self.push_toast(
+                ToastTone::Warn,
+                "Update check blocked",
+                Some("Disable Local-only privacy mode to check for updates.".into()),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if !crate::updates::UPDATES_ENABLED {
+            let msg =
+                "In-app updates are disabled in this build (release channel not configured yet)."
+                    .to_string();
+            self.update_status = UpdateStatus::Disabled(msg);
+            cx.notify();
+            return;
+        }
+
+        self.update_status = UpdateStatus::Checking;
+        cx.notify();
+        self._update_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = skarn_runtime::async_rt::spawn(check_for_update(false)).await;
+            let _ = this.update(cx, |bridge, cx| {
+                if bridge.local_only {
+                    bridge.update_status = UpdateStatus::BlockedLocalOnly;
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(info)) => {
+                        if info.newer {
+                            let tag = info.latest_tag.clone();
+                            bridge.update_status = UpdateStatus::UpdateAvailable(info);
+                            bridge.push_toast(
+                                ToastTone::Info,
+                                format!("Update available: {tag}"),
+                                Some("Ready to download & verify SHA-256 in Settings.".into()),
+                                None,
+                                cx,
+                            );
+                        } else {
+                            bridge.update_status = UpdateStatus::UpToDate {
+                                checked_version: crate::updates::CURRENT_VERSION.to_string(),
+                            };
+                        }
+                    }
+                    Ok(Err(UpdateError::LocalOnly)) => {
+                        bridge.update_status = UpdateStatus::BlockedLocalOnly;
+                    }
+                    Ok(Err(UpdateError::Disabled(msg))) => {
+                        bridge.update_status = UpdateStatus::Disabled(msg);
+                    }
+                    Ok(Err(UpdateError::Failed(msg))) => {
+                        bridge.update_status = UpdateStatus::Failed(msg.clone());
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update check failed",
+                            Some(msg),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = format!("Update task failed: {join_err}");
+                        bridge.update_status = UpdateStatus::Failed(msg.clone());
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update check failed",
+                            Some(msg),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub fn download_and_install_update(&mut self, cx: &mut Context<Self>) {
+        if self.local_only {
+            self.update_status = UpdateStatus::BlockedLocalOnly;
+            cx.notify();
+            return;
+        }
+        let release: UpdateCheckResult = match &self.update_status {
+            UpdateStatus::UpdateAvailable(info) if info.newer && info.installer_available => {
+                info.clone()
+            }
+            _ => return,
+        };
+        if !crate::updates::UPDATES_ENABLED {
+            self.update_status = UpdateStatus::Disabled(
+                "In-app updates are disabled in this build (release channel not configured yet)."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+
+        self.update_status = UpdateStatus::Downloading {
+            downloaded: 0,
+            total: release.installer.as_ref().map(|a| a.size).unwrap_or(0),
+        };
+        cx.notify();
+
+        let local_only = self.local_only;
+        self._update_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = skarn_runtime::async_rt::spawn(async move {
+                download_and_verify_update(&release, local_only, &|_, _| {}).await
+            })
+            .await;
+            let _ = this.update(cx, |bridge, cx| {
+                match outcome {
+                    Ok(Ok(setup_path)) => {
+                        bridge.update_status = UpdateStatus::Installing;
+                        if let Err(err) = launch_installer(&setup_path) {
+                            let msg = err.message().to_string();
+                            bridge.update_status = UpdateStatus::Failed(msg.clone());
+                            bridge.push_toast(
+                                ToastTone::Error,
+                                "Installer launch failed",
+                                Some(msg),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
+                        } else {
+                            bridge.push_toast(
+                                ToastTone::Ok,
+                                "Installer started",
+                                Some("Skarn will restart once the upgrade finishes.".into()),
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(UpdateError::LocalOnly)) => {
+                        bridge.update_status = UpdateStatus::BlockedLocalOnly;
+                    }
+                    Ok(Err(UpdateError::Disabled(msg))) => {
+                        bridge.update_status = UpdateStatus::Disabled(msg);
+                    }
+                    Ok(Err(UpdateError::Failed(msg))) => {
+                        bridge.update_status = UpdateStatus::Failed(msg.clone());
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update download failed",
+                            Some(msg),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = format!("Update download task failed: {join_err}");
+                        bridge.update_status = UpdateStatus::Failed(msg.clone());
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update download failed",
+                            Some(msg),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }
 

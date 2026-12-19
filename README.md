@@ -1,19 +1,19 @@
 ﻿<div align="center">
-  <img src="apps/skarn-desktop/src-tauri/icons/128x128.png" alt="Skarn" width="64" height="64" />
+  <img src="apps/skarn-gpui/assets/icons/128x128.png" alt="Skarn" width="64" height="64" />
   <h1>Skarn</h1>
   <p>
     <strong>Windows desktop code editor and deterministic AI agent workbench</strong>
   </p>
   <p>
-    Rust · Tauri v2 (WebView2) · CodeMirror 6 · Windows 10 / 11 (x64) · MIT
+    Rust · GPUI (native) · Windows 10 / 11 (x64) · MIT
   </p>
 </div>
 
 ---
 
-Skarn pairs a native Rust core with a WebView2 workstation shell. Instead of bolting an unconstrained chat box onto a text editor, Skarn routes file edits, shell commands, and model handoffs through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and a dual-surface UI where the **Code Editor** and **Standalone Agents Window** operate as independent peer windows.
+Skarn pairs a native Rust core with a pure-Rust GPUI workstation shell. Instead of bolting an unconstrained chat box onto a text editor, Skarn routes file edits, shell commands, and model handoffs through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and a dual-surface UI where the **Code Editor** and **Standalone Agents Window** operate as independent peer windows.
 
-*Current release line: `v1.0.1` on `main` (see [CHANGELOG.md](CHANGELOG.md)). This project began as Selora IDE.*
+*Current release line: `v0.1.0` (native GPUI era) on `main` (see [CHANGELOG.md](CHANGELOG.md)). This project began as Selora IDE.*
 
 ---
 
@@ -58,9 +58,7 @@ Skarn pairs a native Rust core with a WebView2 workstation shell. Instead of bol
 
 ```text
 apps/
-  skarn-desktop/
-    frontend/          React + TypeScript + CodeMirror 6 + xterm.js Studio v3 UI
-    src-tauri/         Tauri v2 host, session engine, window lifecycle, IPC & tray
+  skarn-gpui/          Native GPUI dual-window shell (AgentsWindow + EditorWindow)
 crates/
   skarn-core/          Ropey text buffer, positions, and core error/path primitives
   skarn-fs/            Gitignore-aware file tree, fuzzy finder, and workspace search
@@ -145,38 +143,30 @@ scripts/               Release metadata and CI validation helpers
 
 ## Build & Verify from Source
 
-**Requirements:** Windows 10 or 11 (64-bit) with WebView2 Runtime, Rust stable (`MSVC` toolchain via [rust-toolchain.toml](rust-toolchain.toml)), Node.js 22, and Inno Setup 6.3+ (for installer packaging).
+**Requirements:** Windows 10 or 11 (64-bit), Rust stable (`MSVC` toolchain via [rust-toolchain.toml](rust-toolchain.toml)), and Inno Setup 6.3+ (for installer packaging).
 
 ### Build & Run
 
 ```powershell
-npm --prefix apps/skarn-desktop/frontend ci
-npm --prefix apps/skarn-desktop/frontend run build
-cargo build --release -p skarn-desktop --locked
+cargo build --release -p skarn-gpui --locked
 ```
 
-- Run locally via `start.bat` (or `launch-skarn.bat`).
-- Package the Windows installer via `installer\prebuild.bat`; output lands in `installer\output\`.
+- Run locally via `start.bat`.
+- Package the Windows installer via `installer\prebuild.bat`; output lands in `installer\output\Skarn-Setup-0.1.0.exe`.
 
 ### Full Verification Suite
 
 ```powershell
-# Static craft, IPC parity, decision hygiene, and legacy-brand gates
-node .agents/skills/skarn-craft-constitution/scripts/css-audit.mjs --strict --strict-no-legacy-c
-node .agents/skills/skarn-migration-guard/scripts/check-ipc-parity.mjs
+# Static decision hygiene, supply-chain, and release metadata gates
 node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
 node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-release-metadata.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-release-metadata.ps1 -RequireChangelog
 
-# Frontend typecheck, Vitest suite, and production bundle
-npm --prefix apps/skarn-desktop/frontend run typecheck
-npm --prefix apps/skarn-desktop/frontend test -- --run
-npm --prefix apps/skarn-desktop/frontend run build
-
-# Rust formatting, strict Clippy, and full workspace tests
+# Rust dependency policy, formatting, strict Clippy, and tests
+cargo deny check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --target-dir target -- -D warnings
-cargo test --workspace --locked --target-dir target -- --test-threads=1
+cargo test -p skarn-gpui --locked --target-dir target
 ```
 
 ---

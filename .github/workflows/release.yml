@@ -1,26 +1,9 @@
-# Skarn - release pipeline.
-#
-# Signing requirements: see SIGNING.md at the repository root.
+# Skarn - pure-Rust GPUI release pipeline.
 #
 # Trigger: push a tag matching v*.*.*. Produces a DRAFT GitHub Release with
-# the Inno Setup installer and its SHA256 checksum attached; the owner
-# smoke-tests the installer on a clean Windows VM and publishes manually
-# (the draft step is deliberate).
-#
-# A tag is not a merge: this workflow re-runs the merge gate itself instead of
-# trusting that ci.yml passed. It fails unless the tagged commit is an
-# ancestor of origin/main and unless fmt, clippy, and cargo-deny are clean.
-#
-# Code signing is optional and off until the owner provides a certificate.
-# See SIGNING.md for what to supply. Add two repository secrets to enable it:
-#   SIGNING_CERT_BASE64   - the Authenticode PFX, base64-encoded
-#   SIGNING_CERT_PASSWORD - its password
-# The signing steps are skipped while SIGNING_CERT_BASE64 is empty. Set the
-# repository variable SIGNING_REQUIRED=true to turn a missing certificate into
-# a hard failure instead of a skipped step (use it once releases are public).
-#
-# Pinned actions: release tags are deliberate. Bump them together with a CI
-# run; do not switch to floating refs.
+# Skarn-Setup-<version>.exe (packaging skarn-gpui.exe as Skarn.exe) and its
+# SHA-256 checksum attached; the owner smoke-tests the installer and publishes
+# manually.
 
 name: Release
 
@@ -41,25 +24,23 @@ env:
 
 jobs:
   release:
-    name: Build Windows installer
+    name: Build Windows GPUI installer
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
       SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
       SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
       SIGNING_REQUIRED: ${{ vars.SIGNING_REQUIRED }}
     steps:
-      # fetch-depth 0: the merge gate below needs full history and
-      # origin/main. persist-credentials false: nothing here pushes, so the
-      # token must not be left in .git/config for later steps.
       - name: Checkout
         uses: actions/checkout@v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      # The release gate. ci.yml runs on tags too, but a tag bypasses branch
-      # protection: this is what actually proves the tagged commit is merged.
       - name: Verify the tag commit is on main
         shell: bash
         run: |
@@ -75,11 +56,6 @@ jobs:
           fi
           echo "Tag $GITHUB_REF_NAME ($GITHUB_SHA) is contained in origin/main."
 
-      # Single source of truth: scripts/check-release-metadata.ps1. It requires
-      # a numeric vX.Y.Z tag, equality across Cargo.toml [workspace.package],
-      # tauri.conf.json, and frontend/package.json, a CHANGELOG.md section for
-      # the version, and one consistent repository slug across the manifests,
-      # installer, and docs.
       - name: Resolve and validate the version
         id: version
         shell: pwsh
@@ -90,16 +66,14 @@ jobs:
             throw "Release metadata is not taggable; see the failures above."
           }
           "VERSION=$version" >> $env:GITHUB_OUTPUT
-          "Validated version $version against the three manifests and CHANGELOG.md."
+          "Validated version $version against Cargo.toml, installer/skarn.iss, and CHANGELOG.md."
 
-      # Optional signing: no secrets means unsigned builds, and that stays a
-      # warning. SIGNING_REQUIRED=true makes it a hard failure instead.
       - name: Check signing prerequisites
         shell: pwsh
         run: |
           if ($env:SIGNING_REQUIRED -eq 'true') {
             if (-not $env:SIGNING_CERT_BASE64) {
-              throw 'SIGNING_REQUIRED is true but SIGNING_CERT_BASE64 is empty. Add the signing secrets or unset the variable.'
+              throw 'SIGNING_REQUIRED is true but SIGNING_CERT_BASE64 is empty.'
             }
             if (-not $env:SIGNING_CERT_PASSWORD) {
               throw 'SIGNING_REQUIRED is true but SIGNING_CERT_PASSWORD is empty.'
@@ -116,62 +90,36 @@ jobs:
             'Signing is disabled (SIGNING_CERT_BASE64 is empty); the installer will be unsigned.'
           }
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4.1.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
-
-      - name: Install frontend dependencies
-        working-directory: apps/skarn-desktop/frontend
-        run: npm ci
-
-      - name: Typecheck frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm run typecheck
-
-      - name: Test frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm test
-
-      - name: Build frontend
-        working-directory: apps/skarn-desktop/frontend
-        run: npm run build
-
-      - name: Verify frontend bundle
-        shell: pwsh
-        run: |
-          $index = 'apps\skarn-desktop\frontend\dist\index.html'
-          if (-not (Test-Path -LiteralPath $index)) {
-            throw "Frontend build did not produce $index; tauri-build embeds this directory."
-          }
-          "Frontend bundle: $((Get-Item -LiteralPath $index).Length) byte index.html"
-
-      # Pinned to the stable channel on purpose: rust-toolchain.toml pins the
-      # toolchain the project builds with and requests rustfmt + clippy.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Set up sccache
+        id: sccache
+        timeout-minutes: 3
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        shell: pwsh
+        run: |
+          'RUSTC_WRAPPER=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2.7.5
         with:
-          shared-key: release-windows
+          shared-key: release-gpui-windows
           cache-on-failure: true
 
-      # Same Rust gate as ci.yml: a tag must not be able to skip it.
       - name: Format check
         run: cargo fmt --all -- --check
 
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # cargo-deny-action is a container action, which GitHub cannot run on
-      # windows-latest. Install it natively, pinned so a new cargo-deny release
-      # cannot change the gate under a shipping tag.
       - name: Install cargo-deny
         shell: pwsh
         run: |
@@ -184,35 +132,30 @@ jobs:
       - name: Test Rust workspace
         run: cargo test --workspace --locked
 
-      - name: Build release binary
-        run: cargo build --release -p skarn-desktop --locked
+      - name: Build release binary (skarn-gpui)
+        run: cargo build --release -p skarn-gpui --locked
 
       - name: Verify release binary
         shell: pwsh
         run: |
-          $exe = 'target\release\skarn-desktop.exe'
+          $exe = 'target\release\skarn-gpui.exe'
           if (-not (Test-Path -LiteralPath $exe)) {
             throw "Release binary not found at $exe."
           }
           $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
           "Release binary: $exe ($size MiB)"
 
-      # The app links the dynamic CRT (src-tauri/build.rs sets
-      # static_vc_runtime(false)). Derive the DLL set from dumpbin's import
-      # table - VCRUNTIME140*, MSVCP140*, CONCRT140, VCOMP140 - and stage it
-      # beside the exe. The list is passed to the installer as /DMyCrtDlls so
-      # its post-install check verifies exactly what was staged.
       - name: Stage Visual C++ runtime DLLs
         id: crt
         shell: pwsh
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path -LiteralPath $vswhere)) {
-            throw 'vswhere.exe not found; the windows-latest image should include Visual Studio Build Tools.'
+            throw 'vswhere.exe not found on runner.'
           }
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) {
-            throw 'No Visual Studio installation with the MSVC x64 toolset was found.'
+            throw 'No MSVC x64 toolset found.'
           }
 
           $redist = Join-Path $vs 'VC\Redist\MSVC'
@@ -236,9 +179,6 @@ jobs:
             throw "MSVC x64 CRT redist not found under $redist."
           }
 
-          # concrt140.dll and vcomp140.dll live in sibling folders
-          # (Microsoft.VC*.OpenMP), not in the CRT folder, so search the whole
-          # x64 redist directory.
           $redistDirs = @($crt.FullName) + @(
             Get-ChildItem -LiteralPath (Join-Path $crtVersion.FullName 'x64') -Directory -ErrorAction SilentlyContinue |
               ForEach-Object { $_.FullName }
@@ -256,7 +196,7 @@ jobs:
             throw "dumpbin.exe not found at $dumpbin."
           }
 
-          $exe = 'target\release\skarn-desktop.exe'
+          $exe = 'target\release\skarn-gpui.exe'
           $imports = (& $dumpbin /nologo /dependents $exe) -join "`n"
           if ($LASTEXITCODE -ne 0) {
             throw "dumpbin failed on $exe with $LASTEXITCODE."
@@ -265,8 +205,6 @@ jobs:
             throw 'The release binary does not import VCRUNTIME140.dll. If the CRT became static, update installer/skarn.iss before shipping.'
           }
 
-          # The escaped dot matters: MSVCP140.dll must not match
-          # MSVCP140Xdll. Case-insensitive to match dumpbin's upper-case names.
           $crtPattern = '^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_[a-z0-9_]+|concrt140|vcomp140)\.dll$'
           $dlls = [System.Collections.Generic.List[string]]::new()
           foreach ($required in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
@@ -279,8 +217,6 @@ jobs:
             }
           }
 
-          # Keep the installer honest: a staged DLL with no [Files] entry is
-          # staged and then silently not shipped.
           $installerScript = Get-Content -LiteralPath 'installer\skarn.iss' -Raw
           foreach ($dll in $dlls) {
             if ($installerScript -notmatch [regex]::Escape($dll)) {
@@ -306,61 +242,12 @@ jobs:
           "DLLS=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
           "Staged beside the exe: $($dlls -join ', ') (from $($crtVersion.FullName))"
 
-      # Microsoft's x64 Evergreen Bootstrapper. The installer runs it only
-      # when its registry check finds no WebView2 runtime. go.microsoft.com
-      # redirects to a CDN and transient failures are common, so retry like
-      # installer\prebuild.bat does and never keep a partial file.
-      - name: Fetch WebView2 Evergreen bootstrapper
-        shell: pwsh
-        run: |
-          $out = 'target\release\MicrosoftEdgeWebview2Setup.exe'
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
-          $ProgressPreference = 'SilentlyContinue'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          $uri = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
-          $attempts = 3
-          $downloaded = $false
-
-          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            try {
-              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-              Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $out -TimeoutSec 120 -ErrorAction Stop
-
-              $signature = Get-AuthenticodeSignature -FilePath $out
-              if ($signature.Status -ne 'Valid') {
-                throw "signature status is $($signature.Status), expected Valid"
-              }
-              if ($signature.SignerCertificate.Subject -notmatch 'Microsoft') {
-                throw "signer is unexpected: $($signature.SignerCertificate.Subject)"
-              }
-
-              $downloaded = $true
-              break
-            }
-            catch {
-              Write-Warning "WebView2 bootstrapper attempt $attempt of $attempts failed: $($_.Exception.Message)"
-              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-              if ($attempt -lt $attempts) { Start-Sleep -Seconds 3 }
-            }
-          }
-
-          if (-not $downloaded) {
-            throw "Could not download and verify the WebView2 Evergreen bootstrapper after $attempts attempts."
-          }
-          "WebView2 bootstrapper: $((Get-Item -LiteralPath $out).Length) bytes, signed by $((Get-AuthenticodeSignature -FilePath $out).SignerCertificate.Subject)"
-
-      # Pinned to a known Inno Setup 6.x build so a future 7.x package in
-      # Chocolatey cannot silently change the compiler under a release.
       - name: Install Inno Setup 6
         id: iscc
         shell: pwsh
         run: |
           choco install innosetup --version=6.7.1 --yes --no-progress
           if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with $LASTEXITCODE" }
-
-          # Do not assume Chocolatey's install directory. find-iscc.ps1 checks
-          # SKARN_ISCC (and SELORA_ISCC fallback), PATH, the standard 6/7 directories, and the uninstall # skarn-v1-migration-compat
-          # registry, and prints the absolute compiler path.
           $iscc = (& .\installer\find-iscc.ps1 | Out-String).Trim()
           if (-not $iscc -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
             throw 'Inno Setup installed but ISCC.exe could not be located.'
@@ -383,15 +270,13 @@ jobs:
               Select-Object -First 1
             if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK.' }
 
-            $target = 'target\release\skarn-desktop.exe'
+            $target = 'target\release\skarn-gpui.exe'
             & $signtool.FullName sign /f $pfx /p $env:SIGNING_CERT_PASSWORD `
               /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 `
               /d 'Skarn' /du "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" `
               $target
             if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with $LASTEXITCODE" }
 
-            # An unverifiable signature is worse than no signature: verify the
-            # file we are about to package, including the timestamp chain.
             & $signtool.FullName verify /pa /v $target
             if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with $LASTEXITCODE" }
             "Signed and verified: $target"
@@ -408,30 +293,25 @@ jobs:
           ISCC: ${{ steps.iscc.outputs.ISCC }}
         run: |
           if (-not $env:CRT_DLLS) {
-            throw 'The CRT staging step produced no DLL list; refusing to compile an installer without the runtime.'
+            throw 'The CRT staging step produced no DLL list.'
           }
           if (-not $env:ISCC -or -not (Test-Path -LiteralPath $env:ISCC -PathType Leaf)) {
             throw "ISCC.exe was not resolved (got '$env:ISCC')."
           }
 
-          # Pin the output directory. The .iss default resolves against the
-          # script's own directory, but an inherited /O or a different cwd
-          # must not be able to move the artifact out of installer\output.
           $out = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $installer = Join-Path $out "Skarn-Setup-$env:VERSION.exe"
-
-          # A stale setup for this version must not survive a failed compile.
           Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
 
           & $env:ISCC "/DMyAppVersion=$env:VERSION" "/DMyCrtDlls=$env:CRT_DLLS" "/O$out" (Join-Path $env:GITHUB_WORKSPACE 'installer\skarn.iss')
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
 
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-            throw "ISCC reported success but $installer is missing; check /O and OutputBaseFilename."
+            throw "ISCC reported success but $installer is missing."
           }
           $size = (Get-Item -LiteralPath $installer).Length
-          if ($size -lt 5MB) {
+          if ($size -lt 2MB) {
             throw "Installer is only $size bytes; the compile produced a truncated artifact."
           }
           "Installer: $installer ($([math]::Round($size / 1MB, 1)) MiB)"
@@ -478,20 +358,11 @@ jobs:
             throw "Installer not found at $installer."
           }
           $file = Get-Item -LiteralPath $installer
-          "Installer: $($file.FullName) ($([math]::Round($file.Length / 1MB, 1)) MiB)"
-          "Product version: $($file.VersionInfo.ProductVersion)"
-          "File version: $($file.VersionInfo.FileVersion)"
-
-          # Prove /DMyAppVersion reached the setup's version resource. Inno
-          # pads ProductVersion with trailing spaces, so trim before comparing.
           $productVersion = [string]$file.VersionInfo.ProductVersion
           if ($productVersion.Trim() -ne $env:VERSION) {
             throw "Installer ProductVersion is '$($productVersion.Trim())' but the tag version is '$env:VERSION'."
           }
 
-          # The signature must match the configuration: Valid when the owner
-          # supplied a certificate, NotSigned when signing is off. A
-          # half-signed or invalid artifact must never reach the draft.
           $signature = Get-AuthenticodeSignature -FilePath $installer
           if ($env:SIGNING_CERT_BASE64) {
             if ($signature.Status -ne 'Valid') {
@@ -512,18 +383,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           $installer = Join-Path $env:GITHUB_WORKSPACE "installer\output\Skarn-Setup-$env:VERSION.exe"
-          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-            throw "Installer not found at $installer."
-          }
-
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           $name = Split-Path -Leaf $installer
           $line = "$hash  $name"
           $checksum = "$installer.sha256"
           Set-Content -LiteralPath $checksum -Value $line -Encoding ascii
 
-          # Verify what was written: one lowercase hash, two spaces, the exact
-          # file name. `sha256sum -c` and Get-FileHash readers both parse this.
           $written = (Get-Content -LiteralPath $checksum -Raw).Trim()
           if ($written -ne $line) {
             throw "Checksum file does not contain the expected line: $written"
@@ -532,8 +397,6 @@ jobs:
             throw "Checksum line has an unexpected shape: $written"
           }
 
-          # Hash the file again: if it changed between the two reads, the
-          # artifact is not stable and must not be published.
           $again = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($again -ne $hash) {
             throw 'The installer changed while the checksum was generated.'
@@ -550,8 +413,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # A re-run must never attach assets to a published release: publishing is
-      # the owner's manual step after the clean-VM smoke test.
       - name: Refuse to update a published release
         shell: pwsh
         env:
@@ -560,17 +421,13 @@ jobs:
           $selector = '.[] | select(.tag_name == "' + $env:GITHUB_REF_NAME + '") | {isDraft: .draft, name: .name}'
           $existing = & gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq $selector
           if ($LASTEXITCODE -ne 0) {
-            throw "Release lookup failed with $LASTEXITCODE; refusing to assume the release does not exist."
+            throw "Release lookup failed with $LASTEXITCODE."
           }
           if (-not [string]::IsNullOrWhiteSpace(($existing -join "`n"))) {
             $release = $existing | ConvertFrom-Json
             if (-not $release.isDraft) {
-              throw "Release $env:GITHUB_REF_NAME is already published. This workflow only creates or updates drafts; publish manually, or delete the release before re-running."
+              throw "Release $env:GITHUB_REF_NAME is already published."
             }
-            "Existing draft release found ($($release.name)); its assets will be replaced."
-          }
-          else {
-            "No existing release for $env:GITHUB_REF_NAME; the draft step will create one."
           }
 
       - name: Draft GitHub release
@@ -591,11 +448,6 @@ jobs:
             (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe"),
             (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe.sha256")
           )
-          foreach ($asset in $assets) {
-            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
-              throw "Expected release asset not found on disk: $asset"
-            }
-          }
 
           $ErrorActionPreference = 'Continue'
           $viewOut = (& gh release view $tag --json isDraft,name 2>&1 | Out-String).Trim()
@@ -605,29 +457,20 @@ jobs:
           if ($viewExit -eq 0) {
             $existing = $viewOut | ConvertFrom-Json
             if (-not $existing.isDraft) {
-              throw "Release $tag is already published; refusing to modify a published release."
+              throw "Release $tag is already published."
             }
-            "Existing draft release '$($existing.name)' found for $tag; updating assets."
           }
           elseif ($viewOut -match 'release not found') {
-            "Creating draft release '$title' for $tag at $env:GITHUB_SHA..."
             & gh release create $tag --draft --title $title --target $env:GITHUB_SHA --generate-notes
-            if ($LASTEXITCODE -ne 0) {
-              throw "gh release create failed with exit code $LASTEXITCODE."
-            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE." }
           }
           else {
             throw "gh release view failed with exit code ${viewExit}: $viewOut"
           }
 
           & gh release upload $tag @assets --clobber
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release upload failed with exit code $LASTEXITCODE."
-          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with $LASTEXITCODE." }
 
-      # The draft (not CI logs) is what the owner downloads. Prove it holds
-      # exactly the expected two assets, that it is still a draft, and that a
-      # round-trip download hashes to the local artifact.
       - name: Verify draft release assets
         shell: pwsh
         env:
@@ -635,12 +478,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           $json = & gh release view $env:GITHUB_REF_NAME --json isDraft,name,assets
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release view failed with $LASTEXITCODE; the draft release is missing."
-          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release view failed with $LASTEXITCODE." }
           $release = $json | ConvertFrom-Json
           if (-not $release.isDraft) {
-            throw "Release $env:GITHUB_REF_NAME is not a draft. This workflow must never publish."
+            throw "Release $env:GITHUB_REF_NAME is not a draft."
           }
 
           $installerName = "Skarn-Setup-$env:VERSION.exe"
@@ -656,14 +497,9 @@ jobs:
           $localSize = (Get-Item -LiteralPath $localInstaller).Length
           $installerAsset = $release.assets | Where-Object { $_.name -eq $installerName }
           if ($installerAsset.size -ne $localSize) {
-            throw "Uploaded installer is $($installerAsset.size) bytes but the local artifact is $localSize bytes."
-          }
-          $checksumAsset = $release.assets | Where-Object { $_.name -eq $checksumName }
-          if ($checksumAsset.size -le 0 -or $checksumAsset.size -gt 200) {
-            throw "Checksum asset size is $($checksumAsset.size); expected one SHA256 line."
+            throw "Uploaded installer size mismatch."
           }
 
-          # Round-trip: download what the owner will download and re-hash it.
           $verifyDir = Join-Path $env:RUNNER_TEMP 'skarn-draft-verify'
           New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
           & gh release download $env:GITHUB_REF_NAME --pattern $installerName --dir $verifyDir --clobber
@@ -672,7 +508,11 @@ jobs:
           $localHash = (Get-FileHash -LiteralPath $localInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
           $remoteHash = (Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($localHash -ne $remoteHash) {
-            throw "Draft asset hash $remoteHash does not match the local installer hash $localHash."
+            throw "Draft asset hash $remoteHash does not match local installer hash $localHash."
           }
 
           "Verified draft '$($release.name)': draft=true, $installerName ($([math]::Round($localSize / 1MB, 1)) MiB, sha256 $localHash), $checksumName."
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats

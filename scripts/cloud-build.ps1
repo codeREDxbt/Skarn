@@ -4,7 +4,7 @@
     completion, downloads the artifact, and verifies its SHA-256 checksum.
 
 .PARAMETER Target
-    Preview artifact to build: 'skarn-desktop' (default), 'skarn-gpui', or 'installer'.
+    Preview artifact to build: 'skarn-gpui' (default) or 'installer'.
 
 .PARAMETER Profile
     Cargo build profile: 'release' (default) or 'fast-dev'.
@@ -27,8 +27,8 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('skarn-desktop', 'skarn-gpui', 'installer')]
-    [string]$Target = 'skarn-desktop',
+    [ValidateSet('skarn-gpui', 'installer')]
+    [string]$Target = 'skarn-gpui',
 
     [ValidateSet('release', 'fast-dev')]
     [string]$Profile = 'release',

@@ -12,6 +12,7 @@ use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioModal,
     StudioTextInput,
 };
+use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
 struct ProviderPreset {
     id: &'static str,
@@ -928,6 +929,284 @@ impl SettingsModalView {
                     ),
             )
     }
+
+    fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (local_only, auto_check, status) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.local_only,
+                b.check_updates_on_startup,
+                b.update_status.clone(),
+            )
+        });
+
+        let is_busy = matches!(
+            status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing
+        );
+
+        let status_callout = match &status {
+            UpdateStatus::Idle => None,
+            UpdateStatus::Checking => Some((
+                CalloutTone::Info,
+                "Checking for updates…".to_string(),
+                Some("Querying GitHub Releases for a newer Skarn GPUI build.".into()),
+            )),
+            UpdateStatus::UpToDate { checked_version } => Some((
+                CalloutTone::Ok,
+                "You are up to date".to_string(),
+                Some(format!(
+                    "Skarn v{checked_version} is the latest available GPUI release."
+                )),
+            )),
+            UpdateStatus::UpdateAvailable(info) => Some((
+                CalloutTone::Info,
+                format!("Update available: {}", info.latest_tag),
+                Some(if info.installer_available {
+                    "Signed/checksummed Windows installer is ready. Download & Install verifies SHA-256 before launching."
+                        .to_string()
+                } else {
+                    format!(
+                        "Release found at {}, but no Skarn-Setup installer + .sha256 pair is attached.",
+                        info.release_url
+                    )
+                }),
+            )),
+            UpdateStatus::Downloading { downloaded, total } => {
+                let detail = if *total > 0 {
+                    let pct = (*downloaded as f64 / *total as f64 * 100.0).min(100.0);
+                    format!("{pct:.0}% downloaded ({downloaded} / {total} bytes)")
+                } else {
+                    format!("{downloaded} bytes downloaded")
+                };
+                Some((
+                    CalloutTone::Info,
+                    "Downloading & verifying installer…".to_string(),
+                    Some(detail),
+                ))
+            }
+            UpdateStatus::Installing => Some((
+                CalloutTone::Ok,
+                "Launching installer…".to_string(),
+                Some("Skarn will reopen automatically after the upgrade completes.".into()),
+            )),
+            UpdateStatus::BlockedLocalOnly => Some((
+                CalloutTone::Warn,
+                "Blocked by Local-only privacy mode".to_string(),
+                Some("Zero outbound update checks occur while Local-only mode is enabled.".into()),
+            )),
+            UpdateStatus::Disabled(msg) => Some((
+                CalloutTone::Info,
+                "Release channel not active".to_string(),
+                Some(msg.clone()),
+            )),
+            UpdateStatus::Failed(msg) => Some((
+                CalloutTone::Error,
+                "Update error".to_string(),
+                Some(msg.clone()),
+            )),
+        };
+
+        let installable_release = match &status {
+            UpdateStatus::UpdateAvailable(info) if info.newer && info.installer_available => {
+                Some(info.latest_tag.clone())
+            }
+            _ => None,
+        };
+
+        div()
+            .id("settings-updates-pane")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Updates"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.ink_secondary)
+                            .child("Verify SHA-256 checksums before launching native Windows installers from GitHub Releases."),
+                    ),
+            )
+            // Current version card
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("CURRENT VERSION"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_bright)
+                                    .child(format!("v{CURRENT_VERSION}")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(t.ink_muted)
+                                    .child(REPOSITORY_URL),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(installable_release, |row, tag| {
+                                row.child(
+                                    StudioButton::new(
+                                        "settings-download-install-btn",
+                                        format!("Download & Install {tag}"),
+                                        t,
+                                        ButtonVariant::Accent,
+                                        Some(StudioIcon::Refresh),
+                                        local_only || is_busy,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.download_and_install_update(cx);
+                                        });
+                                    })),
+                                )
+                            })
+                            .child(
+                                StudioButton::new(
+                                    "settings-check-updates-btn",
+                                    if matches!(status, UpdateStatus::Checking) {
+                                        "Checking…"
+                                    } else {
+                                        "Check for updates"
+                                    },
+                                    t,
+                                    ButtonVariant::Hairline,
+                                    Some(StudioIcon::Refresh),
+                                    local_only || is_busy,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.check_for_updates(cx);
+                                    });
+                                })),
+                            ),
+                    ),
+            )
+            // Status callout
+            .when_some(status_callout, |col, (tone, title, detail)| {
+                col.child(StudioCallout::render(
+                    t,
+                    tone,
+                    title,
+                    detail.map(SharedString::from),
+                    None,
+                ))
+            })
+            // Automatic startup check toggle
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(if auto_check && !local_only {
+                        t.pyrite
+                    } else {
+                        t.grid_minor
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(div().pt(px(2.0)).child(icon(
+                                StudioIcon::Shield,
+                                15.0,
+                                if auto_check && !local_only {
+                                    t.pyrite
+                                } else {
+                                    t.ink_muted
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_bright)
+                                            .child("Check automatically on startup"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_secondary)
+                                            .child("Shows a non-intrusive toast when a newer GPUI release is found. Always skipped in Local-only mode."),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        StudioButton::new(
+                            "settings-auto-update-toggle",
+                            if auto_check { "Enabled" } else { "Off" },
+                            t,
+                            if auto_check {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Hairline
+                            },
+                            None,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.set_check_updates_on_startup(!auto_check, cx);
+                            });
+                        })),
+                    ),
+            )
+    }
 }
 
 impl Render for SettingsModalView {
@@ -1031,6 +1310,14 @@ impl Render for SettingsModalView {
                                 StudioIcon::Settings,
                                 t,
                                 cx,
+                            ))
+                            .child(self.render_tab_btn(
+                                SettingsTab::Updates,
+                                active_tab,
+                                "Updates",
+                                StudioIcon::Refresh,
+                                t,
+                                cx,
                             )),
                     )
                     .child(match active_tab {
@@ -1040,6 +1327,7 @@ impl Render for SettingsModalView {
                         SettingsTab::Appearance => {
                             self.render_appearance_tab(t, cx).into_any_element()
                         }
+                        SettingsTab::Updates => self.render_updates_tab(t, cx).into_any_element(),
                     }),
             )
             .into_any_element();
@@ -1054,5 +1342,87 @@ impl Render for SettingsModalView {
                 bridge_for_backdrop.update(cx, |b, cx| b.close_settings(cx));
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updates::UpdateCheckResult;
+    use skarn_ai::updates::ReleaseAsset;
+
+    #[gpui::test]
+    async fn settings_updates_tab_renders_and_respects_local_only_and_prefs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let prefs_path = dir.path().join("gpui-preferences.json");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path,
+        ));
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                    cx.new(|cx| SettingsModalView::new(b, cx))
+                })
+            })
+            .await
+            .expect("open settings modal test window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).expect("settings modal root");
+        let bridge = view.read_with(&vcx, |v, _| v.bridge.clone());
+
+        // Switch to Updates tab and verify default disabled state renders cleanly.
+        bridge.update(&mut vcx, |b, cx| {
+            b.open_settings(SettingsTab::Updates, cx);
+            assert!(b.check_updates_on_startup);
+        });
+        vcx.run_until_parked();
+
+        // Toggle startup auto-check off and verify persistence in gpui-preferences.json.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_check_updates_on_startup(false, cx);
+            assert!(!b.check_updates_on_startup);
+        });
+        let prefs_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prefs_path).expect("gpui-preferences.json"))
+                .expect("valid json");
+        assert_eq!(prefs_json["checkUpdatesOnStartup"], false);
+
+        // Verify local_only immediately blocks check_for_updates and updates UI state.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_local_only(true, cx);
+            b.check_for_updates(cx);
+            assert_eq!(b.update_status, UpdateStatus::BlockedLocalOnly);
+        });
+        vcx.run_until_parked();
+
+        // Verify UpdateAvailable state renders cleanly (including Download & Install CTA path).
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_local_only(false, cx);
+            b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
+                current_version: "0.1.0".into(),
+                latest_tag: "v0.1.1".into(),
+                newer: true,
+                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
+                installer_available: true,
+                installer: Some(ReleaseAsset {
+                    name: "Skarn-Setup-0.1.1.exe".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe".into(),
+                    size: 1024,
+                }),
+                checksum: Some(ReleaseAsset {
+                    name: "Skarn-Setup-0.1.1.exe.sha256".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe.sha256".into(),
+                    size: 64,
+                }),
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
     }
 }

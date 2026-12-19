@@ -5,7 +5,7 @@ fn main() {
     {
         let manifest_dir =
             std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-        let icon_path = manifest_dir.join("../skarn-desktop/src-tauri/icons/icon.ico");
+        let icon_path = manifest_dir.join("assets/icons/icon.ico");
         let icon_path = icon_path.canonicalize().unwrap_or(icon_path);
         let raw = icon_path.to_string_lossy();
         let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");

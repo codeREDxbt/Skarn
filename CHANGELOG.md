@@ -3,6 +3,36 @@
 All notable changes to Skarn are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/) and semantic versioning.
 
+## [0.1.0] - 2026-12-19
+
+First native **GPUI** release of Skarn. Resets the version line to `0.1.0` for the
+pure-Rust GPUI desktop era (`Skarn.exe` / `Skarn-Setup-0.1.0.exe`). Legacy Tauri
+releases remain archived below.
+
+### Added
+
+- **Native GPUI Desktop Cutover (`apps/skarn-gpui`)**: Promoted the pure-Rust GPUI
+  dual-window shell (`AgentsWindow` + `EditorWindow`) as Skarn's sole desktop
+  application, with embedded `Schibsted Grotesk` and `CommitMono` fonts,
+  monochrome Studio v3 icons, and native Windows icon resources.
+- **Native Auto-Updater (`apps/skarn-gpui/src/updates.rs`)**: Added Settings ->
+  Updates with `CommitMono` version display, startup update check preference in
+  `gpui-preferences.json`, non-intrusive update toast, strict `local_only`
+  network block, SHA-256 + Authenticode verification, and legacy Tauri release
+  filtering.
+- **Native Inno Setup Packaging**: Packages `skarn-gpui.exe` as `Skarn.exe` with
+  the stable `AppId` for in-place upgrades, Start Menu + optional Desktop
+  shortcuts, `AppUserModelID`, and zero WebView2 bootstrapper requirement.
+
+### Removed
+
+- Retired `apps/skarn-desktop` (Tauri v2 shell, React/Vite frontend, and mandatory
+  WebView2 runtime bootstrapper).
+
+---
+
+## Archived Legacy Tauri Releases
+
 ## [1.0.1] - 2026-12-11
 
 ### Added
@@ -31,7 +61,7 @@ All notable changes to Skarn are documented here. This project follows
 - Hardened credential migration with read-back verification and explicit keyring
   error surfacing in the status bar and Connect modal.
 
-## [0.1.0] - 2026-10-29
+## [legacy-0.1.0] - 2026-10-29
 
 Public Windows release. The installer is `Selora-IDE-Setup-0.1.0.exe`, published
 at <https://github.com/ToxicAngelX/Selora-IDE/releases/latest>.

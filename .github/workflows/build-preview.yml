@@ -1,7 +1,7 @@
-# Skarn - on-demand cloud preview build.
+# Skarn - on-demand pure-Rust cloud preview build.
 #
 # Triggered manually via `workflow_dispatch` or `scripts/cloud-build.ps1` to
-# build a Windows preview executable or Inno Setup installer on GitHub-hosted
+# build a Windows GPUI executable or Inno Setup installer on GitHub-hosted
 # runners with sccache + cargo caching.
 
 name: Cloud Preview Build
@@ -12,10 +12,9 @@ on:
       target:
         description: 'Preview target to build'
         required: true
-        default: 'skarn-desktop'
+        default: 'skarn-gpui'
         type: choice
         options:
-          - skarn-desktop
           - skarn-gpui
           - installer
       profile:
@@ -38,7 +37,7 @@ jobs:
   build-preview:
     name: Build Windows Preview (${{ inputs.target }} / ${{ inputs.profile }})
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
@@ -48,23 +47,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Set up Node.js
-        if: inputs.target != 'skarn-gpui'
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: apps/skarn-desktop/frontend/package-lock.json
-
-      - name: Install frontend dependencies
-        if: inputs.target != 'skarn-gpui'
-        run: npm --prefix apps/skarn-desktop/frontend ci
-
-      # tauri-build embeds apps/skarn-desktop/frontend/dist at compile time.
-      - name: Build frontend dist
-        if: inputs.target != 'skarn-gpui'
-        run: npm --prefix apps/skarn-desktop/frontend run build
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -72,6 +54,7 @@ jobs:
 
       - name: Set up sccache
         id: sccache
+        timeout-minutes: 3
         uses: mozilla-actions/sccache-action@v0.0.11
         continue-on-error: true
 
@@ -84,7 +67,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: preview-win-${{ inputs.profile }}
+          shared-key: preview-gpui-win-${{ inputs.profile }}
           cache-on-failure: true
 
       - name: Build Windows binary
@@ -96,10 +79,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           switch ($env:PREVIEW_TARGET) {
-            'skarn-desktop' { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
-            'skarn-gpui'    { $pkg = 'skarn-gpui';    $bin = 'skarn-gpui.exe' }
-            'installer'     { $pkg = 'skarn-desktop'; $bin = 'skarn-desktop.exe' }
-            default         { throw "Unsupported preview target: $env:PREVIEW_TARGET" }
+            'skarn-gpui' { $pkg = 'skarn-gpui'; $bin = 'skarn-gpui.exe' }
+            'installer'  { $pkg = 'skarn-gpui'; $bin = 'skarn-gpui.exe' }
+            default      { throw "Unsupported preview target: $env:PREVIEW_TARGET" }
           }
 
           $cargoArgs = @('build', '-p', $pkg, '--locked')
@@ -223,34 +205,6 @@ jobs:
 
           "DLLS=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
           "Staged CRT DLLs: $($dlls -join ', ')"
-
-      - name: Fetch WebView2 Evergreen bootstrapper (installer)
-        if: inputs.target == 'installer'
-        shell: pwsh
-        env:
-          TARGET_DIR: ${{ steps.build.outputs.TARGET_DIR }}
-        run: |
-          $out = Join-Path $env:TARGET_DIR 'MicrosoftEdgeWebview2Setup.exe'
-          $ProgressPreference = 'SilentlyContinue'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          $uri = 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-              Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $out -TimeoutSec 120 -ErrorAction Stop
-              $sig = Get-AuthenticodeSignature -FilePath $out
-              if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Microsoft') {
-                "Fetched verified WebView2 bootstrapper ($((Get-Item -LiteralPath $out).Length) bytes)."
-                exit 0
-              }
-            }
-            catch {
-              Write-Warning "WebView2 bootstrapper attempt $attempt failed: $($_.Exception.Message)"
-              Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-              if ($attempt -lt 3) { Start-Sleep -Seconds 3 }
-            }
-          }
-          throw 'Could not download and verify the WebView2 Evergreen bootstrapper.'
 
       - name: Install Inno Setup 6 (installer)
         id: iscc

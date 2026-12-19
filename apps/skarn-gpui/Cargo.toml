@@ -19,6 +19,7 @@ skarn-git.workspace = true
 skarn-workflow.workspace = true
 skarn-decision.workspace = true
 tokio.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

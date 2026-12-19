@@ -23,7 +23,7 @@ A clear description of what should have happened.
 - Fresh install or upgraded:
 
 **Logs / output**
-If the app panics when started from a terminal (`skarn-desktop.exe`), paste the
+If the app panics when started from a terminal (`Skarn.exe` / `skarn-gpui.exe`), paste the
 output here. Toasts and status-bar error text help too.
 
 **Screenshots**

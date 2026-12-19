@@ -19,6 +19,7 @@ mod titlebar;
 mod toasts;
 mod transcript;
 mod ui;
+mod updates;
 mod workflows_pane;
 
 use std::sync::Arc;

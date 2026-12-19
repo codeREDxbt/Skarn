@@ -1,7 +1,6 @@
 //! Embedded monochrome Studio v3 SVG icons rendered via GPUI's native SVG pipeline.
 //!
-//! Paths are ported verbatim from `apps/skarn-desktop/frontend/src/components/icons/v3-icons.tsx`
-//! (16×16 optical grid, 1.5px stroke, round caps & joins).
+//! Monochrome Studio v3 icon paths (16×16 optical grid, 1.5px stroke, round caps & joins).
 
 use std::borrow::Cow;
 

@@ -788,4 +788,12 @@ mod tests {
         });
         assert!(view.read_with(&vcx, |v, _| v.blocked_reason().is_none()));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn wry_dependency_is_linked_without_instantiating_webview() {
+        // Keeps the lazy-init test guard strict (zero WebView2 runtime spawn)
+        // while referencing the Windows-only wry crate in the test target.
+        assert!(std::any::type_name::<wry::WebView>().contains("WebView"));
+    }
 }
