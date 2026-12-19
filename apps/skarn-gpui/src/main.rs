@@ -1440,4 +1440,42 @@ mod tests {
             assert_eq!(b.workspace_root(), None);
         });
     }
+
+    #[gpui::test]
+    async fn submitting_first_prompt_replaces_placeholder_title_in_titlebar_and_sidebar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let mut bridge_ref = None;
+        cx.update(|cx| {
+            let _ = theme::register_studio_fonts(cx);
+            register_global_keybindings(cx);
+            let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+            bridge.update(cx, |b, cx| {
+                b.open_folder_at(ws_dir.path().to_string_lossy().to_string(), cx);
+                b.new_session(cx);
+                let sid = b.active_session_id.clone().expect("created session id");
+                assert_eq!(b.active_session_title(), "New Agent Session");
+                b.send_prompt(
+                    "Please can you fix the composer sliver artifact in composer.rs?".into(),
+                    cx,
+                );
+                assert_eq!(b.active_session_title(), "Fix the composer sliver artifact");
+                let groups = b.project_groups();
+                let row = groups
+                    .iter()
+                    .flat_map(|g| &g.sessions)
+                    .find(|r| r.session_id == sid)
+                    .expect("sidebar row for session");
+                assert_eq!(row.title, "Fix the composer sliver artifact");
+            });
+            bridge_ref = Some(bridge);
+        });
+        assert!(bridge_ref.is_some());
+    }
 }

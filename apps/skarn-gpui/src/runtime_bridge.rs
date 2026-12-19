@@ -22,6 +22,7 @@ use skarn_protocol::{
     TextChange, TextPosition, WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto,
     WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
 };
+pub use skarn_runtime::sessions::{derive_session_title, is_placeholder_session_title};
 use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
 
@@ -1058,21 +1059,52 @@ impl ToolWorkItem {
     }
 }
 
+/// Cumulative wall-clock timing recorded for a user turn across all assistant rounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnTiming {
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
+impl TurnTiming {
+    pub fn elapsed_seconds(self, now_ms: u64) -> f64 {
+        let end = self.finished_at_ms.unwrap_or(now_ms);
+        (end.saturating_sub(self.started_at_ms) as f64) / 1000.0
+    }
+}
+
+/// Chronological entry inside `TurnWorkSummaryData` so `Thinking`, `Verbose`, and
+/// expanded `Normal`/`Summary` drawers preserve exact round-by-round ordering.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkStep {
+    Reasoning(String),
+    InterimNarration(String),
+    Tool(ToolWorkItem),
+}
+
 /// Aggregated per-turn work drawer data (`Worked for X.Xs · N steps · M calls`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnWorkSummaryData {
     pub turn_id: String,
     pub thought: String,
     pub steps: Vec<String>,
+    pub interim_narrations: Vec<String>,
+    pub timeline_steps: Vec<WorkStep>,
     pub tools: Vec<ToolWorkItem>,
+    /// Unresolved issues only (mirrors `unresolved_issues` so collapsed headers never
+    /// flash a red badge after an intermediate failure was recovered cleanly).
     pub issue_count: usize,
+    pub unresolved_issues: usize,
+    pub recovered_issues: usize,
     pub duration_seconds: f64,
     pub is_streaming: bool,
     pub active_tool_label: Option<String>,
+    pub latest_interim_narration: Option<String>,
     pub modified_files: Vec<String>,
 }
 
 impl TurnWorkSummaryData {
+    #[cfg(test)]
     pub fn from_parts(
         turn_id: impl Into<String>,
         thought: String,
@@ -1080,15 +1112,63 @@ impl TurnWorkSummaryData {
         duration_seconds: f64,
         is_streaming: bool,
     ) -> Option<Self> {
+        Self::from_detailed_parts(
+            turn_id,
+            thought,
+            Vec::new(),
+            Vec::new(),
+            tools,
+            duration_seconds,
+            is_streaming,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_detailed_parts(
+        turn_id: impl Into<String>,
+        thought: String,
+        interim_narrations: Vec<String>,
+        mut timeline_steps: Vec<WorkStep>,
+        tools: Vec<ToolWorkItem>,
+        duration_seconds: f64,
+        is_streaming: bool,
+        resolved_cleanly: bool,
+        has_terminal_error: bool,
+    ) -> Option<Self> {
         let trimmed_thought = thought.trim().to_string();
-        if trimmed_thought.is_empty() && tools.is_empty() {
+        let interim_narrations: Vec<String> = interim_narrations
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed_thought.is_empty() && interim_narrations.is_empty() && tools.is_empty() {
             return None;
         }
         let steps = extract_reasoning_steps(&trimmed_thought);
-        let issue_count = tools
+        if timeline_steps.is_empty() {
+            for s in &steps {
+                timeline_steps.push(WorkStep::Reasoning(s.clone()));
+            }
+            for narration in &interim_narrations {
+                timeline_steps.push(WorkStep::InterimNarration(narration.clone()));
+            }
+            for tool in &tools {
+                timeline_steps.push(WorkStep::Tool(tool.clone()));
+            }
+        }
+        let error_tools = tools
             .iter()
             .filter(|t| t.is_err || t.policy_blocked)
             .count();
+        let (unresolved_issues, recovered_issues) = if resolved_cleanly {
+            (0, error_tools)
+        } else if is_streaming {
+            (0, 0)
+        } else {
+            (error_tools.max(usize::from(has_terminal_error)), 0)
+        };
         let active_tool_label = if is_streaming {
             tools
                 .iter()
@@ -1100,6 +1180,7 @@ impl TurnWorkSummaryData {
         } else {
             None
         };
+        let latest_interim_narration = interim_narrations.last().cloned();
         let modified_files = tools
             .iter()
             .filter(|t| t.is_modified_file_tool())
@@ -1110,17 +1191,22 @@ impl TurnWorkSummaryData {
             turn_id: turn_id.into(),
             thought: trimmed_thought,
             steps,
+            interim_narrations,
+            timeline_steps,
             tools,
-            issue_count,
+            issue_count: unresolved_issues,
+            unresolved_issues,
+            recovered_issues,
             duration_seconds: duration_seconds.max(0.0),
             is_streaming,
             active_tool_label,
+            latest_interim_narration,
             modified_files,
         })
     }
 
     pub fn steps_count(&self) -> usize {
-        self.steps.len()
+        self.steps.len() + self.interim_narrations.len()
     }
 
     pub fn calls_count(&self) -> usize {
@@ -1130,6 +1216,19 @@ impl TurnWorkSummaryData {
     pub fn collapsed_label(&self) -> String {
         if self.is_streaming {
             let mut s = format!("Working · {:.1}s", self.duration_seconds);
+            if let Some(narration) = &self.latest_interim_narration {
+                let single_line = narration.lines().next().unwrap_or(narration).trim();
+                let preview = if single_line.chars().count() > 72 {
+                    let clipped: String = single_line.chars().take(72).collect();
+                    format!("{clipped}…")
+                } else {
+                    single_line.to_string()
+                };
+                if !preview.is_empty() {
+                    s.push_str(&format!(" · {preview}"));
+                    return s;
+                }
+            }
             if let Some(tool) = &self.active_tool_label {
                 s.push_str(&format!(" · {tool} ..."));
             }
@@ -1201,187 +1300,490 @@ pub enum TranscriptItem {
     },
 }
 
-/// Project an `AgentSessionLiveDto` into ordered `TranscriptItem`s:
-/// durable messages first, active streaming/timeline turn work, and inline
-/// approval cards pinned visibly outside collapsed drawers.
+/// Project an `AgentSessionLiveDto` into ordered `TranscriptItem`s with default timing.
+#[cfg(test)]
 pub fn build_transcript_items(session: &AgentSessionLiveDto) -> Vec<TranscriptItem> {
-    let mut items = Vec::new();
-    let mut seen_message_ids: HashSet<String> = HashSet::new();
+    build_transcript_items_with_timings(session, &HashMap::new(), now_unix_ms())
+}
+
+/// Project an `AgentSessionLiveDto` into ordered `TranscriptItem`s:
+/// - Strictly ONE `TurnWorkSummaryData` per user turn (merging all assistant rounds,
+///   thinking steps, interim narration, and tool calls between a `User` prompt and
+///   its final tool-free response).
+/// - `TurnWorkSummary` always attached to the same `AssistantTurn` strictly ABOVE prose.
+/// - Cumulative wall-clock duration from `turn_timings` when available.
+/// - Recovered intermediate tool/subagent failures never raise a top-level red issue badge.
+/// - Pending approval cards remain visibly pinned outside collapsed drawers.
+pub fn build_transcript_items_with_timings(
+    session: &AgentSessionLiveDto,
+    turn_timings: &HashMap<String, TurnTiming>,
+    now_ms: u64,
+) -> Vec<TranscriptItem> {
+    struct UserTurnSlot {
+        user_id: String,
+        user_text: String,
+        durable_assistant: Vec<(String, String)>,
+        events: Vec<AgentTimelineEventDto>,
+    }
+
+    let mut leading_durable: Vec<(String, String)> = Vec::new();
+    let mut slots: Vec<UserTurnSlot> = Vec::new();
+    let mut slot_by_msg_id: HashMap<String, usize> = HashMap::new();
 
     for msg in &session.messages {
-        seen_message_ids.insert(msg.message_id.as_str().to_string());
         match msg.role {
             skarn_protocol::MessageRole::User => {
-                items.push(TranscriptItem::UserMessage {
-                    id: msg.message_id.as_str().to_string(),
-                    text: msg.text.clone(),
+                slots.push(UserTurnSlot {
+                    user_id: msg.message_id.as_str().to_string(),
+                    user_text: msg.text.clone(),
+                    durable_assistant: Vec::new(),
+                    events: Vec::new(),
                 });
             }
             skarn_protocol::MessageRole::Assistant => {
-                let (thought, prose) = split_thinking_blocks(&msg.text);
-                let work = TurnWorkSummaryData::from_parts(
-                    msg.message_id.as_str(),
-                    thought,
-                    Vec::new(),
-                    0.0,
-                    false,
-                )
-                .map(Box::new);
-                items.push(TranscriptItem::AssistantTurn {
-                    id: msg.message_id.as_str().to_string(),
-                    turn_id: msg.message_id.as_str().to_string(),
-                    work,
-                    prose,
-                    is_streaming: false,
-                    error: None,
-                });
+                let id = msg.message_id.as_str().to_string();
+                if !slots.is_empty() {
+                    let slot_idx = slots.len() - 1;
+                    slot_by_msg_id.insert(id.clone(), slot_idx);
+                    slots[slot_idx]
+                        .durable_assistant
+                        .push((id, msg.text.clone()));
+                } else {
+                    leading_durable.push((id, msg.text.clone()));
+                }
             }
             skarn_protocol::MessageRole::Tool | skarn_protocol::MessageRole::System => {}
         }
     }
 
-    // Aggregate timeline events by `turn_id` in arrival order.
-    struct TurnAcc {
-        turn_id: String,
-        tools: Vec<ToolWorkItem>,
-        tool_index: HashMap<String, usize>,
-        raw_text: String,
-        error: Option<String>,
-        completed: bool,
+    let event_turn_id = |ev: &AgentTimelineEventDto| -> String {
+        match ev {
+            AgentTimelineEventDto::ToolCallStarted(e) => e.turn_id.as_str().to_string(),
+            AgentTimelineEventDto::ToolResult(e) => e.turn_id.as_str().to_string(),
+            AgentTimelineEventDto::Message(e) => e.turn_id.as_str().to_string(),
+            AgentTimelineEventDto::ChatCompleted(e) => e.turn_id.as_str().to_string(),
+            AgentTimelineEventDto::ChatFailed(e) => e.turn_id.as_str().to_string(),
+            AgentTimelineEventDto::AgentTurnDone(e) => e.turn_id.as_str().to_string(),
+        }
+    };
+    fn event_msg_id(ev: &AgentTimelineEventDto) -> Option<&str> {
+        match ev {
+            AgentTimelineEventDto::Message(e) => Some(e.message_id.as_str()),
+            AgentTimelineEventDto::ChatCompleted(e) => Some(e.message_id.as_str()),
+            _ => None,
+        }
     }
 
+    // Map each timeline `turn_id` to its anchor `UserTurnSlot` (if any of its message IDs
+    // match a durable assistant message in that slot).
+    let mut turn_anchor: HashMap<String, usize> = HashMap::new();
     let mut turn_order: Vec<String> = Vec::new();
-    let mut turns: HashMap<String, TurnAcc> = HashMap::new();
-
+    let mut turn_seen: HashSet<String> = HashSet::new();
     for entry in &session.timeline {
-        match &entry.event {
-            AgentTimelineEventDto::ToolCallStarted(started) => {
-                let key = started.turn_id.as_str().to_string();
-                let acc = turns.entry(key.clone()).or_insert_with(|| {
-                    turn_order.push(key.clone());
-                    TurnAcc {
-                        turn_id: key,
-                        tools: Vec::new(),
-                        tool_index: HashMap::new(),
-                        raw_text: String::new(),
-                        error: None,
-                        completed: false,
-                    }
-                });
-                let idx = acc.tools.len();
-                acc.tool_index.insert(started.call_id.clone(), idx);
-                acc.tools.push(ToolWorkItem {
-                    call_id: started.call_id.clone(),
-                    tool_name: started.tool_name.clone(),
-                    args_summary: started.args_json.clone(),
-                    result_summary: None,
-                    is_err: false,
-                    policy_blocked: false,
-                    finished: false,
-                });
-            }
-            AgentTimelineEventDto::ToolResult(result) => {
-                let key = result.turn_id.as_str().to_string();
-                let acc = turns.entry(key.clone()).or_insert_with(|| {
-                    turn_order.push(key.clone());
-                    TurnAcc {
-                        turn_id: key,
-                        tools: Vec::new(),
-                        tool_index: HashMap::new(),
-                        raw_text: String::new(),
-                        error: None,
-                        completed: false,
-                    }
-                });
-                if let Some(&idx) = acc.tool_index.get(&result.call_id) {
-                    if let Some(tool) = acc.tools.get_mut(idx) {
-                        tool.result_summary = Some(result.result_summary.clone());
-                        tool.is_err = result.is_err;
-                        tool.policy_blocked = result.policy_blocked;
-                        tool.finished = true;
-                    }
-                }
-            }
-            AgentTimelineEventDto::Message(delta) => {
-                if seen_message_ids.contains(delta.message_id.as_str()) {
-                    continue;
-                }
-                let key = delta.turn_id.as_str().to_string();
-                let acc = turns.entry(key.clone()).or_insert_with(|| {
-                    turn_order.push(key.clone());
-                    TurnAcc {
-                        turn_id: key,
-                        tools: Vec::new(),
-                        tool_index: HashMap::new(),
-                        raw_text: String::new(),
-                        error: None,
-                        completed: false,
-                    }
-                });
-                acc.raw_text = delta.text.clone();
-            }
-            AgentTimelineEventDto::ChatCompleted(done) => {
-                let key = done.turn_id.as_str().to_string();
-                if let Some(acc) = turns.get_mut(&key) {
-                    if !seen_message_ids.contains(done.message_id.as_str()) && !done.text.is_empty()
-                    {
-                        acc.raw_text = done.text.clone();
-                    }
-                    acc.completed = true;
-                }
-            }
-            AgentTimelineEventDto::ChatFailed(fail) => {
-                let key = fail.turn_id.as_str().to_string();
-                let acc = turns.entry(key.clone()).or_insert_with(|| {
-                    turn_order.push(key.clone());
-                    TurnAcc {
-                        turn_id: key,
-                        tools: Vec::new(),
-                        tool_index: HashMap::new(),
-                        raw_text: String::new(),
-                        error: None,
-                        completed: true,
-                    }
-                });
-                acc.error = Some(fail.error.message.clone());
-                acc.completed = true;
-            }
-            AgentTimelineEventDto::AgentTurnDone(done) => {
-                let key = done.turn_id.as_str().to_string();
-                if let Some(acc) = turns.get_mut(&key) {
-                    acc.completed = true;
-                    if let Some(err) = &done.error {
-                        acc.error = Some(err.message.clone());
-                    }
-                }
+        let tid = event_turn_id(&entry.event);
+        if turn_seen.insert(tid.clone()) {
+            turn_order.push(tid.clone());
+        }
+        if let Some(mid) = event_msg_id(&entry.event) {
+            if let Some(&slot_idx) = slot_by_msg_id.get(mid) {
+                turn_anchor.entry(tid).or_insert(slot_idx);
             }
         }
     }
 
-    let session_running = session.active_request_id.is_some();
-    for key in turn_order {
-        if let Some(acc) = turns.remove(&key) {
-            let (thought, prose) = split_thinking_blocks(&acc.raw_text);
-            let is_streaming = !acc.completed && session_running;
-            let est_duration = (acc.tools.len() as f64) * 0.6;
-            let work = TurnWorkSummaryData::from_parts(
-                acc.turn_id.clone(),
-                thought,
-                acc.tools,
-                est_duration,
-                is_streaming,
-            )
-            .map(Box::new);
-            if work.is_some() || !prose.is_empty() || acc.error.is_some() {
-                items.push(TranscriptItem::AssistantTurn {
-                    id: format!("turn-{}", acc.turn_id),
-                    turn_id: acc.turn_id,
-                    work,
-                    prose,
-                    is_streaming,
-                    error: acc.error,
-                });
+    let mut trailing_events: Vec<AgentTimelineEventDto> = Vec::new();
+    if !slots.is_empty() {
+        let mut turn_target: HashMap<String, usize> = HashMap::new();
+        let mut pending_tids: Vec<String> = Vec::new();
+        let mut last_anchored_slot: Option<usize> = None;
+
+        for tid in &turn_order {
+            if let Some(&anchor) = turn_anchor.get(tid) {
+                // Any unanchored intermediate rounds preceding this anchor belong to
+                // the SAME user turn (multi-round retry/relaunch before final answer).
+                for pending in pending_tids.drain(..) {
+                    turn_target.insert(pending, anchor);
+                }
+                turn_target.insert(tid.clone(), anchor);
+                last_anchored_slot = Some(anchor);
+            } else {
+                pending_tids.push(tid.clone());
             }
+        }
+
+        // Remaining unanchored events belong to the last UserTurnSlot (if it does not
+        // yet belong to an earlier completed anchor, or is the most recent user turn).
+        let fallback_slot = match last_anchored_slot {
+            Some(prev) if prev + 1 < slots.len() => slots.len() - 1,
+            None => slots.len() - 1,
+            Some(prev) => prev,
+        };
+        for pending in pending_tids.drain(..) {
+            turn_target.insert(pending, fallback_slot);
+        }
+
+        for entry in &session.timeline {
+            let tid = event_turn_id(&entry.event);
+            if let Some(&slot_idx) = turn_target.get(&tid) {
+                slots[slot_idx].events.push(entry.event.clone());
+            } else {
+                trailing_events.push(entry.event.clone());
+            }
+        }
+    } else {
+        trailing_events.extend(session.timeline.iter().map(|e| e.event.clone()));
+    }
+
+    let session_running = session.active_request_id.is_some()
+        || matches!(
+            session.state.as_ref().map(|s| s.state),
+            Some(AgentPhase::Thinking | AgentPhase::RunningTool | AgentPhase::AwaitingApproval)
+        );
+    let subagent_elapsed_fallback_s: f64 = session
+        .subagents
+        .iter()
+        .filter_map(|sa| sa.completed.as_ref().and_then(|c| c.elapsed_ms))
+        .sum::<u64>() as f64
+        / 1000.0;
+
+    let build_single_assistant_turn = |fallback_id: String,
+                                       durable_msgs: &[(String, String)],
+                                       events: &[AgentTimelineEventDto],
+                                       is_last_slot: bool|
+     -> Option<TranscriptItem> {
+        if durable_msgs.is_empty() && events.is_empty() {
+            return None;
+        }
+
+        enum RawItem {
+            Message { msg_id: String, text: String },
+            Tool { index: usize },
+        }
+
+        let mut tools: Vec<ToolWorkItem> = Vec::new();
+        let mut tool_index: HashMap<String, usize> = HashMap::new();
+        let mut msg_pos: HashMap<String, usize> = HashMap::new();
+        let mut raw_items: Vec<RawItem> = Vec::new();
+        let mut turn_ids: Vec<String> = Vec::new();
+        let mut seen_tids: HashSet<String> = HashSet::new();
+        let mut error: Option<String> = None;
+        let mut last_round_completed = false;
+        let mut completed_msg_id: Option<String> = None;
+
+        for ev in events {
+            let tid = event_turn_id(ev);
+            if seen_tids.insert(tid.clone()) {
+                turn_ids.push(tid);
+            }
+            match ev {
+                AgentTimelineEventDto::ToolCallStarted(started) => {
+                    let idx = tools.len();
+                    tool_index.insert(started.call_id.clone(), idx);
+                    tools.push(ToolWorkItem {
+                        call_id: started.call_id.clone(),
+                        tool_name: started.tool_name.clone(),
+                        args_summary: started.args_json.clone(),
+                        result_summary: None,
+                        is_err: false,
+                        policy_blocked: false,
+                        finished: false,
+                    });
+                    raw_items.push(RawItem::Tool { index: idx });
+                    last_round_completed = false;
+                }
+                AgentTimelineEventDto::ToolResult(result) => {
+                    if let Some(&idx) = tool_index.get(&result.call_id) {
+                        if let Some(tool) = tools.get_mut(idx) {
+                            tool.result_summary = Some(result.result_summary.clone());
+                            tool.is_err = result.is_err;
+                            tool.policy_blocked = result.policy_blocked;
+                            tool.finished = true;
+                        }
+                    } else {
+                        let idx = tools.len();
+                        tool_index.insert(result.call_id.clone(), idx);
+                        tools.push(ToolWorkItem {
+                            call_id: result.call_id.clone(),
+                            tool_name: "tool".to_string(),
+                            args_summary: String::new(),
+                            result_summary: Some(result.result_summary.clone()),
+                            is_err: result.is_err,
+                            policy_blocked: result.policy_blocked,
+                            finished: true,
+                        });
+                        raw_items.push(RawItem::Tool { index: idx });
+                    }
+                }
+                AgentTimelineEventDto::Message(delta) => {
+                    let key = delta.message_id.as_str().to_string();
+                    if let Some(&pos) = msg_pos.get(&key) {
+                        if let Some(RawItem::Message { text, .. }) = raw_items.get_mut(pos) {
+                            *text = delta.text.clone();
+                        }
+                    } else {
+                        let pos = raw_items.len();
+                        msg_pos.insert(key.clone(), pos);
+                        raw_items.push(RawItem::Message {
+                            msg_id: key,
+                            text: delta.text.clone(),
+                        });
+                    }
+                }
+                AgentTimelineEventDto::ChatCompleted(done) => {
+                    let key = done.message_id.as_str().to_string();
+                    completed_msg_id = Some(key.clone());
+                    if !done.text.is_empty() {
+                        if let Some(&pos) = msg_pos.get(&key) {
+                            if let Some(RawItem::Message { text, .. }) = raw_items.get_mut(pos) {
+                                *text = done.text.clone();
+                            }
+                        } else {
+                            let pos = raw_items.len();
+                            msg_pos.insert(key.clone(), pos);
+                            raw_items.push(RawItem::Message {
+                                msg_id: key,
+                                text: done.text.clone(),
+                            });
+                        }
+                    }
+                    error = None;
+                    last_round_completed = true;
+                }
+                AgentTimelineEventDto::ChatFailed(fail) => {
+                    error = Some(fail.error.message.clone());
+                    last_round_completed = true;
+                }
+                AgentTimelineEventDto::AgentTurnDone(done) => {
+                    last_round_completed = true;
+                    if let Some(err) = &done.error {
+                        error = Some(err.message.clone());
+                    } else if done.completed {
+                        error = None;
+                    }
+                }
+            }
+        }
+
+        let is_streaming =
+            is_last_slot && session_running && !last_round_completed && durable_msgs.is_empty();
+
+        // Check if any durable assistant message serves as the canonical final response.
+        let durable_final = durable_msgs.last().cloned();
+        let has_durable_final = durable_final.is_some();
+
+        // Pre-compute last tool index and last non-empty prose message index so we can
+        // classify every earlier assistant text block accurately as `interim_narration`.
+        let mut combined_thought = String::new();
+        let mut interim_narrations: Vec<String> = Vec::new();
+        let mut timeline_steps: Vec<WorkStep> = Vec::new();
+        let mut final_prose = String::new();
+
+        let last_tool_pos = raw_items
+            .iter()
+            .rposition(|it| matches!(it, RawItem::Tool { .. }));
+        let mut parsed_msgs: Vec<(usize, String, String, String)> = Vec::new();
+        for (pos, it) in raw_items.iter().enumerate() {
+            if let RawItem::Message { msg_id, text } = it {
+                let (thought, prose) = split_thinking_blocks(text);
+                parsed_msgs.push((pos, msg_id.clone(), thought, prose));
+            }
+        }
+        let last_prose_pos = parsed_msgs
+            .iter()
+            .rev()
+            .find(|(_, _, _, p)| !p.trim().is_empty())
+            .map(|(pos, _, _, _)| *pos);
+
+        let durable_final_id = durable_final.as_ref().map(|(id, _)| id.as_str());
+        let mut parsed_map: HashMap<usize, (String, String, String)> = parsed_msgs
+            .into_iter()
+            .map(|(pos, mid, th, pr)| (pos, (mid, th, pr)))
+            .collect();
+
+        for (pos, it) in raw_items.iter().enumerate() {
+            match it {
+                RawItem::Tool { index } => {
+                    if let Some(tool) = tools.get(*index) {
+                        timeline_steps.push(WorkStep::Tool(tool.clone()));
+                    }
+                }
+                RawItem::Message { .. } => {
+                    if let Some((mid, thought, prose)) = parsed_map.remove(&pos) {
+                        if !thought.trim().is_empty() {
+                            if !combined_thought.is_empty() {
+                                combined_thought.push_str("\n\n");
+                            }
+                            combined_thought.push_str(thought.trim());
+                            for bullet in extract_reasoning_steps(&thought) {
+                                timeline_steps.push(WorkStep::Reasoning(bullet));
+                            }
+                        }
+                        let trimmed_prose = prose.trim();
+                        if trimmed_prose.is_empty() {
+                            continue;
+                        }
+                        let has_later_tool = last_tool_pos.is_some_and(|tp| tp > pos);
+                        let has_later_msg = last_prose_pos.is_some_and(|mp| mp > pos);
+                        let superseded_by_durable = has_durable_final
+                            && durable_final_id != Some(mid.as_str())
+                            && (has_later_tool
+                                || has_later_msg
+                                || completed_msg_id.as_deref() != Some(mid.as_str()));
+                        let is_interim = has_later_tool || has_later_msg || superseded_by_durable;
+                        if is_interim {
+                            interim_narrations.push(trimmed_prose.to_string());
+                            timeline_steps
+                                .push(WorkStep::InterimNarration(trimmed_prose.to_string()));
+                        } else {
+                            final_prose = prose;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If durable assistant message(s) exist, fold any earlier durable assistant rounds
+        // as interim narration and guarantee the final durable reply is the turn's prose.
+        if durable_msgs.len() > 1 {
+            for (_, text) in &durable_msgs[..durable_msgs.len() - 1] {
+                let (thought, prose) = split_thinking_blocks(text);
+                if !thought.trim().is_empty() {
+                    if !combined_thought.is_empty() {
+                        combined_thought.push_str("\n\n");
+                    }
+                    combined_thought.push_str(thought.trim());
+                    for bullet in extract_reasoning_steps(&thought) {
+                        timeline_steps.push(WorkStep::Reasoning(bullet));
+                    }
+                }
+                let t = prose.trim();
+                if !t.is_empty() && !interim_narrations.iter().any(|existing| existing == t) {
+                    interim_narrations.push(t.to_string());
+                    timeline_steps.push(WorkStep::InterimNarration(t.to_string()));
+                }
+            }
+        }
+        if let Some((_, durable_text)) = durable_final {
+            let (thought, prose) = split_thinking_blocks(&durable_text);
+            if !thought.trim().is_empty() && !combined_thought.contains(thought.trim()) {
+                if !combined_thought.is_empty() {
+                    combined_thought.push_str("\n\n");
+                }
+                combined_thought.push_str(thought.trim());
+                for bullet in extract_reasoning_steps(&thought) {
+                    timeline_steps.push(WorkStep::Reasoning(bullet));
+                }
+            }
+            if !prose.trim().is_empty() {
+                final_prose = prose;
+            }
+        }
+
+        let canonical_turn_id = turn_ids
+            .first()
+            .cloned()
+            .or_else(|| durable_msgs.last().map(|(id, _)| id.clone()))
+            .unwrap_or_else(|| fallback_id.clone());
+
+        // Compute cumulative wall-clock duration across all rounds in this user turn.
+        let duration_seconds = {
+            let mut matched_timing: Option<TurnTiming> = None;
+            for tid in &turn_ids {
+                if let Some(&t) = turn_timings.get(tid) {
+                    matched_timing = Some(match matched_timing {
+                        Some(prev) => TurnTiming {
+                            started_at_ms: prev.started_at_ms.min(t.started_at_ms),
+                            finished_at_ms: match (prev.finished_at_ms, t.finished_at_ms) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            },
+                        },
+                        None => t,
+                    });
+                }
+            }
+            if let Some(timing) = matched_timing {
+                if is_streaming {
+                    timing.elapsed_seconds(now_ms)
+                } else {
+                    let end = timing.finished_at_ms.unwrap_or(now_ms);
+                    (end.saturating_sub(timing.started_at_ms) as f64) / 1000.0
+                }
+            } else if is_last_slot && subagent_elapsed_fallback_s > 0.0 {
+                subagent_elapsed_fallback_s
+            } else {
+                (tools.len() as f64) * 0.6
+            }
+        };
+
+        let resolved_cleanly = !is_streaming
+            && error.is_none()
+            && (has_durable_final || last_round_completed)
+            && !final_prose.trim().is_empty();
+
+        let work = TurnWorkSummaryData::from_detailed_parts(
+            canonical_turn_id.clone(),
+            combined_thought,
+            interim_narrations,
+            timeline_steps,
+            tools,
+            duration_seconds,
+            is_streaming,
+            resolved_cleanly,
+            error.is_some(),
+        )
+        .map(Box::new);
+
+        if work.is_some() || !final_prose.trim().is_empty() || error.is_some() {
+            Some(TranscriptItem::AssistantTurn {
+                id: format!("turn-{canonical_turn_id}"),
+                turn_id: canonical_turn_id,
+                work,
+                prose: final_prose,
+                is_streaming,
+                error,
+            })
+        } else {
+            None
+        }
+    };
+
+    let mut items = Vec::new();
+    if !leading_durable.is_empty() {
+        if let Some(item) = build_single_assistant_turn(
+            "leading".to_string(),
+            &leading_durable,
+            &[],
+            slots.is_empty() && trailing_events.is_empty(),
+        ) {
+            items.push(item);
+        }
+    }
+
+    let slot_count = slots.len();
+    for (idx, slot) in slots.into_iter().enumerate() {
+        items.push(TranscriptItem::UserMessage {
+            id: slot.user_id.clone(),
+            text: slot.user_text,
+        });
+        let is_last_slot = idx + 1 == slot_count && trailing_events.is_empty();
+        if let Some(item) = build_single_assistant_turn(
+            format!("slot-{idx}-{}", slot.user_id),
+            &slot.durable_assistant,
+            &slot.events,
+            is_last_slot,
+        ) {
+            items.push(item);
+        }
+    }
+
+    if !trailing_events.is_empty() {
+        if let Some(item) =
+            build_single_assistant_turn("trailing".to_string(), &[], &trailing_events, true)
+        {
+            items.push(item);
         }
     }
 
@@ -1521,6 +1923,9 @@ pub enum ContextTone {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextWindowMetrics {
     pub used_tokens: u64,
+    pub main_thread_tokens: u64,
+    pub subagent_count: usize,
+    pub subagent_offloaded_tokens: u64,
     pub context_window: u64,
     pub percent_rounded: u64,
     pub header_summary: String,
@@ -1533,6 +1938,207 @@ pub struct ContextWindowMetrics {
     pub threshold_pct: u64,
     pub is_estimated: bool,
     pub can_compact: bool,
+}
+
+fn estimate_chars_to_tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(4)
+}
+
+/// Deterministic live estimate of tokens offloaded to subagents in a session.
+pub fn estimate_subagent_offloaded_tokens(
+    subagents: &[skarn_protocol::SubagentSnapshotDto],
+) -> u64 {
+    let mut total_chars = 0usize;
+    for sa in subagents {
+        if let skarn_protocol::SubagentActivityDto::Started { mission, .. } = &sa.started {
+            total_chars += mission.chars().count();
+        }
+        for ev in &sa.timeline {
+            match ev {
+                skarn_protocol::SubagentActivityDto::Delta { text, .. } => {
+                    total_chars += text.chars().count();
+                }
+                skarn_protocol::SubagentActivityDto::ToolCallStarted {
+                    tool_name,
+                    args_json,
+                    ..
+                } => {
+                    total_chars += tool_name.chars().count() + args_json.chars().count();
+                }
+                skarn_protocol::SubagentActivityDto::ToolResult { result_summary, .. } => {
+                    total_chars += result_summary.chars().count();
+                }
+                skarn_protocol::SubagentActivityDto::Started { mission, .. } => {
+                    total_chars += mission.chars().count();
+                }
+                skarn_protocol::SubagentActivityDto::StateChanged { .. } => {}
+            }
+        }
+        if let Some(done) = &sa.completed {
+            total_chars += done.final_message.chars().count();
+        }
+    }
+    estimate_chars_to_tokens(total_chars)
+}
+
+/// Combine provider-reported usage with a deterministic live estimate covering
+/// system prompt, conversation history, tool outputs, and streaming deltas so
+/// the context ring and `%` readout never stay frozen at `0%` mid-turn or on
+/// gateways that omit usage fields.
+pub fn compute_live_context_metrics(
+    session: Option<&AgentSessionLiveDto>,
+    fallback_window: Option<u32>,
+    in_flight: bool,
+) -> ContextWindowMetrics {
+    let Some(session) = session else {
+        return compute_context_metrics(None, fallback_window, in_flight);
+    };
+    let usage = session.context_usage.as_ref();
+    let base_window = usage
+        .map(|u| u.context_window)
+        .filter(|&w| w > 0)
+        .or_else(|| fallback_window.map(u64::from).filter(|&w| w > 0))
+        .unwrap_or(128_000);
+    let threshold_ratio = usage
+        .map(|u| u.compaction_threshold_ratio)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(0.85);
+
+    // Deterministic system/tool prompt baseline even when gateway/runtime has not reported usage.
+    let base_system_tokens = usage
+        .map(|u| u.system_and_tools_tokens)
+        .filter(|&t| t > 0)
+        .unwrap_or(match session.mode {
+            AgentModeDto::ReadOnly => 1_200,
+            _ => 2_200,
+        });
+
+    let mut seen_msg_ids: HashSet<&str> = HashSet::new();
+    let mut history_chars = 0usize;
+    let mut est_attachments_tokens = usage.map(|u| u.attachments_tokens).unwrap_or(0);
+    let has_usage_attachments = usage.is_some_and(|u| u.attachments_tokens > 0);
+    for msg in &session.messages {
+        seen_msg_ids.insert(msg.message_id.as_str());
+        history_chars += msg.text.chars().count() + 12;
+        if !has_usage_attachments {
+            est_attachments_tokens += (msg.images.len() as u64) * 256;
+            let mention_chars: usize = msg
+                .context_mentions
+                .iter()
+                .map(|m| {
+                    m.label.chars().count()
+                        + m.path.as_deref().unwrap_or("").chars().count()
+                        + m.metadata.as_deref().unwrap_or("").chars().count()
+                        + m.content.as_deref().unwrap_or("").chars().count()
+                        + 16
+                })
+                .sum();
+            est_attachments_tokens += estimate_chars_to_tokens(mention_chars);
+        }
+    }
+
+    // Include live uncommitted streaming deltas and tool call/result payloads.
+    let mut live_msg_latest: HashMap<String, usize> = HashMap::new();
+    let mut live_tool_chars = 0usize;
+    for entry in &session.timeline {
+        match &entry.event {
+            AgentTimelineEventDto::Message(m) => {
+                if !seen_msg_ids.contains(m.message_id.as_str()) {
+                    live_msg_latest
+                        .insert(m.message_id.as_str().to_string(), m.text.chars().count());
+                }
+            }
+            AgentTimelineEventDto::ChatCompleted(done) => {
+                if !seen_msg_ids.contains(done.message_id.as_str()) && !done.text.is_empty() {
+                    live_msg_latest.insert(
+                        done.message_id.as_str().to_string(),
+                        done.text.chars().count(),
+                    );
+                }
+            }
+            AgentTimelineEventDto::ToolCallStarted(tc) => {
+                live_tool_chars += tc.tool_name.chars().count() + tc.args_json.chars().count() + 16;
+            }
+            AgentTimelineEventDto::ToolResult(tr) => {
+                live_tool_chars += tr.result_summary.chars().count() + 16;
+            }
+            AgentTimelineEventDto::ChatFailed(_) | AgentTimelineEventDto::AgentTurnDone(_) => {}
+        }
+    }
+    let live_delta_chars: usize = live_msg_latest.values().sum();
+    let live_messages_tokens =
+        estimate_chars_to_tokens(history_chars + live_delta_chars + live_tool_chars);
+
+    let has_activity = !session.messages.is_empty()
+        || !session.timeline.is_empty()
+        || !session.subagents.is_empty()
+        || in_flight;
+    let est_system_tokens = if has_activity { base_system_tokens } else { 0 };
+    let est_total = est_system_tokens
+        .saturating_add(live_messages_tokens)
+        .saturating_add(est_attachments_tokens);
+
+    let provider_used = usage.map(|u| u.used_tokens).unwrap_or(0);
+    let provider_exact = usage.is_some_and(|u| !u.is_estimated && u.used_tokens > 0);
+    let (used_tokens, system_and_tools_tokens, messages_tokens, attachments_tokens, is_estimated) =
+        if provider_exact && (!in_flight || provider_used >= est_total) {
+            let sys = usage
+                .map(|u| u.system_and_tools_tokens)
+                .unwrap_or(est_system_tokens);
+            let att = usage
+                .map(|u| u.attachments_tokens)
+                .unwrap_or(est_attachments_tokens);
+            let msgs = usage
+                .map(|u| u.messages_tokens)
+                .unwrap_or_else(|| provider_used.saturating_sub(sys).saturating_sub(att));
+            (provider_used, sys, msgs, att, false)
+        } else if provider_used > est_total {
+            let sys = usage
+                .map(|u| u.system_and_tools_tokens)
+                .unwrap_or(est_system_tokens);
+            let att = usage
+                .map(|u| u.attachments_tokens)
+                .unwrap_or(est_attachments_tokens);
+            let msgs = usage
+                .map(|u| u.messages_tokens)
+                .unwrap_or_else(|| provider_used.saturating_sub(sys).saturating_sub(att));
+            (
+                provider_used,
+                sys,
+                msgs,
+                att,
+                usage.is_none_or(|u| u.is_estimated),
+            )
+        } else {
+            (
+                est_total,
+                est_system_tokens,
+                live_messages_tokens,
+                est_attachments_tokens,
+                true,
+            )
+        };
+
+    let subagent_count = session.subagents.len();
+    let subagent_offloaded_tokens = estimate_subagent_offloaded_tokens(&session.subagents);
+
+    let mut metrics = compute_context_metrics(
+        Some(&skarn_protocol::ContextWindowUsageDto {
+            used_tokens,
+            context_window: base_window,
+            compaction_threshold_ratio: threshold_ratio,
+            system_and_tools_tokens,
+            messages_tokens,
+            attachments_tokens,
+            is_estimated,
+        }),
+        fallback_window,
+        in_flight,
+    );
+    metrics.main_thread_tokens = used_tokens;
+    metrics.subagent_count = subagent_count;
+    metrics.subagent_offloaded_tokens = subagent_offloaded_tokens;
+    metrics
 }
 
 pub fn format_compact_tokens(tokens: u64) -> String {
@@ -1601,6 +2207,9 @@ pub fn compute_context_metrics(
 
     ContextWindowMetrics {
         used_tokens,
+        main_thread_tokens: used_tokens,
+        subagent_count: 0,
+        subagent_offloaded_tokens: 0,
         context_window,
         percent_rounded,
         header_summary,
@@ -1724,12 +2333,18 @@ pub struct RuntimeBridge {
     pub decision_traces: Vec<DecisionTraceDto>,
     pub live_browser_open: bool,
     pub pending_composer_context: Option<String>,
+    /// Cumulative wall-clock timing per `(session_id, turn_id)` so multi-round turns
+    /// tick continuously rather than resetting per round.
+    pub turn_timings: HashMap<SessionId, HashMap<String, TurnTiming>>,
+    active_turn_anchor: HashMap<SessionId, (String, u64)>,
+    pending_turn_start_ms: HashMap<SessionId, u64>,
 
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
     _connect_task: Task<()>,
     _toast_task: Task<()>,
     _update_task: Task<()>,
+    _turn_timer_task: Task<()>,
 }
 
 impl RuntimeBridge {
@@ -2057,23 +2672,123 @@ impl RuntimeBridge {
             decision_traces: Vec::new(),
             live_browser_open: false,
             pending_composer_context: None,
+            turn_timings: HashMap::new(),
+            active_turn_anchor: HashMap::new(),
+            pending_turn_start_ms: HashMap::new(),
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
             _toast_task: Task::ready(()),
             _update_task: startup_update_task,
+            _turn_timer_task: Task::ready(()),
         }
+    }
+
+    fn record_turn_event_timing(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &str,
+        is_terminal: bool,
+    ) {
+        let now = now_unix_ms();
+        let started_at_ms = self
+            .active_turn_anchor
+            .get(session_id)
+            .map(|(_, s)| *s)
+            .or_else(|| self.pending_turn_start_ms.remove(session_id))
+            .unwrap_or(now);
+        self.active_turn_anchor
+            .entry(session_id.clone())
+            .or_insert_with(|| (turn_id.to_string(), started_at_ms));
+        let per_session = self.turn_timings.entry(session_id.clone()).or_default();
+        let entry = per_session
+            .entry(turn_id.to_string())
+            .or_insert(TurnTiming {
+                started_at_ms,
+                finished_at_ms: None,
+            });
+        entry.started_at_ms = entry.started_at_ms.min(started_at_ms);
+        if is_terminal {
+            entry.finished_at_ms = Some(now);
+        }
+    }
+
+    fn apply_title_update(&mut self, session_id: &SessionId, title: &str, updated_at: Option<u64>) {
+        if let Some(session) = self
+            .snapshot
+            .sessions
+            .iter_mut()
+            .find(|s| &s.session_id == session_id)
+        {
+            session.title = title.to_string();
+            if let Some(ts) = updated_at {
+                session.updated_at = Some(ts);
+            }
+        }
+        if let Some(summary) = self
+            .bootstrap
+            .agent_sessions
+            .iter_mut()
+            .find(|s| &s.session_id == session_id)
+        {
+            summary.title = title.to_string();
+            if let Some(ts) = updated_at {
+                summary.updated_at = ts;
+            }
+        }
+    }
+
+    fn ensure_turn_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.is_active_turn_running() && self.pending_turn_start_ms.is_empty() {
+            return;
+        }
+        self._turn_timer_task =
+            cx.spawn(
+                async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
+                    skarn_runtime::async_rt::spawn(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    })
+                    .await
+                    .ok();
+                    let keep_going = this
+                        .update(cx, |bridge, cx| {
+                            let running = bridge.is_active_turn_running()
+                                || !bridge.pending_turn_start_ms.is_empty();
+                            if running {
+                                cx.notify();
+                            }
+                            running
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                },
+            );
+    }
+
+    pub fn active_turn_timings(&self) -> HashMap<String, TurnTiming> {
+        self.active_session_id
+            .as_ref()
+            .and_then(|sid| self.turn_timings.get(sid))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>, cx: &mut Context<Self>) {
         let mut needs_snapshot = false;
         let mut needs_bootstrap = false;
+        let mut turn_activity_seen = false;
 
         for event in events {
             match &event {
                 RuntimeEvent::TurnDelta { envelope } => {
                     self.projection.apply(envelope);
                     if let Some(sid) = &envelope.session_id {
+                        if let FrontendEvent::ChatDelta(delta) = &envelope.payload {
+                            self.record_turn_event_timing(sid, delta.turn_id.as_str(), false);
+                            turn_activity_seen = true;
+                        }
                         if self.active_session_id.as_ref() != Some(sid) {
                             self.unread_sessions.insert(sid.clone());
                         }
@@ -2082,6 +2797,22 @@ impl RuntimeBridge {
                 RuntimeEvent::TurnDone { envelope } => {
                     self.projection.apply(envelope);
                     if let Some(sid) = &envelope.session_id {
+                        match &envelope.payload {
+                            FrontendEvent::AgentTurnDone(done) => {
+                                self.record_turn_event_timing(sid, done.turn_id.as_str(), true);
+                                self.active_turn_anchor.remove(sid);
+                                self.pending_turn_start_ms.remove(sid);
+                            }
+                            FrontendEvent::ChatFailed(fail) => {
+                                self.record_turn_event_timing(sid, fail.turn_id.as_str(), true);
+                                self.active_turn_anchor.remove(sid);
+                                self.pending_turn_start_ms.remove(sid);
+                            }
+                            FrontendEvent::ChatCompleted(done) => {
+                                self.record_turn_event_timing(sid, done.turn_id.as_str(), true);
+                            }
+                            _ => {}
+                        }
                         if self.active_session_id.as_ref() != Some(sid) {
                             self.unread_sessions.insert(sid.clone());
                         }
@@ -2099,6 +2830,15 @@ impl RuntimeBridge {
                 }
                 RuntimeEvent::AgentStateChanged { envelope } => {
                     self.projection.apply(envelope);
+                    if let Some(sid) = &envelope.session_id {
+                        if let FrontendEvent::AgentStateChanged(st) = &envelope.payload {
+                            let is_done = matches!(st.state, AgentPhase::Done);
+                            self.record_turn_event_timing(sid, st.turn_id.as_str(), is_done);
+                            if !is_done {
+                                turn_activity_seen = true;
+                            }
+                        }
+                    }
                     needs_snapshot = true;
                 }
                 RuntimeEvent::ApprovalRequested { envelope } => {
@@ -2121,12 +2861,35 @@ impl RuntimeBridge {
                 RuntimeEvent::ModelHandoff { envelope }
                 | RuntimeEvent::SessionUpdated { envelope } => {
                     self.projection.apply(envelope);
+                    if let FrontendEvent::AgentSessionRenamed(renamed) = &envelope.payload {
+                        self.apply_title_update(
+                            &renamed.session_id,
+                            &renamed.title,
+                            Some(renamed.updated_at),
+                        );
+                    }
                     needs_snapshot = true;
                     needs_bootstrap = true;
                 }
                 RuntimeEvent::Protocol { envelope } => {
                     self.projection.apply(envelope);
                     match &envelope.payload {
+                        FrontendEvent::ToolCallStarted(started) => {
+                            self.record_turn_event_timing(
+                                &started.session_id,
+                                started.turn_id.as_str(),
+                                false,
+                            );
+                            turn_activity_seen = true;
+                        }
+                        FrontendEvent::ToolResult(result) => {
+                            self.record_turn_event_timing(
+                                &result.session_id,
+                                result.turn_id.as_str(),
+                                false,
+                            );
+                            turn_activity_seen = true;
+                        }
                         FrontendEvent::BootstrapState(bs) => {
                             self.bootstrap = (**bs).clone();
                             self.sync_workspace_from_bootstrap();
@@ -2588,6 +3351,9 @@ impl RuntimeBridge {
         } else {
             self.projection.hydrate(&mut self.snapshot.sessions);
         }
+        if turn_activity_seen {
+            self.ensure_turn_timer(cx);
+        }
     }
 
     pub fn resync_from_runtime(&mut self) {
@@ -2758,9 +3524,9 @@ impl RuntimeBridge {
     }
 
     pub fn active_context_metrics(&self) -> ContextWindowMetrics {
-        let usage = self.active_session().and_then(|s| s.context_usage.as_ref());
+        let session = self.active_session();
         let fallback_window = self.active_model().and_then(|m| m.context_window);
-        compute_context_metrics(usage, fallback_window, self.is_active_turn_running())
+        compute_live_context_metrics(session, fallback_window, self.is_active_turn_running())
     }
 
     fn next_request_id() -> RequestId {
@@ -3100,6 +3866,23 @@ impl RuntimeBridge {
                 }
             }
         };
+        // Instant frame-1 auto-titling for untitled "New Agent Session" so titlebar & sidebar
+        // update immediately before the runtime round-trip or provider response completes.
+        let optimistic_title = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .filter(|s| s.messages.is_empty() && is_placeholder_session_title(&s.title))
+            .map(|_| derive_session_title(trimmed));
+        if let Some(ref title) = optimistic_title {
+            self.apply_title_update(&session_id, title, Some(now_unix_ms()));
+        }
+        self.active_turn_anchor.remove(&session_id);
+        self.pending_turn_start_ms
+            .insert(session_id.clone(), now_unix_ms());
+        self.ensure_turn_timer(cx);
+
         let model_id = self.effective_model_id();
         let reasoning_effort = self.active_reasoning_effort();
         let req_id = Self::next_request_id();
@@ -3119,11 +3902,26 @@ impl RuntimeBridge {
                     context_mentions: Vec::new(),
                 },
             },
-            Some(session_id),
+            Some(session_id.clone()),
         );
         let res = self.runtime.dispatch_result(env);
+        let dispatch_err = res.is_err();
         self.record_result(res);
         self.resync_from_runtime();
+        if dispatch_err {
+            self.pending_turn_start_ms.remove(&session_id);
+            if let Some(title) = optimistic_title {
+                let still_placeholder = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == session_id)
+                    .is_some_and(|s| is_placeholder_session_title(&s.title));
+                if still_placeholder {
+                    self.apply_title_update(&session_id, &title, Some(now_unix_ms()));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -4934,5 +5732,376 @@ mod tests {
         assert_eq!(change.replacement, "world");
         apply_text_changes_to_string(&mut s, &[change]);
         assert_eq!(s, target);
+    }
+
+    fn base_live_session(id: &str, title: &str) -> AgentSessionLiveDto {
+        AgentSessionLiveDto {
+            session_id: SessionId::new(id).expect("session id"),
+            title: title.into(),
+            created_at: None,
+            updated_at: None,
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: Vec::new(),
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        }
+    }
+
+    #[test]
+    fn two_round_turn_collapses_into_one_summary_folds_interim_and_clears_recovered_issue() {
+        use skarn_protocol::{
+            AgentTimelineEntryDto, AgentTurnDoneDto, ChatDeltaDto, MessageDto, MessageId,
+            MessageRole, ToolCallStartedDto, ToolResultDto, TurnId,
+        };
+
+        let sid = SessionId::new("sess_u3").expect("sid");
+        let req = RequestId::new("req_u3").expect("req");
+        let t1 = TurnId::new("turn_round_1").expect("t1");
+        let t2 = TurnId::new("turn_round_2").expect("t2");
+        let m_user = MessageId::new("msg_user_1").expect("mu");
+        let m_interim = MessageId::new("msg_interim_1").expect("mi");
+        let m_final = MessageId::new("msg_final_2").expect("mf");
+
+        let mut session = base_live_session("sess_u3", "Fix agent loop");
+        session.messages.push(MessageDto {
+            message_id: m_user,
+            session_id: sid.clone(),
+            role: MessageRole::User,
+            text: "Please fix the agent loop".into(),
+            model_id: None,
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+        // Durable final answer saved at end of Round 2.
+        session.messages.push(MessageDto {
+            message_id: m_final.clone(),
+            session_id: sid.clone(),
+            role: MessageRole::Assistant,
+            text: "Done! Fixed the issue cleanly.".into(),
+            model_id: Some("test/model".into()),
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+
+        let relaunch_text =
+            "The first agent hit its tool-iteration cap before reporting. Relaunching...";
+        session.timeline = vec![
+            AgentTimelineEntryDto {
+                sequence: 1,
+                event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t1.clone(),
+                    call_id: "c1".into(),
+                    tool_name: "subagent".into(),
+                    args_json: r#"{"task":"inspect"}"#.into(),
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 2,
+                event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t1.clone(),
+                    call_id: "c1".into(),
+                    result_summary: "iteration cap reached".into(),
+                    is_err: true,
+                    policy_blocked: false,
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 3,
+                event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t1.clone(),
+                    message_id: m_interim,
+                    sequence: 1,
+                    text: relaunch_text.into(),
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 4,
+                event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t2.clone(),
+                    call_id: "c2".into(),
+                    tool_name: "edit_file".into(),
+                    args_json: r#"{"path":"src/composer.rs"}"#.into(),
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 5,
+                event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t2.clone(),
+                    call_id: "c2".into(),
+                    result_summary: "updated".into(),
+                    is_err: false,
+                    policy_blocked: false,
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 6,
+                event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t2.clone(),
+                    message_id: m_final,
+                    sequence: 1,
+                    text: "Done! Fixed the issue cleanly.".into(),
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 7,
+                event: AgentTimelineEventDto::AgentTurnDone(AgentTurnDoneDto {
+                    request_id: req,
+                    session_id: sid,
+                    turn_id: t2,
+                    total_tokens: 1200,
+                    cost_usd: 0.01,
+                    num_tools: 2,
+                    approved: 0,
+                    denied: 0,
+                    completed: true,
+                    end_message: "ok".into(),
+                    model_id: Some("test/model".into()),
+                    error: None,
+                    context_usage: None,
+                }),
+            },
+        ];
+
+        let mut timings = HashMap::new();
+        timings.insert(
+            "turn_round_1".to_string(),
+            TurnTiming {
+                started_at_ms: 10_000,
+                finished_at_ms: Some(18_400),
+            },
+        );
+        timings.insert(
+            "turn_round_2".to_string(),
+            TurnTiming {
+                started_at_ms: 18_400,
+                finished_at_ms: Some(28_600),
+            },
+        );
+
+        let items = build_transcript_items_with_timings(&session, &timings, 30_000);
+        assert_eq!(items.len(), 2, "expected User + single AssistantTurn");
+        assert!(matches!(items[0], TranscriptItem::UserMessage { .. }));
+        let TranscriptItem::AssistantTurn {
+            work, prose, error, ..
+        } = &items[1]
+        else {
+            panic!("expected single AssistantTurn after UserMessage");
+        };
+        assert!(error.is_none());
+        assert_eq!(prose, "Done! Fixed the issue cleanly.");
+        assert!(
+            !prose.contains("Relaunching"),
+            "interim narration must not leak into final prose"
+        );
+        let work = work.as_ref().expect("single TurnWorkSummaryData");
+        assert_eq!(work.calls_count(), 2);
+        assert_eq!(work.steps_count(), 1);
+        assert_eq!(work.interim_narrations, vec![relaunch_text.to_string()]);
+        assert!((work.duration_seconds - 18.6).abs() < 0.01);
+        assert_eq!(work.unresolved_issues, 0);
+        assert_eq!(work.issue_count, 0);
+        assert_eq!(work.recovered_issues, 1);
+        assert!(
+            work.tools[0].is_err,
+            "expanded inner tool row retains error"
+        );
+        assert!(!work.tools[1].is_err);
+        assert_eq!(
+            work.collapsed_label(),
+            "Worked for 18.6s · 1 step · 2 calls"
+        );
+    }
+
+    #[test]
+    fn unresolved_error_turn_keeps_top_level_issue_badge() {
+        use skarn_protocol::{
+            AgentTimelineEntryDto, AgentTurnDoneDto, MessageId, ToolCallStartedDto, ToolResultDto,
+            TurnId,
+        };
+
+        let sid = SessionId::new("sess_fail").expect("sid");
+        let req = RequestId::new("req_fail").expect("req");
+        let t1 = TurnId::new("turn_fail").expect("t1");
+        let mut session = base_live_session("sess_fail", "Failing turn");
+        session.messages.push(skarn_protocol::MessageDto {
+            message_id: MessageId::new("msg_u").expect("u"),
+            session_id: sid.clone(),
+            role: skarn_protocol::MessageRole::User,
+            text: "Run broken command".into(),
+            model_id: None,
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+        session.timeline = vec![
+            AgentTimelineEntryDto {
+                sequence: 1,
+                event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t1.clone(),
+                    call_id: "c1".into(),
+                    tool_name: "run_command".into(),
+                    args_json: "{}".into(),
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 2,
+                event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: t1.clone(),
+                    call_id: "c1".into(),
+                    result_summary: "permission denied".into(),
+                    is_err: true,
+                    policy_blocked: true,
+                }),
+            },
+            AgentTimelineEntryDto {
+                sequence: 3,
+                event: AgentTimelineEventDto::AgentTurnDone(AgentTurnDoneDto {
+                    request_id: req,
+                    session_id: sid,
+                    turn_id: t1,
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    num_tools: 1,
+                    approved: 0,
+                    denied: 1,
+                    completed: false,
+                    end_message: "blocked".into(),
+                    model_id: None,
+                    error: Some(ProtocolErrorDto {
+                        code: "policy_blocked".into(),
+                        message: "Action blocked".into(),
+                        ..Default::default()
+                    }),
+                    context_usage: None,
+                }),
+            },
+        ];
+
+        let items = build_transcript_items(&session);
+        let TranscriptItem::AssistantTurn { work, error, .. } = &items[1] else {
+            panic!("expected AssistantTurn");
+        };
+        assert!(error.is_some());
+        let w = work.as_ref().expect("work summary");
+        assert_eq!(w.unresolved_issues, 1);
+        assert_eq!(w.issue_count, 1);
+        assert_eq!(w.recovered_issues, 0);
+    }
+
+    #[test]
+    fn live_context_metrics_update_above_zero_mid_turn_and_include_subagents() {
+        use skarn_protocol::{
+            AgentTimelineEntryDto, ChatDeltaDto, MessageDto, MessageId, MessageRole,
+            SubagentActivityDto, SubagentCompletedDto, SubagentPolicyDto, SubagentRunState,
+            SubagentSnapshotDto, TurnId,
+        };
+
+        let sid = SessionId::new("sess_ctx").expect("sid");
+        let req = RequestId::new("req_ctx").expect("req");
+        let t1 = TurnId::new("t_ctx").expect("t1");
+        let mut session = base_live_session("sess_ctx", "Active run");
+        session.active_request_id = Some(req.clone());
+        session.context_usage = None; // Gateway omitted usage fields.
+        session.messages.push(MessageDto {
+            message_id: MessageId::new("mu").expect("mu"),
+            session_id: sid.clone(),
+            role: MessageRole::User,
+            text: "Analyze this large codebase and report findings".into(),
+            model_id: None,
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+        session.timeline.push(AgentTimelineEntryDto {
+            sequence: 1,
+            event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                request_id: req,
+                session_id: sid.clone(),
+                turn_id: t1,
+                message_id: MessageId::new("ma").expect("ma"),
+                sequence: 1,
+                text: "a".repeat(1200),
+            }),
+        });
+        session.subagents.push(SubagentSnapshotDto {
+            started: SubagentActivityDto::Started {
+                parent_session_id: sid.clone(),
+                child_id: "child-1".into(),
+                name: Some("Explorer".into()),
+                policy: SubagentPolicyDto::ReadOnly,
+                mission: "Search modules for auth bugs".into(),
+            },
+            state: SubagentRunState::Done,
+            tool_name: None,
+            timeline: vec![SubagentActivityDto::Delta {
+                parent_session_id: sid.clone(),
+                child_id: "child-1".into(),
+                message_id: "sub_m1".into(),
+                sequence: 1,
+                text: "x".repeat(800),
+            }],
+            completed: Some(SubagentCompletedDto {
+                child_id: "child-1".into(),
+                parent_session_id: sid,
+                policy: SubagentPolicyDto::ReadOnly,
+                ok: true,
+                error: None,
+                final_message: "Found 2 auth findings".into(),
+                artifacts: Vec::new(),
+                terminal_status: None,
+                steps_used: Some(3),
+                max_steps: Some(8),
+                elapsed_ms: Some(4_200),
+            }),
+            cancelled: false,
+        });
+
+        let metrics = compute_live_context_metrics(Some(&session), Some(128_000), true);
+        assert!(
+            metrics.used_tokens > 2_000,
+            "expected live token estimate > 2000, got {}",
+            metrics.used_tokens
+        );
+        assert!(
+            metrics.percent_rounded >= 1,
+            "expected radial ring percent >= 1% mid-turn, got {}%",
+            metrics.percent_rounded
+        );
+        assert!(metrics.is_estimated);
+        assert_eq!(metrics.main_thread_tokens, metrics.used_tokens);
+        assert_eq!(metrics.subagent_count, 1);
+        assert!(metrics.subagent_offloaded_tokens > 200);
     }
 }

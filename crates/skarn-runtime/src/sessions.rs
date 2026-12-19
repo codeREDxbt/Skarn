@@ -2051,7 +2051,7 @@ impl SessionEngine {
         let store = self.store().ok_or_else(no_workspace)?;
         let session_id =
             SessionId::new(format!("sess-{}", Uuid::new_v4())).expect("uuid session id is valid");
-        let title = "New Agent Session".to_owned();
+        let title = DEFAULT_SESSION_TITLE.to_owned();
         let now = skarn_ai::now_millis();
         let active_model = self.active_model_id();
         let branch_name = self.current_workspace_branch();
@@ -4369,6 +4369,10 @@ impl SessionEngine {
                 preview_data_url: img.to_data_url(),
             })
             .collect();
+        let prior_title = inner
+            .sessions
+            .get(&payload.session_id)
+            .map(|s| s.title.clone());
         let session = begin_turn(
             &mut inner,
             &request_id,
@@ -4378,6 +4382,20 @@ impl SessionEngine {
             message_images,
             resolved_mentions.badges,
         )?;
+        let auto_renamed_state = if prior_title
+            .as_deref()
+            .is_some_and(is_placeholder_session_title)
+            && !is_placeholder_session_title(&session.title)
+        {
+            Some((
+                session.title.clone(),
+                session.updated_at,
+                session.durable,
+                session_state(&payload.session_id, session),
+            ))
+        } else {
+            None
+        };
         let prior_len = session.messages.len().saturating_sub(1);
         let open_todos = skarn_ai::plan::snapshot(&session.plan_store).todos;
         let transition = self.prepare_session_handoff_in_memory(
@@ -4443,6 +4461,25 @@ impl SessionEngine {
         let plan_store = session.plan_store.clone();
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
+        if let Some((new_title, updated_at, durable, mut state_snapshot)) = auto_renamed_state {
+            if durable {
+                if let Ok(Some(store)) = self.store_with_keys() {
+                    state_snapshot.title = new_title.clone();
+                    state_snapshot.updated_at = updated_at;
+                    let _ = store.save_state(&state_snapshot);
+                }
+            }
+            let redacted_title = redact_with_keys(&new_title, &redaction_keys);
+            log.record_session(
+                FrontendEvent::AgentSessionRenamed(AgentSessionRenamedDto {
+                    session_id: payload.session_id.clone(),
+                    title: redacted_title,
+                    updated_at,
+                }),
+                Some(request_id.clone()),
+                payload.session_id.clone(),
+            );
+        }
         if let Some(ev) = transition.recorded_event {
             self.persist_and_emit_handoff(&log, &payload.session_id, &ev, Some(request_id.clone()));
         }
@@ -7336,6 +7373,12 @@ fn begin_turn<'a>(
         .sessions
         .entry(session_id.clone())
         .or_insert_with(|| ChatSession::new(title_from(user_text), now));
+    if session.messages.is_empty() && is_placeholder_session_title(&session.title) {
+        let derived = derive_session_title(user_text);
+        if !derived.is_empty() {
+            session.title = derived;
+        }
+    }
     session.last_activity = activity;
     session.active_request = Some(request_id.clone());
     session.last_error = None;
@@ -7485,18 +7528,143 @@ fn conversation_tail_for_turn(session: &ChatSession) -> Vec<ChatMessage> {
     conversation_tail_slice(session, session.messages.len())
 }
 
-fn title_from(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+/// Default placeholder title assigned to newly created untitled sessions.
+pub const DEFAULT_SESSION_TITLE: &str = "New Agent Session";
+
+/// Returns `true` when `title` is empty or one of the default untitled placeholders.
+pub fn is_placeholder_session_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "new agent session" | "new session" | "untitled session"
+        )
+}
+
+/// Deterministically derive a concise 4-6 word session title from the first user prompt,
+/// stripping leading conversational boilerplate while preserving code identifiers and paths.
+pub fn derive_session_title(text: &str) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or_default();
+    if first_line.is_empty() {
         return "Image prompt".to_owned();
     }
-    trimmed
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(32)
-        .collect()
+
+    let cleaned_line = first_line
+        .trim_start_matches(['#', '>', '-', '*', '•'])
+        .trim();
+    let mut working = cleaned_line.to_string();
+
+    const BOILERPLATE_PREFIXES: &[&str] = &[
+        "i would like you to ",
+        "i'd like you to ",
+        "i need you to ",
+        "i want you to ",
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "will you please ",
+        "please can you ",
+        "please could you ",
+        "go ahead and ",
+        "make sure to ",
+        "help me to ",
+        "help me ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "please ",
+        "kindly ",
+        "pls ",
+        "hey skarn, ",
+        "hey skarn ",
+        "hi skarn, ",
+        "hi skarn ",
+        "hello skarn, ",
+        "hello skarn ",
+        "hey, ",
+        "hey ",
+        "hi, ",
+        "hi ",
+        "hello, ",
+        "hello ",
+        "let's ",
+        "lets ",
+        "try to ",
+    ];
+
+    loop {
+        let lower = working.to_ascii_lowercase();
+        let mut stripped = false;
+        for prefix in BOILERPLATE_PREFIXES {
+            if lower.starts_with(prefix) {
+                working = working[prefix.len()..].trim_start().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let source = if working.trim().is_empty() {
+        cleaned_line
+    } else {
+        working.as_str()
+    };
+
+    let mut words = Vec::new();
+    let mut total_chars = 0usize;
+    for raw in source.split_whitespace() {
+        let trimmed = raw
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')'))
+            .trim_end_matches(['.', '?', '!']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !words.is_empty() && (words.len() >= 6 || total_chars + 1 + trimmed.chars().count() > 56)
+        {
+            break;
+        }
+        total_chars += usize::from(!words.is_empty()) + trimmed.chars().count();
+        words.push(trimmed.to_string());
+    }
+
+    while words.len() > 2 {
+        let last_lower = words
+            .last()
+            .map(|w| w.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            last_lower.as_str(),
+            "in" | "on" | "at" | "to" | "for" | "of" | "and" | "or" | "the" | "a" | "an" | "with"
+        ) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+
+    if words.is_empty() {
+        return first_line.chars().take(32).collect();
+    }
+
+    // Capitalize first character of the first word without disturbing camelCase/identifiers.
+    let mut first = words[0].chars();
+    if let Some(ch) = first.next() {
+        let rest = first.as_str();
+        words[0] = format!("{}{rest}", ch.to_uppercase());
+    }
+    words.join(" ")
+}
+
+fn title_from(text: &str) -> String {
+    derive_session_title(text)
 }
 
 /// Persisted mode: `FullAccess` is session trust, not a durable mode.
@@ -9746,7 +9914,7 @@ mod tests {
         // The transcript: one session, auto-titled, user + assistant.
         let chat = state.bootstrap().chat;
         assert_eq!(chat.sessions.len(), 1);
-        assert_eq!(chat.sessions[0].title, "list 3 primes");
+        assert_eq!(chat.sessions[0].title, "List 3 primes");
         assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].role, MessageRole::User);
         assert_eq!(chat.messages[0].text, "list 3 primes");
@@ -15140,5 +15308,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data_dir);
+    }
+
+    #[test]
+    fn derive_session_title_strips_boilerplate_and_detects_placeholders() {
+        assert!(is_placeholder_session_title(""));
+        assert!(is_placeholder_session_title("New Agent Session"));
+        assert!(is_placeholder_session_title("new session"));
+        assert!(is_placeholder_session_title("Untitled session"));
+        assert!(!is_placeholder_session_title("Fix composer sliver"));
+
+        assert_eq!(
+            derive_session_title("Please can you fix the composer sliver artifact in composer.rs?"),
+            "Fix the composer sliver artifact"
+        );
+        assert_eq!(
+            derive_session_title("Hey Skarn, help me refactor runtime_bridge.rs!"),
+            "Refactor runtime_bridge.rs"
+        );
+        assert_eq!(derive_session_title("   "), "Image prompt");
     }
 }

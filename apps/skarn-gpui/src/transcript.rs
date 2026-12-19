@@ -23,9 +23,9 @@ use skarn_protocol::{
 
 use crate::markdown::{parse_markdown, render_markdown_blocks};
 use crate::runtime_bridge::{
-    build_transcript_items, extract_subagent_id_from_tool_result, parse_spawn_subagent_args,
-    RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem, TranscriptItem,
-    TranscriptViewMode, TurnWorkSummaryData,
+    build_transcript_items_with_timings, extract_subagent_id_from_tool_result, now_unix_ms,
+    parse_spawn_subagent_args, RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem,
+    TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
@@ -91,9 +91,11 @@ impl TranscriptView {
         self.bridge.read_with(cx, |b, _| {
             let sid = b.active_session_id.clone();
             let mode = b.view_mode;
+            let timings = b.active_turn_timings();
+            let now = now_unix_ms();
             let items = b
                 .active_session()
-                .map(build_transcript_items)
+                .map(|session| build_transcript_items_with_timings(session, &timings, now))
                 .unwrap_or_default();
             (sid, mode, items)
         })
@@ -110,7 +112,12 @@ impl TranscriptView {
             }) => {
                 prose.len()
                     + work.as_ref().map_or(0, |w| {
-                        w.thought.len() + w.tools.len() * 31 + w.issue_count * 7
+                        w.thought.len()
+                            + w.tools.len() * 31
+                            + w.interim_narrations.len() * 17
+                            + w.unresolved_issues * 7
+                            + w.recovered_issues * 11
+                            + ((w.duration_seconds * 10.0) as usize) * 3
                     })
                     + usize::from(*is_streaming) * 13
                     + error.as_ref().map_or(0, String::len)
@@ -463,6 +470,79 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    fn render_interim_narration(&self, text: &str, t: StudioTheme) -> AnyElement {
+        div()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .rounded(px(RADIUS_SM))
+            .bg(t.faint)
+            .border_1()
+            .border_color(t.grid_minor)
+            .pl(px(12.0))
+            .pr(px(10.0))
+            .py(px(6.0))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(t.pyrite.alpha(0.6)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(t.ink_secondary)
+                    .child(text.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn render_chronological_work_steps(
+        &self,
+        steps: &[WorkStep],
+        include_reasoning: bool,
+        include_interim: bool,
+        include_tools: bool,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let mut reasoning_batch: Vec<String> = Vec::new();
+        let flush_reasoning = |batch: &mut Vec<String>, out: &mut Vec<AnyElement>| {
+            if !batch.is_empty() {
+                if include_reasoning {
+                    out.push(self.render_reasoning_steps(batch, t));
+                }
+                batch.clear();
+            }
+        };
+        for step in steps {
+            match step {
+                WorkStep::Reasoning(s) => {
+                    reasoning_batch.push(s.clone());
+                }
+                WorkStep::InterimNarration(text) => {
+                    flush_reasoning(&mut reasoning_batch, &mut out);
+                    if include_interim {
+                        out.push(self.render_interim_narration(text, t));
+                    }
+                }
+                WorkStep::Tool(tool) => {
+                    flush_reasoning(&mut reasoning_batch, &mut out);
+                    if include_tools {
+                        out.push(self.render_tool_row(tool, t, cx));
+                    }
+                }
+            }
+        }
+        flush_reasoning(&mut reasoning_batch, &mut out);
+        out
+    }
+
     fn render_work_summary(
         &self,
         work: &TurnWorkSummaryData,
@@ -474,31 +554,32 @@ impl TranscriptView {
         let turn_id = work.turn_id.clone();
 
         if mode == TranscriptViewMode::Verbose {
+            let children =
+                self.render_chronological_work_steps(&work.timeline_steps, true, true, true, t, cx);
             return div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .when(!work.steps.is_empty(), |el| {
-                    el.child(self.render_reasoning_steps(&work.steps, t))
-                })
-                .children(
-                    work.tools
-                        .iter()
-                        .map(|tool| self.render_tool_row(tool, t, cx)),
-                )
+                .children(children)
                 .into_any_element();
         }
 
         if mode == TranscriptViewMode::Thinking {
+            let thought_and_interim = self.render_chronological_work_steps(
+                &work.timeline_steps,
+                true,
+                true,
+                false,
+                t,
+                cx,
+            );
             return div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .when(!work.steps.is_empty(), |el| {
-                    el.child(self.render_reasoning_steps(&work.steps, t))
-                })
+                .children(thought_and_interim)
                 .when(!work.tools.is_empty(), |el| {
                     let label = if work.is_streaming {
                         work.collapsed_label()
@@ -645,7 +726,7 @@ impl TranscriptView {
                                     .child(label.to_string()),
                             ),
                     )
-                    .when(!work.is_streaming && work.issue_count > 0, |el| {
+                    .when(!work.is_streaming && work.unresolved_issues > 0, |el| {
                         el.child(
                             div()
                                 .px(px(6.0))
@@ -658,8 +739,8 @@ impl TranscriptView {
                                 .text_color(t.err)
                                 .child(format!(
                                     "{} {}",
-                                    work.issue_count,
-                                    if work.issue_count == 1 {
+                                    work.unresolved_issues,
+                                    if work.unresolved_issues == 1 {
                                         "issue"
                                     } else {
                                         "issues"
@@ -669,6 +750,14 @@ impl TranscriptView {
                     }),
             )
             .when(is_expanded, |el| {
+                let body_items = self.render_chronological_work_steps(
+                    &work.timeline_steps,
+                    include_reasoning,
+                    include_reasoning,
+                    true,
+                    t,
+                    cx,
+                );
                 el.child(
                     div()
                         .p(px(8.0))
@@ -677,14 +766,7 @@ impl TranscriptView {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .when(include_reasoning && !work.steps.is_empty(), |body| {
-                            body.child(self.render_reasoning_steps(&work.steps, t))
-                        })
-                        .children(
-                            work.tools
-                                .iter()
-                                .map(|tool| self.render_tool_row(tool, t, cx)),
-                        ),
+                        .children(body_items),
                 )
             })
             .into_any_element()
@@ -1181,5 +1263,249 @@ impl Render for TranscriptView {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_bridge::TurnTiming;
+    use crate::theme::ThemeVariant;
+    use skarn_protocol::{
+        AgentModeDto, AgentSessionLiveDto, AgentTimelineEntryDto, AgentTimelineEventDto,
+        AgentTurnDoneDto, ChatDeltaDto, MessageDto, MessageId, MessageRole, RequestId,
+        ToolCallStartedDto, ToolResultDto, TurnId,
+    };
+
+    #[gpui::test]
+    async fn two_round_turn_renders_single_summary_across_all_modes_and_themes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_tx_u3").expect("sid");
+        let req = RequestId::new("req_tx_u3").expect("req");
+        let t1 = TurnId::new("t_r1").expect("t1");
+        let t2 = TurnId::new("t_r2").expect("t2");
+        let m_final = MessageId::new("m_final").expect("mf");
+        let relaunch =
+            "The first agent hit its tool-iteration cap before reporting. Relaunching...";
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Two round turn".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_user").expect("mu"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Inspect composer and fix bug".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: m_final.clone(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Fixed cleanly after relaunch.".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![
+                AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t1.clone(),
+                        call_id: "c1".into(),
+                        tool_name: "subagent".into(),
+                        args_json: "{}".into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t1.clone(),
+                        call_id: "c1".into(),
+                        result_summary: "cap hit".into(),
+                        is_err: true,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t1,
+                        message_id: MessageId::new("m_int").expect("mi"),
+                        sequence: 1,
+                        text: relaunch.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 4,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t2.clone(),
+                        call_id: "c2".into(),
+                        tool_name: "edit_file".into(),
+                        args_json: r#"{"path":"composer.rs"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 5,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t2.clone(),
+                        call_id: "c2".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 6,
+                    event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t2.clone(),
+                        message_id: m_final,
+                        sequence: 1,
+                        text: "Fixed cleanly after relaunch.".into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 7,
+                    event: AgentTimelineEventDto::AgentTurnDone(AgentTurnDoneDto {
+                        request_id: req,
+                        session_id: sid.clone(),
+                        turn_id: t2,
+                        total_tokens: 500,
+                        cost_usd: 0.0,
+                        num_tools: 2,
+                        approved: 0,
+                        denied: 0,
+                        completed: true,
+                        end_message: "ok".into(),
+                        model_id: Some("test/model".into()),
+                        error: None,
+                        context_usage: None,
+                    }),
+                },
+            ],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            let per_sess = b.turn_timings.entry(sid_for_open.clone()).or_default();
+                            per_sess.insert(
+                                "t_r1".into(),
+                                TurnTiming {
+                                    started_at_ms: 1_000,
+                                    finished_at_ms: Some(9_000),
+                                },
+                            );
+                            per_sess.insert(
+                                "t_r2".into(),
+                                TurnTiming {
+                                    started_at_ms: 9_000,
+                                    finished_at_ms: Some(19_600),
+                                },
+                            );
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        for theme in [
+            ThemeVariant::BasaltDark,
+            ThemeVariant::AlabasterDaylight,
+            ThemeVariant::CordieriteGalaxy,
+        ] {
+            for mode in TranscriptViewMode::ALL {
+                vcx.update(|_, cx| {
+                    bridge.update(cx, |b, cx| {
+                        b.theme_variant = theme;
+                        b.view_mode = mode;
+                        cx.notify();
+                    });
+                });
+                vcx.draw(
+                    gpui::point(px(0.0), px(0.0)),
+                    gpui::size(px(900.0), px(640.0)),
+                    |_, _| gpui::div(),
+                );
+                let items = root.read_with(&vcx, |view, cx| view.current_items(cx).2);
+                assert_eq!(items.len(), 2);
+                let TranscriptItem::AssistantTurn { work, prose, .. } = &items[1] else {
+                    panic!("expected AssistantTurn");
+                };
+                let w = work.as_ref().expect("single TurnWorkSummaryData");
+                assert_eq!(w.unresolved_issues, 0);
+                assert_eq!(w.recovered_issues, 1);
+                assert!((w.duration_seconds - 18.6).abs() < 0.01);
+                assert_eq!(prose, "Fixed cleanly after relaunch.");
+                assert_eq!(w.interim_narrations, vec![relaunch.to_string()]);
+            }
+        }
     }
 }
