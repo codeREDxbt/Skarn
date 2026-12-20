@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{AsyncApp, Context, PathPromptOptions, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,256 @@ pub enum EditorLeftTab {
     #[default]
     Files,
     Changes,
+}
+
+/// First-class composer work posture (`Shift+Tab` toggles `Build` <-> `Plan`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ComposerWorkMode {
+    #[default]
+    Build,
+    Plan,
+}
+
+impl ComposerWorkMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Plan => "Plan",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Build => Self::Plan,
+            Self::Plan => Self::Build,
+        }
+    }
+}
+
+/// Structured plan checklist rendered as a hairline `PlanCard` in `transcript.rs`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanCardData {
+    pub id: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub steps: Vec<String>,
+}
+
+/// Return the leaf filename from a slash- or backslash-delimited path.
+pub fn leaf_filename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+/// Per-file edit summary surfaced in the inline turn file-change strip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TurnFileChange {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// Estimate `(additions, deletions)` line counts for a completed mutating tool call.
+pub fn compute_tool_line_delta(tool: &ToolWorkItem) -> (usize, usize) {
+    if !tool.is_modified_file_tool() {
+        return (0, 0);
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&tool.args_summary) {
+        if tool.tool_name == "write_file" {
+            for key in ["content", "Content", "text"] {
+                if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                    let lines = if s.is_empty() { 0 } else { s.lines().count() };
+                    return (lines, 0);
+                }
+            }
+        }
+        if tool.tool_name == "edit_file" {
+            let old = ["old_string", "target", "Target", "old"]
+                .iter()
+                .find_map(|k| val.get(*k).and_then(|v| v.as_str()));
+            let new = ["new_string", "replacement", "Replacement", "new"]
+                .iter()
+                .find_map(|k| val.get(*k).and_then(|v| v.as_str()));
+            if let (Some(o), Some(n)) = (old, new) {
+                return diff_line_counts(o, n);
+            }
+        }
+        if tool.tool_name == "apply_patch" {
+            for key in ["patch", "diff", "content"] {
+                if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                    return count_unified_diff_lines(s);
+                }
+            }
+        }
+    }
+    if let Some(summary) = tool.result_summary.as_deref() {
+        let (a, d) = count_unified_diff_lines(summary);
+        if a > 0 || d > 0 {
+            return (a, d);
+        }
+        if let Some(parsed) = parse_plus_minus_summary(summary) {
+            return parsed;
+        }
+    }
+    (0, 0)
+}
+
+fn diff_line_counts(old: &str, new: &str) -> (usize, usize) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    (new_end - prefix, old_end - prefix)
+}
+
+fn count_unified_diff_lines(text: &str) -> (usize, usize) {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in text.lines() {
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
+}
+
+fn parse_plus_minus_summary(summary: &str) -> Option<(usize, usize)> {
+    let mut add = None;
+    let mut del = None;
+    for token in summary.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '.'));
+        if let Some(n) = cleaned.strip_prefix('+') {
+            if let Ok(v) = n.parse::<usize>() {
+                add = Some(v);
+            }
+        } else if let Some(n) = cleaned.strip_prefix('-') {
+            if let Ok(v) = n.parse::<usize>() {
+                del = Some(v);
+            }
+        }
+    }
+    if add.is_some() || del.is_some() {
+        Some((add.unwrap_or(0), del.unwrap_or(0)))
+    } else {
+        None
+    }
+}
+
+/// Extract a structured numbered checklist plan from an assistant message when a
+/// clear `Plan` heading or implementation checklist is present.
+pub fn extract_structured_plan(id: &str, prose: &str) -> Option<PlanCardData> {
+    let lines: Vec<&str> = prose.lines().collect();
+    let mut heading_idx: Option<(usize, String)> = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        let heading_text = trimmed.trim_start_matches('#').trim();
+        let is_heading = trimmed.starts_with('#')
+            || (trimmed.ends_with(':') && heading_text.len() <= 48)
+            || (trimmed.starts_with("**") && trimmed.ends_with("**"));
+        if !is_heading {
+            continue;
+        }
+        let clean = heading_text.trim_matches('*').trim_end_matches(':').trim();
+        let lower = clean.to_ascii_lowercase();
+        if lower == "plan"
+            || lower.contains("implementation plan")
+            || lower.contains("proposed plan")
+            || lower.contains("action plan")
+            || lower.contains("execution plan")
+            || lower.ends_with(" plan")
+        {
+            heading_idx = Some((idx, clean.to_string()));
+            break;
+        }
+    }
+    let (start_idx, title) = heading_idx?;
+    let mut steps = Vec::new();
+    let mut summary_lines = Vec::new();
+    let mut started_list = false;
+
+    for raw in &lines[start_idx + 1..] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if started_list {
+                continue;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') && started_list {
+            break;
+        }
+        if let Some(step) = parse_plan_step_line(trimmed) {
+            started_list = true;
+            steps.push(step);
+        } else if !started_list && summary_lines.len() < 2 {
+            summary_lines.push(trimmed.to_string());
+        } else if started_list && !trimmed.starts_with(' ') {
+            // Stop at the first non-list prose paragraph after steps.
+            break;
+        }
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    Some(PlanCardData {
+        id: format!("plan-{id}"),
+        title,
+        summary: (!summary_lines.is_empty()).then(|| summary_lines.join(" ")),
+        steps,
+    })
+}
+
+fn parse_plan_step_line(line: &str) -> Option<String> {
+    // Task checkboxes: `- [ ] ...` / `- [x] ...` / `* [ ] ...`
+    for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let clean = rest.trim();
+            return (!clean.is_empty()).then(|| clean.to_string());
+        }
+    }
+    // Numbered items: `1. ...`, `12) ...`
+    let digit_end = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end > 0 {
+        let after_digits = &line[digit_end..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            let clean = rest.trim();
+            return (!clean.is_empty()).then(|| clean.to_string());
+        }
+    }
+    None
+}
+
+/// System instruction appended when sending a prompt while `Plan` mode is active.
+pub const PLAN_MODE_SYSTEM_INSTRUCTION: &str =
+    "You are in READ-ONLY Plan Mode. Explore the codebase using read-only tools only — \
+     do NOT attempt file edits or mutating shell commands. Respond with a concise \
+     `## Plan` section containing a numbered checklist of concrete implementation steps \
+     referencing exact file paths so the user can approve and build in one click.";
+
+/// Mid-flight steering note mirrored inside `RuntimeBridge` for immediate chip rendering.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SteeringNote {
+    pub id: String,
+    pub text: String,
 }
 
 /// Active tab inside the Agents window's left rail (`Sessions` | `Automations`).
@@ -1102,6 +1352,7 @@ pub struct TurnWorkSummaryData {
     pub active_tool_label: Option<String>,
     pub latest_interim_narration: Option<String>,
     pub modified_files: Vec<String>,
+    pub file_changes: Vec<TurnFileChange>,
 }
 
 impl TurnWorkSummaryData {
@@ -1182,11 +1433,29 @@ impl TurnWorkSummaryData {
             None
         };
         let latest_interim_narration = interim_narrations.last().cloned();
-        let modified_files = tools
-            .iter()
-            .filter(|t| t.is_modified_file_tool())
-            .map(ToolWorkItem::target_hint)
-            .collect();
+        let mut modified_files: Vec<String> = Vec::new();
+        let mut file_changes: Vec<TurnFileChange> = Vec::new();
+        let mut file_index: HashMap<String, usize> = HashMap::new();
+        for tool in tools.iter().filter(|t| t.is_modified_file_tool()) {
+            let path = tool.target_hint().replace('\\', "/");
+            if path.is_empty() {
+                continue;
+            }
+            let (add, del) = compute_tool_line_delta(tool);
+            if let Some(&idx) = file_index.get(&path) {
+                file_changes[idx].additions += add;
+                file_changes[idx].deletions += del;
+            } else {
+                let idx = file_changes.len();
+                file_index.insert(path.clone(), idx);
+                modified_files.push(path.clone());
+                file_changes.push(TurnFileChange {
+                    path,
+                    additions: add,
+                    deletions: del,
+                });
+            }
+        }
 
         Some(Self {
             turn_id: turn_id.into(),
@@ -1203,7 +1472,16 @@ impl TurnWorkSummaryData {
             active_tool_label,
             latest_interim_narration,
             modified_files,
+            file_changes,
         })
+    }
+
+    pub fn total_additions(&self) -> usize {
+        self.file_changes.iter().map(|f| f.additions).sum()
+    }
+
+    pub fn total_deletions(&self) -> usize {
+        self.file_changes.iter().map(|f| f.deletions).sum()
     }
 
     pub fn steps_count(&self) -> usize {
@@ -2280,6 +2558,9 @@ pub struct RuntimeBridge {
     pub provider_feedback: Option<Result<String, String>>,
     pub selected_model_id: Option<String>,
     pub permission_mode: AgentModeDto,
+    pub work_mode: ComposerWorkMode,
+    pub approved_plan_ids: HashSet<String>,
+    pub steering_notes: HashMap<SessionId, Vec<SteeringNote>>,
     pub last_error: Option<String>,
 
     // Dual-window IDE workbench state (shared across AgentsWindow & EditorWindow)
@@ -2297,6 +2578,7 @@ pub struct RuntimeBridge {
     pub diagnostics: Vec<DiagnosticDto>,
     pub lsp_servers: Vec<LspServerStateDto>,
     pub quick_open_visible: bool,
+    pub command_palette_open: bool,
     pub agents_changes_open: bool,
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
@@ -2623,6 +2905,9 @@ impl RuntimeBridge {
             provider_feedback: None,
             selected_model_id,
             permission_mode: AgentModeDto::AskBeforeChanges,
+            work_mode: ComposerWorkMode::Build,
+            approved_plan_ids: HashSet::new(),
+            steering_notes: HashMap::new(),
             last_error: None,
             file_tree,
             open_buffers,
@@ -2638,6 +2923,7 @@ impl RuntimeBridge {
             diagnostics,
             lsp_servers,
             quick_open_visible: false,
+            command_palette_open: false,
             agents_changes_open: false,
             inspector_open: false,
             inspector_tab: InspectorTab::Agents,
@@ -2750,11 +3036,9 @@ impl RuntimeBridge {
         self._turn_timer_task =
             cx.spawn(
                 async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                    skarn_runtime::async_rt::spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    })
-                    .await
-                    .ok();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
                     let keep_going = this
                         .update(cx, |bridge, cx| {
                             let running = bridge.is_active_turn_running()
@@ -2818,6 +3102,7 @@ impl RuntimeBridge {
                             }
                             _ => {}
                         }
+                        self.steering_notes.remove(sid);
                         if self.active_session_id.as_ref() != Some(sid) {
                             self.unread_sessions.insert(sid.clone());
                         }
@@ -3880,6 +4165,89 @@ impl RuntimeBridge {
         cx.notify();
     }
 
+    pub fn set_work_mode(&mut self, mode: ComposerWorkMode, cx: &mut Context<Self>) {
+        if self.work_mode != mode {
+            self.work_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_work_mode(&mut self, cx: &mut Context<Self>) {
+        self.work_mode = self.work_mode.toggle();
+        cx.notify();
+    }
+
+    /// Approve a structured `PlanCard`: switches back to `Build` mode and kicks off execution.
+    pub fn approve_plan_and_build(
+        &mut self,
+        plan_id: String,
+        steps: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.approved_plan_ids.insert(plan_id);
+        self.work_mode = ComposerWorkMode::Build;
+        if self.permission_mode == AgentModeDto::ReadOnly {
+            self.permission_mode = AgentModeDto::AskBeforeChanges;
+        }
+        let checklist = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt =
+            format!("Approved plan — proceed to build and implement each step:\n{checklist}");
+        self.send_prompt(prompt, cx);
+    }
+
+    /// Queue a mid-flight steering note for the active session while a turn is running.
+    pub fn queue_steering_note(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(sid) = self.active_session_id.clone() else {
+            return false;
+        };
+        let note = self
+            .runtime
+            .queue_steering_note(&sid, trimmed.to_string())
+            .map(|n| SteeringNote {
+                id: n.id,
+                text: n.text,
+            })
+            .unwrap_or_else(|| SteeringNote {
+                id: format!("steer-{}", Uuid::new_v4().simple()),
+                text: trimmed.to_string(),
+            });
+        self.steering_notes.entry(sid).or_default().push(note);
+        cx.notify();
+        true
+    }
+
+    /// Cancel a pending mid-flight steering note chip before it is consumed.
+    pub fn cancel_steering_note(&mut self, note_id: &str, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        let _ = self.runtime.cancel_steering_note(&sid, note_id);
+        if let Some(list) = self.steering_notes.get_mut(&sid) {
+            list.retain(|n| n.id != note_id);
+            if list.is_empty() {
+                self.steering_notes.remove(&sid);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn active_steering_notes(&self) -> &[SteeringNote] {
+        self.active_session_id
+            .as_ref()
+            .and_then(|sid| self.steering_notes.get(sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn new_session(&mut self, cx: &mut Context<Self>) {
         let env = self.envelope(FrontendCommand::NewSession, None);
         let res = self.runtime.dispatch_result(env);
@@ -3960,6 +4328,14 @@ impl RuntimeBridge {
         let model_id = self.effective_model_id();
         let reasoning_effort = self.active_reasoning_effort();
         let req_id = Self::next_request_id();
+        let (effective_mode, system_instructions) = if self.work_mode == ComposerWorkMode::Plan {
+            (
+                AgentModeDto::ReadOnly,
+                Some(PLAN_MODE_SYSTEM_INSTRUCTION.to_string()),
+            )
+        } else {
+            (self.permission_mode, None)
+        };
         let env = self.envelope(
             FrontendCommand::SendAgent {
                 request_id: req_id,
@@ -3967,9 +4343,9 @@ impl RuntimeBridge {
                     session_id: session_id.clone(),
                     prompt: trimmed.to_string(),
                     model_id,
-                    mode: self.permission_mode,
+                    mode: effective_mode,
                     reasoning_effort,
-                    system_instructions: None,
+                    system_instructions,
                     temperature: None,
                     editor_context: None,
                     attachments,
@@ -4883,6 +5259,54 @@ impl RuntimeBridge {
         if self.quick_open_visible {
             self.quick_open_visible = false;
             cx.notify();
+        }
+    }
+
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.command_palette_open = true;
+        self.quick_open_visible = false;
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.command_palette_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.close_command_palette(cx);
+        } else {
+            self.open_command_palette(cx);
+        }
+    }
+
+    pub fn close_folder(&mut self, cx: &mut Context<Self>) {
+        let env = self.envelope(FrontendCommand::CloseFolder, None);
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.open_tabs.clear();
+        self.active_tab = None;
+        self.diffs.clear();
+        self.agents_selected_diff = None;
+        self.git_feedback = None;
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    /// Open a modified file's diff from an inline turn file-change pill.
+    /// In `AgentsWindow` opens the Right Inspector `Changes` tab to that file;
+    /// in `EditorWindow` opens or focuses its diff tab in the center workbench.
+    pub fn open_turn_file_diff(&mut self, rel_path: &str, in_editor: bool, cx: &mut Context<Self>) {
+        let normalized = rel_path.replace('\\', "/");
+        if in_editor {
+            self.open_git_diff_tab(&normalized, false, cx);
+        } else {
+            self.agents_changes_open = true;
+            self.reload_git_repo_entries();
+            self.select_agents_diff(&normalized, false, cx);
         }
     }
 
@@ -6177,5 +6601,60 @@ mod tests {
         assert_eq!(metrics.main_thread_tokens, metrics.used_tokens);
         assert_eq!(metrics.subagent_count, 1);
         assert!(metrics.subagent_offloaded_tokens > 200);
+    }
+
+    #[test]
+    fn structured_plan_extraction_and_turn_file_change_deltas() {
+        let prose = "I explored the files.\n\n## Plan\nUpdate the shell safely.\n1. Add toggle pill to composer.rs\n2. Render PlanCard in transcript.rs\n3. Add tests\n";
+        let plan = extract_structured_plan("turn-1", prose).expect("plan extracted");
+        assert_eq!(plan.title, "Plan");
+        assert_eq!(plan.summary.as_deref(), Some("Update the shell safely."));
+        assert_eq!(plan.steps.len(), 3);
+        assert_eq!(plan.steps[0], "Add toggle pill to composer.rs");
+
+        // Regular prose without a plan heading should not trigger a PlanCard.
+        assert!(extract_structured_plan("t2", "Here are three tips:\n1. One\n2. Two\n").is_none());
+
+        let tools = vec![
+            ToolWorkItem {
+                call_id: "c1".into(),
+                tool_name: "edit_file".into(),
+                args_summary: r#"{"path":"apps/skarn-gpui/src/composer.rs","old_string":"a\nb\n","new_string":"a\nb\nc\nd\n"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+            ToolWorkItem {
+                call_id: "c2".into(),
+                tool_name: "edit_file".into(),
+                args_summary: r#"{"path":"apps/skarn-gpui/src/composer.rs","old_string":"x\ny\n","new_string":"z\n"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+            ToolWorkItem {
+                call_id: "c3".into(),
+                tool_name: "write_file".into(),
+                args_summary: r#"{"path":"apps/skarn-gpui/src/command_palette.rs","content":"l1\nl2\nl3\n"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+        ];
+        let summary = TurnWorkSummaryData::from_parts("t1", String::new(), tools, 1.8, false)
+            .expect("summary");
+        assert_eq!(summary.file_changes.len(), 2);
+        assert_eq!(
+            summary.file_changes[0].path,
+            "apps/skarn-gpui/src/composer.rs"
+        );
+        assert_eq!(summary.file_changes[0].additions, 3);
+        assert_eq!(summary.file_changes[0].deletions, 2);
+        assert_eq!(leaf_filename(&summary.file_changes[0].path), "composer.rs");
+        assert_eq!(summary.total_additions(), 6);
+        assert_eq!(summary.total_deletions(), 2);
     }
 }

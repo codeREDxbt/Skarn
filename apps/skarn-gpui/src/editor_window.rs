@@ -17,6 +17,7 @@ use gpui::{
 use skarn_runtime::AppSurface;
 
 use crate::code_editor::CodeEditorView;
+use crate::command_palette::CommandPaletteModal;
 use crate::composer::ComposerView;
 use crate::decisions_pane::DecisionsPaneView;
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
@@ -49,6 +50,8 @@ actions!(
         EditorToggleBottomDock,
         EditorToggleLiveBrowser,
         EditorOpenQuickOpen,
+        EditorOpenCommandPalette,
+        EditorOpenTranscriptSearch,
         EditorCloseTab,
         EditorOpenSettings,
         EditorEscapeOverlay,
@@ -72,6 +75,12 @@ pub fn register_editor_window_keybindings(cx: &mut App) {
             Some("EditorWorkspace"),
         ),
         KeyBinding::new("ctrl-p", EditorOpenQuickOpen, Some("EditorWorkspace")),
+        KeyBinding::new("ctrl-k", EditorOpenCommandPalette, Some("EditorWorkspace")),
+        KeyBinding::new(
+            "ctrl-f",
+            EditorOpenTranscriptSearch,
+            Some("EditorWorkspace"),
+        ),
         KeyBinding::new("ctrl-w", EditorCloseTab, Some("EditorWorkspace")),
         KeyBinding::new("ctrl-,", EditorOpenSettings, Some("EditorWorkspace")),
         KeyBinding::new("escape", EditorEscapeOverlay, Some("EditorWorkspace")),
@@ -97,6 +106,7 @@ pub struct EditorWindow {
     workflows_pane: Entity<WorkflowsPaneView>,
     live_browser: Entity<LiveBrowserView>,
     quick_open: Entity<QuickOpenModal>,
+    pub(crate) command_palette: Entity<CommandPaletteModal>,
     settings_modal: Entity<SettingsModalView>,
     resize_drag: Option<(ResizeDrag, f32, f32)>,
     pub focus_handle: FocusHandle,
@@ -108,14 +118,28 @@ impl EditorWindow {
         let explorer = cx.new(|cx| ExplorerPaneView::new(bridge.clone(), cx));
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), false, cx));
         let code_editor = cx.new(|cx| CodeEditorView::new(bridge.clone(), cx));
-        let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new_compact(bridge.clone(), cx));
+        let composer_for_search = composer.downgrade();
+        let on_search_dismiss: crate::transcript::SearchDismissCallback =
+            std::sync::Arc::new(move |window, cx| {
+                let _ = composer_for_search.update(cx, |c, cx| c.focus(window, cx));
+            });
+        let transcript = cx.new(|cx| {
+            TranscriptView::new_with_options(bridge.clone(), true, Some(on_search_dismiss), cx)
+        });
         let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
         let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
         let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
         // Strict lazy invariant: LiveBrowserView::new allocates zero WebView2 instances.
         let live_browser = cx.new(|cx| LiveBrowserView::new(bridge.clone(), cx));
         let quick_open = cx.new(|cx| QuickOpenModal::new(bridge.clone(), cx));
+        let editor_for_palette = code_editor.downgrade();
+        let on_palette_dismiss: crate::command_palette::PaletteDismissCallback =
+            std::sync::Arc::new(move |window, cx| {
+                let _ = editor_for_palette.update(cx, |ed, cx| ed.focus(window, cx));
+            });
+        let command_palette = cx
+            .new(|cx| CommandPaletteModal::new(bridge.clone(), true, Some(on_palette_dismiss), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         cx.observe(&bridge, |this, b, cx| {
@@ -139,6 +163,7 @@ impl EditorWindow {
             workflows_pane,
             live_browser,
             quick_open,
+            command_palette,
             settings_modal,
             resize_drag: None,
             focus_handle: cx.focus_handle(),
@@ -219,14 +244,45 @@ impl EditorWindow {
             .update(cx, |b, cx| b.open_settings(SettingsTab::Providers, cx));
     }
 
-    fn on_escape(&mut self, _: &EditorEscapeOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        self.bridge.update(cx, |b, cx| {
-            if b.quick_open_visible {
-                b.close_quick_open(cx);
-            } else if b.settings_open {
-                b.close_settings(cx);
-            }
-        });
+    fn on_open_command_palette(
+        &mut self,
+        _: &EditorOpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_command_palette(cx));
+        if self.bridge.read(cx).command_palette_open {
+            self.command_palette
+                .update(cx, |p, cx| p.focus_input(window, cx));
+        }
+    }
+
+    fn on_open_transcript_search(
+        &mut self,
+        _: &EditorOpenTranscriptSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bridge.read(cx).editor_right_dock_open {
+            self.transcript
+                .update(cx, |t, cx| t.open_search(window, cx));
+        }
+    }
+
+    fn on_escape(&mut self, _: &EditorEscapeOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bridge.read(cx).command_palette_open {
+            self.bridge.update(cx, |b, cx| b.close_command_palette(cx));
+            self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        } else if self.transcript.read(cx).is_search_open() {
+            self.transcript
+                .update(cx, |t, cx| t.close_search(window, cx));
+        } else if self.bridge.read(cx).quick_open_visible {
+            self.bridge.update(cx, |b, cx| b.close_quick_open(cx));
+            self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        } else if self.bridge.read(cx).settings_open {
+            self.bridge.update(cx, |b, cx| b.close_settings(cx));
+            self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1104,6 +1160,7 @@ impl Render for EditorWindow {
             right_open,
             right_w,
             quick_open_open,
+            command_palette_open,
             settings_open,
             last_error,
             toast_items,
@@ -1114,6 +1171,7 @@ impl Render for EditorWindow {
                 b.editor_right_dock_open,
                 b.editor_right_width_px,
                 b.quick_open_visible,
+                b.command_palette_open,
                 b.settings_open,
                 b.last_error.clone(),
                 b.toasts.items().to_vec(),
@@ -1142,6 +1200,8 @@ impl Render for EditorWindow {
             .on_action(cx.listener(Self::on_toggle_bottom))
             .on_action(cx.listener(Self::on_toggle_live_browser))
             .on_action(cx.listener(Self::on_open_quick_open))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_open_transcript_search))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_escape))
@@ -1235,6 +1295,9 @@ impl Render for EditorWindow {
                     }),
             )
             .when(quick_open_open, |root| root.child(self.quick_open.clone()))
+            .when(command_palette_open, |root| {
+                root.child(self.command_palette.clone())
+            })
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
             })

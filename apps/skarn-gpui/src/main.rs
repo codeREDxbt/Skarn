@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod code_editor;
+mod command_palette;
 mod composer;
 mod decisions_pane;
 mod diff_view;
@@ -35,6 +36,7 @@ use gpui::{
 use gpui_platform::application;
 use skarn_runtime::{AppSurface, SkarnRuntime};
 
+use command_palette::CommandPaletteModal;
 use composer::ComposerView;
 use decisions_pane::DecisionsPaneView;
 use editor_window::EditorWindow;
@@ -218,7 +220,10 @@ actions!(
         ToggleBottomDrawer,
         CycleViewMode,
         OpenSettings,
-        CloseSettings
+        CloseSettings,
+        OpenCommandPalette,
+        OpenTranscriptSearch,
+        ToggleWorkModeGlobal
     ]
 );
 
@@ -233,6 +238,8 @@ pub struct AgentsWindow {
     decisions_pane: Entity<DecisionsPaneView>,
     workflows_pane: Entity<WorkflowsPaneView>,
     settings_modal: Entity<SettingsModalView>,
+    command_palette: Entity<CommandPaletteModal>,
+    was_settings_open: bool,
     focus_handle: FocusHandle,
 }
 
@@ -241,8 +248,22 @@ impl AgentsWindow {
         bridge.read(cx).record_surface_focus(AppSurface::Agents);
         let titlebar = cx.new(|cx| TitlebarView::new(bridge.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(bridge.clone(), cx));
-        let transcript = cx.new(|cx| TranscriptView::new(bridge.clone(), cx));
         let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+        let composer_for_search = composer.downgrade();
+        let on_search_dismiss: transcript::SearchDismissCallback = Arc::new(move |window, cx| {
+            let _ = composer_for_search.update(cx, |c, cx| c.focus(window, cx));
+        });
+        let transcript = cx.new(|cx| {
+            TranscriptView::new_with_options(bridge.clone(), false, Some(on_search_dismiss), cx)
+        });
+        let composer_for_palette = composer.downgrade();
+        let on_palette_dismiss: command_palette::PaletteDismissCallback =
+            Arc::new(move |window, cx| {
+                let _ = composer_for_palette.update(cx, |c, cx| c.focus(window, cx));
+            });
+        let command_palette = cx.new(|cx| {
+            CommandPaletteModal::new(bridge.clone(), false, Some(on_palette_dismiss), cx)
+        });
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
         let inspector_pane =
             cx.new(|cx| InspectorPaneView::new(bridge.clone(), git_pane.clone(), cx));
@@ -271,6 +292,8 @@ impl AgentsWindow {
             decisions_pane,
             workflows_pane,
             settings_modal,
+            command_palette,
+            was_settings_open: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -443,14 +466,59 @@ impl AgentsWindow {
     fn on_close_settings(
         &mut self,
         _: &CloseSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closed_overlay = if self.bridge.read(cx).command_palette_open {
+            self.bridge.update(cx, |b, cx| b.close_command_palette(cx));
+            true
+        } else if self.transcript.read(cx).is_search_open() {
+            self.transcript
+                .update(cx, |t, cx| t.close_search(window, cx));
+            true
+        } else if self.bridge.read(cx).settings_open {
+            self.bridge.update(cx, |b, cx| b.close_settings(cx));
+            true
+        } else {
+            false
+        };
+        if closed_overlay {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_command_palette(cx));
+        if self.bridge.read(cx).command_palette_open {
+            self.command_palette
+                .update(cx, |p, cx| p.focus_input(window, cx));
+        } else {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+    }
+
+    fn on_open_transcript_search(
+        &mut self,
+        _: &OpenTranscriptSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript
+            .update(cx, |t, cx| t.open_search(window, cx));
+    }
+
+    fn on_toggle_work_mode_global(
+        &mut self,
+        _: &ToggleWorkModeGlobal,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.bridge.read(cx).lightbox_image.is_some() {
-            self.bridge.update(cx, |b, cx| b.close_lightbox(cx));
-            return;
-        }
-        self.bridge.update(cx, |b, cx| b.close_settings(cx));
+        self.bridge.update(cx, |b, cx| b.toggle_work_mode(cx));
     }
 
     fn render_lightbox_overlay(
@@ -651,6 +719,7 @@ impl Render for AgentsWindow {
             inspector_open,
             drawer_open,
             settings_open,
+            command_palette_open,
             last_error,
             toast_items,
             lightbox_image,
@@ -661,11 +730,16 @@ impl Render for AgentsWindow {
                 b.inspector_open,
                 b.agents_bottom_drawer_open,
                 b.settings_open,
+                b.command_palette_open,
                 b.last_error.clone(),
                 b.toasts.items().to_vec(),
                 b.lightbox_image.clone(),
             )
         });
+        if self.was_settings_open && !settings_open {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+        self.was_settings_open = settings_open;
         let bridge_dismiss = self.bridge.clone();
         let bridge_hover = self.bridge.clone();
         let toast_layer = render_toast_stack(
@@ -691,6 +765,9 @@ impl Render for AgentsWindow {
             .on_action(cx.listener(Self::on_cycle_view_mode))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_settings))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_open_transcript_search))
+            .on_action(cx.listener(Self::on_toggle_work_mode_global))
             .relative()
             .size_full()
             .bg(t.ground)
@@ -757,6 +834,9 @@ impl Render for AgentsWindow {
             .when_some(lightbox_image, |root, data| {
                 root.child(self.render_lightbox_overlay(data, t, cx))
             })
+            .when(command_palette_open, |root| {
+                root.child(self.command_palette.clone())
+            })
             .when_some(toast_layer, |root, el| root.child(el))
     }
 }
@@ -771,8 +851,13 @@ fn register_global_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-o", CycleViewMode, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-f", OpenTranscriptSearch, Some("AgentsWorkspace")),
+        KeyBinding::new("shift-tab", ToggleWorkModeGlobal, Some("AgentsWorkspace")),
         KeyBinding::new("escape", CloseSettings, Some("AgentsWorkspace")),
     ]);
+    command_palette::register_command_palette_keybindings(cx);
+    transcript::register_transcript_keybindings(cx);
     composer::register_keybindings(cx);
     image_preview_window::register_keybindings(cx);
     code_editor::register_editor_keybindings(cx);
@@ -1791,5 +1876,248 @@ mod tests {
                 .is_ok()
         });
         assert!(agents_alive, "AgentsWindow must remain responsive");
+    }
+
+    #[gpui::test]
+    async fn update5_plan_mode_command_palette_steering_diff_and_search_flows(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspace");
+        std::fs::create_dir_all(ws_root.join("src")).expect("mkdir src");
+        std::fs::write(ws_root.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        // Init real git2 repository with an uncommitted edit so diff loading resolves cleanly.
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main");
+        let repo = git2::Repository::init_opts(&ws_root, &init_opts).expect("git init");
+        let mut index = repo.index().expect("index");
+        index
+            .add_path(std::path::Path::new("src/main.rs"))
+            .expect("add");
+        index.write().expect("write index");
+        let tree_id = index.write_tree().expect("write tree");
+        let tree = repo.find_tree(tree_id).expect("find tree");
+        let sig = git2::Signature::now("Skarn Test", "test@skarn.local").expect("sig");
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .expect("commit");
+        std::fs::write(
+            ws_root.join("src/main.rs"),
+            "fn main() {\n    println!(\"updated\");\n}\n",
+        )
+        .expect("modify main.rs");
+
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let shared_bridge: Entity<RuntimeBridge> =
+            cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(runtime.clone(), false, cx)));
+
+        // Open AgentsWindow
+        let b_agents = shared_bridge.clone();
+        let agents_win = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| AgentsWindow::new(b_agents, cx))
+                })
+            })
+            .await
+            .expect("open agents window");
+        let mut avcx = VisualTestContext::from_window(agents_win.into(), cx);
+        let agents_root = agents_win.root(&mut avcx).expect("agents root");
+        let (agents_focus, composer, transcript, palette) = agents_root.read_with(&avcx, |w, _| {
+            (
+                w.focus_handle.clone(),
+                w.composer.clone(),
+                w.transcript.clone(),
+                w.command_palette.clone(),
+            )
+        });
+
+        // Open workspace folder so files & diffs exist in both windows
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                b.open_folder_at(ws_root.to_string_lossy().into_owned(), cx);
+                b.new_session(cx);
+            });
+        });
+
+        // 1. Shift+Tab toggles Build <-> Plan mode and Approve & Build returns to Build mode
+        assert_eq!(
+            shared_bridge.read_with(&avcx, |b, _| b.work_mode),
+            runtime_bridge::ComposerWorkMode::Build
+        );
+        avcx.update(|window, cx| {
+            agents_focus.dispatch_action(&ToggleWorkModeGlobal, window, cx);
+        });
+        assert_eq!(
+            shared_bridge.read_with(&avcx, |b, _| b.work_mode),
+            runtime_bridge::ComposerWorkMode::Plan
+        );
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                b.approve_plan_and_build("plan-test-1".into(), vec!["Edit src/main.rs".into()], cx);
+            });
+        });
+        shared_bridge.read_with(&avcx, |b, _| {
+            assert_eq!(b.work_mode, runtime_bridge::ComposerWorkMode::Build);
+            assert!(b.approved_plan_ids.contains("plan-test-1"));
+        });
+
+        // 2. Inline turn file-change pill routing opens Right Inspector Changes tab to exact diff
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                b.open_turn_file_diff("src/main.rs", false, cx);
+            });
+        });
+        shared_bridge.read_with(&avcx, |b, _| {
+            assert!(b.agents_changes_open);
+            assert_eq!(
+                b.agents_selected_diff.as_ref(),
+                Some(&("src/main.rs".to_string(), false))
+            );
+            assert!(b.diff_for("src/main.rs", false).is_some());
+        });
+
+        // 3. Ctrl+K Command Palette filters & dispatches theme/panel/session actions in AgentsWindow,
+        //    and Esc restores keyboard focus back to ComposerView.
+        avcx.update(|window, cx| {
+            agents_focus.dispatch_action(&OpenCommandPalette, window, cx);
+        });
+        assert!(shared_bridge.read_with(&avcx, |b, _| b.command_palette_open));
+        avcx.update(|window, cx| {
+            palette.update(cx, |p, cx| {
+                p.set_query_for_test("Cordierite", cx);
+                let items = p.filtered_items(cx);
+                assert!(items.iter().any(|it| matches!(
+                    it.action,
+                    command_palette::PaletteAction::SetTheme(ThemeVariant::CordieriteGalaxy)
+                )));
+                p.accept_selected(window, cx);
+            });
+        });
+        shared_bridge.read_with(&avcx, |b, _| {
+            assert!(!b.command_palette_open);
+            assert_eq!(b.theme_variant, ThemeVariant::CordieriteGalaxy);
+        });
+        avcx.update(|window, cx| {
+            assert!(
+                composer.read(cx).focus_handle(cx).is_focused(window),
+                "composer focus must be restored after Command Palette closes"
+            );
+        });
+
+        // Esc closes Command Palette and returns focus to composer
+        avcx.update(|window, cx| {
+            agents_focus.dispatch_action(&OpenCommandPalette, window, cx);
+            agents_focus.dispatch_action(&CloseSettings, window, cx);
+            assert!(!shared_bridge.read(cx).command_palette_open);
+            assert!(
+                composer.read(cx).focus_handle(cx).is_focused(window),
+                "composer focus must be restored on Esc from Command Palette"
+            );
+        });
+
+        // 4. Mid-flight steering note queues & cancels cleanly while turn is active
+        let sid = shared_bridge.read_with(&avcx, |b, _| b.active_session_id.clone().unwrap());
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                assert!(b.queue_steering_note("prefer async fs".into(), cx));
+                assert_eq!(b.active_steering_notes().len(), 1);
+                let note_id = b.active_steering_notes()[0].id.clone();
+                assert_eq!(runtime.queued_steering_notes(&sid).len(), 1);
+                b.cancel_steering_note(&note_id, cx);
+                assert!(b.active_steering_notes().is_empty());
+                assert!(runtime.queued_steering_notes(&sid).is_empty());
+            });
+        });
+
+        // 5. Transcript Search (Ctrl+F) cycles matches and restores focus on Esc
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                if let Some(sess) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    sess.messages.push(skarn_protocol::MessageDto {
+                        message_id: skarn_protocol::MessageId::new("m-u1").unwrap(),
+                        session_id: sid.clone(),
+                        role: skarn_protocol::MessageRole::User,
+                        text: "Check basalt token contrast".into(),
+                        model_id: None,
+                        images: Vec::new(),
+                        context_mentions: Vec::new(),
+                    });
+                    sess.messages.push(skarn_protocol::MessageDto {
+                        message_id: skarn_protocol::MessageId::new("m-a1").unwrap(),
+                        session_id: sid.clone(),
+                        role: skarn_protocol::MessageRole::Assistant,
+                        text: "Basalt contrast passes WCAG AA.".into(),
+                        model_id: None,
+                        images: Vec::new(),
+                        context_mentions: Vec::new(),
+                    });
+                }
+                cx.notify();
+            });
+        });
+        avcx.update(|window, cx| {
+            agents_focus.dispatch_action(&OpenTranscriptSearch, window, cx);
+            transcript.update(cx, |t, cx| {
+                assert!(t.is_search_open());
+                t.set_search_query("basalt".into(), cx);
+                assert_eq!(t.search_status(), (1, 2));
+                t.next_search_match(cx);
+                assert_eq!(t.search_status(), (2, 2));
+                t.next_search_match(cx);
+                assert_eq!(t.search_status(), (1, 2));
+                t.prev_search_match(cx);
+                assert_eq!(t.search_status(), (2, 2));
+            });
+            agents_focus.dispatch_action(&CloseSettings, window, cx);
+            assert!(!transcript.read(cx).is_search_open());
+            assert!(
+                composer.read(cx).focus_handle(cx).is_focused(window),
+                "composer focus must be restored on Esc from Transcript Search"
+            );
+        });
+
+        // 6. EditorWindow shares Command Palette (Ctrl+K) and opens diff tabs from turn file pills
+        let b_editor = shared_bridge.clone();
+        let editor_win = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| EditorWindow::new(b_editor, cx))
+                })
+            })
+            .await
+            .expect("open editor window");
+        let mut evcx = VisualTestContext::from_window(editor_win.into(), cx);
+        let editor_root = editor_win.root(&mut evcx).expect("editor root");
+        let (editor_focus, editor_palette) = editor_root.read_with(&evcx, |w, _| {
+            (w.focus_handle.clone(), w.command_palette.clone())
+        });
+        evcx.update(|window, cx| {
+            editor_focus.dispatch_action(&editor_window::EditorOpenCommandPalette, window, cx);
+            assert!(shared_bridge.read(cx).command_palette_open);
+            editor_palette.update(cx, |p, cx| {
+                p.set_query_for_test("Alabaster", cx);
+                p.accept_selected(window, cx);
+            });
+            assert_eq!(
+                shared_bridge.read(cx).theme_variant,
+                ThemeVariant::AlabasterDaylight
+            );
+            assert!(!shared_bridge.read(cx).command_palette_open);
+
+            shared_bridge.update(cx, |b, cx| {
+                b.open_turn_file_diff("src/main.rs", true, cx);
+            });
+            assert!(matches!(
+                shared_bridge.read(cx).active_tab,
+                Some(runtime_bridge::EditorTabKind::Diff { ref path, staged: false })
+                if path.as_str() == "src/main.rs"
+            ));
+        });
     }
 }

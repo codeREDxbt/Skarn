@@ -31,7 +31,7 @@ use crate::image_attachments::{
 };
 use crate::image_preview_window::open_image_preview_window;
 use crate::runtime_bridge::{
-    format_compact_tokens, visible_reasoning_levels, ContextTone, RuntimeBridge,
+    format_compact_tokens, visible_reasoning_levels, ComposerWorkMode, ContextTone, RuntimeBridge,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
@@ -46,6 +46,7 @@ actions!(
         InsertNewline,
         CancelTurn,
         AcceptCompletion,
+        ToggleWorkMode,
         Backspace,
         Delete,
         Left,
@@ -67,6 +68,7 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", SendPrompt, Some("Composer")),
         KeyBinding::new("tab", AcceptCompletion, Some("Composer")),
+        KeyBinding::new("shift-tab", ToggleWorkMode, Some("Composer")),
         KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
         KeyBinding::new("escape", CancelTurn, Some("Composer")),
         KeyBinding::new("backspace", Backspace, Some("Composer")),
@@ -414,7 +416,8 @@ impl ComposerView {
             "plan" => {
                 self.clear_input(window);
                 self.bridge.update(cx, |b, cx| {
-                    b.set_permission_mode(AgentModeDto::ReadOnly, cx)
+                    b.set_work_mode(ComposerWorkMode::Plan, cx);
+                    b.set_permission_mode(AgentModeDto::ReadOnly, cx);
                 });
             }
             "new" => {
@@ -471,6 +474,15 @@ impl ComposerView {
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
+    }
+
+    fn toggle_work_mode(
+        &mut self,
+        _: &ToggleWorkMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_work_mode(cx));
     }
 
     fn cursor_offset(&self) -> usize {
@@ -875,15 +887,21 @@ impl ComposerView {
             .drain(..)
             .map(|img| img.to_attachment_dto())
             .collect::<Vec<_>>();
+        let is_running = self.bridge.read(cx).is_active_turn_running();
         self.content = "".into();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
         self.active_popover = None;
         window.notify_text_input_changed(&self.focus_handle);
-        self.bridge.update(cx, |b, cx| {
-            b.send_prompt_with_attachments(prompt, attachments, cx)
-        });
+        if is_running {
+            self.bridge
+                .update(cx, |b, cx| b.queue_steering_note(prompt, cx));
+        } else {
+            self.bridge.update(cx, |b, cx| {
+                b.send_prompt_with_attachments(prompt, attachments, cx)
+            });
+        }
         cx.notify();
     }
 
@@ -1266,6 +1284,7 @@ impl EntityInputHandler for ComposerView {
 
 struct ComposerTextElement {
     composer: Entity<ComposerView>,
+    placeholder: SharedString,
 }
 
 struct ComposerPrepaint {
@@ -1316,7 +1335,7 @@ impl Element for ComposerTextElement {
         let state = self.composer.read(cx);
         let theme = state.theme(cx);
         let content = state.content.clone();
-        let placeholder = state.placeholder.clone();
+        let placeholder = self.placeholder.clone();
         let selected_range = state.selected_range.clone();
         let marked_range = state.marked_range.clone();
         let cursor_offset = state.cursor_offset();
@@ -2752,17 +2771,31 @@ impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(cx);
         let is_focused = self.focus_handle.is_focused(window);
-        let (is_running, has_text, vision_supported) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.is_active_turn_running(),
-                !self.content.trim().is_empty(),
-                b.active_model_supports_vision(),
-            )
-        });
+        let (is_running, has_text, vision_supported, work_mode, steering_notes) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.is_active_turn_running(),
+                    !self.content.trim().is_empty(),
+                    b.active_model_supports_vision(),
+                    b.work_mode,
+                    b.active_steering_notes().to_vec(),
+                )
+            });
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let has_images = !self.pending_images.is_empty();
         let vision_blocked = has_images && !vision_supported;
         let can_send = (has_text || has_images) && !vision_blocked;
+        let dynamic_placeholder: SharedString = if is_running {
+            "Send a steering note while running… (Esc stops)".into()
+        } else if work_mode == ComposerWorkMode::Plan {
+            if self.compact {
+                "Describe goal to plan… (Shift+Tab Build)".into()
+            } else {
+                "Describe what to plan… read-only exploration (Shift+Tab for Build)".into()
+            }
+        } else {
+            self.placeholder.clone()
+        };
         let reasoning_picker = self.render_reasoning_picker(cx);
         let model_picker = self.render_model_picker(cx);
         let context_indicator = self.render_context_indicator(cx);
@@ -2856,6 +2889,167 @@ impl Render for ComposerView {
                     .when_some(mention_popover, |el, pop| el.child(pop))
                     .when_some(slash_popover, |el, pop| el.child(pop))
                     .when_some(pending_image_tray, |el, tray| el.child(tray))
+                    // Quiet grounding strip: Build / Plan mode toggle + queued steering chips
+                    .child(
+                        div()
+                            .id("composer-mode-steering-strip")
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("composer-work-mode-pill")
+                                            .h(px(20.0))
+                                            .px(px(6.0))
+                                            .rounded(px(RADIUS_2))
+                                            .bg(if work_mode == ComposerWorkMode::Plan {
+                                                t.tint_accent
+                                            } else {
+                                                t.surface
+                                            })
+                                            .border_1()
+                                            .border_color(if work_mode == ComposerWorkMode::Plan {
+                                                t.pyrite
+                                            } else {
+                                                t.grid_minor
+                                            })
+                                            .hover(|s| s.border_color(t.grid_major))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bridge
+                                                    .update(cx, |b, cx| b.toggle_work_mode(cx));
+                                            }))
+                                            .child(icon(
+                                                if work_mode == ComposerWorkMode::Plan {
+                                                    StudioIcon::Shield
+                                                } else {
+                                                    StudioIcon::Code
+                                                },
+                                                10.0,
+                                                if work_mode == ComposerWorkMode::Plan {
+                                                    t.pyrite
+                                                } else {
+                                                    t.ink_muted
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(
+                                                        if work_mode == ComposerWorkMode::Plan {
+                                                            t.pyrite
+                                                        } else {
+                                                            t.ink_secondary
+                                                        },
+                                                    )
+                                                    .child(work_mode.label()),
+                                            ),
+                                    )
+                                    .when(!self.compact, |row| {
+                                        row.child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(t.ink_disabled)
+                                                .child(if work_mode == ComposerWorkMode::Plan {
+                                                    "read-only · Shift+Tab"
+                                                } else {
+                                                    "Shift+Tab plan"
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .when(is_running, |strip| {
+                                strip.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(t.pyrite)
+                                        .child("Enter to steer · Esc stop"),
+                                )
+                            }),
+                    )
+                    // Mid-flight queued steering note chips
+                    .when(!steering_notes.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .id("composer-steering-chips")
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(steering_notes.into_iter().enumerate().map(
+                                    |(idx, note)| {
+                                        let note_id = note.id.clone();
+                                        div()
+                                            .id(("steering-chip", idx))
+                                            .max_w_full()
+                                            .h(px(22.0))
+                                            .pl(px(7.0))
+                                            .pr(px(4.0))
+                                            .rounded(px(RADIUS_2))
+                                            .bg(t.tint_accent)
+                                            .border_1()
+                                            .border_color(t.pyrite.alpha(0.55))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.pyrite)
+                                                    .child("QUEUED"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w(px(260.0))
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_primary)
+                                                    .child(note.text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("steering-chip-cancel", idx))
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(RADIUS_1))
+                                                    .hover(|s| s.bg(t.surface_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bridge.update(cx, |b, cx| {
+                                                            b.cancel_steering_note(&note_id, cx);
+                                                        });
+                                                    }))
+                                                    .child(icon(
+                                                        StudioIcon::Close,
+                                                        9.5,
+                                                        t.ink_secondary,
+                                                    )),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
                     // Multi-line input trough
                     .child(
                         div()
@@ -2865,6 +3059,7 @@ impl Render for ComposerView {
                             .cursor(CursorStyle::IBeam)
                             .on_action(cx.listener(Self::send_prompt))
                             .on_action(cx.listener(Self::accept_completion))
+                            .on_action(cx.listener(Self::toggle_work_mode))
                             .on_action(cx.listener(Self::insert_newline))
                             .on_action(cx.listener(Self::cancel_turn))
                             .on_action(cx.listener(Self::backspace))
@@ -2896,6 +3091,7 @@ impl Render for ComposerView {
                             .line_height(px(20.0))
                             .child(ComposerTextElement {
                                 composer: cx.entity().clone(),
+                                placeholder: dynamic_placeholder,
                             }),
                     )
                     // Strict non-overlapping single-row footer bar
@@ -2996,45 +3192,79 @@ impl Render for ComposerView {
                             .when(is_running, |row| {
                                 row.child(
                                     div()
-                                        .id("composer-stop-btn")
-                                        .relative()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(RADIUS_SM))
-                                        .bg(t.err_well)
-                                        .border_1()
-                                        .border_color(t.err)
-                                        .hover(|s| s.opacity(0.9))
-                                        .cursor_pointer()
                                         .flex()
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.bridge.update(cx, |b, cx| b.stop_active_turn(cx));
-                                        }))
-                                        .when(cfg!(test), |el| {
-                                            #[cfg(test)]
-                                            {
-                                                let s = send_bounds_sink.clone();
-                                                el.child(
-                                                    gpui::canvas(
-                                                        move |b, _, _| {
-                                                            s.borrow_mut().send = Some(b);
-                                                        },
-                                                        |_, _, _, _| {},
-                                                    )
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .size_full(),
-                                                )
-                                            }
-                                            #[cfg(not(test))]
-                                            {
-                                                el
-                                            }
+                                        .gap(px(4.0))
+                                        .when(has_text, |grp| {
+                                            grp.child(
+                                                div()
+                                                    .id("composer-steer-btn")
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(t.pyrite)
+                                                    .border_1()
+                                                    .border_color(t.pyrite)
+                                                    .hover(|s| s.opacity(0.92))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit_current_prompt(window, cx);
+                                                    }))
+                                                    .child(icon(
+                                                        StudioIcon::Send,
+                                                        12.5,
+                                                        t.pyrite_ink,
+                                                    )),
+                                            )
                                         })
-                                        .child(icon(StudioIcon::Stop, 12.0, t.err)),
+                                        .child(
+                                            div()
+                                                .id("composer-stop-btn")
+                                                .relative()
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err)
+                                                .hover(|s| s.opacity(0.9))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bridge
+                                                        .update(cx, |b, cx| b.stop_active_turn(cx));
+                                                }))
+                                                .when(cfg!(test), |el| {
+                                                    #[cfg(test)]
+                                                    {
+                                                        let s = send_bounds_sink.clone();
+                                                        el.child(
+                                                            gpui::canvas(
+                                                                move |b, _, _| {
+                                                                    s.borrow_mut().send = Some(b);
+                                                                },
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .size_full(),
+                                                        )
+                                                    }
+                                                    #[cfg(not(test))]
+                                                    {
+                                                        el
+                                                    }
+                                                })
+                                                .child(icon(StudioIcon::Stop, 12.0, t.err)),
+                                        ),
                                 )
                             })
                             .when(!is_running, |row| {

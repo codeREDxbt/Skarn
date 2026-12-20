@@ -10,11 +10,13 @@
 //! - First-run onboarding `StudioCallout` when zero providers are configured
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, img, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight,
-    ListAlignment, ListState, ObjectFit, Render, SharedString, Task, Window,
+    actions, div, img, list, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity,
+    FocusHandle, FontWeight, KeyBinding, ListAlignment, ListState, ObjectFit, Render, SharedString,
+    Task, Window,
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, MessageImageAttachmentDto, RiskLevelDto, SessionId,
@@ -25,17 +27,79 @@ use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{parse_markdown, render_markdown_blocks};
 use crate::runtime_bridge::{
-    build_transcript_items_with_timings, extract_subagent_id_from_tool_result, now_unix_ms,
-    parse_spawn_subagent_args, RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem,
+    build_transcript_items_with_timings, extract_structured_plan,
+    extract_subagent_id_from_tool_result, leaf_filename, now_unix_ms, parse_spawn_subagent_args,
+    ComposerWorkMode, PlanCardData, RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem,
     TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
-use crate::ui::{icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon};
+use crate::ui::{
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioTextInput,
+};
+
+actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
+
+pub fn register_transcript_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("shift-enter", SearchPrev, Some("TranscriptSearch")),
+        KeyBinding::new("enter", SearchNext, Some("TranscriptSearch")),
+        KeyBinding::new("escape", SearchClose, Some("TranscriptSearch")),
+    ]);
+}
+
+pub type SearchDismissCallback = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// Collect ordered indices of transcript items matching `query` (case-insensitive substring).
+pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let matched = match item {
+            TranscriptItem::UserMessage { text, .. } => text.to_ascii_lowercase().contains(&q),
+            TranscriptItem::AssistantTurn {
+                prose, work, error, ..
+            } => {
+                prose.to_ascii_lowercase().contains(&q)
+                    || error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                    || work.as_deref().is_some_and(|w| {
+                        w.thought.to_ascii_lowercase().contains(&q)
+                            || w.tools.iter().any(|t| {
+                                t.tool_name.to_ascii_lowercase().contains(&q)
+                                    || t.target_hint().to_ascii_lowercase().contains(&q)
+                                    || t.result_summary
+                                        .as_deref()
+                                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                            })
+                    })
+            }
+            TranscriptItem::ApprovalCard { approval, .. } => {
+                approval.tool_name.to_ascii_lowercase().contains(&q)
+                    || approval.path_or_command.to_ascii_lowercase().contains(&q)
+                    || approval.plan.as_ref().is_some_and(|p| {
+                        p.summary
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                            || p.steps.iter().any(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+            }
+        };
+        if matched {
+            hits.push(idx);
+        }
+    }
+    hits
+}
 
 pub struct TranscriptView {
     bridge: Entity<RuntimeBridge>,
+    in_editor: bool,
     list_state: ListState,
     last_session_id: Option<SessionId>,
     last_item_count: usize,
@@ -43,19 +107,82 @@ pub struct TranscriptView {
     expanded_turns: HashSet<String>,
     image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_active: usize,
+    search_input: Entity<StudioTextInput>,
+    search_focus_handle: FocusHandle,
+    on_search_dismiss: Option<SearchDismissCallback>,
     _copy_reset_task: Task<()>,
 }
 
 impl TranscriptView {
+    #[cfg(test)]
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |this, _, cx| {
+        Self::new_inner(bridge, false, None, cx)
+    }
+
+    pub fn new_with_options(
+        bridge: Entity<RuntimeBridge>,
+        in_editor: bool,
+        on_search_dismiss: Option<SearchDismissCallback>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(bridge, in_editor, on_search_dismiss, cx)
+    }
+
+    fn new_inner(
+        bridge: Entity<RuntimeBridge>,
+        in_editor: bool,
+        on_search_dismiss: Option<SearchDismissCallback>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let t = bridge.read(cx).theme();
+        let weak_self = cx.entity().downgrade();
+        let search_input = cx.new(|cx| {
+            StudioTextInput::new("transcript-search-input", "Search transcript…", t, cx)
+                .with_compact(true)
+                .on_change({
+                    let weak = weak_self.clone();
+                    move |val, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.set_search_query(val.to_string(), cx);
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = weak_self.clone();
+                    move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.next_search_match(cx);
+                        });
+                    }
+                })
+                .on_cancel({
+                    let weak = weak_self.clone();
+                    move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.close_search(window, cx);
+                        });
+                    }
+                })
+        });
+
+        cx.observe(&bridge, |this, b, cx| {
+            let t = b.read(cx).theme();
+            this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
             this.sync_list_state(cx);
+            if this.search_open {
+                this.recompute_search_matches(cx);
+            }
             cx.notify();
         })
         .detach();
 
         let mut view = Self {
             bridge,
+            in_editor,
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             last_session_id: None,
             last_item_count: 0,
@@ -63,10 +190,109 @@ impl TranscriptView {
             expanded_turns: HashSet::new(),
             image_cache: HashMap::new(),
             copied_key: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_active: 0,
+            search_input,
+            search_focus_handle: cx.focus_handle(),
+            on_search_dismiss,
             _copy_reset_task: Task::ready(()),
         };
         view.sync_list_state(cx);
         view
+    }
+
+    pub fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    pub fn search_status(&self) -> (usize, usize) {
+        if self.search_matches.is_empty() {
+            (0, 0)
+        } else {
+            (self.search_active + 1, self.search_matches.len())
+        }
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.recompute_search_matches(cx);
+        self.search_input
+            .update(cx, |inp, cx| inp.select_all_and_focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            return;
+        }
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_active = 0;
+        if let Some(cb) = &self.on_search_dismiss {
+            cb(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_query = query.clone();
+        self.search_active = 0;
+        self.search_input.update(cx, |inp, cx| {
+            if inp.value() != query {
+                inp.set_value(query, cx);
+            }
+        });
+        self.recompute_search_matches(cx);
+        if let Some(&item_ix) = self.search_matches.first() {
+            self.list_state.scroll_to_reveal_item(item_ix);
+        }
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, cx: &gpui::App) {
+        let (_, _, items) = self.current_items(cx);
+        self.search_matches = find_transcript_matches(&items, &self.search_query);
+        if self.search_active >= self.search_matches.len() {
+            self.search_active = 0;
+        }
+    }
+
+    pub fn next_search_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.search_active = (self.search_active + 1) % self.search_matches.len();
+        let target = self.search_matches[self.search_active];
+        self.list_state.scroll_to_reveal_item(target);
+        cx.notify();
+    }
+
+    pub fn prev_search_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.search_active = if self.search_active == 0 {
+            self.search_matches.len() - 1
+        } else {
+            self.search_active - 1
+        };
+        let target = self.search_matches[self.search_active];
+        self.list_state.scroll_to_reveal_item(target);
+        cx.notify();
+    }
+
+    fn on_search_prev(&mut self, _: &SearchPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.prev_search_match(cx);
+    }
+
+    fn on_search_next(&mut self, _: &SearchNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.next_search_match(cx);
+    }
+
+    fn on_search_close(&mut self, _: &SearchClose, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_search(window, cx);
     }
 
     fn theme(&self, cx: &gpui::App) -> StudioTheme {
@@ -899,12 +1125,309 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    fn render_plan_card(
+        &self,
+        plan: &PlanCardData,
+        approved: bool,
+        approval_payload: Option<ApprovalNeededDto>,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let stripe = if approved { t.ok } else { t.pyrite };
+        let plan_id = plan.id.clone();
+        let steps_for_build = plan.steps.clone();
+        let deny_approval = approval_payload.clone();
+
+        div()
+            .id(SharedString::from(format!("plan-card-{}", plan.id)))
+            .relative()
+            .w_full()
+            .rounded(px(RADIUS_MD))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(if approved {
+                t.ok.alpha(0.5)
+            } else {
+                t.grid_major
+            })
+            .overflow_hidden()
+            .pl(px(14.0))
+            .pr(px(12.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(stripe),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(StudioIcon::Shield, 13.0, stripe))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_bright)
+                                    .child(plan.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(if approved { t.ok_well } else { t.tint_accent })
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(9.5))
+                                    .text_color(stripe)
+                                    .child(if approved {
+                                        "APPROVED".to_string()
+                                    } else {
+                                        format!("{} STEPS", plan.steps.len())
+                                    }),
+                            ),
+                    )
+                    .when(!approved, |hdr| {
+                        hdr.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when_some(deny_approval, |actions, payload| {
+                                    actions.child(
+                                        StudioButton::new(
+                                            SharedString::from(format!("plan-revise-{}", plan.id)),
+                                            "Revise",
+                                            t,
+                                            ButtonVariant::Ghost,
+                                            None,
+                                            false,
+                                        )
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.resolve_approval(
+                                                        &payload,
+                                                        DecisionDto::Deny,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    StudioButton::new(
+                                        SharedString::from(format!(
+                                            "plan-approve-build-{}",
+                                            plan.id
+                                        )),
+                                        "Approve & Build",
+                                        t,
+                                        ButtonVariant::Accent,
+                                        Some(StudioIcon::Check),
+                                        false,
+                                    )
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| {
+                                                if let Some(payload) = &approval_payload {
+                                                    b.approved_plan_ids.insert(plan_id.clone());
+                                                    b.set_work_mode(ComposerWorkMode::Build, cx);
+                                                    b.resolve_approval(
+                                                        payload,
+                                                        DecisionDto::Approve,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    b.approve_plan_and_build(
+                                                        plan_id.clone(),
+                                                        steps_for_build.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(plan.summary.clone(), |el, summary| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.ink_secondary)
+                        .child(summary),
+                )
+            })
+            .child(div().flex().flex_col().gap(px(4.0)).children(
+                plan.steps.iter().enumerate().map(|(i, step)| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.grid_minor)
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.5))
+                                .text_color(if approved { t.ok } else { t.pyrite })
+                                .child(format!("{:02}", i + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(t.ink_primary)
+                                .child(step.clone()),
+                        )
+                }),
+            ))
+            .into_any_element()
+    }
+
+    fn render_file_change_strip(
+        &self,
+        turn_id: &str,
+        work: &TurnWorkSummaryData,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = work.file_changes.len();
+        let total_add = work.total_additions();
+        let total_del = work.total_deletions();
+        let in_editor = self.in_editor;
+
+        div()
+            .id(SharedString::from(format!("turn-file-changes-{turn_id}")))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pr(px(4.0))
+                    .child(icon(StudioIcon::Diff, 12.0, t.ink_muted))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(11.0))
+                            .text_color(t.ink_secondary)
+                            .child(format!(
+                                "Edited {count} {}",
+                                if count == 1 { "file" } else { "files" }
+                            )),
+                    )
+                    .when(total_add > 0 || total_del > 0, |hdr| {
+                        hdr.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.5))
+                                .child(div().text_color(t.ok).child(format!("+{total_add}")))
+                                .child(div().text_color(t.err).child(format!("-{total_del}"))),
+                        )
+                    }),
+            )
+            .children(work.file_changes.iter().enumerate().map(|(i, fc)| {
+                let target_path = fc.path.clone();
+                let leaf = leaf_filename(&fc.path).to_string();
+                let add = fc.additions;
+                let del = fc.deletions;
+                div()
+                    .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(RADIUS_2))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_minor)
+                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .font_family(FONT_MONO)
+                    .font_features(tabular_nums())
+                    .text_size(px(10.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.bridge.update(cx, |b, cx| {
+                            b.open_turn_file_diff(&target_path, in_editor, cx);
+                        });
+                    }))
+                    .child(div().text_color(t.ink_primary).child(leaf))
+                    .when(add > 0 || del > 0, |pill| {
+                        pill.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .text_size(px(10.0))
+                                .child(div().text_color(t.ok).child(format!("+{add}")))
+                                .child(div().text_color(t.err).child(format!("-{del}"))),
+                        )
+                    })
+            }))
+            .into_any_element()
+    }
+
     fn render_approval_card(
         &self,
         approval: &ApprovalNeededDto,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(plan) = &approval.plan {
+            let card = PlanCardData {
+                id: format!("approval-{}", approval.approval_id.as_str()),
+                title: "Proposed Plan".into(),
+                summary: plan.summary.clone(),
+                steps: plan.steps.clone(),
+            };
+            let approved = self.bridge.read(cx).approved_plan_ids.contains(&card.id);
+            return self.render_plan_card(&card, approved, Some(approval.clone()), t, cx);
+        }
         let is_high_risk = matches!(
             approval.risk,
             Some(RiskLevelDto::High | RiskLevelDto::Critical)
@@ -1058,11 +1581,15 @@ impl TranscriptView {
 
     fn render_item(
         &mut self,
+        idx: usize,
         item: &TranscriptItem,
         mode: TranscriptViewMode,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_search_match = self.search_open && self.search_matches.contains(&idx);
+        let is_active_search_match =
+            self.search_open && self.search_matches.get(self.search_active).copied() == Some(idx);
         let inner: AnyElement = match item {
             TranscriptItem::UserMessage { id, text, images } => {
                 let copy_key = format!("user-{id}");
@@ -1161,6 +1688,21 @@ impl TranscriptView {
                 } else {
                     parse_markdown(prose)
                 };
+                let extracted_plan = if !*is_streaming {
+                    extract_structured_plan(id, prose)
+                } else {
+                    None
+                };
+                let plan_approved = extracted_plan
+                    .as_ref()
+                    .is_some_and(|p| self.bridge.read(cx).approved_plan_ids.contains(&p.id));
+                let file_change_strip = if !*is_streaming {
+                    work.as_deref()
+                        .filter(|w| !w.file_changes.is_empty())
+                        .map(|w| self.render_file_change_strip(id, w, t, cx))
+                } else {
+                    None
+                };
 
                 div()
                     .group(group_name.clone())
@@ -1180,6 +1722,10 @@ impl TranscriptView {
                             &on_copy_code,
                         ))
                     })
+                    .when_some(extracted_plan, |el, plan| {
+                        el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
+                    })
+                    .when_some(file_change_strip, |el, strip| el.child(strip))
                     .when(!prose.is_empty() && !*is_streaming, |el| {
                         el.child(
                             div().flex().items_center().child(
@@ -1255,7 +1801,105 @@ impl TranscriptView {
             .py(px(8.0))
             .flex()
             .justify_center()
-            .child(div().w_full().max_w(px(820.0)).child(inner))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(820.0))
+                    .when(is_search_match, |el| {
+                        el.rounded(px(RADIUS_MD))
+                            .p(px(4.0))
+                            .bg(if is_active_search_match {
+                                t.tint_accent
+                            } else {
+                                t.surface
+                            })
+                            .border_1()
+                            .border_color(if is_active_search_match {
+                                t.pyrite
+                            } else {
+                                t.grid_minor
+                            })
+                    })
+                    .child(inner),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_bar(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
+        let (active, total) = self.search_status();
+        let counter = format!("{active} / {total}");
+
+        div()
+            .id("transcript-search-bar")
+            .key_context("TranscriptSearch")
+            .track_focus(&self.search_focus_handle)
+            .on_action(cx.listener(Self::on_search_prev))
+            .on_action(cx.listener(Self::on_search_next))
+            .on_action(cx.listener(Self::on_search_close))
+            .absolute()
+            .top(px(10.0))
+            .right(px(16.0))
+            .w(px(320.0))
+            .h(px(34.0))
+            .px(px(8.0))
+            .rounded(px(RADIUS_MD))
+            .bg(t.surface_floating)
+            .border_1()
+            .border_color(t.grid_major)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon(StudioIcon::Search, 12.5, t.ink_muted))
+            .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .font_features(tabular_nums())
+                    .text_size(px(10.5))
+                    .text_color(if total > 0 {
+                        t.ink_secondary
+                    } else {
+                        t.ink_disabled
+                    })
+                    .flex_shrink_0()
+                    .child(counter),
+            )
+            .child(
+                StudioButton::icon_only(
+                    "transcript-search-prev",
+                    t,
+                    StudioIcon::ChevronUp,
+                    20.0,
+                    t.ink_secondary,
+                    t.surface_hover,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.prev_search_match(cx))),
+            )
+            .child(
+                StudioButton::icon_only(
+                    "transcript-search-next",
+                    t,
+                    StudioIcon::ChevronDown,
+                    20.0,
+                    t.ink_secondary,
+                    t.surface_hover,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.next_search_match(cx))),
+            )
+            .child(
+                div()
+                    .id("transcript-search-close")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(RADIUS_1))
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx)))
+                    .child(icon(StudioIcon::Close, 11.0, t.ink_muted)),
+            )
             .into_any_element()
     }
 }
@@ -1353,7 +1997,11 @@ impl Render for TranscriptView {
         let list_entity = cx.entity().clone();
         let items_for_render = items;
 
+        let search_open = self.search_open;
+        let search_bar = search_open.then(|| self.render_search_bar(t, cx));
+
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1366,11 +2014,12 @@ impl Render for TranscriptView {
                     let Some(item) = items_for_render.get(ix) else {
                         return div().into_any_element();
                     };
-                    list_entity.update(cx, |view, cx| view.render_item(item, mode, t, cx))
+                    list_entity.update(cx, |view, cx| view.render_item(ix, item, mode, t, cx))
                 })
                 .flex_1()
                 .h_full(),
             )
+            .when_some(search_bar, |el, bar| el.child(bar))
             .when(show_scrollbar, |el| {
                 el.child(
                     div()

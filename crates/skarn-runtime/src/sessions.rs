@@ -776,6 +776,71 @@ struct ChatSession {
     handoff_bridge_after_len: usize,
     /// Latest provider token usage observed on the session's most recent turn.
     latest_usage: Option<skarn_ai::LatestRoundUsage>,
+    /// Update 5: mid-flight steering notes queued while an agent turn is active.
+    /// Drained cleanly before the agent's next LLM/tool round via `SteeringChatStream`.
+    steering_queue: Arc<Mutex<Vec<QueuedSteeringNote>>>,
+}
+
+/// A queued mid-flight steering note attached to a running session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedSteeringNote {
+    pub id: String,
+    pub text: String,
+}
+
+/// Wraps any `skarn_ai::ChatStream` and injects queued mid-flight steering notes
+/// as a user message immediately before the next round starts.
+struct SteeringChatStream<C> {
+    inner: C,
+    queue: Arc<Mutex<Vec<QueuedSteeringNote>>>,
+}
+
+impl<C> SteeringChatStream<C> {
+    fn new(inner: C, queue: Arc<Mutex<Vec<QueuedSteeringNote>>>) -> Self {
+        Self { inner, queue }
+    }
+
+    fn drain_into_request(&self, request: &mut skarn_ai::ChatRequest) -> usize {
+        let notes = {
+            let mut guard = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_empty() {
+                return 0;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let count = notes.len();
+        let body = if count == 1 {
+            notes[0].text.clone()
+        } else {
+            notes
+                .iter()
+                .enumerate()
+                .map(|(idx, n)| format!("{}. {}", idx + 1, n.text))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        request.messages.push(ChatMessage::user(format!(
+            "[Mid-flight steering note from user — incorporate before continuing:]\n{body}"
+        )));
+        count
+    }
+}
+
+impl<C: skarn_ai::ChatStream> skarn_ai::ChatStream for SteeringChatStream<C> {
+    fn stream_round(
+        &mut self,
+        mut request: skarn_ai::ChatRequest,
+        events: mpsc::UnboundedSender<skarn_ai::ChatEvent>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<skarn_ai::ChatReceipt, skarn_core::SkarnError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let _ = self.drain_into_request(&mut request);
+        self.inner.stream_round(request, events)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -818,6 +883,7 @@ impl ChatSession {
             handoff_bridge_summary: None,
             handoff_bridge_after_len: 0,
             latest_usage: None,
+            steering_queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -4510,6 +4576,7 @@ impl SessionEngine {
             }
         }
         let plan_store = session.plan_store.clone();
+        let steering_queue = Arc::clone(&session.steering_queue);
         self.subagents.begin_turn(payload.session_id.as_str());
         drop(inner);
         if let Some((new_title, updated_at, durable, mut state_snapshot)) = auto_renamed_state {
@@ -4646,8 +4713,10 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(request_id.clone(), cancel_token);
-        let chat =
-            skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(&self.base_url(), &api_key));
+        let chat = SteeringChatStream::new(
+            skarn_ai::ClientChatStream::new(skarn_ai::SkarnClient::new(&self.base_url(), &api_key)),
+            steering_queue,
+        );
         let (events_tx, events_rx) = mpsc::unbounded_channel::<skarn_ai::AgentEvent>();
         // The loop spawns on tauri's async runtime; the decision sender
         // stays here (parked in the active map) for `AgentDecision`.
@@ -4775,6 +4844,11 @@ impl SessionEngine {
             }
             if let Some(session) = inner.sessions.get_mut(owner) {
                 session.queue_paused = true;
+                session
+                    .steering_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
             }
         }
         if let Some(active) = inner.active.get(request_id) {
@@ -4794,6 +4868,61 @@ impl SessionEngine {
             }
         }
         Ok(())
+    }
+
+    /// Queue a mid-flight steering note for an active session turn.
+    /// Drained cleanly before the agent's next LLM/tool round via `SteeringChatStream`.
+    pub fn queue_steering_note(
+        &self,
+        session_id: &SessionId,
+        text: String,
+    ) -> Option<QueuedSteeringNote> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let queue = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let session = inner.sessions.get(session_id)?;
+            Arc::clone(&session.steering_queue)
+        };
+        let note = QueuedSteeringNote {
+            id: format!("steer-{}", Uuid::new_v4().simple()),
+            text: trimmed.to_string(),
+        };
+        queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(note.clone());
+        Some(note)
+    }
+
+    /// Remove a queued mid-flight steering note before it is injected into the next round.
+    pub fn cancel_steering_note(&self, session_id: &SessionId, note_id: &str) -> bool {
+        let queue = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = inner.sessions.get(session_id) else {
+                return false;
+            };
+            Arc::clone(&session.steering_queue)
+        };
+        let mut guard = queue.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.len();
+        guard.retain(|n| n.id != note_id);
+        guard.len() != before
+    }
+
+    /// Return the currently queued (not yet consumed) steering notes for `session_id`.
+    pub fn queued_steering_notes(&self, session_id: &SessionId) -> Vec<QueuedSteeringNote> {
+        let queue = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = inner.sessions.get(session_id) else {
+                return Vec::new();
+            };
+            Arc::clone(&session.steering_queue)
+        };
+        let guard = queue.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
     }
 
     /// The approval gate: the parked card is validated and consumed
@@ -5508,6 +5637,11 @@ impl SessionEngine {
                 if session.active_request.as_ref() == Some(request_id) {
                     session.active_request = None;
                 }
+                session
+                    .steering_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
                 session.last_error = last_error;
                 if let Some(usage) = latest_usage {
                     session.latest_usage = Some(usage);
@@ -15487,5 +15621,59 @@ mod tests {
             ))
             .expect_err("text-only model must block image send");
         assert_eq!(vision_err.code, "vision_unsupported");
+    }
+
+    #[test]
+    fn mid_flight_steering_notes_queue_cancel_and_drain_once() {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let stream = SteeringChatStream::new((), Arc::clone(&queue));
+
+        // Enqueue two notes, cancel the first.
+        let n1 = QueuedSteeringNote {
+            id: "s1".into(),
+            text: "ignore this".into(),
+        };
+        let n2 = QueuedSteeringNote {
+            id: "s2".into(),
+            text: "focus on error handling".into(),
+        };
+        {
+            let mut g = queue.lock().unwrap();
+            g.push(n1);
+            g.push(n2);
+            g.retain(|n| n.id != "s1");
+        }
+
+        let mut req = skarn_ai::ChatRequest::new(
+            "test-model".to_string(),
+            vec![ChatMessage::user("refactor module")],
+        );
+        assert_eq!(stream.drain_into_request(&mut req), 1);
+        assert_eq!(req.messages.len(), 2);
+        assert!(req.messages[1].content.contains("focus on error handling"));
+        assert!(!req.messages[1].content.contains("ignore this"));
+
+        // Second drain is a no-op (delivered exactly once).
+        assert_eq!(stream.drain_into_request(&mut req), 0);
+        assert_eq!(req.messages.len(), 2);
+
+        // SessionEngine API smoke test.
+        let engine = SessionEngine::new(EngineConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            active_model: None,
+            agent: skarn_settings::AgentSettings::default(),
+            key_source: ApiKeySource::Fixed(Some("secret".into())),
+        });
+        let tmp_ws = tempfile::tempdir().expect("tempdir");
+        engine.set_workspace_root(Some(tmp_ws.path().to_path_buf()));
+        let sid = engine.new_session().expect("new session");
+        assert!(engine.queue_steering_note(&sid, "   ".into()).is_none());
+        let queued = engine
+            .queue_steering_note(&sid, "skip benchmarks".into())
+            .expect("queued");
+        assert_eq!(engine.queued_steering_notes(&sid).len(), 1);
+        assert!(engine.cancel_steering_note(&sid, &queued.id));
+        assert!(!engine.cancel_steering_note(&sid, &queued.id));
+        assert!(engine.queued_steering_notes(&sid).is_empty());
     }
 }

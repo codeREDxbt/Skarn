@@ -3986,6 +3986,32 @@ impl SkarnRuntime {
         self.sessions.cancel_subagent(id)
     }
 
+    /// Queue a mid-flight steering note to be injected cleanly before the next agent round.
+    pub fn queue_steering_note(
+        &self,
+        session_id: &skarn_protocol::SessionId,
+        text: String,
+    ) -> Option<crate::sessions::QueuedSteeringNote> {
+        self.sessions.queue_steering_note(session_id, text)
+    }
+
+    /// Cancel a queued mid-flight steering note before it is injected.
+    pub fn cancel_steering_note(
+        &self,
+        session_id: &skarn_protocol::SessionId,
+        note_id: &str,
+    ) -> bool {
+        self.sessions.cancel_steering_note(session_id, note_id)
+    }
+
+    /// Snapshot pending mid-flight steering notes for `session_id`.
+    pub fn queued_steering_notes(
+        &self,
+        session_id: &skarn_protocol::SessionId,
+    ) -> Vec<crate::sessions::QueuedSteeringNote> {
+        self.sessions.queued_steering_notes(session_id)
+    }
+
     /// Apply the process-wide active-model selection.
     ///
     /// The shared Agents preference, the persisted gateway setting, the live
