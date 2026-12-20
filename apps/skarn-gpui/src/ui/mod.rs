@@ -1,8 +1,12 @@
 //! Reusable Studio v3 internal UI primitive layer for `skarn-gpui` (Stages G3–G6).
 
+pub mod context_menu;
 pub mod icons;
 pub mod primitives;
 
+#[cfg(test)]
+pub use context_menu::register_context_menu_keybindings;
+pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 pub use icons::{icon, StudioAssetSource, StudioIcon};
 pub use primitives::{
     ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioModal,

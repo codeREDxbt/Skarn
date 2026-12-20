@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use gpui::{
     actions, div, img, list, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity,
-    FocusHandle, FontWeight, KeyBinding, ListAlignment, ListState, ObjectFit, Render, SharedString,
-    Task, Window,
+    FocusHandle, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, ObjectFit, Render,
+    SharedString, Task, Window,
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
@@ -25,19 +25,20 @@ use skarn_protocol::{
 
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
-use crate::markdown::{parse_markdown, render_markdown_blocks};
+use crate::markdown::{parse_markdown, render_markdown_blocks_with_menu};
 use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
     build_transcript_items_with_timings, extract_structured_plan,
     extract_subagent_id_from_tool_result, leaf_filename, now_unix_ms, parse_spawn_subagent_args,
-    ComposerWorkMode, PlanCardData, RuntimeBridge, SettingsTab, SubagentCardState, ToolWorkItem,
-    TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
+    ComposerWorkMode, FilePreviewMode, PlanCardData, RuntimeBridge, SettingsTab, SubagentCardState,
+    ToolWorkItem, TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioTextInput,
+    icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioButton,
+    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
 };
 
 actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
@@ -135,6 +136,7 @@ pub struct TranscriptView {
     search_input: Entity<StudioTextInput>,
     search_focus_handle: FocusHandle,
     on_search_dismiss: Option<SearchDismissCallback>,
+    context_menu: Option<Entity<StudioContextMenu>>,
     _copy_reset_task: Task<()>,
 }
 
@@ -219,6 +221,7 @@ impl TranscriptView {
             search_input,
             search_focus_handle: cx.focus_handle(),
             on_search_dismiss,
+            context_menu: None,
             _copy_reset_task: Task::ready(()),
         };
         view.sync_list_state(cx);
@@ -319,6 +322,35 @@ impl TranscriptView {
 
     fn theme(&self, cx: &gpui::App) -> StudioTheme {
         self.bridge.read(cx).theme()
+    }
+
+    fn show_context_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        entries: Vec<ContextMenuEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.bridge.read(cx).theme();
+        let this = cx.entity().clone();
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                position,
+                entries,
+                None,
+                move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        v.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 
     fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
@@ -1397,6 +1429,7 @@ impl TranscriptView {
             )
             .children(work.file_changes.iter().enumerate().map(|(i, fc)| {
                 let target_path = fc.path.clone();
+                let target_path_menu = fc.path.clone();
                 let leaf = leaf_filename(&fc.path).to_string();
                 let add = fc.additions;
                 let del = fc.deletions;
@@ -1421,6 +1454,89 @@ impl TranscriptView {
                             b.open_turn_file_diff(&target_path, in_editor, cx);
                         });
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let p_prev = target_path_menu.clone();
+                            let p_diff = target_path_menu.clone();
+                            let p_chat = target_path_menu.clone();
+                            let p_copy = target_path_menu.clone();
+                            let bridge_prev = this.bridge.clone();
+                            let bridge_diff = this.bridge.clone();
+                            let bridge_chat = this.bridge.clone();
+                            let entries = vec![
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "pill-open-preview",
+                                        "Open in Preview",
+                                        move |_, cx| {
+                                            bridge_prev.update(cx, |b, cx| {
+                                                b.open_file_preview(
+                                                    &p_prev,
+                                                    false,
+                                                    FilePreviewMode::Preview,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::File),
+                                ),
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "pill-open-diff",
+                                        "Open Diff",
+                                        move |_, cx| {
+                                            bridge_diff.update(cx, |b, cx| {
+                                                if in_editor {
+                                                    b.open_git_diff_tab(&p_diff, false, cx);
+                                                } else {
+                                                    b.open_file_preview(
+                                                        &p_diff,
+                                                        false,
+                                                        FilePreviewMode::Diff,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::Diff),
+                                ),
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "pill-add-chat",
+                                        "Add to Chat (@file)",
+                                        move |_, cx| {
+                                            bridge_chat.update(cx, |b, cx| {
+                                                b.queue_composer_mention(
+                                                    format!("@{p_chat}"),
+                                                    "Added @file mention",
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::Plus),
+                                ),
+                                ContextMenuEntry::Separator,
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "pill-copy-path",
+                                        "Copy Path",
+                                        move |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                p_copy.clone(),
+                                            ));
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::Copy),
+                                ),
+                            ];
+                            this.show_context_menu(ev.position, entries, window, cx);
+                        }),
+                    )
                     .child(div().text_color(t.ink_primary).child(leaf))
                     .when(add > 0 || del > 0, |pill| {
                         pill.child(
@@ -1644,6 +1760,8 @@ impl TranscriptView {
                 let copy_key = format!("user-{id}");
                 let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
                 let copy_text = text.clone();
+                let menu_copy_text = text.clone();
+                let menu_reuse_text = text.clone();
                 let group_name = SharedString::from(format!("user-msg-{id}"));
                 let rendered_images = self.render_user_images(images, t, cx);
 
@@ -1672,6 +1790,55 @@ impl TranscriptView {
                                         .text_size(px(13.5))
                                         .line_height(px(20.0))
                                         .text_color(t.ink_bright)
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let c_text = menu_copy_text.clone();
+                                                    let r_text = menu_reuse_text.clone();
+                                                    let bridge = this.bridge.clone();
+                                                    let entries = vec![
+                                                        ContextMenuEntry::Action(
+                                                            ContextMenuItem::new(
+                                                                "user-copy-msg",
+                                                                "Copy Message",
+                                                                move |_, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            c_text.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )
+                                                            .with_icon(StudioIcon::Copy),
+                                                        ),
+                                                        ContextMenuEntry::Action(
+                                                            ContextMenuItem::new(
+                                                                "user-reuse-composer",
+                                                                "Reuse in Composer",
+                                                                move |_, cx| {
+                                                                    bridge.update(cx, |b, cx| {
+                                                                        b.queue_composer_mention(
+                                                                            r_text.clone(),
+                                                                            "Inserted into composer",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                },
+                                                            )
+                                                            .with_icon(StudioIcon::Undo),
+                                                        ),
+                                                    ];
+                                                    this.show_context_menu(
+                                                        ev.position,
+                                                        entries,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
                                         .child(text.clone()),
                                 )
                             })
@@ -1722,6 +1889,9 @@ impl TranscriptView {
                 let copy_key = format!("asst-{id}");
                 let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
                 let full_prose = prose.clone();
+                let menu_prose = prose.clone();
+                let menu_md = prose.clone();
+                let menu_preview = prose.clone();
                 let group_name = SharedString::from(format!("asst-msg-{id}"));
                 let weak_self = cx.weak_entity();
                 let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
@@ -1731,12 +1901,83 @@ impl TranscriptView {
                         });
                     },
                 );
+                let weak_for_code_menu = cx.weak_entity();
+                let on_code_menu: crate::markdown::CodeBlockContextMenuCallback =
+                    std::sync::Arc::new(
+                        move |lang: Option<String>,
+                              code: String,
+                              pos: gpui::Point<gpui::Pixels>,
+                              win: &mut Window,
+                              app: &mut gpui::App| {
+                            let _ = weak_for_code_menu.update(app, |view, cx| {
+                                let c_plain = code.clone();
+                                let fence_lang = lang.clone().unwrap_or_default();
+                                let fenced = format!("```{fence_lang}\n{code}\n```");
+                                let p_code = code.clone();
+                                let p_lang = lang.clone();
+                                let bridge = view.bridge.clone();
+                                let entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy",
+                                            "Copy Code",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_plain.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy-fenced",
+                                            "Copy Block with Fence",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    fenced.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Code),
+                                    ),
+                                    ContextMenuEntry::Separator,
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-open-preview",
+                                            "Open in Preview",
+                                            move |_, cx| {
+                                                let title = p_lang
+                                                    .as_deref()
+                                                    .map(|l| format!("snippet.{l}"))
+                                                    .unwrap_or_else(|| "snippet.txt".into());
+                                                bridge.update(cx, |b, cx| {
+                                                    b.open_inline_preview(
+                                                        title,
+                                                        p_code.clone(),
+                                                        p_lang.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::File),
+                                    ),
+                                ];
+                                view.show_context_menu(pos, entries, win, cx);
+                            });
+                        },
+                    );
 
                 let blocks = if prose.is_empty() {
                     Vec::new()
                 } else {
                     parse_markdown(prose)
                 };
+                let has_code_or_artifact = blocks
+                    .iter()
+                    .any(|b| matches!(b, crate::markdown::MdBlock::CodeBlock { .. }))
+                    || prose.len() > 240;
                 let extracted_plan = if !*is_streaming {
                     extract_structured_plan(id, prose)
                 } else {
@@ -1759,16 +2000,76 @@ impl TranscriptView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .when(!menu_prose.is_empty(), |el| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let c_resp = menu_prose.clone();
+                                let c_md = menu_md.clone();
+                                let c_prev = menu_preview.clone();
+                                let bridge_prev = this.bridge.clone();
+                                let mut entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "asst-copy-response",
+                                            "Copy Response",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_resp.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "asst-copy-md",
+                                            "Copy as Markdown",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_md.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Code),
+                                    ),
+                                ];
+                                if has_code_or_artifact {
+                                    entries.push(ContextMenuEntry::Separator);
+                                    entries.push(ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "asst-open-preview",
+                                            "Open in Preview",
+                                            move |_, cx| {
+                                                bridge_prev.update(cx, |b, cx| {
+                                                    b.open_inline_preview(
+                                                        "response.md".into(),
+                                                        c_prev.clone(),
+                                                        Some("markdown".into()),
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::File),
+                                    ));
+                                }
+                                this.show_context_menu(ev.position, entries, window, cx);
+                            }),
+                        )
+                    })
                     .when_some(work.as_deref(), |el, w| {
                         el.child(self.render_work_summary(w, mode, t, cx))
                     })
                     .when(!blocks.is_empty(), |el| {
-                        el.child(render_markdown_blocks(
+                        el.child(render_markdown_blocks_with_menu(
                             id,
                             &blocks,
                             t,
                             self.copied_key.as_deref(),
                             &on_copy_code,
+                            Some(&on_code_menu),
                         ))
                     })
                     .when_some(extracted_plan, |el, plan| {
@@ -2077,6 +2378,7 @@ impl Render for TranscriptView {
                 .unwrap_or_default()
         });
 
+        let menu_el = self.context_menu.clone();
         div()
             .relative()
             .flex_1()
@@ -2152,6 +2454,7 @@ impl Render for TranscriptView {
                         ),
                 )
             })
+            .when_some(menu_el, |el, menu| el.child(menu))
             .into_any_element()
     }
 }

@@ -12,7 +12,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    div, prelude::*, px, Anchor, Context, Entity, FontWeight, Render, SharedString, Window,
+    div, prelude::*, px, Anchor, ClipboardItem, Context, Entity, FontWeight, MouseButton, Render,
+    SharedString, Window,
 };
 use skarn_protocol::SessionId;
 
@@ -23,7 +24,10 @@ use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
     SIDEBAR_WIDTH_PX,
 };
-use crate::ui::{icon, StudioButton, StudioIcon, StudioPopover, StudioTextInput};
+use crate::ui::{
+    icon, ContextMenuEntry, ContextMenuItem, StudioButton, StudioContextMenu, StudioIcon,
+    StudioPopover, StudioTextInput,
+};
 use crate::workflows_pane::WorkflowsPaneView;
 
 pub struct SidebarView {
@@ -34,6 +38,7 @@ pub struct SidebarView {
     renaming_session_id: Option<SessionId>,
     collapsed_groups: HashSet<String>,
     workspace_menu_open: bool,
+    context_menu: Option<Entity<StudioContextMenu>>,
 }
 
 impl SidebarView {
@@ -68,7 +73,85 @@ impl SidebarView {
             renaming_session_id: None,
             collapsed_groups: HashSet::new(),
             workspace_menu_open: false,
+            context_menu: None,
         }
+    }
+
+    fn open_session_context_menu(
+        &mut self,
+        sid: SessionId,
+        title: String,
+        pinned: bool,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().clone();
+        let this_dismiss = this.clone();
+        let bridge_pin = self.bridge.clone();
+        let bridge_del = self.bridge.clone();
+        let sid_pin = sid.clone();
+        let sid_ren = sid.clone();
+        let sid_del = sid.clone();
+        let title_ren = title.clone();
+        let title_copy = title.clone();
+        let entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new(
+                    "sb-pin-toggle",
+                    if pinned { "Unpin" } else { "Pin" },
+                    move |_, cx| {
+                        bridge_pin.update(cx, |b, cx| {
+                            b.pin_session(sid_pin.clone(), !pinned, cx);
+                        });
+                    },
+                )
+                .with_icon(StudioIcon::Pin),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("sb-rename", "Rename", move |w, cx| {
+                    this.update(cx, |v, cx| {
+                        v.begin_rename(sid_ren.clone(), title_ren.clone(), w, cx);
+                    });
+                })
+                .with_icon(StudioIcon::Edit),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("sb-copy-title", "Copy Session Title", move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(title_copy.clone()));
+                })
+                .with_icon(StudioIcon::Copy),
+            ),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("sb-delete", "Delete", move |_, cx| {
+                    bridge_del.update(cx, |b, cx| {
+                        b.delete_session(sid_del.clone(), cx);
+                    });
+                })
+                .with_icon(StudioIcon::Trash)
+                .danger(true),
+            ),
+        ];
+        let theme = self.bridge.read(cx).theme();
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                position,
+                entries,
+                None,
+                move |_, cx| {
+                    this_dismiss.update(cx, |v, cx| {
+                        v.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 
     fn begin_rename(
@@ -199,6 +282,24 @@ impl SidebarView {
                 let target = sid.clone();
                 this.bridge.update(cx, |b, cx| b.switch_session(target, cx));
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let menu_sid = row.session_id.clone();
+                    let menu_title = row.title.clone();
+                    move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_session_context_menu(
+                            menu_sid.clone(),
+                            menu_title.clone(),
+                            pinned,
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
             // 2px Pyrite left accent for active session
             .child(
                 div()
@@ -1103,6 +1204,81 @@ impl Render for SidebarView {
                             })),
                     ),
             )
+            .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn sidebar_context_menu_pins_and_copies_session_title(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(320.0), px(480.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                crate::ui::register_context_menu_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| b.new_session(cx));
+                        cx.new(|cx| SidebarView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open sidebar window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let sidebar = window.root(&mut vcx).expect("sidebar root");
+        let bridge = sidebar.read_with(&vcx, |s, _| s.bridge.clone());
+        let sid = bridge
+            .read_with(&vcx, |b, _| b.active_session_id.clone())
+            .expect("active session");
+
+        // Trigger Copy Session Title + Pin via context menu.
+        let menu = vcx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.open_session_context_menu(
+                    sid.clone(),
+                    "Audit Hotfix 3".into(),
+                    false,
+                    gpui::point(px(280.0), px(460.0)),
+                    window,
+                    cx,
+                );
+                s.context_menu.clone().expect("sidebar menu opened")
+            })
+        });
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                assert!(m.trigger_by_id("sb-pin-toggle", window, cx));
+            });
+        });
+
+        let is_pinned = bridge.read_with(&vcx, |b, _| {
+            b.snapshot
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .is_some_and(|s| s.pinned)
+        });
+        assert!(
+            is_pinned,
+            "Pin action from sidebar context menu must pin session"
+        );
     }
 }

@@ -17,7 +17,10 @@ use gpui::{
 
 use crate::runtime_bridge::{RuntimeBridge, TerminalSessionBuffer};
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_SM};
-use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+use crate::ui::{
+    icon, ButtonVariant, ContextMenuEntry, ContextMenuItem, StudioButton, StudioContextMenu,
+    StudioEmptyState, StudioIcon,
+};
 
 pub const TERM_FONT_SIZE_PX: f32 = 12.5;
 pub const TERM_CELL_WIDTH_PX: f32 = 7.6;
@@ -248,6 +251,7 @@ pub struct TerminalPaneView {
     bridge: Entity<RuntimeBridge>,
     focus_handle: FocusHandle,
     last_viewport_px: (f32, f32),
+    context_menu: Option<Entity<StudioContextMenu>>,
 }
 
 impl TerminalPaneView {
@@ -257,7 +261,99 @@ impl TerminalPaneView {
             bridge,
             focus_handle: cx.focus_handle(),
             last_viewport_px: (0.0, 0.0),
+            context_menu: None,
         }
+    }
+
+    fn clear_active_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .bridge
+            .read_with(cx, |b, _| b.active_terminal_id.clone())
+        {
+            self.bridge.update(cx, |b, cx| {
+                if let Some(term) = b.terminals.iter_mut().find(|t| t.terminal_id == id) {
+                    term.parser.process(b"\x1b[2J\x1b[H");
+                    term.scroll_offset = 0;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let has_term = self
+            .bridge
+            .read_with(cx, |b, _| b.active_terminal_id.is_some());
+        let has_clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|t| !t.is_empty());
+
+        let this_copy = cx.entity().clone();
+        let this_paste = this_copy.clone();
+        let this_clear = this_copy.clone();
+        let this_new = this_copy.clone();
+        let this_dismiss = this_copy.clone();
+
+        let entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("term-copy", "Copy", move |w, cx| {
+                    this_copy.update(cx, |v, cx| v.on_copy(&TerminalCopy, w, cx));
+                })
+                .with_icon(StudioIcon::Copy)
+                .with_shortcut("Ctrl+Shift+C")
+                .disabled(!has_term),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("term-paste", "Paste", move |w, cx| {
+                    this_paste.update(cx, |v, cx| v.on_paste(&TerminalPaste, w, cx));
+                })
+                .with_shortcut("Ctrl+Shift+V")
+                .disabled(!has_term || !has_clip),
+            ),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("term-clear", "Clear Terminal", move |_, cx| {
+                    this_clear.update(cx, |v, cx| v.clear_active_terminal(cx));
+                })
+                .with_icon(StudioIcon::Trash)
+                .disabled(!has_term),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("term-new", "New Terminal", move |w, cx| {
+                    this_new.update(cx, |v, cx| v.on_new_tab(&TerminalNewTab, w, cx));
+                })
+                .with_icon(StudioIcon::Plus)
+                .with_shortcut("Ctrl+Shift+T"),
+            ),
+        ];
+
+        let theme = self.bridge.read(cx).theme();
+        let return_focus = Some(self.focus_handle.clone());
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                event.position,
+                entries,
+                return_focus,
+                move |_, cx| {
+                    this_dismiss.update(cx, |v, cx| {
+                        v.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -635,6 +731,7 @@ impl Render for TerminalPaneView {
                     this.focus(window, cx);
                 }),
             )
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
             .size_full()
             .bg(t.well)
             .flex()
@@ -674,6 +771,7 @@ impl Render for TerminalPaneView {
                         .into_any_element()
                     })),
             )
+            .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
     }
 }
 

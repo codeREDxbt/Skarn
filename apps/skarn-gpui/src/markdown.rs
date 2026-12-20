@@ -1095,6 +1095,11 @@ pub fn render_inline_spans(
 pub type CopyCodeCallback =
     Arc<dyn Fn(String, String, &mut gpui::Window, &mut gpui::App) + 'static>;
 
+pub type CodeBlockContextMenuCallback = Arc<
+    dyn Fn(Option<String>, String, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App)
+        + 'static,
+>;
+
 /// Render parsed Markdown blocks into a vertical GPUI element tree.
 /// `on_copy_code` receives `(block_key, code_string)` when a user clicks a fenced code block's Copy button.
 pub fn render_markdown_blocks(
@@ -1104,6 +1109,18 @@ pub fn render_markdown_blocks(
     copied_key: Option<&str>,
     on_copy_code: &CopyCodeCallback,
 ) -> AnyElement {
+    render_markdown_blocks_with_menu(msg_id, blocks, theme, copied_key, on_copy_code, None)
+}
+
+/// Same as `render_markdown_blocks`, plus an optional right-click callback for fenced code blocks.
+pub fn render_markdown_blocks_with_menu(
+    msg_id: &str,
+    blocks: &[MdBlock],
+    theme: StudioTheme,
+    copied_key: Option<&str>,
+    on_copy_code: &CopyCodeCallback,
+    on_code_context_menu: Option<&CodeBlockContextMenuCallback>,
+) -> AnyElement {
     let mut code_counter = 0usize;
     render_block_slice(
         msg_id,
@@ -1112,6 +1129,7 @@ pub fn render_markdown_blocks(
         copied_key,
         &mut code_counter,
         on_copy_code,
+        on_code_context_menu,
     )
 }
 
@@ -1122,6 +1140,7 @@ fn render_block_slice(
     copied_key: Option<&str>,
     code_counter: &mut usize,
     on_copy_code: &CopyCodeCallback,
+    on_code_context_menu: Option<&CodeBlockContextMenuCallback>,
 ) -> AnyElement {
     let mut container = div().w_full().flex().flex_col().gap(px(8.0));
 
@@ -1172,6 +1191,7 @@ fn render_block_slice(
                     copied_key,
                     code_counter,
                     on_copy_code,
+                    on_code_context_menu,
                 );
                 container = container.child(
                     div()
@@ -1202,6 +1222,9 @@ fn render_block_slice(
                 let copy_key = block_key.clone();
                 let copy_text = code.clone();
                 let copy_cb = Arc::clone(on_copy_code);
+                let menu_cb = on_code_context_menu.cloned();
+                let menu_lang = lang.clone();
+                let menu_code = code.clone();
 
                 container = container.child(
                     div()
@@ -1217,6 +1240,18 @@ fn render_block_slice(
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .when_some(menu_cb, |el, cb| {
+                            el.on_mouse_down(gpui::MouseButton::Right, move |ev, window, cx| {
+                                cx.stop_propagation();
+                                cb(
+                                    menu_lang.clone(),
+                                    menu_code.clone(),
+                                    ev.position,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        })
                         // Language header strip + 1-click Copy button
                         .child(
                             div()
@@ -1364,6 +1399,7 @@ fn render_block_slice(
                         copied_key,
                         code_counter,
                         on_copy_code,
+                        on_code_context_menu,
                     );
 
                     list_col = list_col.child(

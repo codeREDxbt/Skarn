@@ -37,7 +37,16 @@ use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::toasts::ToastTone;
-use crate::ui::{icon, CalloutTone, StudioCallout, StudioIcon, StudioPopover};
+use crate::ui::{
+    icon, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu,
+    StudioIcon, StudioPopover,
+};
+
+const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
+const COMPOSER_MAX_INPUT_HEIGHT_PX: f32 = 180.0;
+/// Vertical padding (`py(6.0)` * 2) + top/bottom `1px` border on `composer-input-area`.
+const COMPOSER_INPUT_CHROME_Y_PX: f32 = 14.0;
+const COMPOSER_MAX_SHAPED_PARAGRAPHS: usize = 2000;
 
 actions!(
     composer,
@@ -239,6 +248,7 @@ pub fn compact_reasoning_label(label: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct ComposerFooterBounds {
     pub card: Option<Bounds<Pixels>>,
+    pub input_area: Option<Bounds<Pixels>>,
     pub row: Option<Bounds<Pixels>>,
     pub model: Option<Bounds<Pixels>>,
     pub reasoning: Option<Bounds<Pixels>>,
@@ -259,7 +269,12 @@ pub struct ComposerView {
     last_paragraphs: Vec<ShapedParagraph>,
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_y: Pixels,
+    total_content_height: Pixels,
+    last_viewport_height: Pixels,
+    scroll_to_caret: bool,
     is_selecting: bool,
+    context_menu: Option<Entity<StudioContextMenu>>,
     active_popover: Option<ActivePopover>,
     mention_range: Option<Range<usize>>,
     mention_query: String,
@@ -318,7 +333,12 @@ impl ComposerView {
             last_paragraphs: Vec::new(),
             last_line_height: px(20.0),
             last_bounds: None,
+            scroll_y: px(0.0),
+            total_content_height: px(20.0),
+            last_viewport_height: px(COMPOSER_MIN_INPUT_HEIGHT_PX - COMPOSER_INPUT_CHROME_Y_PX),
+            scroll_to_caret: false,
             is_selecting: false,
+            context_menu: None,
             active_popover: None,
             mention_range: None,
             mention_query: String::new(),
@@ -451,6 +471,8 @@ impl ComposerView {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_y = px(0.0);
+        self.scroll_to_caret = true;
         window.notify_text_input_changed(&self.focus_handle);
     }
 
@@ -500,6 +522,7 @@ impl ComposerView {
         let clamped = offset.min(self.content.len());
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.scroll_to_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -515,6 +538,7 @@ impl ComposerView {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.scroll_to_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -579,7 +603,7 @@ impl ComposerView {
                 {
                     return Some(point(
                         bounds.left() + pos.x,
-                        bounds.top() + para.top_offset + pos.y,
+                        bounds.top() + para.top_offset - self.scroll_y + pos.y,
                     ));
                 }
             }
@@ -594,13 +618,10 @@ impl ComposerView {
         let Some(bounds) = self.last_bounds else {
             return 0;
         };
-        if position.y < bounds.top() {
+        if position.y < bounds.top() && f32::from(self.scroll_y) <= 0.5 {
             return 0;
         }
-        if position.y > bounds.bottom() {
-            return self.content.len();
-        }
-        let rel_y = position.y - bounds.top();
+        let rel_y = (position.y - bounds.top() + self.scroll_y).max(px(0.0));
         let rel_x = (position.x - bounds.left()).max(px(0.0));
         for para in &self.last_paragraphs {
             if rel_y >= para.top_offset && rel_y <= para.top_offset + para.height {
@@ -1125,6 +1146,166 @@ impl ComposerView {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
     }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let max_scroll = (self.total_content_height - self.last_viewport_height).max(px(0.0));
+        if f32::from(max_scroll) <= 0.5 {
+            return;
+        }
+        let delta_y = event.delta.pixel_delta(self.last_line_height).y;
+        let next = (self.scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        if (next - self.scroll_y).abs() > px(0.25) {
+            self.scroll_y = next;
+            self.scroll_to_caret = false;
+            cx.notify();
+        }
+    }
+
+    fn paste_clipboard_image_only(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(clip_img) = entry {
+                match from_clipboard_image(clip_img) {
+                    Ok(att) => self.add_pending_image(att, cx),
+                    Err(err) => {
+                        self.bridge.update(cx, |b, cx| {
+                            b.push_toast(
+                                ToastTone::Error,
+                                "Could not paste image",
+                                Some(err),
+                                None,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                return;
+            }
+        }
+        let mut pasted_paths = Vec::new();
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
+                pasted_paths.extend(ext_paths.0.iter().cloned());
+            }
+        }
+        if !pasted_paths.is_empty() {
+            self.attach_image_paths(pasted_paths, cx);
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let has_sel = !self.selected_range.is_empty();
+        let has_text = !self.content.is_empty();
+        let (has_clip_text, has_clip_image) = cx
+            .read_from_clipboard()
+            .map(|item| {
+                let text = item.text().is_some_and(|t| !t.is_empty());
+                let img = item.entries().iter().any(|entry| match entry {
+                    ClipboardEntry::Image(_) => true,
+                    ClipboardEntry::ExternalPaths(p) => {
+                        !filter_supported_image_paths(&p.0).0.is_empty()
+                    }
+                    _ => false,
+                });
+                (text, img)
+            })
+            .unwrap_or((false, false));
+
+        let this_cut = cx.entity().clone();
+        let this_copy = this_cut.clone();
+        let this_paste = this_cut.clone();
+        let this_paste_img = this_cut.clone();
+        let this_select_all = this_cut.clone();
+        let this_clear = this_cut.clone();
+        let this_dismiss = this_cut.clone();
+
+        let mut entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("composer-cut", "Cut", move |w, cx| {
+                    this_cut.update(cx, |s, cx| s.cut(&Cut, w, cx));
+                })
+                .with_shortcut("Ctrl+X")
+                .disabled(!has_sel),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("composer-copy", "Copy", move |w, cx| {
+                    this_copy.update(cx, |s, cx| s.copy(&Copy, w, cx));
+                })
+                .with_icon(StudioIcon::Copy)
+                .with_shortcut("Ctrl+C")
+                .disabled(!has_sel),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("composer-paste", "Paste", move |w, cx| {
+                    this_paste.update(cx, |s, cx| s.paste(&Paste, w, cx));
+                })
+                .with_shortcut("Ctrl+V")
+                .disabled(!has_clip_text && !has_clip_image),
+            ),
+        ];
+
+        if has_clip_image {
+            entries.push(ContextMenuEntry::Action(
+                ContextMenuItem::new("composer-paste-image", "Paste Image", move |_, cx| {
+                    this_paste_img.update(cx, |s, cx| s.paste_clipboard_image_only(cx));
+                })
+                .with_icon(StudioIcon::Image),
+            ));
+        }
+
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(ContextMenuEntry::Action(
+            ContextMenuItem::new("composer-select-all", "Select All", move |w, cx| {
+                this_select_all.update(cx, |s, cx| s.select_all(&SelectAll, w, cx));
+            })
+            .with_shortcut("Ctrl+A")
+            .disabled(!has_text),
+        ));
+        entries.push(ContextMenuEntry::Action(
+            ContextMenuItem::new("composer-clear", "Clear", move |w, cx| {
+                this_clear.update(cx, |s, cx| {
+                    s.clear_input(w);
+                    cx.notify();
+                });
+            })
+            .with_icon(StudioIcon::Trash)
+            .disabled(!has_text),
+        ));
+
+        let theme = self.theme(cx);
+        let return_focus = Some(self.focus_handle.clone());
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                event.position,
+                entries,
+                return_focus,
+                move |_, cx| {
+                    this_dismiss.update(cx, |s, cx| {
+                        s.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
+    }
 }
 
 impl Focusable for ComposerView {
@@ -1212,6 +1393,7 @@ impl EntityInputHandler for ComposerView {
         self.selected_range = new_cursor..new_cursor;
         self.selection_reversed = false;
         self.marked_range.take();
+        self.scroll_to_caret = true;
         window.notify_text_input_changed(&self.focus_handle);
         self.refresh_completion_triggers(cx);
         cx.notify();
@@ -1294,7 +1476,11 @@ struct ComposerPrepaint {
     paragraphs: Vec<ShapedParagraph>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    scrollbar_thumb: Option<PaintQuad>,
     line_height: Pixels,
+    scroll_y: Pixels,
+    total_content_height: Pixels,
+    viewport_height: Pixels,
     show_placeholder: bool,
 }
 
@@ -1318,23 +1504,33 @@ impl Element for ComposerTextElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let line_height = window.line_height();
-        let content = self.composer.read(cx).content.clone();
-        // Height must follow the *wrapped* line count, not the raw '\n'
-        // count: prepaint soft-wraps every line at the element width and
-        // stacks the wrapped lines, so a long paragraph would otherwise
-        // paint far past this box (the overflow bug). Cap at 6 display
-        // lines; paint() clips to bounds, so taller content stays inside.
-        let display_lines = content
+        let (content, last_width) = {
+            let state = self.composer.read(cx);
+            (
+                state.content.clone(),
+                state.last_bounds.map(|b| f32::from(b.size.width)),
+            )
+        };
+        let min_inner_h = COMPOSER_MIN_INPUT_HEIGHT_PX - COMPOSER_INPUT_CHROME_Y_PX;
+        let max_inner_h = COMPOSER_MAX_INPUT_HEIGHT_PX - COMPOSER_INPUT_CHROME_Y_PX;
+        // Estimate wrapped visual lines safely using known box width (or conservative fallback)
+        // so the composer auto-grows cleanly from 44px up to 180px without ever clipping footer.
+        let approx_chars_per_line = (last_width.unwrap_or(280.0) / 7.2).max(16.0);
+        let estimated_lines = content
             .split('\n')
+            .take(COMPOSER_MAX_SHAPED_PARAGRAPHS)
             .map(|raw| {
                 let chars = raw.chars().count().max(1) as f32;
-                chars.mul_add(0.55, 1.0).ceil() as usize
+                (chars / approx_chars_per_line).ceil().max(1.0) as usize
             })
             .sum::<usize>()
-            .clamp(2, 6);
+            .max(1);
+        let desired_h =
+            (estimated_lines as f32 * f32::from(line_height)).clamp(min_inner_h, max_inner_h);
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = (line_height * display_lines as f32).into();
+        style.min_size.width = px(0.0).into();
+        style.size.height = px(desired_h).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1355,10 +1551,13 @@ impl Element for ComposerTextElement {
         let marked_range = state.marked_range.clone();
         let cursor_offset = state.cursor_offset();
         let show_cursor = state.focus_handle.is_focused(window);
+        let prev_scroll_y = state.scroll_y;
+        let should_scroll_to_caret = state.scroll_to_caret;
         let text_style = window.text_style();
         let line_height = window.line_height();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let wrap_width = (bounds.size.width - px(2.0)).max(px(80.0));
+        let wrap_width = (bounds.size.width - px(6.0)).max(px(64.0));
+        let viewport_height = bounds.size.height.max(line_height);
         let show_placeholder = content.is_empty();
 
         let (source_text, base_color) = if show_placeholder {
@@ -1370,13 +1569,11 @@ impl Element for ComposerTextElement {
         let mut paragraphs = Vec::new();
         let mut y_offset = px(0.0);
         let mut byte_cursor = 0usize;
-        // request_layout caps the box at 6 display lines; stop stacking
-        // wrapped lines past that so nothing paints outside the element
-        // even before the clip region is applied.
-        const MAX_DISPLAY_LINES: usize = 6;
-        let mut display_lines_used = 0usize;
 
-        for raw_line in source_text.as_ref().split('\n') {
+        for (para_idx, raw_line) in source_text.as_ref().split('\n').enumerate() {
+            if para_idx >= COMPOSER_MAX_SHAPED_PARAGRAPHS {
+                break;
+            }
             let line_len = raw_line.len();
             let byte_range = byte_cursor..byte_cursor + line_len;
             let run = TextRun {
@@ -1406,13 +1603,7 @@ impl Element for ComposerTextElement {
                     None,
                 )
                 .unwrap_or_default();
-            // shape_text returns one ShapedLine per *wrapped* display line;
-            // stack all of them (capped) so long paragraphs wrap inside the
-            // box instead of overflowing it.
             for wrapped in shaped_lines {
-                if display_lines_used >= MAX_DISPLAY_LINES {
-                    break;
-                }
                 let para_height = wrapped.size(line_height).height.max(line_height);
                 paragraphs.push(ShapedParagraph {
                     byte_range: byte_range.clone(),
@@ -1420,10 +1611,42 @@ impl Element for ComposerTextElement {
                     top_offset: y_offset,
                     height: para_height,
                 });
-                display_lines_used += 1;
                 y_offset += para_height;
             }
             byte_cursor += line_len + 1;
+        }
+
+        let total_content_height = y_offset.max(line_height);
+        let max_scroll_y = (total_content_height - viewport_height).max(px(0.0));
+        let mut scroll_y = if show_placeholder {
+            px(0.0)
+        } else {
+            prev_scroll_y.clamp(px(0.0), max_scroll_y)
+        };
+
+        // Locate caret relative to content top so we can auto-scroll-to-caret cleanly.
+        let mut caret_pos: Option<Point<Pixels>> = None;
+        if !show_placeholder {
+            for para in &paragraphs {
+                if cursor_offset >= para.byte_range.start && cursor_offset <= para.byte_range.end {
+                    let local_ix = cursor_offset - para.byte_range.start;
+                    if let Some(pos) = para.line.position_for_index(local_ix, line_height) {
+                        caret_pos = Some(point(pos.x, para.top_offset + pos.y));
+                    }
+                    break;
+                }
+            }
+        }
+        if should_scroll_to_caret {
+            if let Some(cp) = caret_pos {
+                let caret_top = cp.y;
+                let caret_bottom = cp.y + line_height;
+                if caret_top < scroll_y {
+                    scroll_y = caret_top.clamp(px(0.0), max_scroll_y);
+                } else if caret_bottom > scroll_y + viewport_height {
+                    scroll_y = (caret_bottom - viewport_height).clamp(px(0.0), max_scroll_y);
+                }
+            }
         }
 
         let mut selection_quads = Vec::new();
@@ -1431,28 +1654,23 @@ impl Element for ComposerTextElement {
 
         if !show_placeholder {
             if selected_range.is_empty() && show_cursor {
-                for para in &paragraphs {
-                    if cursor_offset >= para.byte_range.start
-                        && cursor_offset <= para.byte_range.end
-                    {
-                        let local_ix = cursor_offset - para.byte_range.start;
-                        if let Some(pos) = para.line.position_for_index(local_ix, line_height) {
-                            cursor_quad = Some(fill(
-                                Bounds::new(
-                                    point(
-                                        bounds.left() + pos.x,
-                                        bounds.top() + para.top_offset + pos.y,
-                                    ),
-                                    size(px(1.5), line_height),
-                                ),
-                                theme.pyrite,
-                            ));
-                        }
-                        break;
+                if let Some(cp) = caret_pos {
+                    let cy = bounds.top() + cp.y - scroll_y;
+                    if cy + line_height >= bounds.top() && cy <= bounds.bottom() {
+                        let cx_pos = (bounds.left() + cp.x)
+                            .clamp(bounds.left(), (bounds.right() - px(1.5)).max(bounds.left()));
+                        cursor_quad = Some(fill(
+                            Bounds::new(point(cx_pos, cy), size(px(1.5), line_height)),
+                            theme.pyrite,
+                        ));
                     }
                 }
             } else if !selected_range.is_empty() {
                 for para in &paragraphs {
+                    let para_top = para.top_offset - scroll_y;
+                    if para_top + para.height < px(0.0) || para_top > viewport_height {
+                        continue;
+                    }
                     let overlap_start = selected_range.start.max(para.byte_range.start);
                     let overlap_end = selected_range.end.min(para.byte_range.end);
                     if overlap_start < overlap_end {
@@ -1467,19 +1685,27 @@ impl Element for ComposerTextElement {
                             } else {
                                 wrap_width
                             };
-                            selection_quads.push(fill(
-                                Bounds::from_corners(
-                                    point(
-                                        bounds.left() + p1.x,
-                                        bounds.top() + para.top_offset + p1.y,
+                            let sy1 = (bounds.top() + para_top + p1.y)
+                                .clamp(bounds.top(), bounds.bottom());
+                            let sy2 = (bounds.top() + para_top + p1.y + line_height)
+                                .clamp(bounds.top(), bounds.bottom());
+                            if sy2 > sy1 {
+                                selection_quads.push(fill(
+                                    Bounds::from_corners(
+                                        point(
+                                            (bounds.left() + p1.x)
+                                                .clamp(bounds.left(), bounds.right()),
+                                            sy1,
+                                        ),
+                                        point(
+                                            (bounds.left() + end_x)
+                                                .clamp(bounds.left(), bounds.right()),
+                                            sy2,
+                                        ),
                                     ),
-                                    point(
-                                        bounds.left() + end_x,
-                                        bounds.top() + para.top_offset + p1.y + line_height,
-                                    ),
-                                ),
-                                theme.tint_accent_strong,
-                            ));
+                                    theme.tint_accent_strong,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1491,11 +1717,40 @@ impl Element for ComposerTextElement {
             ));
         }
 
+        // Subtle matte vertical scrollbar thumb when content overflows max_h.
+        let scrollbar_thumb = if total_content_height > viewport_height + px(1.0) {
+            let ratio =
+                (f32::from(viewport_height) / f32::from(total_content_height)).clamp(0.12, 1.0);
+            let thumb_h = (f32::from(viewport_height) * ratio).max(16.0);
+            let track_travel = (f32::from(viewport_height) - thumb_h).max(0.0);
+            let frac = if f32::from(max_scroll_y) > 0.0 {
+                (f32::from(scroll_y) / f32::from(max_scroll_y)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some(fill(
+                Bounds::new(
+                    point(
+                        bounds.right() - px(3.0),
+                        bounds.top() + px(track_travel * frac),
+                    ),
+                    size(px(3.0), px(thumb_h)),
+                ),
+                theme.grid_intersect,
+            ))
+        } else {
+            None
+        };
+
         ComposerPrepaint {
             paragraphs,
             cursor: cursor_quad,
             selection: selection_quads,
+            scrollbar_thumb,
             line_height,
+            scroll_y,
+            total_content_height,
+            viewport_height,
             show_placeholder,
         }
     }
@@ -1520,10 +1775,15 @@ impl Element for ComposerTextElement {
             window.paint_quad(quad);
         }
         let line_height = prepaint.line_height;
+        let scroll_y = prepaint.scroll_y;
+        let visible_bottom = bounds.bottom() + line_height;
         for para in &prepaint.paragraphs {
-            let origin = point(bounds.left(), bounds.top() + para.top_offset);
+            let y = bounds.top() + para.top_offset - scroll_y;
+            if y + para.height < bounds.top() - line_height || y > visible_bottom {
+                continue;
+            }
             let _ = para.line.paint(
-                origin,
+                point(bounds.left(), y),
                 line_height,
                 TextAlign::Left,
                 Some(bounds),
@@ -1534,11 +1794,20 @@ impl Element for ComposerTextElement {
         if let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }
+        if let Some(thumb) = prepaint.scrollbar_thumb.take() {
+            window.paint_quad(thumb);
+        }
         let paragraphs = std::mem::take(&mut prepaint.paragraphs);
         let is_placeholder = prepaint.show_placeholder;
+        let total_content_height = prepaint.total_content_height;
+        let viewport_height = prepaint.viewport_height;
         self.composer.update(cx, |composer, _| {
             composer.last_bounds = Some(bounds);
             composer.last_line_height = line_height;
+            composer.scroll_y = scroll_y;
+            composer.total_content_height = total_content_height;
+            composer.last_viewport_height = viewport_height;
+            composer.scroll_to_caret = false;
             composer.last_paragraphs = if is_placeholder {
                 Vec::new()
             } else {
@@ -3262,8 +3531,11 @@ impl Render for ComposerView {
         let slash_popover = self.render_slash_popover(t, cx);
         let pending_image_tray = self.render_pending_image_tray(t, cx);
 
+        let menu_el = self.context_menu.clone();
         #[cfg(test)]
         let card_bounds_sink = self.last_footer_bounds.clone();
+        #[cfg(test)]
+        let input_bounds_sink = self.last_footer_bounds.clone();
         #[cfg(test)]
         let row_bounds_sink = self.last_footer_bounds.clone();
         #[cfg(test)]
@@ -3304,6 +3576,7 @@ impl Render for ComposerView {
                     .w_full()
                     .min_w_0()
                     .max_w(px(820.0))
+                    .overflow_hidden()
                     .rounded(px(RADIUS_MD))
                     .bg(t.elevated)
                     .border_1()
@@ -3510,10 +3783,11 @@ impl Render for ComposerView {
                                 )),
                         )
                     })
-                    // Multi-line input trough
+                    // Multi-line input trough (auto-grow 44px..=180px, wheel-scrollable, clipped)
                     .child(
                         div()
                             .id("composer-input-area")
+                            .relative()
                             .key_context("Composer")
                             .track_focus(&self.focus_handle)
                             .cursor(CursorStyle::IBeam)
@@ -3537,10 +3811,19 @@ impl Render for ComposerView {
                             .on_action(cx.listener(Self::copy))
                             .on_action(cx.listener(Self::cut))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(Self::open_context_menu),
+                            )
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                             .on_mouse_move(cx.listener(Self::on_mouse_move))
+                            .on_scroll(cx.listener(Self::on_scroll_wheel))
                             .w_full()
+                            .min_w_0()
+                            .min_h(px(COMPOSER_MIN_INPUT_HEIGHT_PX))
+                            .max_h(px(COMPOSER_MAX_INPUT_HEIGHT_PX))
+                            .overflow_hidden()
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded(px(RADIUS_SM))
@@ -3549,11 +3832,38 @@ impl Render for ComposerView {
                             .border_color(t.grid_minor)
                             .text_size(px(13.5))
                             .line_height(px(20.0))
-                            .child(ComposerTextElement {
-                                composer: cx.entity().clone(),
-                                placeholder: dynamic_placeholder,
-                            }),
+                            .when(cfg!(test), |el| {
+                                #[cfg(test)]
+                                {
+                                    el.child(
+                                        gpui::canvas(
+                                            move |b, _, _| {
+                                                input_bounds_sink.borrow_mut().input_area = Some(b);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    el
+                                }
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(ComposerTextElement {
+                                        composer: cx.entity().clone(),
+                                        placeholder: dynamic_placeholder,
+                                    }),
+                            ),
                     )
+                    .when_some(menu_el, |card, menu| card.child(menu))
                     // Strict non-overlapping single-row footer bar
                     .child(
                         div()
@@ -4144,6 +4454,116 @@ mod tests {
                     AgentModeDto::FullAccess
                 );
             });
+        });
+    }
+
+    #[gpui::test]
+    async fn composer_200_char_token_and_30_line_paste_stay_inside_envelope(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(360.0), px(420.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                crate::ui::register_context_menu_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        cx.new(|cx| ComposerView::new_compact(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open 360px composer window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("composer root");
+
+        // 1. 200-char unbroken token must stay strictly within 360px card width.
+        let long_token = "A".repeat(200);
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.focus(window, cx);
+                v.replace_text_in_range(None, &long_token, window, cx);
+            });
+        });
+        vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let cap1 = root.read_with(&vcx, |v, _| v.last_footer_bounds.borrow().clone());
+        let card1 = cap1.card.expect("card bounds");
+        let input1 = cap1.input_area.expect("input_area bounds");
+        let row1 = cap1.row.expect("footer row bounds");
+        assert!(
+            f32::from(card1.right()) <= 360.5,
+            "200-char token pushed card past 360px: {card1:?}"
+        );
+        assert!(
+            f32::from(input1.right()) <= f32::from(card1.right()) + 0.5,
+            "200-char token pushed input past card right: {input1:?} vs {card1:?}"
+        );
+        assert!(
+            f32::from(input1.bottom()) <= f32::from(row1.top()) + 0.5,
+            "200-char token overlapped footer row: {input1:?} vs {row1:?}"
+        );
+
+        // 2. 30-line multi-paragraph paste must cap at max_h (180px), enable vertical scroll,
+        //    auto-scroll to caret, and never clip or overlap footer controls.
+        let thirty_lines = (1..=30)
+            .map(|i| format!("Paragraph line {i}: log entry with payload=ok"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.clear_input(window);
+                v.replace_text_in_range(None, &thirty_lines, window, cx);
+            });
+        });
+        vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let cap2 = root.read_with(&vcx, |v, _| v.last_footer_bounds.borrow().clone());
+        let card2 = cap2.card.expect("card bounds after 30 lines");
+        let input2 = cap2.input_area.expect("input bounds after 30 lines");
+        let row2 = cap2.row.expect("footer row bounds after 30 lines");
+        let send2 = cap2.send.expect("send bounds after 30 lines");
+
+        assert!(
+            f32::from(input2.size.height) >= COMPOSER_MIN_INPUT_HEIGHT_PX - 0.5,
+            "input height below min_h: {:?}",
+            input2.size.height
+        );
+        assert!(
+            f32::from(input2.size.height) <= COMPOSER_MAX_INPUT_HEIGHT_PX + 0.5,
+            "30-line paste exceeded max_h(180): {:?}",
+            input2.size.height
+        );
+        assert!(
+            f32::from(input2.bottom()) <= f32::from(row2.top()) + 0.5,
+            "30-line paste overlapped footer row: {input2:?} vs {row2:?}"
+        );
+        assert!(
+            f32::from(send2.bottom()) <= f32::from(card2.bottom()) + 0.5,
+            "send button clipped below card: {send2:?} vs {card2:?}"
+        );
+        root.read_with(&vcx, |v, _| {
+            assert!(
+                f32::from(v.total_content_height) > f32::from(v.last_viewport_height),
+                "30 lines must exceed viewport height for vertical scrolling"
+            );
+            assert!(
+                f32::from(v.scroll_y) > 0.0,
+                "expected auto-scroll-to-caret after pasting 30 lines, got {:?}",
+                v.scroll_y
+            );
         });
     }
 }

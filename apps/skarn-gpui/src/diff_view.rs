@@ -136,7 +136,6 @@ pub fn render_diff_panel(
 ) -> AnyElement {
     let prefix = id_prefix.into();
     let (added, removed) = diff_line_counts(&rows);
-    let count = rows.len();
 
     div()
         .id((prefix.clone(), 0usize))
@@ -212,17 +211,39 @@ pub fn render_diff_panel(
                         .when_some(header_action, |el, act| el.child(act)),
                 ),
         )
-        .child(if rows.is_empty() {
-            div().flex_1().min_h_0().child(StudioEmptyState::render(
+        .child(render_diff_rows_only(prefix, rows, theme))
+        .into_any_element()
+}
+
+/// Render only the virtualized diff rows (without a header bar) for embedding
+/// inside `FilePreviewPaneView`'s `Preview | Diff` toggle.
+pub fn render_diff_rows_only(
+    id_prefix: impl Into<SharedString>,
+    rows: Vec<DiffRow>,
+    theme: StudioTheme,
+) -> AnyElement {
+    let prefix = id_prefix.into();
+    let count = rows.len();
+    if rows.is_empty() {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(StudioEmptyState::render(
                 theme,
                 StudioIcon::Diff,
                 "No differences",
                 "This file matches its comparison baseline.",
                 None,
             ))
-        } else {
-            let list_id = format!("{prefix}-rows");
-            div().flex_1().min_h_0().w_full().child(
+            .into_any_element()
+    } else {
+        let list_id = format!("{prefix}-rows");
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
                 uniform_list(list_id, count, move |range: Range<usize>, _window, _cx| {
                     range
                         .map(|idx| render_diff_row(&rows[idx], theme))
@@ -230,8 +251,8 @@ pub fn render_diff_panel(
                 })
                 .size_full(),
             )
-        })
-        .into_any_element()
+            .into_any_element()
+    }
 }
 
 fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {

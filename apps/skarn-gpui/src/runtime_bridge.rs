@@ -326,6 +326,27 @@ impl InspectorTab {
     }
 }
 
+/// Active mode inside `FilePreviewPaneView` (`Preview | Diff`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FilePreviewMode {
+    #[default]
+    Preview,
+    Diff,
+}
+
+/// Descriptor for the file or inline snippet currently shown in `FilePreviewPaneView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePreviewState {
+    pub rel_path: String,
+    pub mode: FilePreviewMode,
+    pub staged: bool,
+    pub additions: usize,
+    pub deletions: usize,
+    /// Optional inline content override (e.g., when previewing an assistant artifact/code block).
+    pub inline_content: Option<String>,
+    pub inline_lang: Option<String>,
+}
+
 pub const INSPECTOR_DEFAULT_WIDTH_PX: f32 = 380.0;
 pub const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
 pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
@@ -2654,6 +2675,8 @@ pub struct RuntimeBridge {
     pub subagents: BTreeMap<String, SubagentCardState>,
     pub subagent_order: Vec<String>,
     pub agents_selected_diff: Option<(String, bool)>,
+    pub file_preview: Option<FilePreviewState>,
+    pub file_preview_revision: u64,
     pub editor_left_sidebar_open: bool,
     pub editor_left_tab: EditorLeftTab,
     pub editor_right_dock_open: bool,
@@ -3003,6 +3026,8 @@ impl RuntimeBridge {
             subagents: BTreeMap::new(),
             subagent_order: Vec::new(),
             agents_selected_diff: None,
+            file_preview: None,
+            file_preview_revision: 0,
             editor_left_sidebar_open: true,
             editor_left_tab: EditorLeftTab::Files,
             editor_right_dock_open,
@@ -5059,6 +5084,7 @@ impl RuntimeBridge {
         self.active_tab = None;
         self.diffs.clear();
         self.agents_selected_diff = None;
+        self.file_preview = None;
         self.git_feedback = None;
         self.trust_banner_dismissed_for = None;
         self.resync_from_runtime();
@@ -5085,6 +5111,7 @@ impl RuntimeBridge {
         self.active_buffer_id = None;
         self.diffs.clear();
         self.agents_selected_diff = None;
+        self.file_preview = None;
         self.git_feedback = None;
         self.git_entries.clear();
         self.git_branch = None;
@@ -5602,23 +5629,144 @@ impl RuntimeBridge {
         self.active_tab = None;
         self.diffs.clear();
         self.agents_selected_diff = None;
+        self.file_preview = None;
         self.git_feedback = None;
         self.resync_from_runtime();
         cx.notify();
     }
 
-    /// Open a modified file's diff from an inline turn file-change pill.
-    /// In `AgentsWindow` opens the Right Inspector `Changes` tab to that file;
+    /// Open a modified file from an inline turn file-change pill.
+    /// In `AgentsWindow` opens the Right Inspector readable `FilePreviewPaneView` (`Preview | Diff`);
     /// in `EditorWindow` opens or focuses its diff tab in the center workbench.
     pub fn open_turn_file_diff(&mut self, rel_path: &str, in_editor: bool, cx: &mut Context<Self>) {
         let normalized = rel_path.replace('\\', "/");
         if in_editor {
             self.open_git_diff_tab(&normalized, false, cx);
         } else {
-            self.agents_changes_open = true;
-            self.reload_git_repo_entries();
-            self.select_agents_diff(&normalized, false, cx);
+            self.open_file_preview(&normalized, false, FilePreviewMode::Preview, cx);
         }
+    }
+
+    /// Open a workspace file in `AgentsWindow`'s Right Inspector readable Preview pane.
+    pub fn open_file_preview(
+        &mut self,
+        rel_path: &str,
+        staged: bool,
+        mode: FilePreviewMode,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = rel_path.replace('\\', "/");
+        if let Ok(ws_path) = WorkspacePath::new(normalized.clone()) {
+            self.load_git_diff_into_cache(&ws_path, staged);
+        }
+        let (additions, deletions) = self
+            .compute_preview_diff_counts(&normalized, staged)
+            .unwrap_or((0, 0));
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        self.inspector_tab = InspectorTab::Changes;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        self.agents_selected_diff = None;
+        self.file_preview = Some(FilePreviewState {
+            rel_path: normalized,
+            mode,
+            staged,
+            additions,
+            deletions,
+            inline_content: None,
+            inline_lang: None,
+        });
+        self.file_preview_revision = self.file_preview_revision.wrapping_add(1);
+        self.reload_git_repo_entries();
+        cx.notify();
+    }
+
+    /// Open an inline assistant message / code snippet in the readable Preview pane.
+    pub fn open_inline_preview(
+        &mut self,
+        title: String,
+        content: String,
+        lang: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        self.inspector_tab = InspectorTab::Changes;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        self.agents_selected_diff = None;
+        self.file_preview = Some(FilePreviewState {
+            rel_path: title,
+            mode: FilePreviewMode::Preview,
+            staged: false,
+            additions: 0,
+            deletions: 0,
+            inline_content: Some(content),
+            inline_lang: lang,
+        });
+        self.file_preview_revision = self.file_preview_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Toggle `Preview | Diff` inside the active readable file preview pane.
+    pub fn set_file_preview_mode(&mut self, mode: FilePreviewMode, cx: &mut Context<Self>) {
+        let Some(ref mut fp) = self.file_preview else {
+            return;
+        };
+        if fp.mode != mode {
+            fp.mode = mode;
+            if mode == FilePreviewMode::Diff && fp.inline_content.is_none() {
+                let path = fp.rel_path.clone();
+                let staged = fp.staged;
+                if let Ok(ws_path) = WorkspacePath::new(path) {
+                    self.load_git_diff_into_cache(&ws_path, staged);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Close the readable file preview pane and return to the inspector tab content.
+    pub fn close_file_preview(&mut self, cx: &mut Context<Self>) {
+        if self.file_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Refresh diff cache and bump preview revision so `FilePreviewPaneView` reloads from disk.
+    #[allow(dead_code)]
+    pub fn bump_file_preview_revision(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, staged)) = self
+            .file_preview
+            .as_ref()
+            .filter(|fp| fp.inline_content.is_none())
+            .map(|fp| (fp.rel_path.clone(), fp.staged))
+        {
+            if let Ok(ws_path) = WorkspacePath::new(path.clone()) {
+                self.load_git_diff_into_cache(&ws_path, staged);
+            }
+            if let Some((a, d)) = self.compute_preview_diff_counts(&path, staged) {
+                if let Some(ref mut fp) = self.file_preview {
+                    fp.additions = a;
+                    fp.deletions = d;
+                }
+            }
+            self.file_preview_revision = self.file_preview_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn compute_preview_diff_counts(&self, rel_path: &str, staged: bool) -> Option<(usize, usize)> {
+        let diff = self.diff_for(rel_path, staged)?;
+        let rows = if !diff.file_diff.is_empty() || diff.file_diff.truncated {
+            crate::diff_view::flatten_file_diff(&diff.file_diff)
+        } else {
+            crate::diff_view::parse_unified_diff(&diff.fallback_unified)
+        };
+        Some(crate::diff_view::diff_line_counts(&rows))
     }
 
     pub fn toggle_agents_changes(&mut self, cx: &mut Context<Self>) {
@@ -5661,6 +5809,7 @@ impl RuntimeBridge {
         self.inspector_tab = tab;
         self.inspector_open = true;
         self.agents_changes_open = true;
+        self.file_preview = None;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
         }
@@ -6210,6 +6359,21 @@ impl RuntimeBridge {
             None,
             cx,
         );
+        cx.notify();
+    }
+
+    /// Queue arbitrary text / `@file` mention into the active composer with a custom toast label.
+    pub fn queue_composer_mention(
+        &mut self,
+        text: String,
+        toast_title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.pending_composer_context = Some(text);
+        self.push_toast(ToastTone::Info, toast_title.into(), None, None, cx);
         cx.notify();
     }
 

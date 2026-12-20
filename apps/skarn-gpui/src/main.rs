@@ -7,6 +7,7 @@ mod decisions_pane;
 mod diff_view;
 mod editor_window;
 mod explorer_pane;
+mod file_preview_pane;
 mod git_pane;
 mod image_attachments;
 mod image_preview_window;
@@ -950,6 +951,7 @@ fn register_global_keybindings(cx: &mut App) {
     explorer_pane::register_quick_open_keybindings(cx);
     terminal_pane::register_terminal_keybindings(cx);
     ui::primitives::register_input_keybindings(cx);
+    ui::context_menu::register_context_menu_keybindings(cx);
 }
 
 fn main() {
@@ -2052,7 +2054,7 @@ mod tests {
             assert!(b.approved_plan_ids.contains("plan-test-1"));
         });
 
-        // 2. Inline turn file-change pill routing opens Right Inspector Changes tab to exact diff
+        // 2. Inline turn file-change pill routing opens Right Inspector readable FilePreviewPane (`Preview | Diff`)
         avcx.update(|_, cx| {
             shared_bridge.update(cx, |b, cx| {
                 b.open_turn_file_diff("src/main.rs", false, cx);
@@ -2060,12 +2062,21 @@ mod tests {
         });
         shared_bridge.read_with(&avcx, |b, _| {
             assert!(b.agents_changes_open);
-            assert_eq!(
-                b.agents_selected_diff.as_ref(),
-                Some(&("src/main.rs".to_string(), false))
-            );
+            assert!(b.inspector_open);
+            let fp = b.file_preview.as_ref().expect("file preview opened");
+            assert_eq!(fp.rel_path, "src/main.rs");
+            assert_eq!(fp.mode, runtime_bridge::FilePreviewMode::Preview);
             assert!(b.diff_for("src/main.rs", false).is_some());
         });
+        avcx.update(|_, cx| {
+            shared_bridge.update(cx, |b, cx| {
+                b.set_file_preview_mode(runtime_bridge::FilePreviewMode::Diff, cx);
+            });
+        });
+        assert_eq!(
+            shared_bridge.read_with(&avcx, |b, _| b.file_preview.as_ref().map(|fp| fp.mode)),
+            Some(runtime_bridge::FilePreviewMode::Diff)
+        );
 
         // 3. Ctrl+K Command Palette filters & dispatches theme/panel/session actions in AgentsWindow,
         //    and Esc restores keyboard focus back to ComposerView.

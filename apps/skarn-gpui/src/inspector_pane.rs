@@ -12,6 +12,7 @@ use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoStatusDto};
 
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use crate::explorer_pane::ExplorerPaneView;
+use crate::file_preview_pane::FilePreviewPaneView;
 use crate::git_pane::GitPaneView;
 use crate::runtime_bridge::{
     BottomDockTab, InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind,
@@ -23,6 +24,7 @@ pub struct InspectorPaneView {
     bridge: Entity<RuntimeBridge>,
     git_pane: Entity<GitPaneView>,
     explorer_pane: Entity<ExplorerPaneView>,
+    file_preview_pane: Entity<FilePreviewPaneView>,
     resizing: bool,
     drag_start_x: f32,
     drag_start_width: f32,
@@ -35,11 +37,13 @@ impl InspectorPaneView {
         cx: &mut Context<Self>,
     ) -> Self {
         let explorer_pane = cx.new(|cx| ExplorerPaneView::new(bridge.clone(), cx));
+        let file_preview_pane = cx.new(|cx| FilePreviewPaneView::new(bridge.clone(), cx));
         cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
         Self {
             bridge,
             git_pane,
             explorer_pane,
+            file_preview_pane,
             resizing: false,
             drag_start_x: 0.0,
             drag_start_width: 380.0,
@@ -717,6 +721,10 @@ impl InspectorPaneView {
     }
 
     fn render_changes_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
+        let has_preview = self.bridge.read_with(cx, |b, _| b.file_preview.is_some());
+        if has_preview {
+            return self.file_preview_pane.clone().into_any_element();
+        }
         let selected_diff = self.bridge.read_with(cx, |b, _| {
             b.agents_selected_diff.as_ref().map(|(path, staged)| {
                 let rows = b

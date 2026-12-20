@@ -26,7 +26,10 @@ use skarn_protocol::{BufferId, DiagnosticSeverity};
 use crate::markdown::{syntax_color, tokenize_code_line, SyntaxKind};
 use crate::runtime_bridge::RuntimeBridge;
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1};
-use crate::ui::{icon, StudioIcon};
+use crate::ui::{
+    context_menu::reveal_in_file_explorer, icon, ContextMenuEntry, ContextMenuItem,
+    StudioContextMenu, StudioIcon,
+};
 
 const EDITOR_FONT_SIZE_PX: f32 = 13.0;
 const EDITOR_LINE_HEIGHT_PX: f32 = 20.0;
@@ -417,6 +420,7 @@ pub struct CodeEditorView {
     active_doc_id: Option<BufferId>,
     focus_handle: FocusHandle,
     is_selecting: bool,
+    context_menu: Option<Entity<StudioContextMenu>>,
     layout_cache: PaintLayoutCache,
 }
 
@@ -434,6 +438,7 @@ impl CodeEditorView {
             active_doc_id: None,
             focus_handle: cx.focus_handle(),
             is_selecting: false,
+            context_menu: None,
             layout_cache: PaintLayoutCache::default(),
         };
         let bridge_ref = view.bridge.clone();
@@ -572,6 +577,133 @@ impl CodeEditorView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.is_selecting = false;
+    }
+
+    fn open_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let (has_sel, rel_path) = match self.active_doc() {
+            Some(doc) => (doc.has_selection(), Some(doc.path.clone())),
+            None => (false, None),
+        };
+        let has_clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|t| !t.is_empty());
+        let ws_root = self.bridge.read(cx).workspace_root().map(|s| s.to_string());
+        let theme = self.bridge.read(cx).theme();
+
+        let this_cut = cx.entity().clone();
+        let this_copy = this_cut.clone();
+        let this_paste = this_cut.clone();
+        let this_sel = this_cut.clone();
+        let this_save = this_cut.clone();
+        let this_dismiss = this_cut.clone();
+        let bridge_ctx = self.bridge.clone();
+
+        let mut entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-cut", "Cut", move |w, cx| {
+                    this_cut.update(cx, |v, cx| v.on_cut(&EditorCut, w, cx));
+                })
+                .with_shortcut("Ctrl+X")
+                .disabled(!has_sel),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-copy", "Copy", move |w, cx| {
+                    this_copy.update(cx, |v, cx| v.on_copy(&EditorCopy, w, cx));
+                })
+                .with_icon(StudioIcon::Copy)
+                .with_shortcut("Ctrl+C")
+                .disabled(!has_sel),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-paste", "Paste", move |w, cx| {
+                    this_paste.update(cx, |v, cx| v.on_paste(&EditorPaste, w, cx));
+                })
+                .with_shortcut("Ctrl+V")
+                .disabled(!has_clip),
+            ),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-select-all", "Select All", move |w, cx| {
+                    this_sel.update(cx, |v, cx| v.on_select_all(&EditorSelectAll, w, cx));
+                })
+                .with_shortcut("Ctrl+A")
+                .disabled(rel_path.is_none()),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-save", "Save", move |w, cx| {
+                    this_save.update(cx, |v, cx| v.on_save(&EditorSave, w, cx));
+                })
+                .with_icon(StudioIcon::Save)
+                .with_shortcut("Ctrl+S")
+                .disabled(rel_path.is_none()),
+            ),
+        ];
+
+        if let Some(rel) = rel_path {
+            let rel_copy = rel.clone();
+            let rel_chat = rel.clone();
+            let abs_for_reveal = ws_root.map(|r| std::path::PathBuf::from(r).join(&rel));
+            let reveal_disabled = abs_for_reveal.is_none();
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-copy-rel", "Copy Relative Path", move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel_copy.clone()));
+                })
+                .with_icon(StudioIcon::Copy),
+            ));
+            entries.push(ContextMenuEntry::Action(
+                ContextMenuItem::new("editor-reveal", "Reveal in File Explorer", move |_, _| {
+                    if let Some(ref abs) = abs_for_reveal {
+                        reveal_in_file_explorer(abs);
+                    }
+                })
+                .with_icon(StudioIcon::Folder)
+                .disabled(reveal_disabled),
+            ));
+            entries.push(ContextMenuEntry::Action(
+                ContextMenuItem::new(
+                    "editor-open-agents-ctx",
+                    "Open in Agents Context (@file)",
+                    move |_, cx| {
+                        bridge_ctx.update(cx, |b, cx| {
+                            b.queue_composer_mention(
+                                format!("@{rel_chat}"),
+                                "Added @file to Agents context",
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .with_icon(StudioIcon::Spark),
+            ));
+        }
+
+        let return_focus = Some(self.focus_handle.clone());
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                event.position,
+                entries,
+                return_focus,
+                move |_, cx| {
+                    this_dismiss.update(cx, |v, cx| {
+                        v.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 
     fn on_scroll_wheel(
@@ -1426,6 +1558,7 @@ impl Render for CodeEditorView {
                     .cursor(CursorStyle::IBeam)
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1515,6 +1648,7 @@ impl Render for CodeEditorView {
                             .child("UTF-8"),
                     ),
             )
+            .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
     }
 }
 

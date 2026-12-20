@@ -6,14 +6,15 @@
 //! and `AgentsWindow`'s compact right-side Changes drawer.
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Render, SharedString, Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, FontWeight, MouseButton,
+    Render, SharedString, Window,
 };
 
-use crate::runtime_bridge::RuntimeBridge;
+use crate::runtime_bridge::{FilePreviewMode, RuntimeBridge};
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
-    StudioTextInput,
+    icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioButton,
+    StudioCallout, StudioContextMenu, StudioEmptyState, StudioIcon, StudioTextInput,
 };
 
 /// Grouped git rows matching Studio v3 sections.
@@ -58,6 +59,7 @@ pub struct GitPaneView {
     commit_msg: String,
     confirm_discard_path: Option<String>,
     open_in_agents_drawer: bool,
+    context_menu: Option<Entity<StudioContextMenu>>,
 }
 
 impl GitPaneView {
@@ -103,7 +105,113 @@ impl GitPaneView {
             commit_msg: String::new(),
             confirm_discard_path: None,
             open_in_agents_drawer,
+            context_menu: None,
         }
+    }
+
+    fn open_row_context_menu(
+        &mut self,
+        rel: String,
+        staged_flag: bool,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_drawer = self.open_in_agents_drawer;
+        let this = cx.entity().clone();
+        let this_dismiss = this.clone();
+        let bridge_prev = self.bridge.clone();
+        let bridge_diff = self.bridge.clone();
+        let bridge_stage = self.bridge.clone();
+        let rel_prev = rel.clone();
+        let rel_diff = rel.clone();
+        let rel_stage = rel.clone();
+        let rel_copy = rel.clone();
+        let rel_discard = rel.clone();
+
+        let mut entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("git-open-preview", "Open Readable Preview", move |_, cx| {
+                    bridge_prev.update(cx, |b, cx| {
+                        b.open_file_preview(&rel_prev, staged_flag, FilePreviewMode::Preview, cx);
+                    });
+                })
+                .with_icon(StudioIcon::File),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("git-open-diff", "Open Diff", move |_, cx| {
+                    bridge_diff.update(cx, |b, cx| {
+                        if in_drawer {
+                            b.open_file_preview(&rel_diff, staged_flag, FilePreviewMode::Diff, cx);
+                        } else {
+                            b.open_git_diff_tab(&rel_diff, staged_flag, cx);
+                        }
+                    });
+                })
+                .with_icon(StudioIcon::Diff),
+            ),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Action(
+                ContextMenuItem::new(
+                    "git-stage-toggle",
+                    if staged_flag { "Unstage" } else { "Stage" },
+                    move |_, cx| {
+                        bridge_stage.update(cx, |b, cx| {
+                            if staged_flag {
+                                b.git_unstage(&rel_stage, cx);
+                            } else {
+                                b.git_stage(&rel_stage, cx);
+                            }
+                        });
+                    },
+                )
+                .with_icon(if staged_flag {
+                    StudioIcon::Minus
+                } else {
+                    StudioIcon::Plus
+                }),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("git-copy-path", "Copy Path", move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel_copy.clone()));
+                })
+                .with_icon(StudioIcon::Copy),
+            ),
+        ];
+
+        if !staged_flag {
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(ContextMenuEntry::Action(
+                ContextMenuItem::new("git-discard", "Discard Changes", move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        v.confirm_discard_path = Some(rel_discard.clone());
+                        cx.notify();
+                    });
+                })
+                .with_icon(StudioIcon::Undo)
+                .danger(true),
+            ));
+        }
+
+        let theme = self.bridge.read(cx).theme();
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                theme,
+                position,
+                entries,
+                None,
+                move |_, cx| {
+                    this_dismiss.update(cx, |v, cx| {
+                        v.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 
     fn try_commit(&mut self, cx: &mut Context<Self>) {
@@ -181,6 +289,7 @@ impl GitPaneView {
                     let staged_flag = kind == GitSectionKind::Staged;
                     let is_confirming = confirm_path.as_deref() == Some(rel.as_str());
                     let rel_open = rel.clone();
+                    let rel_menu = rel.clone();
                     let rel_act = rel.clone();
                     let rel_discard = rel.clone();
                     let rel_confirm = rel.clone();
@@ -207,6 +316,19 @@ impl GitPaneView {
                                 });
                             }
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_row_context_menu(
+                                    rel_menu.clone(),
+                                    staged_flag,
+                                    ev.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(icon(StudioIcon::File, 12.0, t.ink_muted))
                         .child(
                             div()
@@ -592,6 +714,7 @@ impl Render for GitPaneView {
                     .when_some(staged_sec, |c, s| c.child(s))
                     .when_some(wt_sec, |c, s| c.child(s))
                     .when_some(untracked_sec, |c, s| c.child(s))
+                    .when_some(self.context_menu.clone(), |c, menu| c.child(menu))
                     .into_any_element()
             })
     }

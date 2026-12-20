@@ -16,6 +16,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{StudioTheme, FONT_MONO, RADIUS_2, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 use crate::ui::icons::{icon, StudioIcon};
 
 // ---------------------------------------------------------------------------
@@ -444,7 +445,9 @@ pub struct StudioTextInput {
     last_line: Option<WrappedLine>,
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
+    context_menu: Option<Entity<StudioContextMenu>>,
     on_change: Option<OnChangeCb>,
     on_submit: Option<OnSubmitCb>,
     on_cancel: Option<OnCancelCb>,
@@ -472,7 +475,9 @@ impl StudioTextInput {
             last_line: None,
             last_line_height: px(18.0),
             last_bounds: None,
+            scroll_x: px(0.0),
             is_selecting: false,
+            context_menu: None,
             on_change: None,
             on_submit: None,
             on_cancel: None,
@@ -520,6 +525,9 @@ impl StudioTextInput {
     pub fn set_theme(&mut self, theme: StudioTheme, cx: &mut Context<Self>) {
         if self.theme != theme {
             self.theme = theme;
+            if let Some(menu) = &self.context_menu {
+                menu.update(cx, |m, cx| m.set_theme(theme, cx));
+            }
             cx.notify();
         }
     }
@@ -542,6 +550,7 @@ impl StudioTextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
         cx.notify();
     }
 
@@ -673,7 +682,10 @@ impl StudioTextInput {
         let line = self.last_line.as_ref()?;
         let disp_ix = self.byte_to_display_offset(byte_index);
         let pos = line.position_for_index(disp_ix, self.last_line_height)?;
-        Some(point(bounds.left() + pos.x, bounds.top() + pos.y))
+        Some(point(
+            bounds.left() + pos.x - self.scroll_x,
+            bounds.top() + pos.y,
+        ))
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -686,7 +698,7 @@ impl StudioTextInput {
         let Some(line) = self.last_line.as_ref() else {
             return 0;
         };
-        let rel_x = (position.x - bounds.left()).max(px(0.0));
+        let rel_x = (position.x - bounds.left() + self.scroll_x).max(px(0.0));
         let disp_ix =
             match line.closest_index_for_position(point(rel_x, px(0.0)), self.last_line_height) {
                 Ok(i) | Err(i) => i,
@@ -827,6 +839,98 @@ impl StudioTextInput {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let has_sel = !self.selected_range.is_empty();
+        let has_text = !self.value.is_empty();
+        let can_copy = !self.masked && has_sel;
+        let has_clip_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|t| !t.is_empty());
+
+        let this = cx.entity().clone();
+        let this_copy = this.clone();
+        let this_paste = this.clone();
+        let this_select_all = this.clone();
+        let this_clear = this.clone();
+        let this_dismiss = this.clone();
+
+        let entries = vec![
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("input-cut", "Cut", move |w, cx| {
+                    this.update(cx, |s, cx| s.cut(&InputCut, w, cx));
+                })
+                .with_shortcut("Ctrl+X")
+                .disabled(!can_copy),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("input-copy", "Copy", move |w, cx| {
+                    this_copy.update(cx, |s, cx| s.copy(&InputCopy, w, cx));
+                })
+                .with_icon(StudioIcon::Copy)
+                .with_shortcut("Ctrl+C")
+                .disabled(!can_copy),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("input-paste", "Paste", move |w, cx| {
+                    this_paste.update(cx, |s, cx| s.paste(&InputPaste, w, cx));
+                })
+                .with_shortcut("Ctrl+V")
+                .disabled(!has_clip_text),
+            ),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("input-select-all", "Select All", move |w, cx| {
+                    this_select_all.update(cx, |s, cx| s.select_all(&InputSelectAll, w, cx));
+                })
+                .with_shortcut("Ctrl+A")
+                .disabled(!has_text),
+            ),
+            ContextMenuEntry::Action(
+                ContextMenuItem::new("input-clear", "Clear", move |w, cx| {
+                    this_clear.update(cx, |s, cx| {
+                        s.value.clear();
+                        s.selected_range = 0..0;
+                        s.selection_reversed = false;
+                        s.marked_range = None;
+                        s.scroll_x = px(0.0);
+                        w.notify_text_input_changed(&s.focus_handle);
+                        s.notify_change(w, cx);
+                        cx.notify();
+                    });
+                })
+                .with_icon(StudioIcon::Trash)
+                .disabled(!has_text),
+            ),
+        ];
+
+        let return_focus = Some(self.focus_handle.clone());
+        let menu = cx.new(|cx| {
+            StudioContextMenu::open(
+                self.theme,
+                event.position,
+                entries,
+                return_focus,
+                move |_, cx| {
+                    this_dismiss.update(cx, |s, cx| {
+                        s.context_menu = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.context_menu = Some(menu);
+        cx.notify();
     }
 }
 
@@ -1016,6 +1120,7 @@ struct SingleLinePrepaint {
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     line_height: Pixels,
+    scroll_x: Pixels,
     show_placeholder: bool,
 }
 
@@ -1088,14 +1193,35 @@ impl Element for SingleLineTextElement {
             strikethrough: None,
         };
         let runs = if len > 0 { vec![run] } else { Vec::new() };
-        // Constrain shaping to the element width so the cursor/selection math
-        // stays inside the box; overflow is clipped at paint time.
-        let wrap_width = (bounds.size.width - px(2.0)).max(px(40.0));
+        // Single-line input: shape without wrapping (`None`) and clip/scroll horizontally
+        // to keep the caret visible inside the inner padding.
         let shaped = window
             .text_system()
-            .shape_text(display.into(), font_size, &runs, Some(wrap_width), None)
+            .shape_text(display.into(), font_size, &runs, None, None)
             .unwrap_or_default();
         let line = shaped.into_iter().next().unwrap_or_default();
+
+        let visible_w = (bounds.size.width - px(2.0)).max(px(1.0));
+        let total_w = line.size(line_height).width;
+        let max_scroll_x = (total_w - visible_w).max(px(0.0));
+        let mut scroll_x = if show_placeholder {
+            px(0.0)
+        } else {
+            state.scroll_x.clamp(px(0.0), max_scroll_x)
+        };
+        if !show_placeholder {
+            let caret_disp = state.byte_to_display_offset(state.cursor_offset());
+            let caret_x = line
+                .position_for_index(caret_disp, line_height)
+                .map(|p| p.x)
+                .unwrap_or(px(0.0));
+            let caret_margin = px(4.0).min(visible_w * 0.25);
+            if caret_x < scroll_x {
+                scroll_x = (caret_x - caret_margin).max(px(0.0));
+            } else if caret_x > scroll_x + visible_w - caret_margin {
+                scroll_x = (caret_x - visible_w + caret_margin).clamp(px(0.0), max_scroll_x);
+            }
+        }
 
         let is_focused = state.focus_handle.is_focused(window);
         let mut selection = None;
@@ -1108,13 +1234,17 @@ impl Element for SingleLineTextElement {
                 line.position_for_index(s, line_height),
                 line.position_for_index(e, line_height),
             ) {
-                selection = Some(fill(
-                    Bounds::from_corners(
-                        point(bounds.left() + p1.x, bounds.top()),
-                        point(bounds.left() + p2.x, bounds.top() + line_height),
-                    ),
-                    theme.tint_accent_strong,
-                ));
+                let x1 = (bounds.left() + p1.x - scroll_x).clamp(bounds.left(), bounds.right());
+                let x2 = (bounds.left() + p2.x - scroll_x).clamp(bounds.left(), bounds.right());
+                if x2 > x1 {
+                    selection = Some(fill(
+                        Bounds::from_corners(
+                            point(x1, bounds.top()),
+                            point(x2, bounds.top() + line_height),
+                        ),
+                        theme.tint_accent_strong,
+                    ));
+                }
             }
         } else if is_focused {
             let x = if show_placeholder {
@@ -1125,11 +1255,10 @@ impl Element for SingleLineTextElement {
                     .map(|p| p.x)
                     .unwrap_or(px(0.0))
             };
+            let cx_pos = (bounds.left() + x - scroll_x)
+                .clamp(bounds.left(), (bounds.right() - px(1.5)).max(bounds.left()));
             cursor = Some(fill(
-                Bounds::new(
-                    point(bounds.left() + x, bounds.top()),
-                    size(px(1.5), line_height),
-                ),
+                Bounds::new(point(cx_pos, bounds.top()), size(px(1.5), line_height)),
                 theme.pyrite,
             ));
         }
@@ -1139,6 +1268,7 @@ impl Element for SingleLineTextElement {
             cursor,
             selection,
             line_height,
+            scroll_x,
             show_placeholder,
         }
     }
@@ -1163,10 +1293,10 @@ impl Element for SingleLineTextElement {
             window.paint_quad(sel);
         }
         let line_height = prepaint.line_height;
-        // Clip to the element bounds so long values scroll/clip instead of
-        // overflowing the input box. `paint`'s 4th arg is the clip region.
+        let scroll_x = prepaint.scroll_x;
+        // Clip strictly to the inner bounds and offset horizontally by scroll_x.
         let _ = prepaint.line.paint(
-            bounds.origin,
+            point(bounds.left() - scroll_x, bounds.top()),
             line_height,
             TextAlign::Left,
             Some(bounds),
@@ -1181,6 +1311,7 @@ impl Element for SingleLineTextElement {
         self.input.update(cx, |input, _| {
             input.last_bounds = Some(bounds);
             input.last_line_height = line_height;
+            input.scroll_x = scroll_x;
             input.last_line = if is_placeholder { None } else { Some(line) };
         });
     }
@@ -1191,6 +1322,8 @@ impl Render for StudioTextInput {
         let t = self.theme;
         let is_focused = self.focus_handle.is_focused(window);
         let height = if self.compact { px(26.0) } else { px(32.0) };
+
+        let menu_el = self.context_menu.clone();
 
         div()
             .id(self.id.clone())
@@ -1212,10 +1345,12 @@ impl Render for StudioTextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
+            .min_w_0()
             .h(height)
             .px(px(8.0))
             .rounded(px(if self.compact { RADIUS_2 } else { RADIUS_SM }))
@@ -1228,8 +1363,99 @@ impl Render for StudioTextInput {
             .when(self.monospace, |el| el.font_family(FONT_MONO))
             .text_size(px(if self.compact { 12.0 } else { 12.5 }))
             .line_height(px(18.0))
-            .child(SingleLineTextElement {
-                input: cx.entity().clone(),
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(SingleLineTextElement {
+                        input: cx.entity().clone(),
+                    }),
+            )
+            .when_some(menu_el, |el, menu| el.child(menu))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn studio_text_input_scrolls_horizontally_to_caret_and_clips(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(160.0), px(64.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                register_input_keybindings(cx);
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            StudioTextInput::new(
+                                "test-single-line",
+                                "Type here",
+                                StudioTheme::basalt_dark(),
+                                cx,
+                            )
+                        })
+                    },
+                )
             })
+            .await
+            .expect("open input window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let input = window.root(&mut vcx).expect("input root");
+        let long_token = "x".repeat(200);
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value(long_token.clone(), cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        input.read_with(&vcx, |s, _| {
+            assert!(
+                f32::from(s.scroll_x) > 0.0,
+                "expected horizontal scroll-to-caret > 0 for 200-char token, got {:?}",
+                s.scroll_x
+            );
+            let b = s.last_bounds.expect("input bounds");
+            assert!(
+                f32::from(b.size.width) <= 160.0,
+                "input width overflowed viewport: {:?}",
+                b.size.width
+            );
+            assert!(
+                f32::from(b.size.height) <= 32.0,
+                "single-line input wrapped vertically: {:?}",
+                b.size.height
+            );
+        });
+
+        // Moving caret to start resets horizontal scroll back to 0.
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| s.home(&InputHome, window, cx));
+        });
+        vcx.draw(point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        input.read_with(&vcx, |s, _| {
+            assert!(
+                f32::from(s.scroll_x) <= 0.5,
+                "expected scroll_x near 0 after Home, got {:?}",
+                s.scroll_x
+            );
+        });
     }
 }
