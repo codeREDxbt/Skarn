@@ -328,10 +328,18 @@ impl ToolCallAccumulator {
         name: Option<String>,
         arguments: &str,
     ) {
-        let id = id.filter(|id| !id.is_empty());
-        let name = name.filter(|name| !name.is_empty());
-        if id.is_none() && name.is_none() && arguments.is_empty() {
-            return; // empty trailing fragment
+        let id = id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let name = name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        let slot_exists = self.slots.contains_key(&index);
+        if id.is_none()
+            && name.is_none()
+            && (arguments.is_empty() || (!slot_exists && arguments.trim().is_empty()))
+        {
+            return; // empty/whitespace fragment before call start or empty trailing fragment
         }
         let slot = self.slots.entry(index).or_default();
         if slot.id.is_empty() {
@@ -373,6 +381,132 @@ impl ToolCallAccumulator {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+}
+
+/// Leniently parse and repair a tool call's raw JSON arguments string into a
+/// JSON object map before falling back to a structured self-correction error:
+/// 1. Empty/whitespace-only input becomes `{}`.
+/// 2. Direct JSON parse (also unwrapping double-encoded JSON strings such as
+///    `"{\"path\":\"src/main.rs\"}"` up to depth 3).
+/// 3. Strips accidental markdown code fences (```` ```json ... ``` ````).
+/// 4. Extracts the outermost balanced `{...}` object span around any
+///    leading/trailing non-JSON prose garbage (respecting string literals and
+///    escapes).
+pub fn repair_json_arguments(
+    raw: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+
+    if let Ok(map) = parse_object_or_double_encoded(trimmed) {
+        return Ok(map);
+    }
+
+    let unfenced = strip_markdown_fences(trimmed);
+    let direct_err = match parse_object_or_double_encoded(&unfenced) {
+        Ok(map) => return Ok(map),
+        Err(err) => err,
+    };
+
+    if let Some(span) = extract_outermost_json_object(&unfenced) {
+        if let Ok(map) = parse_object_or_double_encoded(span) {
+            return Ok(map);
+        }
+    }
+
+    // Check raw string for outermost JSON object in case fence stripping truncated it.
+    if let Some(span) = extract_outermost_json_object(trimmed) {
+        if let Ok(map) = parse_object_or_double_encoded(span) {
+            return Ok(map);
+        }
+    }
+
+    Err(direct_err)
+}
+
+fn parse_object_or_double_encoded(
+    input: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut current: serde_json::Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    for _ in 0..3 {
+        match current {
+            serde_json::Value::Object(map) => return Ok(map),
+            serde_json::Value::String(inner) => {
+                let inner_trimmed = inner.trim();
+                if inner_trimmed.is_empty() {
+                    return Ok(serde_json::Map::new());
+                }
+                current = serde_json::from_str(inner_trimmed)
+                    .map_err(|e| format!("double-encoded arguments JSON failed to parse: {e}"))?;
+            }
+            _ => return Err("arguments must be a JSON object".to_owned()),
+        }
+    }
+    Err("arguments exceeded double-encoded JSON unwrapping depth".to_owned())
+}
+
+fn strip_markdown_fences(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        // Strip optional language tag on the opening fence line (e.g. `json`, `JSON`).
+        let body = if let Some(nl) = rest.find('\n') {
+            let lang = rest[..nl].trim();
+            if lang.is_empty()
+                || lang
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                &rest[nl + 1..]
+            } else {
+                rest
+            }
+        } else {
+            rest
+        };
+        let body = body.trim();
+        if let Some(without_close) = body.strip_suffix("```") {
+            return without_close.trim().to_owned();
+        }
+        if let Some(close_idx) = body.rfind("```") {
+            return body[..close_idx].trim().to_owned();
+        }
+        return body.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn extract_outermost_json_object(input: &str) -> Option<&str> {
+    let start = input.find('{')?;
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (rel, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&input[start..=start + rel]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -690,5 +824,51 @@ mod tests {
                 arguments: r#"{"path":"a.rs"}"#.into(),
             }]
         );
+    }
+
+    #[test]
+    fn accumulator_ignores_leading_whitespace_only_argument_chunks() {
+        let mut accumulator = ToolCallAccumulator::new();
+        accumulator.push(0, None, None, "   \n\t  ");
+        assert!(accumulator.is_empty());
+        accumulator.push(
+            0,
+            Some("call_1".into()),
+            Some("read_file".into()),
+            r#"{"path":"a "#,
+        );
+        // Whitespace inside an active JSON argument string MUST be preserved.
+        accumulator.push(0, None, None, " ");
+        accumulator.push(0, None, None, r#"file.rs"}"#);
+        assert_eq!(
+            accumulator.finish(),
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a  file.rs"}"#.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn repair_json_arguments_handles_fences_garbage_and_double_encoding() {
+        let fenced = "```json\n{\"path\":\"src/lib.rs\"}\n```";
+        assert_eq!(
+            repair_json_arguments(fenced).unwrap()["path"],
+            serde_json::json!("src/lib.rs")
+        );
+
+        let wrapped = "Sure! Here are the args: {\"path\":\"src/main.rs\",\"start_line\":1} done.";
+        let parsed = repair_json_arguments(wrapped).unwrap();
+        assert_eq!(parsed["path"], serde_json::json!("src/main.rs"));
+        assert_eq!(parsed["start_line"], serde_json::json!(1));
+
+        let double_encoded = r#""{\"path\":\"Cargo.toml\"}""#;
+        assert_eq!(
+            repair_json_arguments(double_encoded).unwrap()["path"],
+            serde_json::json!("Cargo.toml")
+        );
+
+        assert!(repair_json_arguments("{not valid json").is_err());
     }
 }

@@ -29,7 +29,7 @@ pub mod workflows_host;
 pub mod workflows_process;
 pub mod workspace;
 
-pub use events::{replay_after, AgentsProjection, RuntimeEvent};
+pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestionAnswer};
 pub use sessions::QueuedSteeringNote;
 pub use state::{
     default_reveal_in_file_explorer, validate_provider_base_url, AppSurface, CloseChoice,

@@ -726,6 +726,12 @@ struct ChatSession {
     /// The turn's parked approval (§17.4) — `None` while none is pending.
     /// Consumed exactly once by a matching `AgentDecision`.
     pending_approval: Option<ApprovalDto>,
+    /// Dedicated slot for an interactive user question (`ask_user_question`),
+    /// completely decoupled from binary `Approve / Deny` tool approvals so
+    /// questions and approvals can never race, overwrite, or swallow each other.
+    pending_question: Option<ApprovalDto>,
+    pending_question_card: Option<ApprovalCard>,
+    pending_question_tool_name: Option<String>,
     /// Phase 9b: session-scoped plan mode + todos. Shared with the turn's
     /// `ToolContext`, so tool writes land here and the bootstrap hydrates
     /// them after a reload.
@@ -857,6 +863,9 @@ impl ChatSession {
             messages: Vec::new(),
             active_request: None,
             pending_approval: None,
+            pending_question: None,
+            pending_question_card: None,
+            pending_question_tool_name: None,
             pending_card: None,
             pending_tool_name: None,
             restored_park: false,
@@ -1712,8 +1721,12 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let matches_pending = inner.sessions.values().any(|session| {
-            session.pending_approval.as_ref().is_some_and(|pending| {
+            session.pending_question.as_ref().is_some_and(|pending| {
                 &pending.request_id == request_id && &pending.approval_id == approval_id
+            }) || session.pending_approval.as_ref().is_some_and(|pending| {
+                pending.decision_prompt.is_some()
+                    && &pending.request_id == request_id
+                    && &pending.approval_id == approval_id
             })
         });
         if !matches_pending {
@@ -3596,6 +3609,14 @@ impl SessionEngine {
                     ));
                 }
             }
+            if let Some(question) = &session.pending_question {
+                if key_available {
+                    pending_approvals.push((
+                        session_id.clone(),
+                        scrub_serializable(question.clone(), &keys),
+                    ));
+                }
+            }
         }
         // Prefer the active session's park; otherwise the first in recency
         // order (the pre-9d behaviour).
@@ -3667,7 +3688,7 @@ impl SessionEngine {
                     .active_request
                     .as_ref()
                     .and_then(|id| inner.active.get(id));
-                let approvals = session
+                let mut approvals: Vec<ApprovalNeededDto> = session
                     .pending_approval
                     .as_ref()
                     .map(|approval| {
@@ -3707,6 +3728,44 @@ impl SessionEngine {
                     })
                     .into_iter()
                     .collect();
+                if let Some(question) = session.pending_question.as_ref() {
+                    let (path_or_command, diff_or_input, workflow) = session
+                        .pending_question_card
+                        .as_ref()
+                        .map(approval_body)
+                        .unwrap_or_else(|| (question.summary.clone(), None, None));
+                    let (action_class, risk) = session
+                        .pending_question_card
+                        .as_ref()
+                        .map(|c| pending_card_classification(c, self.trust.is_trusted()))
+                        .map(|(c, r)| (Some(c), Some(r)))
+                        .unwrap_or((None, None));
+                    let question_timeout = self
+                        .question_timeouts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&question.approval_id)
+                        .cloned();
+                    approvals.push(ApprovalNeededDto {
+                        request_id: question.request_id.clone(),
+                        session_id: session_id.clone(),
+                        turn_id: question.turn_id.clone(),
+                        approval_id: question.approval_id.clone(),
+                        tool_name: session
+                            .pending_question_tool_name
+                            .clone()
+                            .unwrap_or_else(|| "ask_user_question".into()),
+                        path_or_command,
+                        diff_or_input,
+                        workflow,
+                        plan: question.plan.clone(),
+                        prompt: question.decision_prompt.clone(),
+                        subagent_id: None,
+                        risk,
+                        action_class,
+                        question_timeout,
+                    });
+                }
                 AgentSessionLiveDto {
                     session_id: session_id.clone(),
                     title: session.title.clone(),
@@ -4550,6 +4609,9 @@ impl SessionEngine {
             session.pending_approval = None;
             session.pending_card = None;
             session.pending_tool_name = None;
+            session.pending_question = None;
+            session.pending_question_card = None;
+            session.pending_question_tool_name = None;
             session.restored_park = false;
         }
         let mut tail = conversation_tail_for_turn(session);
@@ -4849,6 +4911,16 @@ impl SessionEngine {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clear();
+                // Aborting the turn cleanly cancels any parked interactive question
+                // without waiting for the background loop task to drain.
+                if let Some(question) = session.pending_question.take() {
+                    self.question_timeouts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&question.approval_id);
+                }
+                session.pending_question_card = None;
+                session.pending_question_tool_name = None;
             }
         }
         if let Some(active) = inner.active.get(request_id) {
@@ -4942,6 +5014,25 @@ impl SessionEngine {
             decision,
             envelope_session,
             None,
+        )
+    }
+
+    /// Dedicated typed response channel for interactive user questions
+    /// (`ask_user_question`), completely separate from binary tool approvals
+    /// (`Approve / Deny`).
+    pub fn submit_user_question_answer(
+        &self,
+        submission: crate::events::SubmitUserQuestionAnswer,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.agent_decision_with_resolution(
+            &submission.request_id,
+            &submission.question_id,
+            DecisionDto::Answer,
+            submission.session_id,
+            Some(skarn_protocol::AgentDecisionResolutionDto::Question {
+                option_id: submission.option_id,
+                text: submission.text,
+            }),
         )
     }
 
@@ -5118,6 +5209,128 @@ impl SessionEngine {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Dedicated question lane: answers route strictly against `pending_question`,
+        // and non-answer decisions can never accidentally consume or satisfy a question.
+        if decision == DecisionDto::Answer {
+            let Some((session_id, session)) = inner
+                .sessions
+                .iter_mut()
+                .find(|(_, session)| {
+                    session
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|q| &q.request_id == request_id)
+                })
+                .map(|(id, session)| (id.clone(), session))
+            else {
+                // Reject cleanly if caller tried to answer a binary approval card.
+                let targets_approval = inner.sessions.values().any(|session| {
+                    session
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|a| &a.request_id == request_id)
+                });
+                return Err(if targets_approval {
+                    ProtocolErrorDto {
+                        code: "approval_card_mismatch".into(),
+                        message: "A question answer cannot approve this card.".into(),
+                        retryable: false,
+                        ..Default::default()
+                    }
+                } else {
+                    ProtocolErrorDto {
+                        code: "question_not_pending".into(),
+                        message: "No interactive question is pending for this request.".into(),
+                        retryable: false,
+                        ..Default::default()
+                    }
+                });
+            };
+            let pending_turn = session
+                .pending_question
+                .as_ref()
+                .expect("found by pending question")
+                .turn_id
+                .clone();
+            if envelope_session
+                .as_ref()
+                .is_some_and(|owner| owner != &session_id)
+            {
+                return Err(stale_session());
+            }
+            validate_and_consume_approval(
+                &mut session.pending_question,
+                request_id,
+                &session_id,
+                &pending_turn,
+                approval_id,
+                decision,
+            )
+            .map_err(|_| ProtocolErrorDto {
+                code: "approval_mismatch".into(),
+                message: "The answer does not match the pending question.".into(),
+                retryable: false,
+                ..Default::default()
+            })?;
+            session.pending_question_card = None;
+            session.pending_question_tool_name = None;
+            let Ok(loop_id) = Uuid::parse_str(approval_id.as_str()) else {
+                return Err(ProtocolErrorDto {
+                    code: "approval_mismatch".into(),
+                    message: "The question id does not name a pending question.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            };
+            let Some(ActiveRequest::Agent {
+                session_id: owner,
+                decisions,
+                ..
+            }) = inner.active.get(request_id)
+            else {
+                let sid = session_id.clone();
+                drop(inner);
+                self.flush_session(&sid);
+                return Err(ProtocolErrorDto {
+                    code: "approval_expired".into(),
+                    message: "The turn this question belongs to has ended.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            };
+            if envelope_session.is_some_and(|session| session != *owner) {
+                return Err(stale_session());
+            }
+            let result = decisions
+                .send((loop_id, map_decision(decision, answer)))
+                .map_err(|_| ProtocolErrorDto {
+                    code: "approval_expired".into(),
+                    message: "The turn this question belongs to has ended.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            self.question_timeouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(approval_id);
+            drop(inner);
+            self.flush_session(&session_id);
+            return result;
+        }
+        // Reject binary approval decisions that target a pending interactive question id.
+        if inner.sessions.values().any(|session| {
+            session
+                .pending_question
+                .as_ref()
+                .is_some_and(|q| &q.request_id == request_id && &q.approval_id == approval_id)
+        }) {
+            return Err(ProtocolErrorDto {
+                code: "approval_card_mismatch".into(),
+                message: "This card needs a question answer, not an approval decision.".into(),
+                retryable: false,
+                ..Default::default()
+            });
+        }
         // The session whose parked card belongs to this request.
         let Some((session_id, session)) = inner
             .sessions
@@ -5652,8 +5865,16 @@ impl SessionEngine {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&approval.approval_id);
                 }
+                if let Some(question) = session.pending_question.take() {
+                    self.question_timeouts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&question.approval_id);
+                }
                 session.pending_card = None;
                 session.pending_tool_name = None;
+                session.pending_question_card = None;
+                session.pending_question_tool_name = None;
                 session.restored_park = false;
                 if let Some((message_id, text, model_id)) = assistant {
                     push_message(
@@ -5697,6 +5918,30 @@ impl SessionEngine {
                 session.pending_card = Some(card);
                 session.pending_tool_name = Some(tool_name);
                 session.restored_park = false;
+                session.updated_at = skarn_ai::now_millis();
+            }
+        }
+        self.flush_session(session_id);
+    }
+
+    /// Park an interactive user question in its dedicated slot so it never
+    /// overwrites or races with a binary tool approval gate.
+    fn set_pending_question(
+        &self,
+        session_id: &SessionId,
+        question: ApprovalDto,
+        card: ApprovalCard,
+        tool_name: String,
+    ) {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(session) = inner.sessions.get_mut(session_id) {
+                session.pending_question = Some(question);
+                session.pending_question_card = Some(card);
+                session.pending_question_tool_name = Some(tool_name);
                 session.updated_at = skarn_ai::now_millis();
             }
         }
@@ -6317,27 +6562,28 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                     None
                 };
                 // Park before announcing: the single-use slot exists before
-                // the frontend can possibly answer.
-                engine.set_pending_approval(
-                    &session_id,
-                    ApprovalDto {
-                        approval_id: approval_id_dto.clone(),
-                        request_id: request_id.clone(),
-                        turn_id: turn_id.clone(),
-                        session_id: session_id.clone(),
-                        summary: format!("{tool_name} {path_or_command}"),
-                        can_approve_all_this_turn: !matches!(
-                            &card,
-                            ApprovalCard::Plan { .. }
-                                | ApprovalCard::Workflow { .. }
-                                | ApprovalCard::Question(_)
-                        ),
-                        plan,
-                        decision_prompt: prompt.clone(),
-                    },
-                    card.clone(),
-                    tool_name.clone(),
-                );
+                // the frontend can possibly answer. Questions use a dedicated
+                // slot strictly separate from binary tool approvals.
+                let dto = ApprovalDto {
+                    approval_id: approval_id_dto.clone(),
+                    request_id: request_id.clone(),
+                    turn_id: turn_id.clone(),
+                    session_id: session_id.clone(),
+                    summary: format!("{tool_name} {path_or_command}"),
+                    can_approve_all_this_turn: !matches!(
+                        &card,
+                        ApprovalCard::Plan { .. }
+                            | ApprovalCard::Workflow { .. }
+                            | ApprovalCard::Question(_)
+                    ),
+                    plan,
+                    decision_prompt: prompt.clone(),
+                };
+                if matches!(&card, ApprovalCard::Question(_)) {
+                    engine.set_pending_question(&session_id, dto, card.clone(), tool_name.clone());
+                } else {
+                    engine.set_pending_approval(&session_id, dto, card.clone(), tool_name.clone());
+                }
                 log.record_session(
                     FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
                         request_id: request_id.clone(),
@@ -6428,6 +6674,15 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(session) = inner.sessions.get_mut(&session_id) {
                         if session
+                            .pending_question
+                            .as_ref()
+                            .is_some_and(|p| p.approval_id == approval_id_dto)
+                        {
+                            session.pending_question = None;
+                            session.pending_question_card = None;
+                            session.pending_question_tool_name = None;
+                        }
+                        if session
                             .pending_approval
                             .as_ref()
                             .is_some_and(|p| p.approval_id == approval_id_dto)
@@ -6437,7 +6692,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                             session.pending_tool_name = None;
                         }
                     }
-                    log.consume_agent_approval(&approval_id_dto);
+                    log.consume_user_question(&approval_id_dto);
                 } else {
                     engine
                         .question_timeouts

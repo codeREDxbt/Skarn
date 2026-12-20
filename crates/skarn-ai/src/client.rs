@@ -1192,6 +1192,7 @@ impl SkarnClient {
             let mut usage: Option<Usage> = None;
             let mut completion_chars: usize = 0;
             let mut in_reasoning = false;
+            let mut think_splitter = crate::sse::ThinkTagStreamSplitter::new();
             let mut emitted = false;
             let mut saw_finish_reason = false;
 
@@ -1236,11 +1237,24 @@ impl SkarnClient {
                                 continue;
                             }
                             if data == DONE_SENTINEL {
+                                let flushed = think_splitter.flush();
+                                if !flushed.reasoning.is_empty() {
+                                    if !in_reasoning {
+                                        in_reasoning = true;
+                                        let _ =
+                                            send_event(&tx, ChatEvent::Delta("<think>".to_owned()));
+                                    }
+                                    let _ = send_event(&tx, ChatEvent::Delta(flushed.reasoning));
+                                }
                                 if in_reasoning {
                                     let _ = send_event(
                                         &tx,
                                         ChatEvent::Delta("</think>\n\n".to_owned()),
                                     );
+                                }
+                                if !flushed.visible.is_empty() {
+                                    completion_chars += flushed.visible.chars().count();
+                                    let _ = send_event(&tx, ChatEvent::Delta(flushed.visible));
                                 }
                                 let receipt = build_receipt(
                                     &req,
@@ -1315,30 +1329,70 @@ impl SkarnClient {
 
                             if let Some(content) = content_opt {
                                 emitted = true;
-                                if in_reasoning {
-                                    in_reasoning = false;
-                                    send_event(&tx, ChatEvent::Delta("</think>\n\n".to_owned()))?;
-                                }
                                 completion_chars += content.chars().count();
-                                send_event(&tx, ChatEvent::Delta(content.to_owned()))?;
+                                let split = think_splitter.push(content);
+                                if !split.reasoning.is_empty() {
+                                    if !in_reasoning {
+                                        in_reasoning = true;
+                                        send_event(&tx, ChatEvent::Delta("<think>".to_owned()))?;
+                                    }
+                                    send_event(&tx, ChatEvent::Delta(split.reasoning))?;
+                                }
+                                if !split.visible.is_empty() {
+                                    if in_reasoning {
+                                        in_reasoning = false;
+                                        send_event(
+                                            &tx,
+                                            ChatEvent::Delta("</think>\n\n".to_owned()),
+                                        )?;
+                                    }
+                                    send_event(&tx, ChatEvent::Delta(split.visible))?;
+                                }
                             }
 
-                            let Some(delta) = delta else {
-                                continue;
-                            };
-                            if let Some(fragments) = delta.tool_calls.as_deref() {
+                            let delta_fragments = delta.and_then(|d| d.tool_calls.as_deref());
+                            if let Some(fragments) = delta_fragments {
+                                let mut emitted_call_in_chunk = false;
                                 for fragment in fragments {
                                     let function = fragment.function.as_ref();
                                     let arguments = function
                                         .and_then(|function| function.arguments.as_deref())
                                         .unwrap_or_default();
                                     let name = function.and_then(|function| function.name.clone());
-                                    let meaningful =
-                                        fragment.id.as_deref().is_some_and(|id| !id.is_empty())
-                                            || name.as_deref().is_some_and(|name| !name.is_empty())
-                                            || !arguments.is_empty();
+                                    let meaningful = fragment
+                                        .id
+                                        .as_deref()
+                                        .is_some_and(|id| !id.trim().is_empty())
+                                        || name
+                                            .as_deref()
+                                            .is_some_and(|name| !name.trim().is_empty())
+                                        || !arguments.is_empty();
                                     if !meaningful {
                                         continue; // empty trailing fragment
+                                    }
+                                    if !emitted_call_in_chunk {
+                                        emitted_call_in_chunk = true;
+                                        let flushed = think_splitter.flush();
+                                        if !flushed.reasoning.is_empty() {
+                                            if !in_reasoning {
+                                                in_reasoning = true;
+                                                send_event(
+                                                    &tx,
+                                                    ChatEvent::Delta("<think>".to_owned()),
+                                                )?;
+                                            }
+                                            send_event(&tx, ChatEvent::Delta(flushed.reasoning))?;
+                                        }
+                                        if in_reasoning {
+                                            in_reasoning = false;
+                                            send_event(
+                                                &tx,
+                                                ChatEvent::Delta("</think>\n\n".to_owned()),
+                                            )?;
+                                        }
+                                        if !flushed.visible.is_empty() {
+                                            send_event(&tx, ChatEvent::Delta(flushed.visible))?;
+                                        }
                                     }
                                     emitted = true;
                                     send_event(
@@ -1353,6 +1407,38 @@ impl SkarnClient {
                                         },
                                     )?;
                                 }
+                            } else if let Some(complete_calls) = first_choice
+                                .and_then(|c| c.message.as_ref())
+                                .and_then(|m| m.tool_calls.as_deref())
+                            {
+                                // Some gateways emit full `message.tool_calls` on the final SSE frame.
+                                for (idx, call) in complete_calls.iter().enumerate() {
+                                    if call.id.trim().is_empty()
+                                        && call.name.trim().is_empty()
+                                        && call.arguments.is_empty()
+                                    {
+                                        continue;
+                                    }
+                                    if in_reasoning {
+                                        in_reasoning = false;
+                                        send_event(
+                                            &tx,
+                                            ChatEvent::Delta("</think>\n\n".to_owned()),
+                                        )?;
+                                    }
+                                    emitted = true;
+                                    send_event(
+                                        &tx,
+                                        ChatEvent::ToolCallDelta {
+                                            index: idx,
+                                            id: (!call.id.trim().is_empty())
+                                                .then(|| call.id.clone()),
+                                            name: (!call.name.trim().is_empty())
+                                                .then(|| call.name.clone()),
+                                            arguments: call.arguments.clone(),
+                                        },
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1360,8 +1446,20 @@ impl SkarnClient {
             }
 
             if saw_finish_reason {
+                let flushed = think_splitter.flush();
+                if !flushed.reasoning.is_empty() {
+                    if !in_reasoning {
+                        in_reasoning = true;
+                        let _ = send_event(&tx, ChatEvent::Delta("<think>".to_owned()));
+                    }
+                    let _ = send_event(&tx, ChatEvent::Delta(flushed.reasoning));
+                }
                 if in_reasoning {
                     let _ = send_event(&tx, ChatEvent::Delta("</think>\n\n".to_owned()));
+                }
+                if !flushed.visible.is_empty() {
+                    completion_chars += flushed.visible.chars().count();
+                    let _ = send_event(&tx, ChatEvent::Delta(flushed.visible));
                 }
                 let receipt = build_receipt(
                     &req,
@@ -2122,8 +2220,21 @@ struct ToolCallFragment {
 struct FragmentFunction {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt_arguments")]
     arguments: Option<String>,
+}
+
+fn tolerant_opt_arguments<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(text)) => Some(text),
+            Some(other) => Some(other.to_string()),
+        },
+    )
 }
 
 /// Usage block on the final chunk. Absent → chars/4 estimate (RISKS.md §3).
@@ -4437,5 +4548,53 @@ mod tests {
         assert!(messages[3].content.contains("deepseek/deepseek-r1"));
         assert_eq!(messages[4].role, crate::types::Role::User);
         assert_eq!(messages[4].content, "question 2");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_reassembles_split_tool_calls_with_stop_finish_and_split_think_tags() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"nk>checking file</th\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ink>Reading now.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _receipt = client
+            .stream_chat(chat_request(), tx)
+            .await
+            .expect("stream completes cleanly");
+
+        let mut acc = ToolCallAccumulator::new();
+        let mut text = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match &ev {
+                ChatEvent::Delta(d) => text.push_str(d),
+                _ => acc.feed(&ev),
+            }
+        }
+        let calls = acc.finish();
+        assert_eq!(
+            calls.len(),
+            1,
+            "tool calls must be preserved even with finish_reason=stop"
+        );
+        assert_eq!(calls[0].id, "call_s1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(text, "<think>checking file</think>\n\nReading now.");
     }
 }

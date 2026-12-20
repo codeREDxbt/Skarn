@@ -56,7 +56,9 @@ pub use agent::{
     format_subagent_completion, format_tool_activity_ticker, question_answer_result,
     run_subagent_turn, run_subagent_turn_blocking, spawn_child_turn, strip_think_blocks,
 };
-pub use chat_types::{ToolCall, ToolCallAccumulator, ToolCallId, ToolResult, ToolSpec};
+pub use chat_types::{
+    repair_json_arguments, ToolCall, ToolCallAccumulator, ToolCallId, ToolResult, ToolSpec,
+};
 pub use client::{
     apply_catalog_policy, apply_model_policy, classify_failure, extract_http_status,
     handoff_boundary_prompt, inject_handoff_boundary_before_last_user, is_auth_failure, is_timeout,
@@ -80,7 +82,10 @@ pub use reasoning::{
     is_valid_openai_reasoning_effort, normalize_reasoning_effort, resolve_effort_for_capability,
     ProviderKind, ReasoningCapability, ReasoningKind,
 };
-pub use sse::{parse_sse_event, SseEvent, MAX_DATA_FIELD_BYTES};
+pub use sse::{
+    parse_sse_event, split_think_content_safe, SseEvent, ThinkSplitChunk, ThinkTagStreamSplitter,
+    MAX_DATA_FIELD_BYTES,
+};
 pub use types::{
     compute_cost_usd, scrub_image_data_urls, validate_image_attachment, ChatEvent, ChatMessage,
     ChatReceipt, ChatRequest, ImageAttachment, Model, ModelCategory, ModelId, Role, SkarnStatus,

@@ -19,8 +19,8 @@ use gpui::{
     Task, Window,
 };
 use skarn_protocol::{
-    ApprovalNeededDto, DecisionDto, MessageImageAttachmentDto, RiskLevelDto, SessionId,
-    SubagentPolicyDto, SubagentTerminalStatus,
+    ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
+    SessionId, SubagentPolicyDto, SubagentTerminalStatus,
 };
 
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
@@ -87,6 +87,25 @@ pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usi
                             .as_deref()
                             .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
                             || p.steps.iter().any(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+            }
+            TranscriptItem::UserQuestionCard { question, .. } => {
+                question.path_or_command.to_ascii_lowercase().contains(&q)
+                    || question.prompt.as_ref().is_some_and(|p| match p {
+                        DecisionPromptDto::Question {
+                            header,
+                            question: prompt_text,
+                            options,
+                            ..
+                        } => {
+                            header
+                                .as_deref()
+                                .is_some_and(|h| h.to_ascii_lowercase().contains(&q))
+                                || prompt_text.to_ascii_lowercase().contains(&q)
+                                || options
+                                    .iter()
+                                    .any(|o| o.label.to_ascii_lowercase().contains(&q))
+                        }
                     })
             }
         };
@@ -478,6 +497,9 @@ impl TranscriptView {
             }
             Some(TranscriptItem::ApprovalCard { approval, .. }) => {
                 approval.approval_id.as_str().len()
+            }
+            Some(TranscriptItem::UserQuestionCard { question, .. }) => {
+                question.approval_id.as_str().len() + 31
             }
             None => 0,
         }
@@ -1412,12 +1434,147 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    fn render_question_card(
+        &self,
+        question_dto: &ApprovalNeededDto,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (header, prompt_text, options, allow_free_text) = match &question_dto.prompt {
+            Some(DecisionPromptDto::Question {
+                header,
+                question,
+                options,
+                allow_free_text,
+                ..
+            }) => (
+                header.clone().unwrap_or_else(|| "Question".to_string()),
+                question.clone(),
+                options.clone(),
+                *allow_free_text,
+            ),
+            None => (
+                "Question".to_string(),
+                question_dto.path_or_command.clone(),
+                Vec::new(),
+                true,
+            ),
+        };
+        let qid = question_dto.approval_id.as_str().to_string();
+
+        div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(RADIUS_MD))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.pyrite)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(StudioIcon::Spark, 14.0, t.pyrite))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_bright)
+                                    .child(header),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.ink_muted)
+                            .child("Awaiting your answer"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(t.ink_primary)
+                    .child(prompt_text),
+            )
+            .when(!options.is_empty(), |el| {
+                el.child(div().flex().flex_col().gap(px(6.0)).children(
+                    options.into_iter().enumerate().map(|(idx, opt)| {
+                        let dto = question_dto.clone();
+                        let opt_id = opt.id.clone();
+                        let opt_label = opt.label.clone();
+                        let btn_id = format!("question-opt-{qid}-{idx}");
+                        div()
+                            .id(SharedString::from(btn_id))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(t.well)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.submit_user_question_answer(
+                                        &dto,
+                                        Some(opt_id.clone()),
+                                        Some(opt_label.clone()),
+                                        cx,
+                                    );
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_bright)
+                                    .child(opt.label),
+                            )
+                            .when_some(opt.description, |inner, desc| {
+                                inner.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_secondary)
+                                        .child(desc),
+                                )
+                            })
+                    }),
+                ))
+            })
+            .when(allow_free_text, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.ink_muted)
+                        .child("Select an option above or press Stop (Esc) to cancel this turn."),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_approval_card(
         &self,
         approval: &ApprovalNeededDto,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if approval.prompt.is_some() {
+            return self.render_question_card(approval, t, cx);
+        }
         if let Some(plan) = &approval.plan {
             let card = PlanCardData {
                 id: format!("approval-{}", approval.approval_id.as_str()),
@@ -1792,6 +1949,9 @@ impl TranscriptView {
             }
             TranscriptItem::ApprovalCard { approval, .. } => {
                 self.render_approval_card(approval, t, cx)
+            }
+            TranscriptItem::UserQuestionCard { question, .. } => {
+                self.render_question_card(question, t, cx)
             }
         };
 
@@ -2286,6 +2446,214 @@ mod tests {
                 assert_eq!(prose, "Fixed cleanly after relaunch.");
                 assert_eq!(w.interim_narrations, vec![relaunch.to_string()]);
             }
+        }
+    }
+
+    #[gpui::test]
+    async fn final_summary_renders_below_work_summary_in_normal_and_summary_modes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let sid = SessionId::new("sess_hotfix1_final").expect("sid");
+        let req = RequestId::new("req_hotfix1_final").expect("req");
+        let t1 = TurnId::new("t_hf1").expect("t1");
+        let t2 = TurnId::new("t_hf2").expect("t2");
+
+        let mut session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Hotfix 1 Final Answer".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_hf1").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Fix the bug and summarize".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: vec![
+                AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t1.clone(),
+                        call_id: "c_read".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"src/lib.rs"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t1,
+                        call_id: "c_read".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                // Final round has reasoning + visible final summary, plus a non-mutating
+                // todo_write tool call and NO trailing durable message.
+                AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t2.clone(),
+                        message_id: MessageId::new("m_a_hf2").expect("ma"),
+                        sequence: 1,
+                        text: "<think>Verifying all edge cases before finishing.</think>\n\nAll three hotfix items are implemented and passing.".into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 4,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: t2.clone(),
+                        call_id: "c_todo".into(),
+                        tool_name: "todo_write".into(),
+                        args_json: r#"{"todos":[]}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 5,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req,
+                        session_id: sid.clone(),
+                        turn_id: t2,
+                        call_id: "c_todo".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+            ],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+        // Attach a pending interactive question to prove it NEVER becomes a binary ApprovalCard.
+        session.approvals.push(ApprovalNeededDto {
+            request_id: RequestId::new("req_q_hf1").expect("req"),
+            session_id: sid.clone(),
+            turn_id: TurnId::new("t_hf2").expect("turn"),
+            approval_id: skarn_protocol::ApprovalId::new("q_hf1").expect("qid"),
+            tool_name: "ask_user_question".into(),
+            path_or_command: "Which test profile should run?".into(),
+            diff_or_input: None,
+            workflow: None,
+            plan: None,
+            prompt: Some(DecisionPromptDto::Question {
+                header: Some("Test Profile".into()),
+                question: "Which test profile should run?".into(),
+                options: vec![skarn_protocol::QuestionPromptOptionDto {
+                    id: "opt_fast".into(),
+                    label: "Fast unit tests".into(),
+                    description: Some("Runs targeted crates".into()),
+                }],
+                allow_free_text: true,
+                free_text_placeholder: None,
+            }),
+            subagent_id: None,
+            risk: Some(RiskLevelDto::Low),
+            action_class: None,
+            question_timeout: None,
+        });
+
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid_for_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        for mode in [TranscriptViewMode::Normal, TranscriptViewMode::Summary] {
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    b.view_mode = mode;
+                    cx.notify();
+                });
+            });
+            vcx.draw(
+                gpui::point(px(0.0), px(0.0)),
+                gpui::size(px(900.0), px(640.0)),
+                |_, _| gpui::div(),
+            );
+            let items = root.read_with(&vcx, |view, cx| view.current_items(cx).2);
+            assert_eq!(items.len(), 3, "user + assistant + question card");
+            let TranscriptItem::AssistantTurn { work, prose, .. } = &items[1] else {
+                panic!("expected AssistantTurn");
+            };
+            let w = work.as_ref().expect("TurnWorkSummaryData");
+            assert!(
+                w.thought.contains("Verifying all edge cases"),
+                "reasoning should stay inside TurnWorkSummary"
+            );
+            assert!(
+                w.interim_narrations.is_empty(),
+                "final summary must NOT be trapped inside interim_narrations"
+            );
+            assert_eq!(
+                prose, "All three hotfix items are implemented and passing.",
+                "final summary must render visibly below TurnWorkSummary in {mode:?}"
+            );
+            assert!(
+                matches!(items[2], TranscriptItem::UserQuestionCard { .. }),
+                "interactive UserQuestionPrompt must NEVER be misrouted into ApprovalCard"
+            );
         }
     }
 }

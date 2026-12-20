@@ -135,6 +135,275 @@ fn oversized_chunk() -> SkarnError {
     SkarnError::Ai("gateway returned oversized chunk".into())
 }
 
+// ---------------------------------------------------------------------------
+// Streaming `<think>...</think>` / `<thinking>...</thinking>` splitter
+// ---------------------------------------------------------------------------
+
+const THINK_OPEN_TAGS: [&str; 2] = ["<think>", "<thinking>"];
+const THINK_CLOSE_TAGS: [&str; 2] = ["</think>", "</thinking>"];
+
+/// Output of feeding a chunk into [`ThinkTagStreamSplitter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThinkSplitChunk {
+    /// Reasoning delta extracted from inside `<think>...</think>`.
+    pub reasoning: String,
+    /// Visible assistant prose outside thinking tags.
+    pub visible: String,
+}
+
+/// Stateful per-round splitter that separates inline `<think>...</think>` and
+/// `<thinking>...</thinking>` tags (case-insensitive) from visible content even
+/// when tags are split across arbitrary SSE chunk boundaries (e.g. `<thi` + `nk>`
+/// or `</th` + `ink>`).
+///
+/// Construct a fresh instance at the start of every LLM round so `in_think_tag`
+/// is always `false` and a malformed tag in Round 1 can never trap Round 2.
+#[derive(Debug, Clone, Default)]
+pub struct ThinkTagStreamSplitter {
+    in_think_tag: bool,
+    pending: String,
+    active_close_tag: &'static str,
+    saw_visible: bool,
+    saw_close_tag: bool,
+    think_buffer: String,
+    after_last_close: String,
+}
+
+impl ThinkTagStreamSplitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True if the splitter is currently inside an unclosed `<think>` block.
+    pub fn in_think_tag(&self) -> bool {
+        self.in_think_tag
+    }
+
+    /// Feed one content delta and return newly confirmed reasoning and visible
+    /// text slices. Partial tag suffixes are buffered until the next chunk or
+    /// [`Self::flush`].
+    pub fn push(&mut self, chunk: &str) -> ThinkSplitChunk {
+        if chunk.is_empty() {
+            return ThinkSplitChunk::default();
+        }
+        self.pending.push_str(chunk);
+        self.drain(false)
+    }
+
+    /// Flush buffered bytes at stream end or a tool-call boundary.
+    ///
+    /// Safety invariant: if a stream terminates (or transitions to tool calls)
+    /// with an unclosed `<think>` tag and **no** visible content was emitted in
+    /// this round, recover cleanly instead of swallowing the entire reply:
+    /// - If the round contained a `</think>` tag earlier, promote text after
+    ///   the last close tag if non-empty.
+    /// - Otherwise promote the unclosed think buffer as visible prose so a
+    ///   malformed `<think>` never hides the user's answer.
+    pub fn flush(&mut self) -> ThinkSplitChunk {
+        let mut out = self.drain(true);
+        if self.in_think_tag {
+            self.in_think_tag = false;
+            self.active_close_tag = "";
+            if !self.saw_visible && out.visible.trim().is_empty() {
+                let recovered = if self.saw_close_tag && !self.after_last_close.trim().is_empty() {
+                    self.after_last_close.trim().to_owned()
+                } else {
+                    self.think_buffer.trim().to_owned()
+                };
+                if !recovered.is_empty() {
+                    out.visible.push_str(&recovered);
+                    self.saw_visible = true;
+                }
+            }
+        }
+        self.pending.clear();
+        out
+    }
+
+    fn drain(&mut self, flush_all: bool) -> ThinkSplitChunk {
+        let mut out = ThinkSplitChunk::default();
+
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            if !self.in_think_tag {
+                let lower = self.pending.to_ascii_lowercase();
+                if lower.len() != self.pending.len() {
+                    let s = std::mem::take(&mut self.pending);
+                    self.record_visible(&s, &mut out);
+                    break;
+                }
+                if let Some((pos, open_len, close_tag)) = find_earliest_open_tag(&lower) {
+                    if pos > 0 {
+                        let before = self.pending[..pos].to_owned();
+                        self.record_visible(&before, &mut out);
+                    }
+                    self.pending.drain(..pos + open_len);
+                    self.in_think_tag = true;
+                    self.active_close_tag = close_tag;
+                    continue;
+                }
+                // Check for stray close tag (e.g. `</think>` with no matching open).
+                if let Some((pos, close_len)) = find_earliest_close_tag(&lower) {
+                    if pos > 0 {
+                        let before = self.pending[..pos].to_owned();
+                        self.record_visible(&before, &mut out);
+                    }
+                    self.pending.drain(..pos + close_len);
+                    self.saw_close_tag = true;
+                    self.after_last_close.clear();
+                    continue;
+                }
+                let keep = if flush_all {
+                    0
+                } else {
+                    longest_tag_prefix_suffix(&lower, &THINK_OPEN_TAGS)
+                        .max(longest_tag_prefix_suffix(&lower, &THINK_CLOSE_TAGS))
+                };
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len == 0 {
+                    break;
+                }
+                let emit_len = floor_char_boundary(&self.pending, emit_len);
+                if emit_len == 0 {
+                    break;
+                }
+                let piece: String = self.pending.drain(..emit_len).collect();
+                self.record_visible(&piece, &mut out);
+            } else {
+                let lower = self.pending.to_ascii_lowercase();
+                if lower.len() != self.pending.len() {
+                    let s = std::mem::take(&mut self.pending);
+                    self.record_reasoning(&s, &mut out);
+                    break;
+                }
+                let close_tag = if self.active_close_tag.is_empty() {
+                    "</think>"
+                } else {
+                    self.active_close_tag
+                };
+                let close_match = lower
+                    .find(close_tag)
+                    .map(|p| (p, close_tag.len()))
+                    .or_else(|| find_earliest_close_tag(&lower));
+                if let Some((pos, close_len)) = close_match {
+                    if pos > 0 {
+                        let inside = self.pending[..pos].to_owned();
+                        self.record_reasoning(&inside, &mut out);
+                    }
+                    self.pending.drain(..pos + close_len);
+                    self.in_think_tag = false;
+                    self.active_close_tag = "";
+                    self.saw_close_tag = true;
+                    self.after_last_close.clear();
+                    continue;
+                }
+                let keep = if flush_all {
+                    0
+                } else {
+                    longest_tag_prefix_suffix(&lower, &THINK_CLOSE_TAGS)
+                };
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len == 0 {
+                    break;
+                }
+                let emit_len = floor_char_boundary(&self.pending, emit_len);
+                if emit_len == 0 {
+                    break;
+                }
+                let piece: String = self.pending.drain(..emit_len).collect();
+                self.record_reasoning(&piece, &mut out);
+            }
+        }
+
+        out
+    }
+
+    fn record_visible(&mut self, text: &str, out: &mut ThinkSplitChunk) {
+        if !text.trim().is_empty() {
+            self.saw_visible = true;
+        }
+        if self.saw_close_tag {
+            self.after_last_close.push_str(text);
+        }
+        out.visible.push_str(text);
+    }
+
+    fn record_reasoning(&mut self, text: &str, out: &mut ThinkSplitChunk) {
+        self.think_buffer.push_str(text);
+        out.reasoning.push_str(text);
+    }
+}
+
+fn find_earliest_open_tag(lower: &str) -> Option<(usize, usize, &'static str)> {
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for (open, close) in THINK_OPEN_TAGS.iter().zip(THINK_CLOSE_TAGS.iter()) {
+        if let Some(pos) = lower.find(open) {
+            if best.is_none_or(|(b, _, _)| pos < b) {
+                best = Some((pos, open.len(), close));
+            }
+        }
+    }
+    best
+}
+
+fn find_earliest_close_tag(lower: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for close in THINK_CLOSE_TAGS {
+        if let Some(pos) = lower.find(close) {
+            if best.is_none_or(|(b, _)| pos < b) {
+                best = Some((pos, close.len()));
+            }
+        }
+    }
+    best
+}
+
+fn longest_tag_prefix_suffix(lower: &str, tags: &[&str]) -> usize {
+    let mut best = 0usize;
+    let bytes = lower.as_bytes();
+    for tag in tags {
+        let tb = tag.as_bytes();
+        let max_len = bytes.len().min(tb.len().saturating_sub(1));
+        for len in (1..=max_len).rev() {
+            if len <= best {
+                break;
+            }
+            if bytes.ends_with(&tb[..len]) {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Split a completed round's text into `(reasoning, visible)`, safely
+/// recovering content when an unclosed `<think>` tag would otherwise swallow
+/// the entire reply.
+pub fn split_think_content_safe(content: &str) -> (String, String) {
+    let mut splitter = ThinkTagStreamSplitter::new();
+    let first = splitter.push(content);
+    let flushed = splitter.flush();
+    let mut reasoning = first.reasoning;
+    reasoning.push_str(&flushed.reasoning);
+    let mut visible = first.visible;
+    visible.push_str(&flushed.visible);
+    if visible.trim().is_empty() && !reasoning.trim().is_empty() {
+        return (String::new(), reasoning.trim().to_owned());
+    }
+    (reasoning.trim().to_owned(), visible.trim().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +635,58 @@ mod tests {
     #[test]
     fn empty_buffer_is_incomplete() {
         assert!(parse_sse_event(b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn think_splitter_handles_split_tags_across_chunks() {
+        let mut s = ThinkTagStreamSplitter::new();
+        let mut reasoning = String::new();
+        let mut visible = String::new();
+        for chunk in [
+            "<thi",
+            "nk>step 1 ",
+            "plan</th",
+            "ink>\n\nFinal ",
+            "answer.",
+        ] {
+            let out = s.push(chunk);
+            reasoning.push_str(&out.reasoning);
+            visible.push_str(&out.visible);
+        }
+        let tail = s.flush();
+        reasoning.push_str(&tail.reasoning);
+        visible.push_str(&tail.visible);
+        assert_eq!(reasoning, "step 1 plan");
+        assert_eq!(visible, "\n\nFinal answer.");
+    }
+
+    #[test]
+    fn think_splitter_recovers_unclosed_think_when_visible_is_empty() {
+        let mut s = ThinkTagStreamSplitter::new();
+        let out = s.push("<think>Here is the actual final answer with no close tag.");
+        let tail = s.flush();
+        let visible = format!("{}{}", out.visible, tail.visible);
+        assert_eq!(
+            visible,
+            "Here is the actual final answer with no close tag."
+        );
+    }
+
+    #[test]
+    fn fresh_round_splitter_prevents_round1_malformed_think_from_trapping_round2() {
+        let mut r1 = ThinkTagStreamSplitter::new();
+        let _ = r1.push("<think>unclosed reasoning in round 1");
+        assert!(r1.in_think_tag());
+        let _ = r1.flush();
+
+        let mut r2 = ThinkTagStreamSplitter::new();
+        assert!(!r2.in_think_tag());
+        let out = r2.push("Round 2 final answer.");
+        let tail = r2.flush();
+        assert_eq!(
+            format!("{}{}", out.visible, tail.visible),
+            "Round 2 final answer."
+        );
+        assert!(format!("{}{}", out.reasoning, tail.reasoning).is_empty());
     }
 }

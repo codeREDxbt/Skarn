@@ -61,6 +61,9 @@ pub const DENIED_MESSAGE: &str = "user denied this action";
 pub const DEFAULT_QUESTION_TIMEOUT_SECS: u64 = 300;
 /// Tool result recorded into history when a non-destructive Question times out.
 pub const QUESTION_AUTO_CONTINUE_MESSAGE: &str = "Unanswered, auto-continued";
+/// Maximum consecutive invalid-argument errors allowed for the same tool
+/// before aborting the turn to prevent infinite self-correction loops.
+const MAX_CONSECUTIVE_INVALID_ARG_ERRORS: u32 = 3;
 
 /// The loop's hard limits for one turn. The shell builds this from
 /// `settings.agent` (the three §17.3 caps) plus the active model's
@@ -1114,6 +1117,8 @@ where
     let mut latest_usage: Option<LatestRoundUsage> = None;
     let mut is_auth_error = false;
     let mut http_status: Option<u16> = None;
+    let mut last_invalid_arg_tool: Option<String> = None;
+    let mut consecutive_invalid_arg_errors: u32 = 0;
 
     if !input.manifest.is_empty() && model.tool_capability != ToolCapability::Supported {
         let (code, reason) = match model.tool_capability {
@@ -1307,7 +1312,15 @@ where
         };
         turn.cost_usd += round_cost;
         if !round.text.trim().is_empty() {
-            final_message = round.text.clone();
+            // Ensure a fresh per-round think-tag splitter flushes cleanly so a
+            // malformed/unclosed `<think>` tag never swallows the final answer,
+            // and never bleeds into the next round.
+            let (_reasoning, visible) = crate::sse::split_think_content_safe(&round.text);
+            if !visible.trim().is_empty() {
+                final_message = visible;
+            } else {
+                final_message = round.text.clone();
+            }
         }
 
         // --- a tool-free answer ends the turn ----------------------------
@@ -1705,9 +1718,30 @@ where
             };
 
             turn.tools_used += 1;
+            let is_invalid_arg_err = !result.ok
+                && (result.content.starts_with("Invalid arguments for ")
+                    || result.content.contains("Expected schema:"));
+            if is_invalid_arg_err {
+                if last_invalid_arg_tool.as_deref() == Some(call.name.as_str()) {
+                    consecutive_invalid_arg_errors += 1;
+                } else {
+                    last_invalid_arg_tool = Some(call.name.clone());
+                    consecutive_invalid_arg_errors = 1;
+                }
+            } else {
+                last_invalid_arg_tool = None;
+                consecutive_invalid_arg_errors = 0;
+            }
             conversation.push(ChatMessage::tool_result(call.id, result.content.clone()));
             let _ = emit(&events, AgentEvent::ToolResult(result));
             emit_plan_changes(&tools, &mut plan_state, &events);
+            if consecutive_invalid_arg_errors >= MAX_CONSECUTIVE_INVALID_ARG_ERRORS {
+                end = Some(TurnEnd::Failed(format!(
+                    "stopped after {consecutive_invalid_arg_errors} consecutive invalid-argument calls to `{}`",
+                    call.name
+                )));
+                break 'turn;
+            }
         }
         // The batch finished: loop with the grown conversation.
     }
@@ -4197,5 +4231,32 @@ mod tests {
             .any(|m| { m.role == Role::Tool && m.content.contains("GrantExceedsRiskCeiling") }));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn round1_unclosed_think_never_traps_round2_final_answer() {
+        let root = unique_temp_root("unclosed-think-r1-r2");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a.txt content").unwrap();
+
+        let (chat, _) = ScriptedChat::new(vec![
+            tool_round(
+                &[("c1", "read_file", r#"{"path":"a.txt"}"#)],
+                "<think>malformed unclosed thought in round 1",
+                0.0,
+            ),
+            answer_round("Round 2 visible final answer.", 0.0),
+        ]);
+        let ctx = ToolContext::new(&root, router::AgentToolSettings::default());
+        let runner = RouterToolRunner::new(ctx);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_dtx, drx) = mpsc::unbounded_channel();
+
+        let input = TurnInput::new(model(), conversation());
+        let report = run_agent_turn(input, chat, runner, tx, drx).await;
+        assert_eq!(report.end, TurnEnd::Completed);
+        assert_eq!(report.final_message, "Round 2 visible final answer.");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

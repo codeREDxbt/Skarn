@@ -1209,21 +1209,27 @@ pub fn build_project_groups(
     groups
 }
 
-/// Split `<think>...</think>` or `<thinking>...</thinking>` blocks from assistant prose,
-/// including an unclosed trailing `<think>` block while streaming.
-pub fn split_thinking_blocks(content: &str) -> (String, String) {
+/// Split `<think>...</think>` / `<thinking>...</thinking>` blocks (case-insensitive).
+/// When `is_streaming` is `false`, an unclosed `<think>` tag that would otherwise
+/// swallow the entire reply is recovered cleanly as visible prose.
+pub fn split_thinking_blocks_for_turn(content: &str, is_streaming: bool) -> (String, String) {
+    if !is_streaming {
+        return skarn_ai::split_think_content_safe(content);
+    }
     let mut rest = content.trim_start();
     let mut collected = String::new();
     loop {
-        let (open_len, close_tag) = if rest.starts_with("<think>") {
+        let lower = rest.to_ascii_lowercase();
+        let (open_len, close_tag) = if lower.starts_with("<think>") {
             ("<think>".len(), "</think>")
-        } else if rest.starts_with("<thinking>") {
+        } else if lower.starts_with("<thinking>") {
             ("<thinking>".len(), "</thinking>")
         } else {
             break;
         };
         let after_open = &rest[open_len..];
-        if let Some(end_idx) = after_open.find(close_tag) {
+        let after_open_lower = after_open.to_ascii_lowercase();
+        if let Some(end_idx) = after_open_lower.find(close_tag) {
             let block = after_open[..end_idx].trim();
             if !block.is_empty() {
                 if !collected.is_empty() {
@@ -1246,6 +1252,13 @@ pub fn split_thinking_blocks(content: &str) -> (String, String) {
         }
     }
     (collected, rest.to_string())
+}
+
+fn is_finalizing_or_non_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "ask_user_question" | "ask_user" | "todo_write" | "exit_plan_mode" | "plan"
+    )
 }
 
 /// Extract clean reasoning checkpoints from raw thought prose.
@@ -1578,6 +1591,12 @@ pub enum TranscriptItem {
         id: String,
         approval: Box<ApprovalNeededDto>,
     },
+    /// Interactive clarifying question (`ask_user_question`), strictly separated
+    /// from binary `Approve / Deny` approval cards.
+    UserQuestionCard {
+        id: String,
+        question: Box<ApprovalNeededDto>,
+    },
 }
 
 /// Project an `AgentSessionLiveDto` into ordered `TranscriptItem`s with default timing.
@@ -1851,22 +1870,29 @@ pub fn build_transcript_items_with_timings(
 
         // Check if any durable assistant message serves as the canonical final response.
         let durable_final = durable_msgs.last().cloned();
+        let durable_final_prose_nonempty = durable_final.as_ref().is_some_and(|(_, text)| {
+            let (_, prose) = split_thinking_blocks_for_turn(text, is_streaming);
+            !prose.trim().is_empty()
+        });
         let has_durable_final = durable_final.is_some();
 
-        // Pre-compute last tool index and last non-empty prose message index so we can
-        // classify every earlier assistant text block accurately as `interim_narration`.
+        // Pre-compute last non-finalizing tool index and last non-empty prose message index
+        // so finalizing/non-mutating tools (`ask_user_question`, `todo_write`, `exit_plan_mode`,
+        // `plan`) do NOT trap the visible question/message inside `TurnWorkSummary`.
         let mut combined_thought = String::new();
         let mut interim_narrations: Vec<String> = Vec::new();
         let mut timeline_steps: Vec<WorkStep> = Vec::new();
         let mut final_prose = String::new();
 
-        let last_tool_pos = raw_items
-            .iter()
-            .rposition(|it| matches!(it, RawItem::Tool { .. }));
+        let last_non_finalizing_tool_pos = raw_items.iter().rposition(|it| {
+            matches!(it, RawItem::Tool { index } if tools
+                .get(*index)
+                .is_some_and(|t| !is_finalizing_or_non_mutating_tool(&t.tool_name)))
+        });
         let mut parsed_msgs: Vec<(usize, String, String, String)> = Vec::new();
         for (pos, it) in raw_items.iter().enumerate() {
             if let RawItem::Message { msg_id, text } = it {
-                let (thought, prose) = split_thinking_blocks(text);
+                let (thought, prose) = split_thinking_blocks_for_turn(text, is_streaming);
                 parsed_msgs.push((pos, msg_id.clone(), thought, prose));
             }
         }
@@ -1904,9 +1930,11 @@ pub fn build_transcript_items_with_timings(
                         if trimmed_prose.is_empty() {
                             continue;
                         }
-                        let has_later_tool = last_tool_pos.is_some_and(|tp| tp > pos);
+                        let has_later_tool =
+                            last_non_finalizing_tool_pos.is_some_and(|tp| tp > pos);
                         let has_later_msg = last_prose_pos.is_some_and(|mp| mp > pos);
                         let superseded_by_durable = has_durable_final
+                            && durable_final_prose_nonempty
                             && durable_final_id != Some(mid.as_str())
                             && (has_later_tool
                                 || has_later_msg
@@ -1928,7 +1956,7 @@ pub fn build_transcript_items_with_timings(
         // as interim narration and guarantee the final durable reply is the turn's prose.
         if durable_msgs.len() > 1 {
             for (_, text) in &durable_msgs[..durable_msgs.len() - 1] {
-                let (thought, prose) = split_thinking_blocks(text);
+                let (thought, prose) = split_thinking_blocks_for_turn(text, is_streaming);
                 if !thought.trim().is_empty() {
                     if !combined_thought.is_empty() {
                         combined_thought.push_str("\n\n");
@@ -1946,7 +1974,7 @@ pub fn build_transcript_items_with_timings(
             }
         }
         if let Some((_, durable_text)) = durable_final {
-            let (thought, prose) = split_thinking_blocks(&durable_text);
+            let (thought, prose) = split_thinking_blocks_for_turn(&durable_text, is_streaming);
             if !thought.trim().is_empty() && !combined_thought.contains(thought.trim()) {
                 if !combined_thought.is_empty() {
                     combined_thought.push_str("\n\n");
@@ -1958,6 +1986,21 @@ pub fn build_transcript_items_with_timings(
             }
             if !prose.trim().is_empty() {
                 final_prose = prose;
+            }
+        }
+
+        // Strict Final-Answer Invariant: whenever a user turn has completed (or paused
+        // awaiting user input/approval), the last non-empty visible assistant text in
+        // that turn MUST render as top-level prose below `TurnWorkSummary` — never
+        // trapped inside `interim_narrations` or a collapsed thinking/work drawer.
+        if !is_streaming && final_prose.trim().is_empty() {
+            if let Some(promoted) = interim_narrations.pop() {
+                if let Some(idx) = timeline_steps.iter().rposition(
+                    |step| matches!(step, WorkStep::InterimNarration(s) if s == &promoted),
+                ) {
+                    timeline_steps.remove(idx);
+                }
+                final_prose = promoted;
             }
         }
 
@@ -2070,12 +2113,21 @@ pub fn build_transcript_items_with_timings(
         }
     }
 
-    // Hard safety invariant: pending approval cards stay visibly pinned outside drawers.
+    // Hard safety invariant: pending approval cards and interactive user
+    // questions stay visibly pinned outside drawers on separate variants so a
+    // question can never be misrouted into a binary Approve / Deny card.
     for approval in &session.approvals {
-        items.push(TranscriptItem::ApprovalCard {
-            id: format!("approval-{}", approval.approval_id.as_str()),
-            approval: Box::new(approval.clone()),
-        });
+        if approval.prompt.is_some() {
+            items.push(TranscriptItem::UserQuestionCard {
+                id: format!("question-{}", approval.approval_id.as_str()),
+                question: Box::new(approval.clone()),
+            });
+        } else {
+            items.push(TranscriptItem::ApprovalCard {
+                id: format!("approval-{}", approval.approval_id.as_str()),
+                approval: Box::new(approval.clone()),
+            });
+        }
     }
 
     items
@@ -3146,6 +3198,20 @@ impl RuntimeBridge {
                         Some(SoundCue::ApprovalRequired),
                         cx,
                     );
+                    needs_snapshot = true;
+                }
+                RuntimeEvent::UserQuestionPrompt { envelope } => {
+                    self.projection.apply(envelope);
+                    if let FrontendEvent::ApprovalNeeded(q) = &envelope.payload {
+                        let detail = Some(q.path_or_command.clone());
+                        self.push_toast(
+                            ToastTone::Info,
+                            "Question for you",
+                            detail,
+                            Some(SoundCue::ApprovalRequired),
+                            cx,
+                        );
+                    }
                     needs_snapshot = true;
                 }
                 RuntimeEvent::ModelHandoff { envelope }
@@ -4401,6 +4467,14 @@ impl RuntimeBridge {
         decision: DecisionDto,
         cx: &mut Context<Self>,
     ) {
+        if approval.prompt.is_some() {
+            self.last_error = Some(
+                "This prompt is an interactive question and must be answered, not approved/denied."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let env = self.envelope(
             FrontendCommand::AgentDecision {
                 request_id: approval.request_id.clone(),
@@ -4412,6 +4486,33 @@ impl RuntimeBridge {
         );
         let res = self.runtime.dispatch_result(env);
         self.record_result(res);
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    /// Submit an answer on the dedicated interactive question channel
+    /// (`SubmitUserQuestionAnswer`), completely separate from binary approvals.
+    pub fn submit_user_question_answer(
+        &mut self,
+        question: &ApprovalNeededDto,
+        option_id: Option<String>,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let res =
+            self.runtime
+                .submit_user_question_answer(skarn_runtime::SubmitUserQuestionAnswer {
+                    request_id: question.request_id.clone(),
+                    question_id: question.approval_id.clone(),
+                    session_id: Some(question.session_id.clone()),
+                    option_id,
+                    text,
+                });
+        if let Err(err) = res {
+            self.last_error = Some(err.message);
+        } else {
+            self.last_error = None;
+        }
         self.resync_from_runtime();
         cx.notify();
     }

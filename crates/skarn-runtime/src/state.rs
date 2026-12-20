@@ -1666,10 +1666,17 @@ impl EventLog {
 
     pub fn consume_agent_approval(&self, approval_id: &ApprovalId) {
         let _order = self.emit_lock.lock().expect("emit lock");
+        let mut guard = self.agents.lock().expect("agents projection lock");
+        guard.consume_approval(approval_id);
+        guard.consume_question(approval_id);
+    }
+
+    pub fn consume_user_question(&self, question_id: &ApprovalId) {
+        let _order = self.emit_lock.lock().expect("emit lock");
         self.agents
             .lock()
             .expect("agents projection lock")
-            .consume_approval(approval_id);
+            .consume_question(question_id);
     }
 
     /// The bootstrap's `snapshot_sequence`: every event recorded so far.
@@ -3987,6 +3994,16 @@ impl SkarnRuntime {
     }
 
     /// Queue a mid-flight steering note to be injected cleanly before the next agent round.
+    pub fn submit_user_question_answer(
+        &self,
+        answer: crate::events::SubmitUserQuestionAnswer,
+    ) -> Result<(), ProtocolErrorDto> {
+        let question_id = answer.question_id.clone();
+        self.sessions.submit_user_question_answer(answer)?;
+        self.log.consume_user_question(&question_id);
+        Ok(())
+    }
+
     pub fn queue_steering_note(
         &self,
         session_id: &skarn_protocol::SessionId,

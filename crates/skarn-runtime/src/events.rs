@@ -1,12 +1,23 @@
 use skarn_protocol::{
     AgentSessionLiveDto, AgentStateDto, AgentTimelineEntryDto, AgentTimelineEventDto, ApprovalId,
-    ApprovalNeededDto, SessionId, SubagentActivityDto, SubagentPolicyDto, SubagentRunState,
-    SubagentSnapshotDto, SubagentTerminalStatus,
+    ApprovalNeededDto, RequestId, SessionId, SubagentActivityDto, SubagentPolicyDto,
+    SubagentRunState, SubagentSnapshotDto, SubagentTerminalStatus,
 };
 use skarn_protocol::{EventEnvelope, FrontendEvent};
 use std::collections::BTreeMap;
 
 use crate::agents_preferences::AgentPreferences;
+
+/// Dedicated typed payload for submitting an answer to a pending interactive
+/// user question (separate from binary tool `ApprovalNeeded` / `Approve / Deny`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitUserQuestionAnswer {
+    pub request_id: RequestId,
+    pub question_id: ApprovalId,
+    pub session_id: Option<SessionId>,
+    pub option_id: Option<String>,
+    pub text: Option<String>,
+}
 
 /// Shell-agnostic runtime event broadcast to any attached UI shell (Tauri IPC
 /// forwarder, future GPUI entity observers, headless runners).
@@ -28,8 +39,14 @@ pub enum RuntimeEvent {
     AgentStateChanged {
         envelope: EventEnvelope<FrontendEvent>,
     },
-    /// Approval or interactive question update (`ApprovalNeeded`, `QuestionCountdownUpdated`).
+    /// Binary/plan/workflow tool approval request (`ApprovalNeeded` without a question prompt).
     ApprovalRequested {
+        envelope: EventEnvelope<FrontendEvent>,
+    },
+    /// Dedicated interactive user question prompt or countdown update
+    /// (`ask_user_question` / `QuestionCountdownUpdated`), strictly separate
+    /// from binary `Approve / Deny` tool approvals.
+    UserQuestionPrompt {
         envelope: EventEnvelope<FrontendEvent>,
     },
     /// Session creation, deletion, rename, queue, compaction, or chat state update.
@@ -83,9 +100,11 @@ impl RuntimeEvent {
             | FrontendEvent::ChatFailed(_) => Self::TurnDone { envelope },
             FrontendEvent::SessionModelHandedOff(_) => Self::ModelHandoff { envelope },
             FrontendEvent::AgentStateChanged(_) => Self::AgentStateChanged { envelope },
-            FrontendEvent::ApprovalNeeded(_) | FrontendEvent::QuestionCountdownUpdated(_) => {
-                Self::ApprovalRequested { envelope }
+            FrontendEvent::ApprovalNeeded(dto) if dto.prompt.is_some() => {
+                Self::UserQuestionPrompt { envelope }
             }
+            FrontendEvent::QuestionCountdownUpdated(_) => Self::UserQuestionPrompt { envelope },
+            FrontendEvent::ApprovalNeeded(_) => Self::ApprovalRequested { envelope },
             FrontendEvent::AgentSessionRenamed(_)
             | FrontendEvent::AgentQueueChanged(_)
             | FrontendEvent::AgentCompactionFailed(_)
@@ -102,6 +121,7 @@ impl RuntimeEvent {
             | Self::ModelHandoff { envelope }
             | Self::AgentStateChanged { envelope }
             | Self::ApprovalRequested { envelope }
+            | Self::UserQuestionPrompt { envelope }
             | Self::SessionUpdated { envelope }
             | Self::Protocol { envelope } => Some(envelope),
             Self::SubagentStarted { .. }
@@ -118,6 +138,7 @@ impl RuntimeEvent {
             | Self::ModelHandoff { envelope }
             | Self::AgentStateChanged { envelope }
             | Self::ApprovalRequested { envelope }
+            | Self::UserQuestionPrompt { envelope }
             | Self::SessionUpdated { envelope }
             | Self::Protocol { envelope } => Some(envelope),
             Self::SubagentStarted { .. }
@@ -139,6 +160,7 @@ struct SessionProjection {
     timeline: Vec<AgentTimelineEntryDto>,
     state: Option<AgentStateDto>,
     approvals: BTreeMap<ApprovalId, ApprovalNeededDto>,
+    questions: BTreeMap<ApprovalId, ApprovalNeededDto>,
     children: BTreeMap<String, SubagentSnapshotDto>,
 }
 
@@ -147,6 +169,26 @@ impl AgentsProjection {
         for session in self.sessions.values_mut() {
             session.approvals.remove(approval_id);
         }
+    }
+
+    pub fn consume_question(&mut self, question_id: &ApprovalId) {
+        for session in self.sessions.values_mut() {
+            session.questions.remove(question_id);
+        }
+    }
+
+    pub fn pending_questions(&self, session_id: &SessionId) -> Vec<ApprovalNeededDto> {
+        self.sessions
+            .get(session_id)
+            .map(|s| s.questions.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn pending_approvals(&self, session_id: &SessionId) -> Vec<ApprovalNeededDto> {
+        self.sessions
+            .get(session_id)
+            .map(|s| s.approvals.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn apply(&mut self, envelope: &EventEnvelope<FrontendEvent>) {
@@ -206,6 +248,9 @@ impl AgentsProjection {
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
+                session.questions.retain(|_, question| {
+                    question.request_id != dto.request_id || question.subagent_id.is_some()
+                });
                 if let Some(state) = session.state.as_mut() {
                     state.state = skarn_protocol::AgentPhase::Done;
                     state.tool_name = None;
@@ -216,6 +261,9 @@ impl AgentsProjection {
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
+                session.questions.retain(|_, question| {
+                    question.request_id != dto.request_id || question.subagent_id.is_some()
+                });
                 if let Some(state) = session.state.as_mut() {
                     state.state = skarn_protocol::AgentPhase::Done;
                     state.tool_name = None;
@@ -225,6 +273,9 @@ impl AgentsProjection {
             AgentTurnDone(dto) => {
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
+                });
+                session.questions.retain(|_, question| {
+                    question.request_id != dto.request_id || question.subagent_id.is_some()
                 });
                 if let Some(state) = session.state.as_mut() {
                     state.state = skarn_protocol::AgentPhase::Done;
@@ -237,16 +288,22 @@ impl AgentsProjection {
                 None
             }
             ApprovalNeeded(dto) => {
-                session
-                    .approvals
-                    .insert(dto.approval_id.clone(), dto.clone());
+                if dto.prompt.is_some() {
+                    session
+                        .questions
+                        .insert(dto.approval_id.clone(), dto.clone());
+                } else {
+                    session
+                        .approvals
+                        .insert(dto.approval_id.clone(), dto.clone());
+                }
                 None
             }
             QuestionCountdownUpdated(dto) => {
                 if dto.timeout.timed_out {
-                    session.approvals.remove(&dto.approval_id);
-                } else if let Some(approval) = session.approvals.get_mut(&dto.approval_id) {
-                    approval.question_timeout = Some(dto.timeout.clone());
+                    session.questions.remove(&dto.approval_id);
+                } else if let Some(question) = session.questions.get_mut(&dto.approval_id) {
+                    question.question_timeout = Some(dto.timeout.clone());
                 }
                 None
             }
@@ -317,6 +374,9 @@ impl AgentsProjection {
                 session
                     .approvals
                     .retain(|_, approval| approval.subagent_id.as_ref() != Some(&dto.child_id));
+                session
+                    .questions
+                    .retain(|_, question| question.subagent_id.as_ref() != Some(&dto.child_id));
                 None
             }
             SubagentCancelled(dto) => {
@@ -328,6 +388,9 @@ impl AgentsProjection {
                 session
                     .approvals
                     .retain(|_, approval| approval.subagent_id.as_ref() != Some(&dto.child_id));
+                session
+                    .questions
+                    .retain(|_, question| question.subagent_id.as_ref() != Some(&dto.child_id));
                 None
             }
             _ => None,
@@ -353,6 +416,15 @@ impl AgentsProjection {
                         .any(|existing| existing.approval_id == approval.approval_id)
                     {
                         session.approvals.push(approval.clone());
+                    }
+                }
+                for question in projection.questions.values() {
+                    if !session
+                        .approvals
+                        .iter()
+                        .any(|existing| existing.approval_id == question.approval_id)
+                    {
+                        session.approvals.push(question.clone());
                     }
                 }
             }
@@ -566,5 +638,90 @@ mod tests {
             summary: "partial result".into(),
         };
         assert!(finished.envelope().is_none());
+    }
+
+    #[test]
+    fn user_question_prompt_is_decoupled_from_binary_approvals() {
+        let mut projection = AgentsProjection::default();
+        let session_id = SessionId::new("sess_q").unwrap();
+        let req = RequestId::new("req_q").unwrap();
+        let turn_id = TurnId::new("t_q").unwrap();
+        let approval_id = ApprovalId::new("app_1").unwrap();
+        let question_id = ApprovalId::new("q_1").unwrap();
+
+        let approval_env = envelope(
+            1,
+            &session_id,
+            FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
+                request_id: req.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                approval_id: approval_id.clone(),
+                tool_name: "write_file".into(),
+                path_or_command: "src/lib.rs".into(),
+                diff_or_input: Some("+line".into()),
+                workflow: None,
+                plan: None,
+                prompt: None,
+                subagent_id: None,
+                risk: None,
+                action_class: None,
+                question_timeout: None,
+            }),
+        );
+        let question_env = envelope(
+            2,
+            &session_id,
+            FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
+                request_id: req,
+                session_id: session_id.clone(),
+                turn_id,
+                approval_id: question_id.clone(),
+                tool_name: "ask_user_question".into(),
+                path_or_command: "Which option?".into(),
+                diff_or_input: None,
+                workflow: None,
+                plan: None,
+                prompt: Some(skarn_protocol::DecisionPromptDto::Question {
+                    header: Some("Clarify".into()),
+                    question: "Which option?".into(),
+                    options: Vec::new(),
+                    allow_free_text: true,
+                    free_text_placeholder: None,
+                }),
+                subagent_id: None,
+                risk: None,
+                action_class: None,
+                question_timeout: None,
+            }),
+        );
+
+        assert!(matches!(
+            RuntimeEvent::from_envelope(approval_env.clone()),
+            RuntimeEvent::ApprovalRequested { .. }
+        ));
+        assert!(matches!(
+            RuntimeEvent::from_envelope(question_env.clone()),
+            RuntimeEvent::UserQuestionPrompt { .. }
+        ));
+
+        projection.apply(&approval_env);
+        projection.apply(&question_env);
+        assert_eq!(projection.pending_approvals(&session_id).len(), 1);
+        assert_eq!(projection.pending_questions(&session_id).len(), 1);
+
+        // Consuming an approval never swallows a pending question, and vice versa.
+        projection.consume_approval(&approval_id);
+        assert!(projection.pending_approvals(&session_id).is_empty());
+        assert_eq!(projection.pending_questions(&session_id).len(), 1);
+
+        // Pending questions survive hydrate (window re-render / tab switch).
+        let mut sessions = vec![live_session(&session_id)];
+        projection.hydrate(&mut sessions);
+        assert_eq!(sessions[0].approvals.len(), 1);
+        assert_eq!(sessions[0].approvals[0].approval_id, question_id);
+
+        projection.consume_question(&question_id);
+        assert!(projection.pending_questions(&session_id).is_empty());
     }
 }

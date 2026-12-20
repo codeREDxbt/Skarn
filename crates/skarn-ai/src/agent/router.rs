@@ -845,7 +845,35 @@ fn json_schema(
 pub async fn execute_tool(ctx: &ToolContext, call: ToolCall) -> ToolOutcome {
     match route(ctx, &call).await {
         Ok(outcome) => outcome,
-        Err(message) => ToolOutcome::Ready(ToolResult::error(&call.id, message)),
+        Err(message) => {
+            let formatted = format_tool_error_with_schema(&call.name, &message);
+            ToolOutcome::Ready(ToolResult::error(&call.id, formatted))
+        }
+    }
+}
+
+/// Append a compact expected JSON schema hint when an error looks like an
+/// argument parse or schema validation failure so the model can self-correct
+/// cleanly on the next round.
+fn format_tool_error_with_schema(tool: &str, message: &str) -> String {
+    if message.contains("Expected schema:") {
+        return message.to_owned();
+    }
+    let lower = message.to_ascii_lowercase();
+    let is_arg_error = lower.contains("invalid arguments")
+        || lower.contains("arguments for")
+        || lower.contains("arguments must be")
+        || lower.contains("requires a")
+        || lower.contains("parameter `")
+        || lower.contains("needs at least one question");
+    if !is_arg_error {
+        return message.to_owned();
+    }
+    if let Some(spec) = tool_manifest().into_iter().find(|s| s.name == tool) {
+        let schema = serde_json::to_string(&spec.parameters).unwrap_or_else(|_| "{}".to_owned());
+        format!("Invalid arguments for {tool}: {message}. Expected schema: {schema}")
+    } else {
+        message.to_owned()
     }
 }
 
@@ -2471,18 +2499,14 @@ pub fn revise_plan_result(call: &ToolCall) -> ToolResult {
 // Argument parsing (§17.6 — the router's job, not the wire layer's)
 // -----------------------------------------------------------------------------
 
-/// Parse the call's raw arguments JSON into an object. An empty string is
-/// an empty object (a call with no arguments at all).
+/// Parse the call's raw arguments JSON into an object, applying lenient repair
+/// (markdown fence stripping, outermost `{...}` extraction, and double-encoded
+/// JSON string unwrapping) before returning a crisp self-correction error with
+/// the expected schema.
 fn parse_arguments(tool: &str, raw: &str) -> Result<Map<String, Value>, String> {
-    if raw.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    let value: Value = serde_json::from_str(raw)
-        .map_err(|e| format!("invalid arguments JSON for `{tool}`: {e}"))?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("arguments for `{tool}` must be a JSON object"))
+    crate::chat_types::repair_json_arguments(raw).map_err(|e| {
+        format_tool_error_with_schema(tool, &format!("invalid arguments JSON for `{tool}`: {e}"))
+    })
 }
 
 /// Required string parameter (schema-checked, model-visible errors).
@@ -4035,5 +4059,58 @@ mod tests {
             ToolOutcome::Ready(result) => assert!(result.ok),
             other => panic!("expected Ready for todo_write in scratch mode, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn router_repairs_fenced_and_double_encoded_json_and_returns_schema_error_on_malformed() {
+        let dir =
+            std::env::temp_dir().join(format!("skarn-hotfix1-router-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("hello.txt"), "hello world").expect("write");
+        let ctx = ToolContext::new(&dir, AgentToolSettings::default());
+
+        // Markdown-fenced arguments succeed cleanly.
+        match execute_tool(
+            &ctx,
+            call("read_file", "```json\n{\"path\":\"hello.txt\"}\n```"),
+        )
+        .await
+        {
+            ToolOutcome::Ready(res) => {
+                assert!(res.ok, "expected ok, got {}", res.content);
+                assert!(res.content.contains("hello world"));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Double-encoded JSON string arguments succeed cleanly.
+        match execute_tool(&ctx, call("read_file", r#""{\"path\":\"hello.txt\"}""#)).await {
+            ToolOutcome::Ready(res) => {
+                assert!(res.ok, "expected ok, got {}", res.content);
+                assert!(res.content.contains("hello world"));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Malformed JSON returns a crisp structured self-correction error with expected schema.
+        match execute_tool(&ctx, call("read_file", "{path: oops")).await {
+            ToolOutcome::Ready(res) => {
+                assert!(!res.ok);
+                assert!(
+                    res.content.starts_with("Invalid arguments for read_file:"),
+                    "unexpected error: {}",
+                    res.content
+                );
+                assert!(
+                    res.content.contains("Expected schema:"),
+                    "expected schema hint in {}",
+                    res.content
+                );
+                assert!(res.content.contains("\"path\""));
+            }
+            other => panic!("expected Ready error result, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
