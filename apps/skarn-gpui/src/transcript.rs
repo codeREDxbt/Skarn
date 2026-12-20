@@ -26,6 +26,7 @@ use skarn_protocol::{
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{parse_markdown, render_markdown_blocks};
+use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
     build_transcript_items_with_timings, extract_structured_plan,
     extract_subagent_id_from_tool_result, leaf_filename, now_unix_ms, parse_spawn_subagent_args,
@@ -126,6 +127,7 @@ pub struct TranscriptView {
     expanded_turns: HashSet<String>,
     image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
+    question_cards: HashMap<String, Entity<QuestionCardView>>,
     search_open: bool,
     search_query: String,
     search_matches: Vec<usize>,
@@ -209,6 +211,7 @@ impl TranscriptView {
             expanded_turns: HashSet::new(),
             image_cache: HashMap::new(),
             copied_key: None,
+            question_cards: HashMap::new(),
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -1435,145 +1438,34 @@ impl TranscriptView {
     }
 
     fn render_question_card(
-        &self,
+        &mut self,
         question_dto: &ApprovalNeededDto,
-        t: StudioTheme,
+        step_index: usize,
+        step_total: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (header, prompt_text, options, allow_free_text) = match &question_dto.prompt {
-            Some(DecisionPromptDto::Question {
-                header,
-                question,
-                options,
-                allow_free_text,
-                ..
-            }) => (
-                header.clone().unwrap_or_else(|| "Question".to_string()),
-                question.clone(),
-                options.clone(),
-                *allow_free_text,
-            ),
-            None => (
-                "Question".to_string(),
-                question_dto.path_or_command.clone(),
-                Vec::new(),
-                true,
-            ),
-        };
         let qid = question_dto.approval_id.as_str().to_string();
-
-        div()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(RADIUS_MD))
-            .bg(t.elevated)
-            .border_1()
-            .border_color(t.pyrite)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icon(StudioIcon::Spark, 14.0, t.pyrite))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_bright)
-                                    .child(header),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(t.ink_muted)
-                            .child("Awaiting your answer"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .line_height(px(19.0))
-                    .text_color(t.ink_primary)
-                    .child(prompt_text),
-            )
-            .when(!options.is_empty(), |el| {
-                el.child(div().flex().flex_col().gap(px(6.0)).children(
-                    options.into_iter().enumerate().map(|(idx, opt)| {
-                        let dto = question_dto.clone();
-                        let opt_id = opt.id.clone();
-                        let opt_label = opt.label.clone();
-                        let btn_id = format!("question-opt-{qid}-{idx}");
-                        div()
-                            .id(SharedString::from(btn_id))
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(t.well)
-                            .border_1()
-                            .border_color(t.grid_minor)
-                            .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| {
-                                    b.submit_user_question_answer(
-                                        &dto,
-                                        Some(opt_id.clone()),
-                                        Some(opt_label.clone()),
-                                        cx,
-                                    );
-                                });
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink_bright)
-                                    .child(opt.label),
-                            )
-                            .when_some(opt.description, |inner, desc| {
-                                inner.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(t.ink_secondary)
-                                        .child(desc),
-                                )
-                            })
-                    }),
-                ))
+        let card = self
+            .question_cards
+            .entry(qid)
+            .or_insert_with(|| {
+                let bridge = self.bridge.clone();
+                let dto = question_dto.clone();
+                cx.new(|cx| QuestionCardView::new(bridge, dto, step_index, step_total, cx))
             })
-            .when(allow_free_text, |el| {
-                el.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(t.ink_muted)
-                        .child("Select an option above or press Stop (Esc) to cancel this turn."),
-                )
-            })
-            .into_any_element()
+            .clone();
+        card.update(cx, |view, _| view.set_step_position(step_index, step_total));
+        card.into_any_element()
     }
 
     fn render_approval_card(
-        &self,
+        &mut self,
         approval: &ApprovalNeededDto,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if approval.prompt.is_some() {
-            return self.render_question_card(approval, t, cx);
+            return self.render_question_card(approval, 0, 1, cx);
         }
         if let Some(plan) = &approval.plan {
             let card = PlanCardData {
@@ -1951,7 +1843,26 @@ impl TranscriptView {
                 self.render_approval_card(approval, t, cx)
             }
             TranscriptItem::UserQuestionCard { question, .. } => {
-                self.render_question_card(question, t, cx)
+                let (step_idx, step_total) = self
+                    .current_items(cx)
+                    .2
+                    .iter()
+                    .filter_map(|it| match it {
+                        TranscriptItem::UserQuestionCard { question: q, .. } => {
+                            Some(q.approval_id.as_str().to_string())
+                        }
+                        _ => None,
+                    })
+                    .enumerate()
+                    .fold((0, 0), |(found, count), (i, id)| {
+                        let next_found = if id == question.approval_id.as_str() {
+                            i
+                        } else {
+                            found
+                        };
+                        (next_found, count + 1)
+                    });
+                self.render_question_card(question, step_idx, step_total.max(1), cx)
             }
         };
 
@@ -2159,6 +2070,12 @@ impl Render for TranscriptView {
 
         let search_open = self.search_open;
         let search_bar = search_open.then(|| self.render_search_bar(t, cx));
+        let answered_receipts = self.bridge.read_with(cx, |b, _| {
+            b.active_session_id
+                .as_ref()
+                .map(|sid| b.answered_questions_for_session(sid).to_vec())
+                .unwrap_or_default()
+        });
 
         div()
             .relative()
@@ -2170,14 +2087,47 @@ impl Render for TranscriptView {
             .flex_row()
             .overflow_hidden()
             .child(
-                list(self.list_state.clone(), move |ix, _window, cx| {
-                    let Some(item) = items_for_render.get(ix) else {
-                        return div().into_any_element();
-                    };
-                    list_entity.update(cx, |view, cx| view.render_item(ix, item, mode, t, cx))
-                })
-                .flex_1()
-                .h_full(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        list(self.list_state.clone(), move |ix, _window, cx| {
+                            let Some(item) = items_for_render.get(ix) else {
+                                return div().into_any_element();
+                            };
+                            list_entity
+                                .update(cx, |view, cx| view.render_item(ix, item, mode, t, cx))
+                        })
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    )
+                    .when(!answered_receipts.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .id("transcript-question-receipts")
+                                .w_full()
+                                .flex_shrink_0()
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .px(px(24.0))
+                                .py(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(5.0))
+                                .children(answered_receipts.into_iter().map(|receipt| {
+                                    div()
+                                        .w_full()
+                                        .max_w(px(820.0))
+                                        .child(render_answered_receipt(&receipt, t))
+                                })),
+                        )
+                    }),
             )
             .when_some(search_bar, |el, bar| el.child(bar))
             .when(show_scrollbar, |el| {

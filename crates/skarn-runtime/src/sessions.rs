@@ -4584,9 +4584,20 @@ impl SessionEngine {
         );
         // Mode and model are durable session facts. Full access is not: the
         // flag lives only in this `ChatSession` and is reset on switch/new.
+        // Hard trust gate: untrusted workspaces can NEVER run AutoEdit or FullAccess.
+        let effective_mode = if has_workspace
+            && !self.trust.is_trusted()
+            && matches!(
+                payload.mode,
+                AgentModeDto::AutoEdit | AgentModeDto::FullAccess
+            ) {
+            AgentModeDto::AskBeforeChanges
+        } else {
+            payload.mode
+        };
         session.model = Some(model.id.clone());
-        session.mode = persist_mode(payload.mode);
-        session.auto_approve = matches!(payload.mode, AgentModeDto::FullAccess);
+        session.mode = persist_mode(effective_mode);
+        session.auto_approve = matches!(effective_mode, AgentModeDto::FullAccess);
         session.durable = true;
         session.updated_at = skarn_ai::now_millis();
         if session.project_path.is_none() && project_meta.0.is_some() {
@@ -4663,7 +4674,7 @@ impl SessionEngine {
         if let Some(ev) = transition.recorded_event {
             self.persist_and_emit_handoff(&log, &payload.session_id, &ev, Some(request_id.clone()));
         }
-        let perm_mode = permission_mode_from_dto(payload.mode);
+        let perm_mode = permission_mode_from_dto(effective_mode);
         let effective_local_only = self.trust.effective_local_only();
         let _ = RulesBoundaryPolicy::enforce_immutable_frame(
             perm_mode,
@@ -4699,7 +4710,7 @@ impl SessionEngine {
         let cancel_token = DecisionCancelToken::new();
         let mut input = TurnInput::new(model.clone(), conversation)
             .with_caps(caps.clone())
-            .with_manifest(manifest_for(payload.mode))
+            .with_manifest(manifest_for(effective_mode))
             .with_permission_mode(perm_mode)
             .with_question_timeout_secs(skarn_ai::DEFAULT_QUESTION_TIMEOUT_SECS)
             .with_cancel_token(cancel_token.clone())
@@ -10950,6 +10961,7 @@ mod tests {
         let state = DesktopState::with_settings(gateway_settings(server.uri()));
         seed_supported_test_model(&state);
         state.sessions().set_workspace_root(Some(root.clone()));
+        state.sessions().live_trust().set_trusted(true);
 
         let mut command = send_agent("agent-auto", "session-auto", "append a line");
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
@@ -13686,6 +13698,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
             request.mode = AgentModeDto::AutoEdit;
         }
+        state.trust_workspace(&root).expect("trust workspace");
         state
             .dispatch(envelope(&state, command))
             .expect("send_agent");
@@ -13765,6 +13778,7 @@ mod tests {
         let server = mock_gateway(rounds, false);
         settings.skarn.base_url = server.uri();
         settings.agent.workspace_trusted = true;
+        settings.trust_workspace(&root);
         write_settings_file(&settings_path, &settings);
 
         let state = desktop_with_settings_path(settings_path.clone());
@@ -13935,6 +13949,7 @@ mod tests {
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
             request.mode = AgentModeDto::AutoEdit;
         }
+        state.trust_workspace(&root).expect("trust workspace");
         state
             .dispatch(envelope(&state, command))
             .expect("send checkpoint turn");

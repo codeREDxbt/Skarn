@@ -1088,9 +1088,12 @@ impl Element for SingleLineTextElement {
             strikethrough: None,
         };
         let runs = if len > 0 { vec![run] } else { Vec::new() };
+        // Constrain shaping to the element width so the cursor/selection math
+        // stays inside the box; overflow is clipped at paint time.
+        let wrap_width = (bounds.size.width - px(2.0)).max(px(40.0));
         let shaped = window
             .text_system()
-            .shape_text(display.into(), font_size, &runs, None, None)
+            .shape_text(display.into(), font_size, &runs, Some(wrap_width), None)
             .unwrap_or_default();
         let line = shaped.into_iter().next().unwrap_or_default();
 
@@ -1160,6 +1163,8 @@ impl Element for SingleLineTextElement {
             window.paint_quad(sel);
         }
         let line_height = prepaint.line_height;
+        // Clip to the element bounds so long values scroll/clip instead of
+        // overflowing the input box. `paint`'s 4th arg is the clip region.
         let _ = prepaint.line.paint(
             bounds.origin,
             line_height,

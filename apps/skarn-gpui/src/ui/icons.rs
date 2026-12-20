@@ -56,10 +56,12 @@ pub enum StudioIcon {
     Mobile,
     Image,
     PopOut,
+    Bolt,
+    Question,
 }
 
 impl StudioIcon {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 49] = [
         Self::Emblem,
         Self::Sidebar,
         Self::Search,
@@ -107,6 +109,8 @@ impl StudioIcon {
         Self::Mobile,
         Self::Image,
         Self::PopOut,
+        Self::Bolt,
+        Self::Question,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -158,6 +162,8 @@ impl StudioIcon {
             Self::Mobile => "icons/mobile.svg",
             Self::Image => "icons/image.svg",
             Self::PopOut => "icons/pop-out.svg",
+            Self::Bolt => "icons/bolt.svg",
+            Self::Question => "icons/question.svg",
         }
     }
 
@@ -210,6 +216,8 @@ impl StudioIcon {
             Self::Mobile => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.8" y="1.8" width="6.4" height="12.4" rx="1.2"/><path d="M 7.1 12.1 L 8.9 12.1"/></svg>"##,
             Self::Image => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.2"/><circle cx="5.5" cy="6" r="1.2"/><path d="M 2.5 11.5 L 6.2 7.8 L 9 10.6 L 11 8.6 L 13.5 11.5"/></svg>"##,
             Self::PopOut => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 9.5 2.5 L 13.5 2.5 L 13.5 6.5"/><path d="M 7 9 L 13.5 2.5"/><path d="M 12 9 L 12 12.5 C 12 13.05 11.55 13.5 11 13.5 L 3.5 13.5 C 2.95 13.5 2.5 13.05 2.5 12.5 L 2.5 5 C 2.5 4.45 2.95 4 3.5 4 L 7 4"/></svg>"##,
+            Self::Bolt => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 9 1.5 L 3.2 9 L 7.8 9 L 6.8 14.5 L 12.8 7 L 8.2 7 L 9 1.5 Z"/></svg>"##,
+            Self::Question => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="M 6.1 6.3 C 6.1 5.1 7 4.4 8.1 4.4 C 9.2 4.4 10 5.1 10 6.1 C 10 7.1 9 7.5 8.2 8 C 8 8.2 8 8.5 8 9"/><circle cx="8" cy="11.2" r="0.8" fill="currentColor" stroke="none"/></svg>"##,
         }
     }
 }

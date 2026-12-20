@@ -13,6 +13,7 @@ mod image_preview_window;
 mod inspector_pane;
 mod live_browser;
 mod markdown;
+mod question_card;
 mod runtime_bridge;
 mod settings_modal;
 mod sidebar;
@@ -777,6 +778,90 @@ impl Render for AgentsWindow {
             .flex_col()
             .overflow_hidden()
             .child(self.titlebar.clone())
+            .when_some(
+                self.bridge.read(cx).should_show_trust_banner().then(|| {
+                    self.bridge.read(cx).active_project().map(|p| p.root)
+                }).flatten(),
+                |el, root| {
+                    let bridge_trust = self.bridge.clone();
+                    let bridge_stay = self.bridge.clone();
+                    let detail = gpui::SharedString::from(format!(
+                        "{root} — auto-edits, shell commands, workflows, and LSP auto-spawn stay restricted until trusted."
+                    ));
+                    let actions = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("workspace-trust-stay-readonly")
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.grid_major)
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_primary)
+                                .on_click(move |_, _, cx| {
+                                    bridge_stay.update(cx, |b, cx| {
+                                        b.stay_readonly_for_active_workspace(cx);
+                                    });
+                                })
+                                .child("Stay Read-Only"),
+                        )
+                        .child(
+                            div()
+                                .id("workspace-trust-confirm")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(t.pyrite)
+                                .border_1()
+                                .border_color(t.pyrite)
+                                .hover(|s| s.opacity(0.92))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.pyrite_ink)
+                                .on_click(move |_, _, cx| {
+                                    bridge_trust.update(cx, |b, cx| {
+                                        b.trust_active_workspace(cx);
+                                    });
+                                })
+                                .child(crate::ui::icon(
+                                    crate::ui::StudioIcon::Shield,
+                                    12.0,
+                                    t.pyrite_ink,
+                                ))
+                                .child("Trust Workspace"),
+                        )
+                        .into_any_element();
+                    el.child(
+                        div()
+                            .id("workspace-trust-banner")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .child(StudioCallout::render(
+                                t,
+                                CalloutTone::Warn,
+                                "Untrusted workspace",
+                                Some(detail),
+                                Some(actions),
+                            )),
+                    )
+                },
+            )
             .when_some(last_error, |el, err| {
                 el.child(
                     div()

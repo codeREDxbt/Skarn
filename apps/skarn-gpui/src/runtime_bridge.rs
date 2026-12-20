@@ -811,6 +811,17 @@ pub struct RecentWorkspaceEntry {
     pub path: String,
     pub name: String,
     pub is_active: bool,
+    pub is_trusted: bool,
+}
+
+/// Collapsed read-only Q&A receipt preserved after a `QuestionCard` is answered or skipped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnsweredQuestionReceipt {
+    pub question_id: String,
+    pub header: Option<String>,
+    pub question: String,
+    pub answer: String,
+    pub skipped: bool,
 }
 
 /// Test/host hook overriding the OS folder picker dialog.
@@ -2613,6 +2624,8 @@ pub struct RuntimeBridge {
     pub work_mode: ComposerWorkMode,
     pub approved_plan_ids: HashSet<String>,
     pub steering_notes: HashMap<SessionId, Vec<SteeringNote>>,
+    pub trust_banner_dismissed_for: Option<String>,
+    pub answered_questions: HashMap<SessionId, Vec<AnsweredQuestionReceipt>>,
     pub last_error: Option<String>,
 
     // Dual-window IDE workbench state (shared across AgentsWindow & EditorWindow)
@@ -2933,6 +2946,8 @@ impl RuntimeBridge {
             Task::ready(())
         };
 
+        let permission_mode = runtime.effective_permission_mode();
+
         Self {
             runtime,
             gpui_prefs_path,
@@ -2956,10 +2971,12 @@ impl RuntimeBridge {
             is_provider_connecting: false,
             provider_feedback: None,
             selected_model_id,
-            permission_mode: AgentModeDto::AskBeforeChanges,
+            permission_mode,
             work_mode: ComposerWorkMode::Build,
             approved_plan_ids: HashSet::new(),
             steering_notes: HashMap::new(),
+            trust_banner_dismissed_for: None,
+            answered_questions: HashMap::new(),
             last_error: None,
             file_tree,
             open_buffers,
@@ -4226,9 +4243,140 @@ impl RuntimeBridge {
         cx.notify();
     }
 
-    pub fn set_permission_mode(&mut self, mode: AgentModeDto, cx: &mut Context<Self>) {
-        self.permission_mode = mode;
+    /// Attempt to set the active workspace permission mode (live + persisted).
+    /// Returns `false` if blocked by the workspace trust gate (`Untrusted` or `Scratch`
+    /// when selecting `AutoEdit` / `FullAccess`).
+    pub fn set_permission_mode(&mut self, mode: AgentModeDto, cx: &mut Context<Self>) -> bool {
+        match self.runtime.set_permission_mode(mode) {
+            Ok(applied) => {
+                self.permission_mode = applied;
+                self.last_error = None;
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Warn,
+                    "Workspace trust required",
+                    Some(err.message),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn is_path_trusted(&self, path: &str) -> bool {
+        let clean = skarn_fs::strip_verbatim_prefix(path.trim()).into_owned();
+        if clean.is_empty() {
+            return false;
+        }
+        self.runtime.is_workspace_trusted(Path::new(&clean))
+    }
+
+    pub fn is_active_workspace_trusted(&self) -> bool {
+        let Some(proj) = self.active_project() else {
+            return false;
+        };
+        self.runtime.is_workspace_trusted(Path::new(&proj.root))
+    }
+
+    pub fn should_show_trust_banner(&self) -> bool {
+        let Some(proj) = self.active_project() else {
+            return false;
+        };
+        if self.runtime.is_workspace_trusted(Path::new(&proj.root)) {
+            return false;
+        }
+        let key = project_key(Some(&proj.root));
+        self.trust_banner_dismissed_for.as_deref() != Some(key.as_str())
+    }
+
+    pub fn trust_active_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(proj) = self.active_project() {
+            self.trust_workspace_path(&proj.root, cx);
+        }
+    }
+
+    pub fn trust_workspace_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let clean = skarn_fs::strip_verbatim_prefix(path.trim()).into_owned();
+        if clean.is_empty() {
+            return;
+        }
+        match self.runtime.trust_workspace(Path::new(&clean)) {
+            Ok(snapshot) => {
+                self.bootstrap = snapshot;
+                let key = project_key(Some(&clean));
+                if self.trust_banner_dismissed_for.as_deref() == Some(key.as_str()) {
+                    self.trust_banner_dismissed_for = None;
+                }
+                self.permission_mode = self.runtime.effective_permission_mode();
+                self.last_error = None;
+                self.push_toast(ToastTone::Ok, "Workspace trusted", Some(clean), None, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+            }
+        }
+        self.resync_from_runtime();
         cx.notify();
+    }
+
+    pub fn revoke_workspace_trust_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let clean = skarn_fs::strip_verbatim_prefix(path.trim()).into_owned();
+        if clean.is_empty() {
+            return;
+        }
+        match self.runtime.revoke_workspace_trust(Path::new(&clean)) {
+            Ok(snapshot) => {
+                self.bootstrap = snapshot;
+                self.trust_banner_dismissed_for = None;
+                self.permission_mode = self.runtime.effective_permission_mode();
+                self.last_error = None;
+                self.push_toast(
+                    ToastTone::Info,
+                    "Workspace trust revoked",
+                    Some(clean),
+                    None,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+            }
+        }
+        self.resync_from_runtime();
+        cx.notify();
+    }
+
+    pub fn stay_readonly_for_active_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(proj) = self.active_project() {
+            self.trust_banner_dismissed_for = Some(project_key(Some(&proj.root)));
+        }
+        let _ = self.runtime.set_permission_mode(AgentModeDto::ReadOnly);
+        self.permission_mode = AgentModeDto::ReadOnly;
+        cx.notify();
+    }
+
+    pub fn pending_question_count(&self, session_id: &SessionId) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|s| &s.session_id == session_id)
+            .map(|s| s.approvals.iter().filter(|a| a.prompt.is_some()).count())
+            .unwrap_or(0)
+    }
+
+    pub fn answered_questions_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> &[AnsweredQuestionReceipt] {
+        self.answered_questions
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn set_work_mode(&mut self, mode: ComposerWorkMode, cx: &mut Context<Self>) {
@@ -4499,6 +4647,48 @@ impl RuntimeBridge {
         text: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.submit_user_question_inner(question, option_id, text, false, cx);
+    }
+
+    /// Skip/dismiss a pending interactive question without Approve/Deny language,
+    /// recording a quiet skipped Q&A receipt in the session history.
+    pub fn skip_user_question(&mut self, question: &ApprovalNeededDto, cx: &mut Context<Self>) {
+        self.submit_user_question_inner(
+            question,
+            None,
+            Some("Skipped by user".to_string()),
+            true,
+            cx,
+        );
+    }
+
+    fn submit_user_question_inner(
+        &mut self,
+        question: &ApprovalNeededDto,
+        option_id: Option<String>,
+        text: Option<String>,
+        skipped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let display_answer = match (&text, &option_id) {
+            (Some(t), _) if !t.trim().is_empty() => t.trim().to_string(),
+            (_, Some(id)) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => {
+                if skipped {
+                    "Skipped".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let (header, prompt_text) = match &question.prompt {
+            Some(skarn_protocol::DecisionPromptDto::Question {
+                header,
+                question: q,
+                ..
+            }) => (header.clone(), q.clone()),
+            None => (None, question.path_or_command.clone()),
+        };
         let res =
             self.runtime
                 .submit_user_question_answer(skarn_runtime::SubmitUserQuestionAnswer {
@@ -4512,6 +4702,20 @@ impl RuntimeBridge {
             self.last_error = Some(err.message);
         } else {
             self.last_error = None;
+            let qid = question.approval_id.as_str().to_string();
+            let entry = self
+                .answered_questions
+                .entry(question.session_id.clone())
+                .or_default();
+            if !entry.iter().any(|r| r.question_id == qid) {
+                entry.push(AnsweredQuestionReceipt {
+                    question_id: qid,
+                    header,
+                    question: prompt_text,
+                    answer: display_answer,
+                    skipped,
+                });
+            }
         }
         self.resync_from_runtime();
         cx.notify();
@@ -4669,10 +4873,12 @@ impl RuntimeBridge {
                 .filter(|n| !n.is_empty() && *n != "No workspace open")
                 .map(str::to_string)
                 .unwrap_or_else(|| skarn_settings::project_basename(Path::new(&clean)));
+            let is_trusted = self.runtime.is_workspace_trusted(Path::new(&clean));
             out.push(RecentWorkspaceEntry {
                 is_active: active_key.as_deref() == Some(key.as_str()),
                 path: clean,
                 name,
+                is_trusted,
             });
         };
         for p in &self.recent_workspaces {
@@ -4854,7 +5060,9 @@ impl RuntimeBridge {
         self.diffs.clear();
         self.agents_selected_diff = None;
         self.git_feedback = None;
+        self.trust_banner_dismissed_for = None;
         self.resync_from_runtime();
+        self.permission_mode = self.runtime.effective_permission_mode();
         if ok {
             if let Some(ws_root) = self.workspace_root().map(str::to_string) {
                 self.record_recent_workspace(&ws_root);
@@ -4881,7 +5089,9 @@ impl RuntimeBridge {
         self.git_entries.clear();
         self.git_branch = None;
         self.git_is_repo = false;
+        self.trust_banner_dismissed_for = None;
         self.resync_from_runtime();
+        self.permission_mode = self.runtime.effective_permission_mode();
         if ok {
             self.last_workspace = None;
             self.save_gpui_preferences();

@@ -178,6 +178,11 @@ pub struct Settings {
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
 
+    /// Hotfix 2: Normalized workspace folders explicitly trusted by the user
+    /// (canonicalized with any Windows `\\?\` verbatim prefix stripped).
+    #[serde(default)]
+    pub trusted_workspaces: Vec<PathBuf>,
+
     /// Phase 1A: Boot startup surface preference (`editor_split` default).
     #[serde(default)]
     pub startup_mode: StartupMode,
@@ -539,6 +544,10 @@ pub struct AgentSettings {
     /// risk is stripped on load (`GrantExceedsRiskCeiling`).
     #[serde(default)]
     pub scoped_grants: Vec<skarn_decision::ScopedGrantEntry>,
+
+    /// Hotfix 2: Global default workspace permission mode (`ask_before_changes` safe default).
+    #[serde(default = "default_permission_mode")]
+    pub default_permission_mode: skarn_decision::PermissionMode,
 }
 
 /// `layout.*` — the Tauri shell's workbench layout (Phase Z2, docs/ui/
@@ -691,6 +700,10 @@ fn default_agent_shell() -> String {
     "powershell".into()
 }
 
+fn default_permission_mode() -> skarn_decision::PermissionMode {
+    skarn_decision::PermissionMode::AskBeforeChanges
+}
+
 fn default_agent_auto_approve_commands() -> Vec<String> {
     [
         "git status",
@@ -730,6 +743,7 @@ impl Default for Settings {
             agent: Box::new(AgentSettings::default()),
             decision_providers: DecisionProviderSettings::default(),
             recent_projects: Vec::new(),
+            trusted_workspaces: Vec::new(),
             startup_mode: StartupMode::default(),
             last_active_surface: skarn_protocol::default_last_active_surface(),
             keep_running_in_tray: false,
@@ -760,6 +774,95 @@ impl Settings {
         );
         self.recent_projects.truncate(MAX_RECENT_PROJECTS);
     }
+
+    /// Return `true` when `path` matches an entry in [`Self::trusted_workspaces`]
+    /// after canonicalization, Windows `\\?\` stripping, and platform case normalization.
+    pub fn is_workspace_trusted(&self, path: &Path) -> bool {
+        let target_key = normalize_workspace_key(path);
+        self.trusted_workspaces
+            .iter()
+            .any(|entry| normalize_workspace_key(entry) == target_key)
+    }
+
+    /// Add `path` (normalized) to [`Self::trusted_workspaces`], deduplicating any
+    /// equivalent existing entry. Returns the normalized path.
+    pub fn trust_workspace(&mut self, path: &Path) -> PathBuf {
+        let normalized = normalize_workspace_path(path);
+        let key = normalize_project_key(&normalized.to_string_lossy());
+        self.trusted_workspaces
+            .retain(|entry| normalize_workspace_key(entry) != key);
+        self.trusted_workspaces.push(normalized.clone());
+        normalized
+    }
+
+    /// Remove `path` (matching after normalization) from [`Self::trusted_workspaces`].
+    /// Returns `true` when at least one entry was removed.
+    pub fn revoke_workspace_trust(&mut self, path: &Path) -> bool {
+        let target_key = normalize_workspace_key(path);
+        let before = self.trusted_workspaces.len();
+        self.trusted_workspaces
+            .retain(|entry| normalize_workspace_key(entry) != target_key);
+        self.trusted_workspaces.len() != before
+    }
+
+    /// Normalize and deduplicate [`Self::trusted_workspaces`] entries loaded from disk.
+    pub fn sanitize_trusted_workspaces(&mut self) {
+        let raw = std::mem::take(&mut self.trusted_workspaces);
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in raw {
+            let norm = normalize_workspace_path(&entry);
+            let text = norm.to_string_lossy();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let key = normalize_project_key(&text);
+            if seen.insert(key) {
+                self.trusted_workspaces.push(norm);
+            }
+        }
+    }
+}
+
+/// Canonicalize `path` when possible and strip any Windows `\\?\` verbatim prefix
+/// and trailing path separators so persisted workspace trust entries remain clean
+/// and portable across APIs.
+pub fn normalize_workspace_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = strip_verbatim_str(&raw);
+    let trimmed = stripped.trim().trim_end_matches(['/', '\\']);
+    #[cfg(windows)]
+    {
+        // Keep bare drive roots like `C:\` valid.
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            return PathBuf::from(format!("{trimmed}\\"));
+        }
+        PathBuf::from(trimmed.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        if trimmed.is_empty() && stripped.starts_with('/') {
+            return PathBuf::from("/");
+        }
+        PathBuf::from(trimmed)
+    }
+}
+
+fn strip_verbatim_str(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        let _ = rest;
+        // Preserve UNC roots safely by leaving prefix stripping for drive paths
+        raw
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest
+    } else {
+        raw
+    }
+}
+
+fn normalize_workspace_key(path: &Path) -> String {
+    let norm = normalize_workspace_path(path);
+    normalize_project_key(&norm.to_string_lossy())
 }
 
 fn normalize_project_key(raw: &str) -> String {
@@ -834,6 +937,7 @@ impl Default for AgentSettings {
             brave_search_api_key: None,
             local_only: false,
             scoped_grants: Vec::new(),
+            default_permission_mode: default_permission_mode(),
         }
     }
 }
@@ -888,6 +992,7 @@ impl Settings {
             SkarnError::Config(format!("settings file does not match the schema: {e}"))
         })?;
         settings.sanitize_scoped_grants();
+        settings.sanitize_trusted_workspaces();
         Ok(settings)
     }
 
@@ -2139,6 +2244,55 @@ pub(crate) mod tests {
         assert_eq!(reloaded.startup_mode, StartupMode::AgentsStandalone);
         assert_eq!(reloaded.last_active_surface, "agents");
         assert!(reloaded.keep_running_in_tray);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trusted_workspaces_normalize_strip_verbatim_dedupe_and_round_trip() {
+        let dir = temp_settings_dir("trusted-workspaces");
+        let ws = dir.join("proj-alpha");
+        std::fs::create_dir_all(&ws).expect("mkdir proj-alpha");
+        let settings_path = dir.join(SETTINGS_FILE_NAME);
+
+        let mut settings = Settings::default();
+        assert!(settings.trusted_workspaces.is_empty());
+        assert!(!settings.is_workspace_trusted(&ws));
+        assert_eq!(
+            settings.agent.default_permission_mode,
+            skarn_decision::PermissionMode::AskBeforeChanges
+        );
+
+        let normalized = settings.trust_workspace(&ws);
+        assert!(
+            !normalized.to_string_lossy().starts_with(r"\\?\"),
+            "normalized trusted path must strip Windows verbatim prefix: {normalized:?}"
+        );
+        assert!(settings.is_workspace_trusted(&ws));
+
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(r"\\?\{}", normalized.to_string_lossy()));
+            assert!(settings.is_workspace_trusted(&verbatim));
+            settings.trust_workspace(&verbatim);
+            assert_eq!(settings.trusted_workspaces.len(), 1);
+        }
+
+        settings.agent.default_permission_mode = skarn_decision::PermissionMode::ReadOnly;
+        settings.save_to(&settings_path).expect("save settings");
+
+        let reloaded = Settings::load_from(&settings_path).expect("reload settings");
+        assert_eq!(reloaded.trusted_workspaces.len(), 1);
+        assert!(reloaded.is_workspace_trusted(&ws));
+        assert_eq!(
+            reloaded.agent.default_permission_mode,
+            skarn_decision::PermissionMode::ReadOnly
+        );
+
+        let mut revoked = reloaded;
+        assert!(revoked.revoke_workspace_trust(&ws));
+        assert!(!revoked.is_workspace_trusted(&ws));
+        assert!(!revoked.revoke_workspace_trust(&ws));
 
         let _ = std::fs::remove_dir_all(dir);
     }

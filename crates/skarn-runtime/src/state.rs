@@ -1344,12 +1344,38 @@ fn is_ollama_base_url(raw: &str) -> bool {
     lower.contains("11434") || lower.contains("ollama")
 }
 
+fn permission_mode_to_dto(mode: skarn_decision::PermissionMode) -> skarn_protocol::AgentModeDto {
+    match mode {
+        skarn_decision::PermissionMode::ReadOnly => skarn_protocol::AgentModeDto::ReadOnly,
+        skarn_decision::PermissionMode::AskBeforeChanges => {
+            skarn_protocol::AgentModeDto::AskBeforeChanges
+        }
+        skarn_decision::PermissionMode::AutoEdit => skarn_protocol::AgentModeDto::AutoEdit,
+        skarn_decision::PermissionMode::FullAccess => skarn_protocol::AgentModeDto::FullAccess,
+    }
+}
+
+fn permission_mode_from_dto_state(
+    mode: skarn_protocol::AgentModeDto,
+) -> skarn_decision::PermissionMode {
+    match mode {
+        skarn_protocol::AgentModeDto::ReadOnly => skarn_decision::PermissionMode::ReadOnly,
+        skarn_protocol::AgentModeDto::AskBeforeChanges => {
+            skarn_decision::PermissionMode::AskBeforeChanges
+        }
+        skarn_protocol::AgentModeDto::AutoEdit => skarn_decision::PermissionMode::AutoEdit,
+        skarn_protocol::AgentModeDto::FullAccess => skarn_decision::PermissionMode::FullAccess,
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct WorkspaceOverridesFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_order: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<skarn_protocol::AgentModeDto>,
 }
 
 fn workspace_override_path(app_data_dir: &std::path::Path, workspace_id: &WorkspaceId) -> PathBuf {
@@ -1375,7 +1401,10 @@ fn save_workspace_overrides(
     overrides: &WorkspaceOverridesFile,
 ) -> Result<(), String> {
     let path = workspace_override_path(app_data_dir, workspace_id);
-    if overrides.local_only.is_none() && overrides.provider_order.is_none() {
+    if overrides.local_only.is_none()
+        && overrides.provider_order.is_none()
+        && overrides.permission_mode.is_none()
+    {
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1917,6 +1946,7 @@ struct WorkflowStream {
     lsp_paths: skarn_lsp::LspServerPaths,
     lsp_epoch: Arc<AtomicU64>,
     started_lsp_epoch: u64,
+    trust: Arc<crate::workspace::LiveTrustState>,
     max_cost_usd: f64,
     name: String,
     started: AtomicBool,
@@ -2030,6 +2060,9 @@ impl WorkflowStream {
     /// Run `action` against the run workspace's bridge, starting it if needed.
     /// Only called after the run's workspace identity matched the open one.
     fn with_lsp(&self, action: impl FnOnce(&LspBridge)) {
+        if !self.trust.is_trusted() {
+            return;
+        }
         let log: Arc<EventLog> = Arc::clone(&self.log);
         let epoch = self.lsp_epoch.clone();
         let started = self.started_lsp_epoch;
@@ -2836,6 +2869,7 @@ impl SkarnRuntime {
         let refresh_lsp = Arc::clone(&lsp);
         let refresh_lsp_paths = lsp_paths.clone();
         let refresh_lsp_epoch = Arc::clone(&lsp_epoch);
+        let refresh_trust = Arc::clone(&trust);
         let refresh_log = Arc::clone(&log);
         let refresh_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let Some(expected_root) = refresh_root
@@ -2871,7 +2905,7 @@ impl SkarnRuntime {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 if refresh_lsp_epoch.load(Ordering::SeqCst) == started_epoch {
-                    if guard.is_none() {
+                    if guard.is_none() && refresh_trust.is_trusted() {
                         *guard = Some(LspBridge::start_with_paths(
                             expected_root.clone(),
                             emit,
@@ -3200,6 +3234,7 @@ impl SkarnRuntime {
             .settings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        view.workspace_trusted = self.trust.is_trusted();
         view.local_only = self.trust.global_local_only();
         view.workspace_local_only = self.trust.workspace_local_only();
         view.effective_local_only = self.trust.effective_local_only();
@@ -3608,12 +3643,23 @@ impl SkarnRuntime {
         let root = workspace.root().to_path_buf();
         let ws_id = workspace_id_for(&root);
         self.record_recent_project(&root);
+        let is_trusted = self
+            .layout_store
+            .load_settings()
+            .map(|s| s.is_workspace_trusted(&root))
+            .unwrap_or(false);
+        self.trust.set_trusted(is_trusted);
+        if !is_trusted {
+            self.sessions.revoke_live_trust();
+        }
         let overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
         self.trust.set_workspace_local_only(overrides.local_only);
         self.sessions
             .set_workspace_provider_order(overrides.provider_order);
         self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(Some(root.clone()));
+        let rules_dto = self.sessions.load_and_cache_rules(&root, is_trusted);
+        self.record_event(FrontendEvent::RulesLoaded(rules_dto), None);
         *self
             .workspace
             .lock()
@@ -3642,6 +3688,12 @@ impl SkarnRuntime {
         self.terminals.close_all();
         self.reset_lsp();
         self.trust.set_workspace_local_only(None);
+        let global_trusted = self
+            .layout_store
+            .load_settings()
+            .map(|s| s.agent.workspace_trusted)
+            .unwrap_or(false);
+        self.trust.set_trusted(global_trusted);
         self.sessions.set_workspace_provider_order(None);
         self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(None);
@@ -3912,6 +3964,10 @@ impl SkarnRuntime {
 
     /// [`Self::with_lsp`] with a value. `None` means no workspace was open.
     fn with_lsp_result<T>(&self, action: impl FnOnce(&LspBridge) -> T) -> Option<T> {
+        // Untrusted workspaces must never auto-spawn language servers.
+        if !self.trust.is_trusted() {
+            return None;
+        }
         // A concurrent OpenFolderAt/CloseFolder can race this lazy start.
         // Re-check the root and epoch under the bridge lock: once we hold it,
         // `reset_lsp` cannot run, so a bridge we create here belongs to the
@@ -3991,6 +4047,228 @@ impl SkarnRuntime {
     /// Cancel a single running subagent by ID without killing its siblings or parent turn.
     pub fn cancel_subagent(&self, id: &str) -> bool {
         self.sessions.cancel_subagent(id)
+    }
+
+    /// Return the normalized list of persisted trusted workspace paths.
+    pub fn trusted_workspaces(&self) -> Vec<PathBuf> {
+        self.layout_store
+            .load_settings()
+            .map(|s| s.trusted_workspaces)
+            .unwrap_or_default()
+    }
+
+    /// Return `true` if `path` is present in the persisted `trusted_workspaces` list
+    /// (canonicalized and stripped of Windows `\\?\` prefix).
+    pub fn is_workspace_trusted(&self, path: &Path) -> bool {
+        self.layout_store
+            .load_settings()
+            .map(|s| s.is_workspace_trusted(path))
+            .unwrap_or(false)
+    }
+
+    /// Persist trust for `path` in `trusted_workspaces` and unlock live permissions
+    /// immediately if `path` is the currently attached workspace.
+    pub fn trust_workspace(&self, path: &Path) -> Result<BootstrapState, ProtocolErrorDto> {
+        let _settings_io = self
+            .settings_io_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut settings = self
+            .layout_store
+            .load_settings()
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_load_failed".into(),
+                message: format!("Failed to load settings: {error}"),
+                retryable: true,
+                ..Default::default()
+            })?;
+        let normalized = settings.trust_workspace(path);
+        let is_active = self
+            .workspace_root_path()
+            .is_some_and(|root| skarn_decision::same_path(&root, &normalized));
+        if is_active {
+            self.trust.set_trusted(true);
+            self.sessions.set_queue_allowed(true);
+        }
+        self.layout_store
+            .save_settings(&settings)
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_save_failed".into(),
+                message: format!("Failed to persist workspace trust: {error}"),
+                retryable: true,
+                ..Default::default()
+            })?;
+        drop(_settings_io);
+        self.sync_decision_settings_view(&settings);
+        if is_active {
+            if let Some(root) = self.workspace_root_path() {
+                let rules_dto = self.sessions.load_and_cache_rules(&root, true);
+                self.record_event(FrontendEvent::RulesLoaded(rules_dto), None);
+            }
+        }
+        let snapshot = self.bootstrap();
+        self.record_event(
+            FrontendEvent::BootstrapState(Box::new(snapshot.clone())),
+            None,
+        );
+        Ok(snapshot)
+    }
+
+    /// Revoke persisted trust for `path` and immediately downgrade live trust
+    /// (stopping LSP servers and clamping unsafe modes) if `path` is active.
+    pub fn revoke_workspace_trust(&self, path: &Path) -> Result<BootstrapState, ProtocolErrorDto> {
+        let _settings_io = self
+            .settings_io_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut settings = self
+            .layout_store
+            .load_settings()
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_load_failed".into(),
+                message: format!("Failed to load settings: {error}"),
+                retryable: true,
+                ..Default::default()
+            })?;
+        settings.revoke_workspace_trust(path);
+        let normalized = skarn_settings::normalize_workspace_path(path);
+        let is_active = self
+            .workspace_root_path()
+            .is_some_and(|root| skarn_decision::same_path(&root, &normalized));
+        if is_active {
+            self.trust.set_trusted(false);
+            self.sessions.revoke_live_trust();
+            self.reset_lsp();
+        }
+        self.layout_store
+            .save_settings(&settings)
+            .map_err(|error| ProtocolErrorDto {
+                code: "settings_save_failed".into(),
+                message: format!("Failed to revoke workspace trust: {error}"),
+                retryable: true,
+                ..Default::default()
+            })?;
+        drop(_settings_io);
+        self.sync_decision_settings_view(&settings);
+        if is_active {
+            if let Some(root) = self.workspace_root_path() {
+                let rules_dto = self.sessions.load_and_cache_rules(&root, false);
+                self.record_event(FrontendEvent::RulesLoaded(rules_dto), None);
+            }
+        }
+        let snapshot = self.bootstrap();
+        self.record_event(
+            FrontendEvent::BootstrapState(Box::new(snapshot.clone())),
+            None,
+        );
+        Ok(snapshot)
+    }
+
+    /// Return the global default permission mode from `settings.json`.
+    pub fn default_permission_mode(&self) -> skarn_protocol::AgentModeDto {
+        permission_mode_to_dto(
+            self.layout_store
+                .load_settings()
+                .map(|s| s.agent.default_permission_mode)
+                .unwrap_or(skarn_decision::PermissionMode::AskBeforeChanges),
+        )
+    }
+
+    /// Return the persisted permission mode override for the active workspace, if any.
+    pub fn workspace_permission_mode(&self) -> Option<skarn_protocol::AgentModeDto> {
+        let ws_id = self.current_workspace_id()?;
+        load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id).permission_mode
+    }
+
+    /// Return the effective permission mode for the current workspace (or global default),
+    /// clamping `AutoEdit` / `FullAccess` to `AskBeforeChanges` whenever an open workspace
+    /// is untrusted.
+    pub fn effective_permission_mode(&self) -> skarn_protocol::AgentModeDto {
+        let stored = self
+            .workspace_permission_mode()
+            .unwrap_or_else(|| self.default_permission_mode());
+        let has_workspace = self.workspace_root_path().is_some();
+        if has_workspace
+            && !self.trust.is_trusted()
+            && matches!(
+                stored,
+                skarn_protocol::AgentModeDto::AutoEdit | skarn_protocol::AgentModeDto::FullAccess
+            )
+        {
+            skarn_protocol::AgentModeDto::AskBeforeChanges
+        } else {
+            stored
+        }
+    }
+
+    /// Persist the permission mode for the currently open workspace (or update the global
+    /// default when in Scratch / No Project mode). Refuses `AutoEdit` / `FullAccess` while
+    /// a workspace is open and untrusted, or when in Scratch mode.
+    pub fn set_permission_mode(
+        &self,
+        mode: skarn_protocol::AgentModeDto,
+    ) -> Result<skarn_protocol::AgentModeDto, ProtocolErrorDto> {
+        let elevated = matches!(
+            mode,
+            skarn_protocol::AgentModeDto::AutoEdit | skarn_protocol::AgentModeDto::FullAccess
+        );
+        let ws_id = self.current_workspace_id();
+        if elevated {
+            if ws_id.is_none() {
+                return Err(ProtocolErrorDto {
+                    code: "scratch_workspace".into(),
+                    message:
+                        "Open and trust a project folder before enabling Accept Edits or Turbo."
+                            .into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            }
+            if !self.trust.is_trusted() {
+                return Err(ProtocolErrorDto {
+                    code: "workspace_untrusted".into(),
+                    message: "Trust this workspace before enabling Accept Edits or Turbo.".into(),
+                    retryable: false,
+                    ..Default::default()
+                });
+            }
+        }
+        if let Some(ws_id) = ws_id {
+            let mut overrides = load_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id);
+            overrides.permission_mode = Some(mode);
+            save_workspace_overrides(&self.hot_exit_app_data_dir(), &ws_id, &overrides).map_err(
+                |error| ProtocolErrorDto {
+                    code: "settings_save_failed".into(),
+                    message: format!("Failed to save workspace permission mode: {error}"),
+                    retryable: true,
+                    ..Default::default()
+                },
+            )?;
+        } else {
+            let _settings_io = self
+                .settings_io_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut settings =
+                self.layout_store
+                    .load_settings()
+                    .map_err(|error| ProtocolErrorDto {
+                        code: "settings_load_failed".into(),
+                        message: format!("Failed to load settings: {error}"),
+                        retryable: true,
+                        ..Default::default()
+                    })?;
+            settings.agent.default_permission_mode = permission_mode_from_dto_state(mode);
+            self.layout_store
+                .save_settings(&settings)
+                .map_err(|error| ProtocolErrorDto {
+                    code: "settings_save_failed".into(),
+                    message: format!("Failed to save default permission mode: {error}"),
+                    retryable: true,
+                    ..Default::default()
+                })?;
+        }
+        Ok(mode)
     }
 
     /// Queue a mid-flight steering note to be injected cleanly before the next agent round.
@@ -4423,10 +4701,18 @@ impl SkarnRuntime {
         let mut trust_changed_to = None;
         if let Some(trusted) = patch.workspace_trusted {
             settings.agent.workspace_trusted = trusted;
+            if let Some(root) = self.workspace_root_path() {
+                if trusted {
+                    settings.trust_workspace(&root);
+                } else {
+                    settings.revoke_workspace_trust(&root);
+                }
+            }
             self.trust.set_trusted(trusted);
             self.sessions.set_queue_allowed(true);
             if !trusted {
                 self.sessions.revoke_live_trust();
+                self.reset_lsp();
             }
             trust_changed_to = Some(trusted);
         }
@@ -6597,6 +6883,7 @@ impl SkarnRuntime {
         let stream = Arc::new(WorkflowStream {
             lsp_epoch: self.lsp_epoch.clone(),
             started_lsp_epoch: self.lsp_epoch.load(Ordering::SeqCst),
+            trust: Arc::clone(&self.trust),
             log: self.event_log(),
             request_id: request_id.clone(),
             workspace_id: workspace_id.clone(),
@@ -6639,11 +6926,7 @@ impl SkarnRuntime {
                 .and_then(|model| model.context_window)
                 .unwrap_or(0),
         );
-        let workspace_trusted = self
-            .settings
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .workspace_trusted;
+        let workspace_trusted = self.trust.is_trusted();
         let bundle = factory(
             root.clone(),
             WorkflowHostSettings {
@@ -7985,9 +8268,88 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Settings > Providers "Assistant providers": disabling persists, the
-    /// view de-duplicates, the bootstrap event carries it, and an empty list
-    /// re-enables every provider.
+    #[test]
+    fn untrusted_workspace_blocks_auto_modes_and_lsp_until_trusted_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let ws_dir = dir.path().join("untrusted-proj");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+
+        let state = SkarnRuntime::from_settings_path(settings_path.clone());
+        state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::OpenFolderAt {
+                    root: ws_dir.to_string_lossy().into_owned(),
+                },
+            ))
+            .expect("open untrusted folder");
+
+        assert!(!state.is_workspace_trusted(&ws_dir));
+        assert!(!state.trust.is_trusted());
+        assert!(
+            state.with_lsp_result(|_| ()).is_none(),
+            "LSP must NOT auto-spawn in an untrusted workspace"
+        );
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::AutoEdit)
+                .unwrap_err()
+                .code,
+            "workspace_untrusted"
+        );
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::FullAccess)
+                .unwrap_err()
+                .code,
+            "workspace_untrusted"
+        );
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::ReadOnly)
+                .expect("ReadOnly always allowed"),
+            skarn_protocol::AgentModeDto::ReadOnly
+        );
+
+        // Trust workspace -> persists normalized path and unlocks AutoEdit / FullAccess.
+        state
+            .trust_workspace(&ws_dir)
+            .expect("trust workspace succeeds");
+        assert!(state.is_workspace_trusted(&ws_dir));
+        assert!(state.trust.is_trusted());
+        assert_eq!(
+            state
+                .set_permission_mode(skarn_protocol::AgentModeDto::AutoEdit)
+                .expect("AutoEdit allowed after trust"),
+            skarn_protocol::AgentModeDto::AutoEdit
+        );
+
+        // Reload fresh runtime -> trust + permission mode persist.
+        let reloaded = SkarnRuntime::from_settings_path(settings_path);
+        assert!(reloaded.is_workspace_trusted(&ws_dir));
+        reloaded
+            .dispatch(envelope(
+                &reloaded,
+                FrontendCommand::OpenFolderAt {
+                    root: ws_dir.to_string_lossy().into_owned(),
+                },
+            ))
+            .expect("reopen trusted folder");
+        assert!(reloaded.trust.is_trusted());
+
+        // Revoking trust downgrades live state and clamps effective permission mode.
+        reloaded
+            .revoke_workspace_trust(&ws_dir)
+            .expect("revoke trust");
+        assert!(!reloaded.is_workspace_trusted(&ws_dir));
+        assert!(!reloaded.trust.is_trusted());
+        assert_eq!(
+            reloaded.effective_permission_mode(),
+            skarn_protocol::AgentModeDto::AskBeforeChanges
+        );
+    }
+
     #[test]
     fn settings_update_persists_disabled_providers_and_bootstrap_event() {
         let path = temp_settings_path("settings-disabled-providers");
@@ -11919,6 +12281,7 @@ mod tests {
     fn p8_workflow_reload_from_disk_resolves_the_conflict_and_syncs_lsp() {
         let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
         let dir = open_workspace(&state);
+        state.trust.set_trusted(true);
         let opened = open_state_buffer(&state, "hello.rs");
         let absolute = dir.path().join("hello.rs");
         {
@@ -12741,6 +13104,7 @@ mod tests {
         state
             .attach_workspace(first.path().to_path_buf())
             .expect("open first");
+        state.trust.set_trusted(true);
         state.with_lsp(|_bridge| {});
         assert!(
             state.lsp.lock().expect("lsp lock").is_some(),
@@ -12776,6 +13140,7 @@ mod tests {
         state
             .attach_workspace(dir.path().to_path_buf())
             .expect("open");
+        state.trust.set_trusted(true);
         state.with_lsp(|bridge| {
             bridge.inject_diagnostics(
                 dir.path().join("src").join("main.rs"),
@@ -12804,6 +13169,7 @@ mod tests {
         state
             .attach_workspace(dir.path().to_path_buf())
             .expect("open");
+        state.trust.set_trusted(true);
         state.with_lsp(|bridge| {
             bridge.inject_diagnostics(
                 dir.path().join("src").join("main.rs"),
@@ -12826,6 +13192,7 @@ mod tests {
         state
             .attach_workspace(dir.path().to_path_buf())
             .expect("open");
+        state.trust.set_trusted(true);
 
         let error = state
             .dispatch(envelope(

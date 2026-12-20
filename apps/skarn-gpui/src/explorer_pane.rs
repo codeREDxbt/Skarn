@@ -381,6 +381,8 @@ impl ExplorerPaneView {
                             )
                             .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
                                 let p = proj.path.clone();
+                                let trust_path = proj.path.clone();
+                                let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("explorer-recent", i))
                                     .h(px(30.0))
@@ -429,6 +431,44 @@ impl ExplorerPaneView {
                                                     .text_color(t.ink_muted)
                                                     .child(proj.path),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("explorer-recent-trust", i))
+                                            .px(px(4.0))
+                                            .py(px(1.5))
+                                            .rounded(px(RADIUS_2))
+                                            .bg(if proj_trusted { t.ok_well } else { t.warn_well })
+                                            .border_1()
+                                            .border_color(if proj_trusted {
+                                                t.ok.alpha(0.35)
+                                            } else {
+                                                t.warn.alpha(0.45)
+                                            })
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(8.5))
+                                            .text_color(if proj_trusted { t.ok } else { t.warn })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    if proj_trusted {
+                                                        b.revoke_workspace_trust_path(
+                                                            &trust_path,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        b.trust_workspace_path(&trust_path, cx);
+                                                    }
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(if proj_trusted {
+                                                "Trusted"
+                                            } else {
+                                                "Untrusted"
+                                            }),
                                     )
                                     .when(proj.is_active, |row| {
                                         row.child(icon(StudioIcon::Check, 11.0, t.pyrite))

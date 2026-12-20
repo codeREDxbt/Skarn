@@ -336,16 +336,23 @@ pub fn evaluate_policy(
                     }
                 }
             }
-            PermissionMode::AutoEdit | PermissionMode::FullAccess => match check_calibrated() {
-                Ok(thresh) => PolicyVerdict::AutoProceed {
-                    reason_code: "auto_edit_checkpointed".to_owned(),
-                    calibrated_threshold: thresh,
-                },
-                Err(thresh) => PolicyVerdict::Escalate {
-                    reason_code: "uncalibrated_edit_escalated".to_owned(),
-                    calibrated_threshold: Some(thresh),
-                },
-            },
+            PermissionMode::AutoEdit | PermissionMode::FullAccess => {
+                if !snapshot.workspace_trusted {
+                    return PolicyVerdict::RequireApproval {
+                        reason_code: "untrusted_workspace_edit".to_owned(),
+                    };
+                }
+                match check_calibrated() {
+                    Ok(thresh) => PolicyVerdict::AutoProceed {
+                        reason_code: "auto_edit_checkpointed".to_owned(),
+                        calibrated_threshold: thresh,
+                    },
+                    Err(thresh) => PolicyVerdict::Escalate {
+                        reason_code: "uncalibrated_edit_escalated".to_owned(),
+                        calibrated_threshold: Some(thresh),
+                    },
+                }
+            }
         },
         ActionClass::CommandAllowlisted => {
             if !snapshot.workspace_trusted {
@@ -512,5 +519,63 @@ impl RulesBoundaryPolicy {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_with_trust(trusted: bool) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            snapshot_id: "snap-1".to_owned(),
+            workspace_root: "/tmp/ws".to_owned(),
+            git_head: None,
+            document_versions: BTreeMap::new(),
+            workspace_trusted: trusted,
+            trust_epoch: 1,
+            local_only: false,
+            captured_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn untrusted_workspace_blocks_auto_edits_even_in_auto_or_full_access() {
+        let cal = CalibrationTable::default();
+        let store = ScopedPolicyStore::new();
+        let untrusted = snapshot_with_trust(false);
+        for mode in [PermissionMode::AutoEdit, PermissionMode::FullAccess] {
+            let verdict = evaluate_policy(
+                mode,
+                &untrusted,
+                ActionClass::FileEdit,
+                RiskLevel::Low,
+                "src/lib.rs",
+                None,
+                None,
+                &cal,
+                &store,
+            );
+            assert_eq!(
+                verdict,
+                PolicyVerdict::RequireApproval {
+                    reason_code: "untrusted_workspace_edit".to_owned()
+                }
+            );
+        }
+
+        let trusted = snapshot_with_trust(true);
+        let verdict = evaluate_policy(
+            PermissionMode::AutoEdit,
+            &trusted,
+            ActionClass::FileEdit,
+            RiskLevel::Low,
+            "src/lib.rs",
+            None,
+            None,
+            &cal,
+            &store,
+        );
+        assert!(matches!(verdict, PolicyVerdict::AutoProceed { .. }));
     }
 }

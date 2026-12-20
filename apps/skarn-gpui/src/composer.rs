@@ -96,6 +96,7 @@ enum ActivePopover {
     Mention,
     Slash,
     Workspace,
+    PermissionMode,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +270,7 @@ pub struct ComposerView {
     completion_index: usize,
     pending_images: Vec<PendingImageAttachment>,
     is_drag_over: bool,
+    pending_trust_prompt_mode: Option<AgentModeDto>,
     #[cfg(test)]
     pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
 }
@@ -327,6 +329,7 @@ impl ComposerView {
             completion_index: 0,
             pending_images: Vec::new(),
             is_drag_over: false,
+            pending_trust_prompt_mode: None,
             #[cfg(test)]
             last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
                 ComposerFooterBounds::default(),
@@ -1316,10 +1319,22 @@ impl Element for ComposerTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let line_height = window.line_height();
         let content = self.composer.read(cx).content.clone();
-        let line_count = content.split('\n').count().clamp(2, 6) as f32;
+        // Height must follow the *wrapped* line count, not the raw '\n'
+        // count: prepaint soft-wraps every line at the element width and
+        // stacks the wrapped lines, so a long paragraph would otherwise
+        // paint far past this box (the overflow bug). Cap at 6 display
+        // lines; paint() clips to bounds, so taller content stays inside.
+        let display_lines = content
+            .split('\n')
+            .map(|raw| {
+                let chars = raw.chars().count().max(1) as f32;
+                chars.mul_add(0.55, 1.0).ceil() as usize
+            })
+            .sum::<usize>()
+            .clamp(2, 6);
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = (line_height * line_count).into();
+        style.size.height = (line_height * display_lines as f32).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1355,6 +1370,11 @@ impl Element for ComposerTextElement {
         let mut paragraphs = Vec::new();
         let mut y_offset = px(0.0);
         let mut byte_cursor = 0usize;
+        // request_layout caps the box at 6 display lines; stop stacking
+        // wrapped lines past that so nothing paints outside the element
+        // even before the clip region is applied.
+        const MAX_DISPLAY_LINES: usize = 6;
+        let mut display_lines_used = 0usize;
 
         for raw_line in source_text.as_ref().split('\n') {
             let line_len = raw_line.len();
@@ -1386,15 +1406,23 @@ impl Element for ComposerTextElement {
                     None,
                 )
                 .unwrap_or_default();
-            let wrapped = shaped_lines.into_iter().next().unwrap_or_default();
-            let para_height = wrapped.size(line_height).height.max(line_height);
-            paragraphs.push(ShapedParagraph {
-                byte_range,
-                line: wrapped,
-                top_offset: y_offset,
-                height: para_height,
-            });
-            y_offset += para_height;
+            // shape_text returns one ShapedLine per *wrapped* display line;
+            // stack all of them (capped) so long paragraphs wrap inside the
+            // box instead of overflowing it.
+            for wrapped in shaped_lines {
+                if display_lines_used >= MAX_DISPLAY_LINES {
+                    break;
+                }
+                let para_height = wrapped.size(line_height).height.max(line_height);
+                paragraphs.push(ShapedParagraph {
+                    byte_range: byte_range.clone(),
+                    line: wrapped,
+                    top_offset: y_offset,
+                    height: para_height,
+                });
+                display_lines_used += 1;
+                y_offset += para_height;
+            }
             byte_cursor += line_len + 1;
         }
 
@@ -1526,13 +1554,15 @@ impl ComposerView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_project, badge_label, recent) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.active_project(),
-                b.workspace_badge_label(),
-                b.recent_workspace_entries(),
-            )
-        });
+        let (active_project, badge_label, recent, active_trusted) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.active_project(),
+                    b.workspace_badge_label(),
+                    b.recent_workspace_entries(),
+                    b.is_active_workspace_trusted(),
+                )
+            });
         let is_scratch = active_project.is_none();
         let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
         let open = self.active_popover == Some(ActivePopover::Workspace);
@@ -1672,6 +1702,65 @@ impl ComposerView {
                                 .child("New Session in Worktree"),
                         )
                     })
+                    .when(!is_scratch, |col| {
+                        let active_root = active_project
+                            .as_ref()
+                            .map(|p| p.root.clone())
+                            .unwrap_or_default();
+                        col.child(
+                            div()
+                                .id("composer-ws-trust-toggle")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_popover = None;
+                                    this.bridge.update(cx, |b, cx| {
+                                        if active_trusted {
+                                            b.revoke_workspace_trust_path(&active_root, cx);
+                                        } else {
+                                            b.trust_workspace_path(&active_root, cx);
+                                        }
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.5))
+                                        .text_color(if active_trusted { t.ok } else { t.warn })
+                                        .child(icon(
+                                            if active_trusted {
+                                                StudioIcon::Shield
+                                            } else {
+                                                StudioIcon::Warning
+                                            },
+                                            11.5,
+                                            if active_trusted { t.ok } else { t.warn },
+                                        ))
+                                        .child(if active_trusted {
+                                            "Trusted"
+                                        } else {
+                                            "Untrusted — Trust…"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(t.ink_muted)
+                                        .child(if active_trusted { "Revoke" } else { "Grant" }),
+                                ),
+                        )
+                    })
                     .when(!recent.is_empty(), |col| {
                         col.child(div().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(t.grid_minor))
                             .child(
@@ -1684,6 +1773,8 @@ impl ComposerView {
                             )
                             .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
                                 let target_path = proj.path.clone();
+                                let trust_path = proj.path.clone();
+                                let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("composer-ws-recent", i))
                                     .h(px(28.0))
@@ -1719,6 +1810,44 @@ impl ComposerView {
                                                 t.ink_primary
                                             })
                                             .child(proj.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("composer-ws-recent-trust", i))
+                                            .px(px(4.0))
+                                            .py(px(1.5))
+                                            .rounded(px(RADIUS_2))
+                                            .bg(if proj_trusted { t.ok_well } else { t.warn_well })
+                                            .border_1()
+                                            .border_color(if proj_trusted {
+                                                t.ok.alpha(0.35)
+                                            } else {
+                                                t.warn.alpha(0.45)
+                                            })
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(8.5))
+                                            .text_color(if proj_trusted { t.ok } else { t.warn })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    if proj_trusted {
+                                                        b.revoke_workspace_trust_path(
+                                                            &trust_path,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        b.trust_workspace_path(&trust_path, cx);
+                                                    }
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(if proj_trusted {
+                                                "Trusted"
+                                            } else {
+                                                "Untrusted"
+                                            }),
                                     )
                                     .when(proj.is_active, |row| {
                                         row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
@@ -1760,6 +1889,335 @@ impl ComposerView {
                         body,
                     ),
                 ))
+            })
+    }
+
+    fn render_permission_mode_picker(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (mode, is_scratch, is_trusted) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.permission_mode,
+                b.is_scratch_mode(),
+                b.is_active_workspace_trusted(),
+            )
+        });
+        let open = self.active_popover == Some(ActivePopover::PermissionMode);
+        let (pill_icon, pill_label, is_turbo) = match mode {
+            AgentModeDto::ReadOnly => (StudioIcon::Lock, "Read-Only", false),
+            AgentModeDto::AskBeforeChanges => (StudioIcon::Shield, "Ask", false),
+            AgentModeDto::AutoEdit => (
+                StudioIcon::Edit,
+                if self.compact {
+                    "Edits"
+                } else {
+                    "Accept Edits"
+                },
+                false,
+            ),
+            AgentModeDto::FullAccess => (StudioIcon::Bolt, "Turbo", true),
+        };
+        let fg = if is_turbo {
+            t.warn
+        } else if mode == AgentModeDto::AutoEdit {
+            t.pyrite
+        } else if open {
+            t.ink_bright
+        } else {
+            t.ink_secondary
+        };
+        let bg = if is_turbo {
+            t.warn_well
+        } else if open {
+            t.surface_active
+        } else if mode == AgentModeDto::AutoEdit {
+            t.tint_accent
+        } else {
+            t.surface
+        };
+        let border = if is_turbo {
+            t.warn.alpha(0.7)
+        } else if open || mode == AgentModeDto::AutoEdit {
+            t.pyrite
+        } else {
+            t.grid_minor
+        };
+
+        let pending_trust_mode = self.pending_trust_prompt_mode;
+        let options: [(AgentModeDto, StudioIcon, &'static str, &'static str); 4] = [
+            (
+                AgentModeDto::ReadOnly,
+                StudioIcon::Lock,
+                "Read-Only",
+                "Read, search, and plan only; blocks edits and shell commands.",
+            ),
+            (
+                AgentModeDto::AskBeforeChanges,
+                StudioIcon::Shield,
+                "Ask",
+                "Prompts for approval on file writes and shell commands (default).",
+            ),
+            (
+                AgentModeDto::AutoEdit,
+                StudioIcon::Edit,
+                "Accept Edits",
+                "Auto-approves scoped edits in trusted workspaces; asks on shell.",
+            ),
+            (
+                AgentModeDto::FullAccess,
+                StudioIcon::Bolt,
+                "Turbo (Bypass)",
+                "Auto-approves edits & non-destructive commands. Hard safety limits stay on.",
+            ),
+        ];
+
+        div()
+            .id("composer-permission-mode-root")
+            .relative()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("composer-permission-mode-trigger")
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(RADIUS_2))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .hover(|s| s.border_color(if is_turbo { t.warn } else { t.grid_major }))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.active_popover == Some(ActivePopover::PermissionMode) {
+                            this.active_popover = None;
+                            this.pending_trust_prompt_mode = None;
+                        } else {
+                            this.active_popover = Some(ActivePopover::PermissionMode);
+                            this.pending_trust_prompt_mode = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(pill_icon, 10.0, fg))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(pill_label),
+                    )
+                    .child(icon(
+                        if open {
+                            StudioIcon::ChevronDown
+                        } else {
+                            StudioIcon::ChevronUp
+                        },
+                        8.5,
+                        if is_turbo { t.warn } else { t.ink_muted },
+                    )),
+            )
+            .when(open, |el| {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if this.active_popover == Some(ActivePopover::PermissionMode) {
+                            this.active_popover = None;
+                            this.pending_trust_prompt_mode = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("WORKSPACE PERMISSIONS"),
+                    )
+                    .children(options.into_iter().enumerate().map(|(idx, (opt_mode, ic, title, desc))| {
+                        let is_selected = mode == opt_mode;
+                        let opt_is_turbo = opt_mode == AgentModeDto::FullAccess;
+                        let needs_trust = matches!(
+                            opt_mode,
+                            AgentModeDto::AutoEdit | AgentModeDto::FullAccess
+                        ) && (is_scratch || !is_trusted);
+                        div()
+                            .id(("composer-perm-opt", idx))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if is_selected && opt_is_turbo {
+                                t.warn_well
+                            } else if is_selected {
+                                t.surface_active
+                            } else {
+                                t.surface_floating
+                            })
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if needs_trust {
+                                    this.pending_trust_prompt_mode = Some(opt_mode);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.pending_trust_prompt_mode = None;
+                                this.active_popover = None;
+                                this.bridge.update(cx, |b, cx| {
+                                    b.set_permission_mode(opt_mode, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(7.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().pt(px(2.0)).child(icon(
+                                        ic,
+                                        12.0,
+                                        if opt_is_turbo {
+                                            t.warn
+                                        } else if is_selected {
+                                            t.pyrite
+                                        } else {
+                                            t.ink_secondary
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if opt_is_turbo {
+                                                        t.warn
+                                                    } else if is_selected {
+                                                        t.ink_bright
+                                                    } else {
+                                                        t.ink_primary
+                                                    })
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .line_height(px(13.5))
+                                                    .text_color(t.ink_muted)
+                                                    .child(desc),
+                                            ),
+                                    ),
+                            )
+                            .when(is_selected, |row| {
+                                row.child(icon(
+                                    StudioIcon::Check,
+                                    11.0,
+                                    if opt_is_turbo { t.warn } else { t.pyrite },
+                                ))
+                            })
+                    }))
+                    .when_some(pending_trust_mode, |col, requested_mode| {
+                        let prompt_label = if is_scratch {
+                            "Open and trust a project folder first to enable Accept Edits or Turbo."
+                        } else {
+                            "This workspace is untrusted. Trust it first to enable automatic edits or Turbo commands."
+                        };
+                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .id("composer-perm-trust-prompt")
+                                    .p(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.warn_well)
+                                    .border_1()
+                                    .border_color(t.warn.alpha(0.55))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.5))
+                                            .text_color(t.ink_primary)
+                                            .child(prompt_label),
+                                    )
+                                    .when(!is_scratch, |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .id("composer-perm-trust-and-switch")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.pyrite)
+                                                .hover(|s| s.opacity(0.92))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.pyrite_ink)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pending_trust_prompt_mode = None;
+                                                    this.active_popover = None;
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.trust_active_workspace(cx);
+                                                        b.set_permission_mode(requested_mode, cx);
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(StudioIcon::Shield, 11.0, t.pyrite_ink))
+                                                .child("Trust Workspace"),
+                                        )
+                                    }),
+                            )
+                    })
+                    .into_any_element();
+
+                el.child(
+                    div().absolute().top_0().left_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::BottomLeft)
+                                .offset(point(px(0.0), px(-6.0)))
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(
+                                    div()
+                                        .id("composer-permission-popover")
+                                        .w(px(292.0))
+                                        .p(px(6.0))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(t.surface_floating)
+                                        .border_1()
+                                        .border_color(t.grid_major)
+                                        .flex()
+                                        .flex_col()
+                                        .child(body),
+                                ),
+                        )
+                        .priority(25),
+                    ),
+                )
             })
     }
 
@@ -2799,6 +3257,7 @@ impl Render for ComposerView {
         let reasoning_picker = self.render_reasoning_picker(cx);
         let model_picker = self.render_model_picker(cx);
         let context_indicator = self.render_context_indicator(cx);
+        let permission_mode_picker = self.render_permission_mode_picker(t, cx);
         let mention_popover = self.render_mention_popover(t, cx);
         let slash_popover = self.render_slash_popover(t, cx);
         let pending_image_tray = self.render_pending_image_tray(t, cx);
@@ -2959,6 +3418,7 @@ impl Render for ComposerView {
                                                     .child(work_mode.label()),
                                             ),
                                     )
+                                    .child(permission_mode_picker)
                                     .when(!self.compact, |row| {
                                         row.child(
                                             div()
@@ -3622,6 +4082,67 @@ mod tests {
             bridge.update(cx, |b, _| {
                 b.selected_model_id = Some("gpt-4o".to_string());
                 assert!(b.active_model_supports_vision());
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn permission_mode_couples_with_workspace_trust_and_updates_runtime(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("demo-ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(Default::default(), |_, cx| {
+                    let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                    cx.new(|cx| ComposerView::new_compact(bridge, cx))
+                })
+            })
+            .await
+            .expect("open composer window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("composer root");
+        let bridge = root.read_with(&vcx, |v, _| v.bridge.clone());
+
+        // Open untrusted folder -> trust banner shows, AutoEdit & FullAccess are blocked.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_folder_at(ws.to_string_lossy().into_owned(), cx);
+                assert!(b.should_show_trust_banner());
+                assert!(!b.is_active_workspace_trusted());
+                assert!(!b.set_permission_mode(AgentModeDto::AutoEdit, cx));
+                assert!(!b.set_permission_mode(AgentModeDto::FullAccess, cx));
+                assert_eq!(b.permission_mode, AgentModeDto::AskBeforeChanges);
+                assert!(b.set_permission_mode(AgentModeDto::ReadOnly, cx));
+                assert_eq!(b.permission_mode, AgentModeDto::ReadOnly);
+            });
+        });
+
+        // Trust workspace -> banner disappears and Accept Edits / Turbo unlock live.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.trust_active_workspace(cx);
+                assert!(!b.should_show_trust_banner());
+                assert!(b.is_active_workspace_trusted());
+                assert!(b.set_permission_mode(AgentModeDto::AutoEdit, cx));
+                assert_eq!(
+                    b.runtime().effective_permission_mode(),
+                    AgentModeDto::AutoEdit
+                );
+                assert!(b.set_permission_mode(AgentModeDto::FullAccess, cx));
+                assert_eq!(
+                    b.runtime().effective_permission_mode(),
+                    AgentModeDto::FullAccess
+                );
             });
         });
     }
