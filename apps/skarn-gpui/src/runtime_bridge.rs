@@ -1419,6 +1419,7 @@ pub struct TurnWorkSummaryData {
     pub recovered_issues: usize,
     pub duration_seconds: f64,
     pub is_streaming: bool,
+    pub has_visible_prose: bool,
     pub active_tool_label: Option<String>,
     pub latest_interim_narration: Option<String>,
     pub modified_files: Vec<String>,
@@ -1539,6 +1540,7 @@ impl TurnWorkSummaryData {
             recovered_issues,
             duration_seconds: duration_seconds.max(0.0),
             is_streaming,
+            has_visible_prose: false,
             active_tool_label,
             latest_interim_narration,
             modified_files,
@@ -1577,6 +1579,11 @@ impl TurnWorkSummaryData {
                     s.push_str(&format!(" · {preview}"));
                     return s;
                 }
+            }
+            let has_running_tool = self.tools.iter().any(|t| !t.finished);
+            if !has_running_tool && self.has_visible_prose {
+                s.push_str(" · responding ...");
+                return s;
             }
             if let Some(tool) = &self.active_tool_label {
                 s.push_str(&format!(" · {tool} ..."));
@@ -2132,7 +2139,10 @@ pub fn build_transcript_items_with_timings(
             resolved_cleanly,
             error.is_some(),
         )
-        .map(Box::new);
+        .map(|mut w| {
+            w.has_visible_prose = !final_prose.trim().is_empty();
+            Box::new(w)
+        });
 
         if work.is_some() || !final_prose.trim().is_empty() || error.is_some() {
             Some(TranscriptItem::AssistantTurn {
@@ -7375,5 +7385,33 @@ mod tests {
         assert_eq!(leaf_filename(&summary.file_changes[0].path), "composer.rs");
         assert_eq!(summary.total_additions(), 6);
         assert_eq!(summary.total_deletions(), 2);
+    }
+
+    #[test]
+    fn streaming_header_label_switches_from_thinking_to_responding_when_prose_begins() {
+        let mut work = TurnWorkSummaryData::from_parts(
+            "t_header_lbl",
+            "Analyzing repository layout".into(),
+            Vec::new(),
+            12.4,
+            true,
+        )
+        .expect("work summary");
+        assert!(
+            work.collapsed_label().contains("thinking ..."),
+            "before visible prose, expected thinking label, got {}",
+            work.collapsed_label()
+        );
+
+        work.has_visible_prose = true;
+        assert!(
+            work.collapsed_label().contains("responding ..."),
+            "once visible prose starts, expected responding label, got {}",
+            work.collapsed_label()
+        );
+        assert!(
+            !work.collapsed_label().contains("thinking ..."),
+            "header must not remain stuck on thinking ... while prose streams"
+        );
     }
 }

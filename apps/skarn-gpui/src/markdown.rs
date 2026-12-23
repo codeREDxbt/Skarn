@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Font, FontStyle, FontWeight, SharedString, StrikethroughStyle,
-    StyledText, TextRun, UnderlineStyle,
+    div, prelude::*, px, AnyElement, Font, FontStyle, FontWeight, InteractiveText, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -1453,13 +1453,15 @@ pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioThem
     StyledText::new(code.to_string()).with_runs(compute_highlighted_code_runs(code, lang, theme))
 }
 
-/// Build a GPUI `StyledText` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
-pub fn render_inline_spans(
+/// Build `(full_text, runs)` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
+/// Inline-code padding uses non-breaking spaces (`\u{00A0}`) so GPUI never wraps between the leading
+/// pad space and the code token.
+pub fn build_inline_spans_runs(
     spans: &[MdSpan],
     theme: StudioTheme,
     base_weight: FontWeight,
     base_color: gpui::Rgba,
-) -> StyledText {
+) -> (String, Vec<TextRun>) {
     let mut full = String::new();
     let mut runs = Vec::new();
 
@@ -1468,7 +1470,7 @@ pub fn render_inline_spans(
             continue;
         }
         let text = if span.code {
-            format!(" {} ", span.text)
+            format!("\u{00A0}{}\u{00A0}", span.text)
         } else {
             span.text.clone()
         };
@@ -1528,6 +1530,17 @@ pub fn render_inline_spans(
         });
     }
 
+    (full, runs)
+}
+
+/// Build a GPUI `StyledText` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
+pub fn render_inline_spans(
+    spans: &[MdSpan],
+    theme: StudioTheme,
+    base_weight: FontWeight,
+    base_color: gpui::Rgba,
+) -> StyledText {
+    let (full, runs) = build_inline_spans_runs(spans, theme, base_weight, base_color);
     StyledText::new(full).with_runs(runs)
 }
 
@@ -1637,13 +1650,8 @@ fn render_inline_paragraph(
     base_color: gpui::Rgba,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
-    let has_chips = opts.resolve_file_path.is_some()
-        && opts.on_open_file.is_some()
-        && spans.iter().any(|s| {
-            (s.code && looks_like_file_path(&s.text))
-                || (s.link && s.link_dest.as_deref().is_some_and(looks_like_file_path))
-        });
-    if !has_chips {
+    let can_resolve = opts.resolve_file_path.is_some() && opts.on_open_file.is_some();
+    if !can_resolve {
         return div()
             .w_full()
             .child(render_inline_spans(spans, theme, base_weight, base_color))
@@ -1652,18 +1660,16 @@ fn render_inline_paragraph(
 
     let resolver = opts.resolve_file_path.expect("checked");
     let opener = opts.on_open_file.expect("checked");
-    let mut row = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(2.0))
-        .gap_y(px(2.0));
-    let mut pending: Vec<MdSpan> = Vec::new();
-    let mut chip_idx = 0usize;
+
+    let mut full = String::new();
+    let mut runs = Vec::new();
+    let mut clickable_ranges: Vec<Range<usize>> = Vec::new();
+    let mut clickable_paths: Vec<String> = Vec::new();
 
     for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
         let candidate = if span.code && looks_like_file_path(&span.text) {
             Some(span.text.as_str())
         } else if span.link {
@@ -1673,52 +1679,122 @@ fn render_inline_paragraph(
         } else {
             None
         };
-        if let Some(resolved) = candidate.and_then(|c| resolver(c)) {
-            if !pending.is_empty() {
-                let text = std::mem::take(&mut pending);
-                row = row.child(render_inline_spans(&text, theme, base_weight, base_color));
-            }
-            let open_cb = Arc::clone(opener);
-            let open_path = resolved.clone();
-            let chip_label = span.text.clone();
-            let chip_id = SharedString::from(format!("{scope_id}-filechip-{chip_idx}"));
-            chip_idx += 1;
-            row = row.child(
-                div()
-                    .id(chip_id)
-                    .h(px(19.0))
-                    .px(px(5.0))
-                    .rounded(px(RADIUS_2))
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.grid_minor)
-                    .hover(|s| s.bg(theme.surface_hover).border_color(theme.pyrite))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.0))
-                    .text_color(theme.ink_bright)
-                    .on_click(move |_, window, cx| {
-                        open_cb(open_path.clone(), window, cx);
-                    })
-                    .child(icon(StudioIcon::File, 10.5, theme.pyrite))
-                    .child(chip_label),
-            );
+        let resolved = candidate.and_then(|c| resolver(c));
+
+        let text = if span.code {
+            format!("\u{00A0}{}\u{00A0}", span.text)
         } else {
-            pending.push(span.clone());
+            span.text.clone()
+        };
+        let start = full.len();
+        let len = text.len();
+        full.push_str(&text);
+
+        if let Some(rel_path) = resolved {
+            clickable_ranges.push(start..start + len);
+            clickable_paths.push(rel_path);
+            runs.push(TextRun {
+                len,
+                font: Font {
+                    family: FONT_MONO.into(),
+                    weight: if theme.variant.is_light() {
+                        FontWeight(500.0)
+                    } else {
+                        FontWeight::MEDIUM
+                    },
+                    style: FontStyle::Normal,
+                    ..Default::default()
+                },
+                color: theme.pyrite.into(),
+                background_color: Some(theme.surface_3.into()),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.pyrite.alpha(0.55).into()),
+                    wavy: false,
+                }),
+                strikethrough: span.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.ink_muted.into()),
+                }),
+            });
+        } else {
+            let font = if span.code {
+                Font {
+                    family: FONT_MONO.into(),
+                    weight: if theme.variant.is_light() {
+                        FontWeight(450.0)
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    style: FontStyle::Normal,
+                    ..Default::default()
+                }
+            } else {
+                Font {
+                    family: FONT_UI.into(),
+                    weight: if span.bold {
+                        FontWeight::BOLD
+                    } else {
+                        base_weight
+                    },
+                    style: if span.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
+                    ..Default::default()
+                }
+            };
+            let color = if span.code {
+                theme.ink_bright
+            } else if span.link {
+                theme.info
+            } else {
+                base_color
+            };
+            runs.push(TextRun {
+                len,
+                font,
+                color: color.into(),
+                background_color: span.code.then_some(theme.surface_3.into()),
+                underline: span.link.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.info.into()),
+                    wavy: false,
+                }),
+                strikethrough: span.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.ink_muted.into()),
+                }),
+            });
         }
     }
-    if !pending.is_empty() {
-        row = row.child(render_inline_spans(
-            &pending,
-            theme,
-            base_weight,
-            base_color,
-        ));
+
+    if clickable_ranges.is_empty() {
+        return div()
+            .w_full()
+            .min_w_0()
+            .child(StyledText::new(full).with_runs(runs))
+            .into_any_element();
     }
-    row.into_any_element()
+
+    let opener = Arc::clone(opener);
+    let paths = Arc::new(clickable_paths);
+    let interactive_id = SharedString::from(format!("{scope_id}-interactive"));
+    div()
+        .w_full()
+        .min_w_0()
+        .child(
+            InteractiveText::new(interactive_id, StyledText::new(full).with_runs(runs)).on_click(
+                clickable_ranges,
+                move |idx, window, cx| {
+                    if let Some(path) = paths.get(idx) {
+                        opener(path.clone(), window, cx);
+                    }
+                },
+            ),
+        )
+        .into_any_element()
 }
 
 fn render_block_slice(
@@ -1756,6 +1832,7 @@ fn render_block_slice(
                 container = container.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .text_size(px(13.5))
                         .line_height(px(21.0))
                         .text_color(theme.ink_primary)
@@ -2336,5 +2413,121 @@ Hello **bold** *italic* ~~old~~ `code`!
         assert!(looks_like_file_path("src/lib.rs:42"));
         assert!(!looks_like_file_path("https://example.com/a/b.rs"));
         assert!(!looks_like_file_path("plain word"));
+    }
+
+    #[gpui::test]
+    async fn inline_file_chip_paragraph_wraps_within_760px_and_uses_nbsp_padding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let theme = ThemeVariant::BasaltDark.palette();
+        let md = format!(
+            "Updated `apps/skarn-gpui/src/transcript.rs` and `apps/skarn-gpui/src/markdown.rs` so {}",
+            "long prose wraps seamlessly without any horizontal overflow even when very long words appear ".repeat(3)
+        );
+        let blocks = parse_markdown(&md);
+        let MdBlock::Paragraph(spans) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let (full_text, _runs) =
+            build_inline_spans_runs(spans, theme, FontWeight::NORMAL, theme.ink_primary);
+        assert!(
+            full_text.contains("\u{00A0}apps/skarn-gpui/src/transcript.rs\u{00A0}"),
+            "inline code pill padding must use non-breaking spaces"
+        );
+
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let sink = captured.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(760.0), px(300.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let copy_cb: CopyCodeCallback = Arc::new(|_, _, _, _| {});
+                        let resolve_cb: ResolveFileChipCallback =
+                            Arc::new(|raw| looks_like_file_path(raw).then(|| raw.to_string()));
+                        let open_cb: OpenFileChipCallback = Arc::new(|_, _, _| {});
+                        struct TestView {
+                            blocks: Vec<MdBlock>,
+                            theme: StudioTheme,
+                            copy_cb: CopyCodeCallback,
+                            resolve_cb: ResolveFileChipCallback,
+                            open_cb: OpenFileChipCallback,
+                            sink:
+                                std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+                        }
+                        impl gpui::Render for TestView {
+                            fn render(
+                                &mut self,
+                                _window: &mut gpui::Window,
+                                _cx: &mut gpui::Context<Self>,
+                            ) -> impl gpui::IntoElement {
+                                let opts = MarkdownRenderOptions {
+                                    copied_key: None,
+                                    wrapped_keys: None,
+                                    on_copy_code: &self.copy_cb,
+                                    on_run_code: None,
+                                    on_toggle_wrap: None,
+                                    on_code_context_menu: None,
+                                    resolve_file_path: Some(&self.resolve_cb),
+                                    on_open_file: Some(&self.open_cb),
+                                };
+                                let mut hl = 0usize;
+                                let mut cc = 0usize;
+                                let sink = self.sink.clone();
+                                div()
+                                    .relative()
+                                    .w(px(760.0))
+                                    .child(render_block_slice(
+                                        "test-chip-wrap",
+                                        &self.blocks,
+                                        self.theme,
+                                        None,
+                                        &mut hl,
+                                        &mut cc,
+                                        &opts,
+                                    ))
+                                    .child(
+                                        gpui::canvas(
+                                            move |b, _, _| {
+                                                *sink.borrow_mut() = Some(b);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                            }
+                        }
+                        cx.new(|_| TestView {
+                            blocks,
+                            theme,
+                            copy_cb,
+                            resolve_cb,
+                            open_cb,
+                            sink,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open markdown test window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let measured = captured.borrow().expect("measured paragraph bounds");
+        assert!(
+            f32::from(measured.size.width) <= 760.5,
+            "inline file chip paragraph overflowed 760px: {:?}",
+            measured
+        );
     }
 }

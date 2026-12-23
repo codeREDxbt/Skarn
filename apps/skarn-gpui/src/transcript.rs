@@ -135,6 +135,10 @@ pub struct TranscriptView {
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
+    thinking_scroll_handles: HashMap<String, gpui::ScrollHandle>,
+    thinking_auto_follow: HashMap<String, bool>,
+    #[cfg(test)]
+    splice_count: usize,
     image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
     question_cards: HashMap<String, Entity<QuestionCardView>>,
@@ -226,6 +230,10 @@ impl TranscriptView {
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
+            thinking_scroll_handles: HashMap::new(),
+            thinking_auto_follow: HashMap::new(),
+            #[cfg(test)]
+            splice_count: 0,
             image_cache: HashMap::new(),
             copied_key: None,
             question_cards: HashMap::new(),
@@ -478,7 +486,7 @@ impl TranscriptView {
         if !thought.trim().is_empty() && !has_work {
             return false;
         }
-        *prose = visible;
+        *prose = visible.clone();
         *is_streaming = true;
         if let Some(w) = work.as_deref_mut() {
             if !thought.trim().is_empty() {
@@ -488,6 +496,7 @@ impl TranscriptView {
             if let Some(secs) = elapsed_s {
                 w.duration_seconds = secs.max(0.0);
             }
+            w.has_visible_prose = !visible.trim().is_empty();
             w.is_streaming = true;
         }
         true
@@ -629,6 +638,8 @@ impl TranscriptView {
         )
     }
 
+    /// Hash structural/content state of the tail item EXCLUDING live elapsed duration so
+    /// timer-only ticks repaint the `tabular-nums` clock in place without calling `splice`.
     fn tail_fingerprint(items: &[TranscriptItem]) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -654,7 +665,7 @@ impl TranscriptView {
                     w.interim_narrations.len().hash(&mut hasher);
                     w.unresolved_issues.hash(&mut hasher);
                     w.recovered_issues.hash(&mut hasher);
-                    ((w.duration_seconds * 10.0) as u64).hash(&mut hasher);
+                    w.has_visible_prose.hash(&mut hasher);
                     w.active_tool_label.hash(&mut hasher);
                 } else {
                     false.hash(&mut hasher);
@@ -681,6 +692,24 @@ impl TranscriptView {
         hasher.finish() as usize
     }
 
+    fn splice_preserving_scroll(&mut self, range: std::ops::Range<usize>, count: usize) {
+        #[cfg(test)]
+        {
+            self.splice_count += 1;
+        }
+        if self.live_follow {
+            self.list_state.splice(range, count);
+            if !self.cached_items.is_empty() {
+                self.list_state
+                    .scroll_to_reveal_item(self.cached_items.len() - 1);
+            }
+        } else {
+            let prev_offset = self.list_state.logical_scroll_top();
+            self.list_state.splice(range, count);
+            self.list_state.scroll_to(prev_offset);
+        }
+    }
+
     fn sync_list_state(&mut self, cx: &gpui::App) {
         let (sid, epoch, delta_seq, delta_sid) = self.bridge.read_with(cx, |b, _| {
             (
@@ -703,10 +732,7 @@ impl TranscriptView {
             let new_tail = Self::tail_fingerprint(&self.cached_items);
             if new_tail != self.last_tail_fingerprint {
                 let last_idx = self.cached_items.len() - 1;
-                self.list_state.splice(last_idx..last_idx + 1, 1);
-                if self.live_follow {
-                    self.list_state.scroll_to_reveal_item(last_idx);
-                }
+                self.splice_preserving_scroll(last_idx..last_idx + 1, 1);
                 self.last_tail_fingerprint = new_tail;
             }
             return;
@@ -718,7 +744,8 @@ impl TranscriptView {
             && delta_seq == self.last_delta_seq
             && self.last_transcript_epoch != u64::MAX
         {
-            // Keep the live `Working · Xs` timer ticking while streaming between token chunks.
+            // Update `Working · Xs` elapsed time in place; CommitMono `tabular-nums` never changes
+            // row height, so do NOT call `list_state.splice` on timer-only ticks.
             if let Some(TranscriptItem::AssistantTurn {
                 turn_id,
                 work: Some(w),
@@ -732,16 +759,7 @@ impl TranscriptView {
                         .map(|t| t.elapsed_seconds(now_unix_ms()))
                 });
                 if let Some(secs) = elapsed_opt {
-                    let prev_tenth = (w.duration_seconds * 10.0) as u64;
-                    let next_tenth = (secs.max(0.0) * 10.0) as u64;
-                    if next_tenth != prev_tenth {
-                        w.duration_seconds = secs.max(0.0);
-                        let last_idx = self.cached_items.len() - 1;
-                        if self.list_state.item_count() == self.cached_items.len() {
-                            self.list_state.splice(last_idx..last_idx + 1, 1);
-                        }
-                        self.last_tail_fingerprint = Self::tail_fingerprint(&self.cached_items);
-                    }
+                    w.duration_seconds = secs.max(0.0);
                 }
             }
             return;
@@ -779,22 +797,21 @@ impl TranscriptView {
         if new_count != self.last_item_count {
             if new_count > self.last_item_count && self.last_item_count > 0 {
                 let tail_start = self.last_item_count - 1;
-                self.list_state
-                    .splice(tail_start..self.last_item_count, new_count - tail_start);
+                self.splice_preserving_scroll(
+                    tail_start..self.last_item_count,
+                    new_count - tail_start,
+                );
             } else {
                 self.list_state.reset(new_count);
-            }
-            if self.live_follow && new_count > 0 {
-                self.list_state.scroll_to_reveal_item(new_count - 1);
+                if self.live_follow && new_count > 0 {
+                    self.list_state.scroll_to_reveal_item(new_count - 1);
+                }
             }
             self.last_item_count = new_count;
             self.last_tail_fingerprint = new_tail;
         } else if new_count > 0 && new_tail != self.last_tail_fingerprint {
             let last_idx = new_count - 1;
-            self.list_state.splice(last_idx..new_count, 1);
-            if self.live_follow {
-                self.list_state.scroll_to_reveal_item(last_idx);
-            }
+            self.splice_preserving_scroll(last_idx..new_count, 1);
             self.last_tail_fingerprint = new_tail;
         }
     }
@@ -1084,9 +1101,48 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    fn render_reasoning_steps(&self, steps: &[String], t: StudioTheme) -> AnyElement {
+    fn render_reasoning_steps(
+        &mut self,
+        turn_id: &str,
+        batch_ix: usize,
+        steps: &[String],
+        is_streaming: bool,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = format!("{turn_id}-reason-{batch_ix}");
+        let scroll_handle = self
+            .thinking_scroll_handles
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let auto_follow = *self.thinking_auto_follow.get(&key).unwrap_or(&true);
+        if is_streaming && auto_follow {
+            scroll_handle.scroll_to_bottom();
+        }
+        let scroll_key = key.clone();
+        let scroll_handle_for_ev = scroll_handle.clone();
+
         div()
+            .id(SharedString::from(format!("thinking-scroll-{key}")))
             .w_full()
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .on_scroll(
+                cx.listener(move |this, ev: &gpui::ScrollEvent, _window, _cx| {
+                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                    if dy > 2.0 {
+                        this.thinking_auto_follow.insert(scroll_key.clone(), false);
+                    } else if dy < -2.0 {
+                        let max_y = f32::from(scroll_handle_for_ev.max_offset().y).max(0.0);
+                        let cur_y = f32::from(-scroll_handle_for_ev.offset().y).max(0.0);
+                        if (max_y - cur_y) <= 24.0 {
+                            this.thinking_auto_follow.insert(scroll_key.clone(), true);
+                        }
+                    }
+                }),
+            )
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(RADIUS_SM))
@@ -1140,21 +1196,37 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_chronological_work_steps(
-        &self,
+        &mut self,
+        turn_id: &str,
         steps: &[WorkStep],
         include_reasoning: bool,
         include_interim: bool,
         include_tools: bool,
+        is_streaming: bool,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let mut reasoning_batch: Vec<String> = Vec::new();
-        let flush_reasoning = |batch: &mut Vec<String>, out: &mut Vec<AnyElement>| {
+        let mut batch_ix = 0usize;
+        let flush_reasoning = |this: &mut Self,
+                               batch: &mut Vec<String>,
+                               b_ix: &mut usize,
+                               out: &mut Vec<AnyElement>,
+                               cx: &mut Context<Self>| {
             if !batch.is_empty() {
                 if include_reasoning {
-                    out.push(self.render_reasoning_steps(batch, t));
+                    out.push(this.render_reasoning_steps(
+                        turn_id,
+                        *b_ix,
+                        batch,
+                        is_streaming,
+                        t,
+                        cx,
+                    ));
+                    *b_ix += 1;
                 }
                 batch.clear();
             }
@@ -1165,25 +1237,25 @@ impl TranscriptView {
                     reasoning_batch.push(s.clone());
                 }
                 WorkStep::InterimNarration(text) => {
-                    flush_reasoning(&mut reasoning_batch, &mut out);
+                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
                     if include_interim {
                         out.push(self.render_interim_narration(text, t));
                     }
                 }
                 WorkStep::Tool(tool) => {
-                    flush_reasoning(&mut reasoning_batch, &mut out);
+                    flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
                     if include_tools {
                         out.push(self.render_tool_row(tool, t, cx));
                     }
                 }
             }
         }
-        flush_reasoning(&mut reasoning_batch, &mut out);
+        flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
         out
     }
 
     fn render_work_summary(
-        &self,
+        &mut self,
         work: &TurnWorkSummaryData,
         mode: TranscriptViewMode,
         t: StudioTheme,
@@ -1193,8 +1265,16 @@ impl TranscriptView {
         let turn_id = work.turn_id.clone();
 
         if mode == TranscriptViewMode::Verbose {
-            let children =
-                self.render_chronological_work_steps(&work.timeline_steps, true, true, true, t, cx);
+            let children = self.render_chronological_work_steps(
+                &turn_id,
+                &work.timeline_steps,
+                true,
+                true,
+                true,
+                work.is_streaming,
+                t,
+                cx,
+            );
             return div()
                 .w_full()
                 .flex()
@@ -1206,10 +1286,12 @@ impl TranscriptView {
 
         if mode == TranscriptViewMode::Thinking {
             let thought_and_interim = self.render_chronological_work_steps(
+                &turn_id,
                 &work.timeline_steps,
                 true,
                 true,
                 false,
+                work.is_streaming,
                 t,
                 cx,
             );
@@ -1295,7 +1377,7 @@ impl TranscriptView {
 
     #[allow(clippy::too_many_arguments)]
     fn render_disclosure_drawer(
-        &self,
+        &mut self,
         turn_id: &str,
         label: &str,
         work: &TurnWorkSummaryData,
@@ -1390,10 +1472,12 @@ impl TranscriptView {
             )
             .when(is_expanded, |el| {
                 let body_items = self.render_chronological_work_steps(
+                    turn_id,
                     &work.timeline_steps,
                     include_reasoning,
                     include_reasoning,
                     true,
+                    work.is_streaming,
                     t,
                     cx,
                 );
@@ -2463,10 +2547,12 @@ impl TranscriptView {
             }
         };
 
+        let is_last_item = idx + 1 == self.cached_items.len();
         div()
             .w_full()
             .px(px(24.0))
-            .py(px(8.0))
+            .pt(px(8.0))
+            .pb(px(if is_last_item { 28.0 } else { 8.0 }))
             .flex()
             .justify_center()
             .child(
@@ -2647,10 +2733,10 @@ impl Render for TranscriptView {
         let viewport_height = self.list_state.viewport_bounds().size.height;
         let show_scrollbar = max_offset > px(1.0) && viewport_height > px(0.0);
         let dist_from_bottom = (f32::from(max_offset) - f32::from(current_offset)).max(0.0);
-        if show_scrollbar && dist_from_bottom <= 36.0 && !self.live_follow {
+        if show_scrollbar && dist_from_bottom <= 24.0 && !self.live_follow {
             self.live_follow = true;
         }
-        let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 48.0;
+        let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 24.0;
         let fraction = if max_offset > px(0.0) {
             (current_offset / max_offset).clamp(0.0, 1.0)
         } else {
@@ -2698,7 +2784,7 @@ impl Render for TranscriptView {
                         this.live_follow = false;
                         cx.notify();
                     }
-                } else if dy < -2.0 && this.distance_from_bottom() <= 48.0 && !this.live_follow {
+                } else if dy < -2.0 && this.distance_from_bottom() <= 24.0 && !this.live_follow {
                     this.live_follow = true;
                     cx.notify();
                 }
@@ -3512,5 +3598,212 @@ mod tests {
             prose_3.contains("Done."),
             "pending delta must survive unrelated non-delta event"
         );
+    }
+
+    #[gpui::test]
+    async fn tall_streaming_preserves_scroll_offset_and_timer_ticks_skip_splice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_scroll_preserve").expect("sid");
+        let req = RequestId::new("req_scroll_preserve").expect("req");
+        let turn = TurnId::new("t_scroll_preserve").expect("turn");
+        let msg = MessageId::new("m_scroll_preserve").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Scroll preservation".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_scroll").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Write a long technical design doc".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(420.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open scroll test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // Feed a tall (>1000px) streaming response with <think> + visible prose.
+        let tall_body = (1..=60)
+            .map(|i| {
+                format!(
+                    "Paragraph {i}: detailed architecture analysis line that adds vertical height.\n\n"
+                )
+            })
+            .collect::<String>();
+        let initial = format!("<think>Analyzing step 1</think>\n\n{tall_body}");
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, 1, &initial)], cx);
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        // Scroll manually inside item 1 with live_follow paused.
+        let target_offset = gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: px(180.0),
+        };
+        let splices_before = root.update(&mut vcx, |view, cx| {
+            view.live_follow = false;
+            view.list_state.scroll_to(target_offset);
+            cx.notify();
+            view.splice_count
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        // 1. Timer-only tick (elapsed time advances, no content change) MUST NOT call splice.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let per = b.turn_timings.entry(sid.clone()).or_default();
+                per.insert(
+                    "t_scroll_preserve".into(),
+                    crate::runtime_bridge::TurnTiming {
+                        started_at_ms: now_unix_ms().saturating_sub(67_300),
+                        finished_at_ms: None,
+                    },
+                );
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.splice_count, splices_before,
+                "timer-only ticks must NOT call list_state.splice"
+            );
+            let off = view.list_state.logical_scroll_top();
+            assert_eq!(off.item_ix, 1);
+            assert!(
+                (f32::from(off.offset_in_item) - 180.0).abs() < 1.0,
+                "timer-only tick must preserve scroll offset, got {off:?}"
+            );
+        });
+
+        // 2. Growing streamed chunk triggers splice, and MUST preserve item_ix + offset_in_item.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        2,
+                        2,
+                        "\n\nFinal streaming appendix line.\n\nMore prose.",
+                    )],
+                    cx,
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        root.read_with(&vcx, |view, _| {
+            assert!(
+                view.splice_count > splices_before,
+                "content growth should trigger splice"
+            );
+            let off = view.list_state.logical_scroll_top();
+            assert_eq!(
+                off.item_ix, 1,
+                "splice while !live_follow must preserve item_ix"
+            );
+            assert!(
+                (f32::from(off.offset_in_item) - 180.0).abs() < 1.0,
+                "splice while !live_follow must NOT snap offset_in_item back to 0, got {off:?}"
+            );
+        });
     }
 }
