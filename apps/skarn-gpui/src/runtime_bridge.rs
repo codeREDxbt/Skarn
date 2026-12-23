@@ -37,6 +37,21 @@ use crate::updates::{
     UpdateStatus,
 };
 
+/// Strip optional trailing `:line` or `:line:col` suffixes (preserving Windows drive letters `C:\`).
+pub fn strip_line_col_suffix(raw: &str) -> &str {
+    let mut s = raw;
+    for _ in 0..2 {
+        if let Some((head, tail)) = s.rsplit_once(':') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && head.len() > 1 {
+                s = head;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
 /// Active tab inside the Editor window's left sidebar.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EditorLeftTab {
@@ -848,6 +863,13 @@ pub struct AnsweredQuestionReceipt {
 /// Test/host hook overriding the OS folder picker dialog.
 pub type FolderPickerHook = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
+fn default_true() -> bool {
+    true
+}
+
+/// Coalescing window for high-frequency token streaming deltas (~28 Hz, 33–50 ms target).
+pub const STREAM_COALESCE_MS: u64 = 36;
+
 /// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -856,6 +878,8 @@ struct GpuiPreferences {
     startup_surface: String,
     editor_right_dock_open: bool,
     sound_cues_enabled: bool,
+    #[serde(default = "default_true")]
+    rich_composer: bool,
     check_updates_on_startup: bool,
     recent_workspaces: Vec<String>,
     last_workspace: Option<PathBuf>,
@@ -868,6 +892,7 @@ impl Default for GpuiPreferences {
             startup_surface: String::new(),
             editor_right_dock_open: true,
             sound_cues_enabled: true,
+            rich_composer: true,
             check_updates_on_startup: true,
             recent_workspaces: Vec::new(),
             last_workspace: None,
@@ -2685,6 +2710,7 @@ pub struct RuntimeBridge {
 
     // Stage G5: Integrated terminal, workflows, decisions, toasts, sound cues, lazy live browser
     pub sound_cues_enabled: bool,
+    pub rich_composer_enabled: bool,
     // Stage G6: Native GPUI auto-updater preferences & state
     pub check_updates_on_startup: bool,
     pub update_status: UpdateStatus,
@@ -2697,6 +2723,7 @@ pub struct RuntimeBridge {
     pub bottom_dock_height_px: f32,
     pub terminals: Vec<TerminalSessionBuffer>,
     pub active_terminal_id: Option<String>,
+    pending_terminal_command: Option<String>,
     pub last_terminal_cols: u16,
     pub last_terminal_rows: u16,
     pub workflow_runs: Vec<WorkflowRunDto>,
@@ -2713,12 +2740,20 @@ pub struct RuntimeBridge {
     pending_turn_start_ms: HashMap<SessionId, u64>,
     pub lightbox_image: Option<crate::image_preview_window::PreviewImageData>,
 
+    // Frame-paced coalesced streaming counters
+    pub transcript_epoch: u64,
+    pub streaming_delta_seq: u64,
+    pub last_delta_only_session_id: Option<SessionId>,
+    stream_flush_scheduled: bool,
+    pending_delta_session: Option<SessionId>,
+
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
     _connect_task: Task<()>,
     _toast_task: Task<()>,
     _update_task: Task<()>,
     _turn_timer_task: Task<()>,
+    _stream_flush_task: Task<()>,
 }
 
 impl RuntimeBridge {
@@ -2810,6 +2845,7 @@ impl RuntimeBridge {
             });
         let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
         let sound_cues_enabled = loaded_prefs.sound_cues_enabled;
+        let rich_composer_enabled = loaded_prefs.rich_composer;
         let check_updates_on_startup = loaded_prefs.check_updates_on_startup;
         let initial_update_status = if local_only {
             UpdateStatus::BlockedLocalOnly
@@ -2847,8 +2883,10 @@ impl RuntimeBridge {
                         }
                         if this
                             .update(cx, |bridge, cx| {
-                                bridge.apply_runtime_events(batch, cx);
-                                cx.notify();
+                                let should_notify = bridge.apply_runtime_events(batch, cx);
+                                if should_notify {
+                                    cx.notify();
+                                }
                             })
                             .is_err()
                         {
@@ -3034,6 +3072,7 @@ impl RuntimeBridge {
             editor_left_width_px: EDITOR_SIDEBAR_WIDTH_PX,
             editor_right_width_px: EDITOR_AGENT_DOCK_WIDTH_PX,
             sound_cues_enabled,
+            rich_composer_enabled,
             check_updates_on_startup,
             update_status: initial_update_status,
             window_focused: true,
@@ -3045,6 +3084,7 @@ impl RuntimeBridge {
             bottom_dock_height_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
             terminals: Vec::new(),
             active_terminal_id: None,
+            pending_terminal_command: None,
             last_terminal_cols: 80,
             last_terminal_rows: 16,
             workflow_runs: initial_runs,
@@ -3060,12 +3100,18 @@ impl RuntimeBridge {
             active_turn_anchor: HashMap::new(),
             pending_turn_start_ms: HashMap::new(),
             lightbox_image: None,
+            transcript_epoch: 0,
+            streaming_delta_seq: 0,
+            last_delta_only_session_id: None,
+            stream_flush_scheduled: false,
+            pending_delta_session: None,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
             _toast_task: Task::ready(()),
             _update_task: startup_update_task,
             _turn_timer_task: Task::ready(()),
+            _stream_flush_task: Task::ready(()),
         }
     }
 
@@ -3158,19 +3204,27 @@ impl RuntimeBridge {
             .unwrap_or_default()
     }
 
-    fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>, cx: &mut Context<Self>) {
+    /// Returns `true` when callers should emit an immediate `cx.notify()`.
+    /// High-frequency `TurnDelta`-only batches are coalesced on a smooth ~36ms frame cadence.
+    fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>, cx: &mut Context<Self>) -> bool {
         let mut needs_snapshot = false;
         let mut needs_bootstrap = false;
         let mut turn_activity_seen = false;
+        let mut delta_only = !events.is_empty();
+        let mut delta_session: Option<SessionId> = None;
 
-        for event in events {
-            match &event {
+        for event in &events {
+            if !matches!(event, RuntimeEvent::TurnDelta { .. }) {
+                delta_only = false;
+            }
+            match event {
                 RuntimeEvent::TurnDelta { envelope } => {
                     self.projection.apply(envelope);
                     if let Some(sid) = &envelope.session_id {
                         if let FrontendEvent::ChatDelta(delta) = &envelope.payload {
                             self.record_turn_event_timing(sid, delta.turn_id.as_str(), false);
                             turn_activity_seen = true;
+                            delta_session = Some(sid.clone());
                         }
                         if self.active_session_id.as_ref() != Some(sid) {
                             self.unread_sessions.insert(sid.clone());
@@ -3360,7 +3414,16 @@ impl RuntimeBridge {
                             if !self.terminals.iter().any(|t| t.terminal_id == id) {
                                 self.terminals.push(buf);
                             }
-                            self.active_terminal_id = Some(id);
+                            self.active_terminal_id = Some(id.clone());
+                            if let Some(pending_cmd) = self.pending_terminal_command.take() {
+                                let payload =
+                                    if pending_cmd.ends_with('\n') || pending_cmd.ends_with('\r') {
+                                        pending_cmd
+                                    } else {
+                                        format!("{pending_cmd}\r")
+                                    };
+                                self.send_terminal_input(&id, &payload);
+                            }
                         }
                         FrontendEvent::TerminalOutput(out) => {
                             if let Some(term) = self
@@ -3724,6 +3787,23 @@ impl RuntimeBridge {
             }
         }
 
+        if delta_only && !needs_bootstrap && !needs_snapshot {
+            if let Some(sid) = delta_session {
+                self.pending_delta_session = Some(sid);
+            }
+            if turn_activity_seen {
+                self.ensure_turn_timer(cx);
+            }
+            self.schedule_stream_flush(cx);
+            return false;
+        }
+
+        // Urgent/non-delta event arrived: cancel any coalesced wait and flush immediately.
+        self.stream_flush_scheduled = false;
+        self._stream_flush_task = Task::ready(());
+        self.pending_delta_session = None;
+        self.last_delta_only_session_id = None;
+
         if needs_bootstrap {
             self.bootstrap = self.runtime.bootstrap();
             self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
@@ -3749,9 +3829,35 @@ impl RuntimeBridge {
         } else {
             self.projection.hydrate(&mut self.snapshot.sessions);
         }
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         if turn_activity_seen {
             self.ensure_turn_timer(cx);
         }
+        true
+    }
+
+    fn schedule_stream_flush(&mut self, cx: &mut Context<Self>) {
+        if self.stream_flush_scheduled {
+            return;
+        }
+        self.stream_flush_scheduled = true;
+        self._stream_flush_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(STREAM_COALESCE_MS))
+                    .await;
+                let _ = this.update(cx, |bridge, cx| {
+                    bridge.flush_stream_deltas(cx);
+                });
+            });
+    }
+
+    pub fn flush_stream_deltas(&mut self, cx: &mut Context<Self>) {
+        self.stream_flush_scheduled = false;
+        self.projection.hydrate(&mut self.snapshot.sessions);
+        self.streaming_delta_seq = self.streaming_delta_seq.wrapping_add(1);
+        self.last_delta_only_session_id = self.pending_delta_session.take();
+        cx.notify();
     }
 
     pub fn resync_from_runtime(&mut self) {
@@ -4024,6 +4130,7 @@ impl RuntimeBridge {
                 startup_surface: self.startup_surface.key().to_string(),
                 editor_right_dock_open: self.editor_right_dock_open,
                 sound_cues_enabled: self.sound_cues_enabled,
+                rich_composer: self.rich_composer_enabled,
                 check_updates_on_startup: self.check_updates_on_startup,
                 recent_workspaces: self
                     .recent_workspaces
@@ -6045,6 +6152,85 @@ impl RuntimeBridge {
         self.sound_cues_enabled = enabled;
         self.save_gpui_preferences();
         cx.notify();
+    }
+
+    pub fn set_rich_composer_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.rich_composer_enabled = enabled;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    /// Strictly resolve a candidate file path against the active workspace root ONLY.
+    /// Rejects traversal escapes, symlinks escaping the workspace, and missing/non-file targets.
+    pub fn resolve_workspace_file_path(&self, raw: &str) -> Option<String> {
+        let root_str = self.bootstrap.workspace.root.as_deref()?;
+        let root = std::fs::canonicalize(root_str).ok()?;
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''))
+            .strip_prefix("./")
+            .or_else(|| raw.trim().strip_prefix(".\\"))
+            .unwrap_or(raw.trim());
+        // Strip trailing `:line` or `:line:col` suffixes cleanly.
+        let path_part = strip_line_col_suffix(cleaned);
+        if path_part.is_empty()
+            || path_part.contains('\0')
+            || path_part.starts_with("http://")
+            || path_part.starts_with("https://")
+            || path_part.starts_with("mailto:")
+        {
+            return None;
+        }
+        let candidate_path = Path::new(path_part);
+        let joined = if candidate_path.is_absolute() {
+            candidate_path.to_path_buf()
+        } else {
+            root.join(candidate_path)
+        };
+        let canonical = std::fs::canonicalize(&joined).ok()?;
+        if !canonical.starts_with(&root) || !canonical.is_file() {
+            return None;
+        }
+        let rel = canonical.strip_prefix(&root).ok()?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            return None;
+        }
+        Some(rel_str)
+    }
+
+    /// Open the integrated terminal drawer and execute `command` in the active shell PTY.
+    /// Creates a terminal session on demand if none exists yet.
+    pub fn run_command_in_terminal(&mut self, command: &str, cx: &mut Context<Self>) {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.bottom_dock_tab = BottomDockTab::Terminal;
+        self.bottom_dock_open = true;
+        self.agents_bottom_drawer_open = true;
+        let payload = if trimmed.ends_with('\n') || trimmed.ends_with('\r') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}\r")
+        };
+        if let Some(term_id) = self.active_terminal_id.clone() {
+            if self.terminals.iter().any(|t| t.terminal_id == term_id) {
+                self.send_terminal_input(&term_id, &payload);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(first_id) = self.terminals.first().map(|t| t.terminal_id.clone()) {
+            self.active_terminal_id = Some(first_id.clone());
+            self.send_terminal_input(&first_id, &payload);
+            cx.notify();
+            return;
+        }
+        self.pending_terminal_command = Some(payload);
+        let cols = self.last_terminal_cols;
+        let rows = self.last_terminal_rows;
+        self.create_terminal(cols, rows, cx);
     }
 
     pub fn set_window_focused(&mut self, focused: bool) {

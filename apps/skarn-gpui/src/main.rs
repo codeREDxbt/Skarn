@@ -2154,6 +2154,7 @@ mod tests {
                         context_mentions: Vec::new(),
                     });
                 }
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
                 cx.notify();
             });
         });

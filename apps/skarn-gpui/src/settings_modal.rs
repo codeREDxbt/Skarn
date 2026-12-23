@@ -10,7 +10,7 @@ use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, Transcri
 use crate::theme::{StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioModal,
-    StudioTextInput,
+    StudioTextInput, StudioToggleRow,
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
@@ -67,12 +67,57 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
 ];
 
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct SettingsBoundsCapture {
+    modal_body: Option<gpui::Bounds<gpui::Pixels>>,
+    tab_rail: Option<gpui::Bounds<gpui::Pixels>>,
+    content_viewport: Option<gpui::Bounds<gpui::Pixels>>,
+    cards: Vec<(String, gpui::Bounds<gpui::Pixels>)>,
+}
+
+#[cfg(test)]
+fn probe_card(
+    sink: std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
+    name: &'static str,
+) -> gpui::AnyElement {
+    gpui::canvas(
+        move |b, _, _| {
+            sink.borrow_mut().cards.push((name.to_string(), b));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
+#[cfg(test)]
+fn probe_slot(
+    sink: std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
+    apply: impl FnOnce(&mut SettingsBoundsCapture, gpui::Bounds<gpui::Pixels>) + 'static,
+) -> gpui::AnyElement {
+    gpui::canvas(
+        move |b, _, _| {
+            apply(&mut sink.borrow_mut(), b);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
 pub struct SettingsModalView {
     bridge: Entity<RuntimeBridge>,
     base_url_input: Entity<StudioTextInput>,
     api_key_input: Entity<StudioTextInput>,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
+    #[cfg(test)]
+    bounds_capture: std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
 }
 
 impl SettingsModalView {
@@ -111,6 +156,10 @@ impl SettingsModalView {
             api_key_input,
             selected_preset: None,
             reveal_key: false,
+            #[cfg(test)]
+            bounds_capture: std::rc::Rc::new(std::cell::RefCell::new(
+                SettingsBoundsCapture::default(),
+            )),
         }
     }
 
@@ -235,275 +284,393 @@ impl SettingsModalView {
             None => "Bring your own key. Keys stay in Windows Credential Manager.".to_string(),
         };
 
+        let status_card = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(12.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w(px(180.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_bright)
+                                    .child("Active provider connection"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(badge_bg)
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(badge_fg)
+                                    .child(badge_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(t.ink_muted)
+                            .child(status_detail),
+                    ),
+            )
+            .when(status.has_key || status.connected, |row| {
+                row.child(
+                    StudioButton::new(
+                        "settings-disconnect-btn",
+                        "Disconnect",
+                        t,
+                        ButtonVariant::Danger,
+                        Some(StudioIcon::Trash),
+                        is_connecting,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bridge.update(cx, |b, cx| b.disconnect_provider(cx));
+                    })),
+                )
+            });
+        #[cfg(test)]
+        let status_card = status_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "providers.status_card",
+        ));
+
+        let presets_section = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink_muted)
+                    .child("PROVIDER PRESETS"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(PROVIDER_PRESETS.iter().map(|preset| {
+                        let selected = self.selected_preset == Some(preset.id);
+                        let card = div()
+                            .id(SharedString::from(format!("preset-{}", preset.id)))
+                            .relative()
+                            .w(px(174.0))
+                            .max_w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .p(px(10.0))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if selected {
+                                t.surface_active
+                            } else {
+                                t.surface
+                            })
+                            .border_1()
+                            .border_color(if selected { t.pyrite } else { t.grid_minor })
+                            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_preset(preset, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_bright)
+                                            .child(preset.label),
+                                    )
+                                    .when(!preset.needs_key, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(RADIUS_2))
+                                                .bg(t.ok_well)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(t.ok)
+                                                .child("LOCAL"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_muted)
+                                    .child(preset.detail),
+                            );
+                        #[cfg(test)]
+                        let card = card.child(probe_card(
+                            self.bounds_capture.clone(),
+                            match preset.id {
+                                "anthropic" => "providers.preset.anthropic",
+                                "openai" => "providers.preset.openai",
+                                "nvidia" => "providers.preset.nvidia",
+                                "gemini" => "providers.preset.gemini",
+                                "ollama" => "providers.preset.ollama",
+                                _ => "providers.preset.custom",
+                            },
+                        ));
+                        card
+                    })),
+            );
+        #[cfg(test)]
+        let presets_section = presets_section.child(probe_card(
+            self.bounds_capture.clone(),
+            "providers.presets_section",
+        ));
+
+        let fields_section = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.ink_secondary)
+                            .child("Base URL"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.base_url_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_secondary)
+                                    .child("API Key (stored in OS keyring)"),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-toggle-reveal-key")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_muted)
+                                    .hover(|s| s.text_color(t.ink_bright))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reveal_key = !this.reveal_key;
+                                        let masked = !this.reveal_key;
+                                        this.api_key_input.update(cx, |inp, cx| {
+                                            inp.set_masked(masked, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(if self.reveal_key { "Hide" } else { "Show" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.api_key_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        StudioButton::new(
+                            "settings-test-connect-btn",
+                            if is_connecting {
+                                "Testing…"
+                            } else {
+                                "Test & Save"
+                            },
+                            t,
+                            ButtonVariant::Accent,
+                            Some(if is_connecting {
+                                StudioIcon::Spinner
+                            } else {
+                                StudioIcon::Check
+                            }),
+                            is_connecting,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect_clicked(cx);
+                        })),
+                    ),
+            );
+        #[cfg(test)]
+        let fields_section = fields_section.child(probe_card(
+            self.bounds_capture.clone(),
+            "providers.fields_section",
+        ));
+
         div()
-            .id("settings-providers-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(20.0))
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(16.0))
             // Connection status header card
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink_bright)
-                                            .child("Active provider connection"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(badge_bg)
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .text_color(badge_fg)
-                                            .child(badge_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(t.ink_muted)
-                                    .child(status_detail),
-                            ),
-                    )
-                    .when(status.has_key || status.connected, |row| {
-                        row.child(
-                            StudioButton::new(
-                                "settings-disconnect-btn",
-                                "Disconnect",
-                                t,
-                                ButtonVariant::Danger,
-                                Some(StudioIcon::Trash),
-                                is_connecting,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| b.disconnect_provider(cx));
-                            })),
-                        )
-                    }),
-            )
+            .child(status_card)
             // Provider preset grid (neutral cards — zero preselection bias)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink_muted)
-                            .child("PROVIDER PRESETS"),
-                    )
-                    .child(div().flex().flex_wrap().gap(px(8.0)).children(
-                        PROVIDER_PRESETS.iter().map(|preset| {
-                            let selected = self.selected_preset == Some(preset.id);
-                            div()
-                                .id(SharedString::from(format!("preset-{}", preset.id)))
-                                .w(px(184.0))
-                                .p(px(10.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(if selected {
-                                    t.surface_active
-                                } else {
-                                    t.surface
-                                })
-                                .border_1()
-                                .border_color(if selected { t.pyrite } else { t.grid_minor })
-                                .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_preset(preset, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.ink_bright)
-                                                .child(preset.label),
-                                        )
-                                        .when(!preset.needs_key, |row| {
-                                            row.child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(RADIUS_2))
-                                                    .bg(t.ok_well)
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.ok)
-                                                    .child("LOCAL"),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(t.ink_muted)
-                                        .child(preset.detail),
-                                )
-                        }),
-                    )),
-            )
+            .child(presets_section)
             // Endpoint & masked API Key fields
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink_secondary)
-                                    .child("Base URL"),
-                            )
-                            .child(self.base_url_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.ink_secondary)
-                                            .child("API Key (stored in OS keyring)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("settings-toggle-reveal-key")
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_muted)
-                                            .hover(|s| s.text_color(t.ink_bright))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reveal_key = !this.reveal_key;
-                                                let masked = !this.reveal_key;
-                                                this.api_key_input.update(cx, |inp, cx| {
-                                                    inp.set_masked(masked, cx);
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(if self.reveal_key { "Hide" } else { "Show" }),
-                                    ),
-                            )
-                            .child(self.api_key_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
-                                StudioButton::new(
-                                    "settings-test-connect-btn",
-                                    if is_connecting {
-                                        "Testing…"
-                                    } else {
-                                        "Test & Save"
-                                    },
-                                    t,
-                                    ButtonVariant::Accent,
-                                    Some(if is_connecting {
-                                        StudioIcon::Spinner
-                                    } else {
-                                        StudioIcon::Check
-                                    }),
-                                    is_connecting,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.connect_clicked(cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
+            .child(fields_section)
             // Connection test feedback banner
-            .when_some(feedback, |col, fb| match fb {
-                Ok(msg) => col.child(StudioCallout::render(t, CalloutTone::Ok, msg, None, None)),
-                Err(err) => col.child(StudioCallout::render(
-                    t,
-                    CalloutTone::Error,
-                    "Connection failed",
-                    Some(err.into()),
-                    None,
-                )),
+            .when_some(feedback, |col, fb| {
+                let callout = match fb {
+                    Ok(msg) => StudioCallout::render(t, CalloutTone::Ok, msg, None, None),
+                    Err(err) => StudioCallout::render(
+                        t,
+                        CalloutTone::Error,
+                        "Connection failed",
+                        Some(err.into()),
+                        None,
+                    ),
+                };
+                #[cfg(test)]
+                let callout = callout.child(probe_card(
+                    self.bounds_capture.clone(),
+                    "providers.feedback_callout",
+                ));
+                col.child(callout)
             })
             // Default model selector (when catalog available)
             .when(!models.is_empty(), |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .pt(px(4.0))
-                        .border_t_1()
-                        .border_color(t.grid_minor)
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.ink_muted)
-                                .child("DEFAULT MODEL"),
-                        )
-                        .child(div().flex().flex_col().gap(px(2.0)).children(
-                            models.into_iter().take(12).map(|m| {
+                let section = div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(t.grid_minor)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("DEFAULT MODEL"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(models.into_iter().take(12).map(|m| {
                                 let is_active = active_model_id.as_deref() == Some(m.id.as_str());
                                 let model_id = m.id.clone();
                                 div()
                                     .id(SharedString::from(format!("settings-model-{}", m.id)))
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
                                     .h(px(28.0))
                                     .px(px(8.0))
                                     .rounded(px(RADIUS_SM))
@@ -517,6 +684,7 @@ impl SettingsModalView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let chosen = model_id.clone();
                                         this.bridge.update(cx, |b, cx| {
@@ -525,6 +693,8 @@ impl SettingsModalView {
                                     }))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .flex_1()
                                             .truncate()
                                             .font_family(FONT_MONO)
                                             .text_size(px(11.5))
@@ -536,11 +706,20 @@ impl SettingsModalView {
                                             .child(m.display_name),
                                     )
                                     .when(is_active, |row| {
-                                        row.child(icon(StudioIcon::Check, 12.0, t.pyrite))
+                                        row.child(div().flex_shrink_0().child(icon(
+                                            StudioIcon::Check,
+                                            12.0,
+                                            t.pyrite,
+                                        )))
                                     })
-                            }),
-                        )),
-                )
+                            })),
+                    );
+                #[cfg(test)]
+                let section = section.child(probe_card(
+                    self.bounds_capture.clone(),
+                    "providers.models_section",
+                ));
+                col.child(section)
             })
     }
 
@@ -549,34 +728,163 @@ impl SettingsModalView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_theme, default_view_mode, startup_surface, local_only, sound_cues_enabled) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.theme_variant,
-                    b.default_view_mode,
-                    b.startup_surface,
-                    b.local_only,
-                    b.sound_cues_enabled,
-                )
-            });
+        let (
+            active_theme,
+            default_view_mode,
+            startup_surface,
+            local_only,
+            sound_cues_enabled,
+            rich_composer_enabled,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.theme_variant,
+                b.default_view_mode,
+                b.startup_surface,
+                b.local_only,
+                b.sound_cues_enabled,
+                b.rich_composer_enabled,
+            )
+        });
+
+        let local_only_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Lock,
+            if local_only { t.ok } else { t.ink_muted },
+            if local_only { t.ok } else { t.grid_minor },
+            "Local-only privacy mode",
+            "Blocks cloud decision providers at the orchestrator boundary.",
+            StudioButton::new(
+                "settings-local-only-toggle",
+                if local_only { "Enabled" } else { "Off" },
+                t,
+                if local_only {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| {
+                    b.set_local_only(!local_only, cx);
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let local_only_card = local_only_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "appearance.local_only_card",
+        ));
+
+        let sound_cues_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Bell,
+            if sound_cues_enabled {
+                t.pyrite
+            } else {
+                t.ink_muted
+            },
+            if sound_cues_enabled {
+                t.pyrite
+            } else {
+                t.grid_minor
+            },
+            "Notification sound cues",
+            "Play subtle Windows system cues on turn completion, approvals, and workflow finish.",
+            StudioButton::new(
+                "settings-sound-cues-toggle",
+                if sound_cues_enabled {
+                    "Enabled"
+                } else {
+                    "Muted"
+                },
+                t,
+                if sound_cues_enabled {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| {
+                    b.set_sound_cues_enabled(!sound_cues_enabled, cx);
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let sound_cues_card = sound_cues_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "appearance.sound_cues_card",
+        ));
+
+        let rich_composer_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Code,
+            if rich_composer_enabled {
+                t.pyrite
+            } else {
+                t.ink_muted
+            },
+            if rich_composer_enabled {
+                t.pyrite
+            } else {
+                t.grid_minor
+            },
+            "Rich text composer",
+            "Live Markdown and code-block styling in the composer while sending exact plain text.",
+            StudioButton::new(
+                "settings-rich-composer-toggle",
+                if rich_composer_enabled {
+                    "Enabled"
+                } else {
+                    "Off"
+                },
+                t,
+                if rich_composer_enabled {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| {
+                    b.set_rich_composer_enabled(!rich_composer_enabled, cx);
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let rich_composer_card = rich_composer_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "appearance.rich_composer_card",
+        ));
 
         div()
-            .id("settings-appearance-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(20.0))
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(20.0))
             // Mineral theme selector
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
@@ -584,22 +892,30 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
+                            .flex_wrap()
                             .gap(px(10.0))
                             .children(ThemeVariant::ALL.into_iter().map(|variant| {
                                 let preview = variant.palette();
                                 let selected = variant == active_theme;
-                                div()
+                                let card = div()
                                     .id(SharedString::from(format!(
                                         "theme-card-{}",
                                         variant.settings_key()
                                     )))
+                                    .relative()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(150.0))
+                                    .overflow_hidden()
                                     .p(px(10.0))
                                     .rounded(px(RADIUS_SM))
-                                    .bg(if selected { t.surface_active } else { t.surface })
+                                    .bg(if selected {
+                                        t.surface_active
+                                    } else {
+                                        t.surface
+                                    })
                                     .border_1()
                                     .border_color(if selected { t.pyrite } else { t.grid_minor })
                                     .hover(|s| s.border_color(t.grid_intersect))
@@ -615,6 +931,8 @@ impl SettingsModalView {
                                         div()
                                             .h(px(24.0))
                                             .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .rounded(px(RADIUS_2))
                                             .bg(preview.ground)
                                             .border_1()
@@ -625,6 +943,7 @@ impl SettingsModalView {
                                             .gap(px(4.0))
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .w(px(10.0))
                                                     .h(px(10.0))
                                                     .rounded(px(RADIUS_PILL))
@@ -632,6 +951,7 @@ impl SettingsModalView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .w(px(18.0))
                                                     .h(px(4.0))
                                                     .rounded(px(RADIUS_PILL))
@@ -639,6 +959,7 @@ impl SettingsModalView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .w(px(12.0))
                                                     .h(px(4.0))
                                                     .rounded(px(RADIUS_PILL))
@@ -647,37 +968,68 @@ impl SettingsModalView {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap(px(6.0))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.ink_bright)
                                                     .child(variant.label()),
                                             )
                                             .when(selected, |r| {
-                                                r.child(icon(StudioIcon::Check, 12.0, t.pyrite))
+                                                r.child(div().flex_shrink_0().child(icon(
+                                                    StudioIcon::Check,
+                                                    12.0,
+                                                    t.pyrite,
+                                                )))
                                             }),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .text_size(px(11.0))
                                             .text_color(t.ink_muted)
                                             .child(variant.subtitle()),
-                                    )
+                                    );
+                                #[cfg(test)]
+                                let card = card.child(probe_card(
+                                    self.bounds_capture.clone(),
+                                    match variant {
+                                        ThemeVariant::BasaltDark => "appearance.theme.basalt",
+                                        ThemeVariant::AlabasterDaylight => {
+                                            "appearance.theme.alabaster"
+                                        }
+                                        ThemeVariant::CordieriteGalaxy => {
+                                            "appearance.theme.cordierite"
+                                        }
+                                    },
+                                ));
+                                card
                             })),
                     ),
             )
             // Startup surface selector (Agents | Editor | Both)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
@@ -685,21 +1037,29 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .children(StartupSurface::ALL.into_iter().map(|surface| {
                                 let selected = surface == startup_surface;
-                                div()
+                                let card = div()
                                     .id(SharedString::from(format!(
                                         "startup-surface-{}",
                                         surface.key()
                                     )))
+                                    .relative()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(140.0))
+                                    .overflow_hidden()
                                     .p(px(10.0))
                                     .rounded(px(RADIUS_SM))
-                                    .bg(if selected { t.surface_active } else { t.surface })
+                                    .bg(if selected {
+                                        t.surface_active
+                                    } else {
+                                        t.surface
+                                    })
                                     .border_1()
                                     .border_color(if selected { t.pyrite } else { t.grid_minor })
                                     .hover(|s| s.border_color(t.grid_intersect))
@@ -714,11 +1074,16 @@ impl SettingsModalView {
                                     }))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap(px(6.0))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .text_size(px(12.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if selected {
@@ -729,26 +1094,48 @@ impl SettingsModalView {
                                                     .child(surface.label()),
                                             )
                                             .when(selected, |r| {
-                                                r.child(icon(StudioIcon::Check, 11.5, t.pyrite))
+                                                r.child(div().flex_shrink_0().child(icon(
+                                                    StudioIcon::Check,
+                                                    11.5,
+                                                    t.pyrite,
+                                                )))
                                             }),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .text_size(px(10.5))
                                             .text_color(t.ink_muted)
                                             .child(surface.subtitle()),
-                                    )
+                                    );
+                                #[cfg(test)]
+                                let card = card.child(probe_card(
+                                    self.bounds_capture.clone(),
+                                    match surface {
+                                        StartupSurface::Agents => "appearance.startup.agents",
+                                        StartupSurface::Editor => "appearance.startup.editor",
+                                        StartupSurface::Both => "appearance.startup.both",
+                                    },
+                                ));
+                                card
                             })),
                     ),
             )
             // Default transcript view mode
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
@@ -756,20 +1143,28 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .children(TranscriptViewMode::ALL.into_iter().map(|mode| {
                                 let selected = mode == default_view_mode;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "default-view-{}",
-                                        mode.key()
-                                    )))
+                                let pill = div()
+                                    .id(SharedString::from(format!("default-view-{}", mode.key())))
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .h(px(30.0))
                                     .px(px(12.0))
                                     .rounded(px(RADIUS_SM))
-                                    .bg(if selected { t.surface_active } else { t.surface })
+                                    .bg(if selected {
+                                        t.surface_active
+                                    } else {
+                                        t.surface
+                                    })
                                     .border_1()
                                     .border_color(if selected { t.pyrite } else { t.grid_minor })
                                     .hover(|s| s.bg(t.surface_hover))
@@ -792,142 +1187,22 @@ impl SettingsModalView {
                                             b.set_default_view_mode(mode, cx);
                                         });
                                     }))
-                                    .child(mode.label())
+                                    .child(mode.label());
+                                #[cfg(test)]
+                                let pill = pill.child(probe_card(
+                                    self.bounds_capture.clone(),
+                                    "appearance.view_mode_pill",
+                                ));
+                                pill
                             })),
                     ),
             )
             // Local-only privacy mode toggle
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(if local_only { t.ok } else { t.grid_minor })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(div().pt(px(2.0)).child(icon(
-                                StudioIcon::Lock,
-                                15.0,
-                                if local_only { t.ok } else { t.ink_muted },
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink_bright)
-                                            .child("Local-only privacy mode"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_secondary)
-                                            .child("Blocks cloud decision providers at the orchestrator boundary."),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        StudioButton::new(
-                            "settings-local-only-toggle",
-                            if local_only { "Enabled" } else { "Off" },
-                            t,
-                            if local_only {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Hairline
-                            },
-                            None,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| {
-                                b.set_local_only(!local_only, cx);
-                            });
-                        })),
-                    ),
-            )
+            .child(local_only_card)
             // Optional OS sound cues toggle
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(if sound_cues_enabled {
-                        t.pyrite
-                    } else {
-                        t.grid_minor
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(div().pt(px(2.0)).child(icon(
-                                StudioIcon::Bell,
-                                15.0,
-                                if sound_cues_enabled {
-                                    t.pyrite
-                                } else {
-                                    t.ink_muted
-                                },
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink_bright)
-                                            .child("Notification sound cues"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_secondary)
-                                            .child("Play subtle Windows system cues on turn completion, approvals, and workflow finish."),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        StudioButton::new(
-                            "settings-sound-cues-toggle",
-                            if sound_cues_enabled { "Enabled" } else { "Muted" },
-                            t,
-                            if sound_cues_enabled {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Hairline
-                            },
-                            None,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| {
-                                b.set_sound_cues_enabled(!sound_cues_enabled, cx);
-                            });
-                        })),
-                    ),
-            )
+            .child(sound_cues_card)
+            // Live Markdown / code styling toggle for composer
+            .child(rich_composer_card)
     }
 
     fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1013,23 +1288,170 @@ impl SettingsModalView {
             _ => None,
         };
 
-        div()
-            .id("settings-updates-pane")
-            .flex_1()
+        let version_card = div()
+            .relative()
+            .w_full()
             .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(20.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(12.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("CURRENT VERSION"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(FONT_MONO)
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child(format!("v{CURRENT_VERSION}")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(t.ink_muted)
+                            .child(REPOSITORY_URL),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .when_some(installable_release, |row, tag| {
+                        row.child(
+                            StudioButton::new(
+                                "settings-download-install-btn",
+                                format!("Download & Install {tag}"),
+                                t,
+                                ButtonVariant::Accent,
+                                Some(StudioIcon::Refresh),
+                                local_only || is_busy,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.download_and_install_update(cx);
+                                });
+                            })),
+                        )
+                    })
+                    .child(
+                        StudioButton::new(
+                            "settings-check-updates-btn",
+                            if matches!(status, UpdateStatus::Checking) {
+                                "Checking…"
+                            } else {
+                                "Check for updates"
+                            },
+                            t,
+                            ButtonVariant::Hairline,
+                            Some(StudioIcon::Refresh),
+                            local_only || is_busy,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.check_for_updates(cx);
+                            });
+                        })),
+                    ),
+            );
+        #[cfg(test)]
+        let version_card = version_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "updates.version_card",
+        ));
+
+        let auto_update_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Shield,
+            if auto_check && !local_only {
+                t.pyrite
+            } else {
+                t.ink_muted
+            },
+            if auto_check && !local_only {
+                t.pyrite
+            } else {
+                t.grid_minor
+            },
+            "Check automatically on startup",
+            "Shows a non-intrusive toast when a newer GPUI release is found. Always skipped in Local-only mode.",
+            StudioButton::new(
+                "settings-auto-update-toggle",
+                if auto_check { "Enabled" } else { "Off" },
+                t,
+                if auto_check {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| {
+                    b.set_check_updates_on_startup(!auto_check, cx);
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let auto_update_card = auto_update_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "updates.auto_update_card",
+        ));
+
+        div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(16.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_bright)
@@ -1037,195 +1459,133 @@ impl SettingsModalView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(12.0))
                             .text_color(t.ink_secondary)
                             .child("Verify SHA-256 checksums before launching native Windows installers from GitHub Releases."),
                     ),
             )
             // Current version card
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("CURRENT VERSION"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_bright)
-                                    .child(format!("v{CURRENT_VERSION}")),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.5))
-                                    .text_color(t.ink_muted)
-                                    .child(REPOSITORY_URL),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when_some(installable_release, |row, tag| {
-                                row.child(
-                                    StudioButton::new(
-                                        "settings-download-install-btn",
-                                        format!("Download & Install {tag}"),
-                                        t,
-                                        ButtonVariant::Accent,
-                                        Some(StudioIcon::Refresh),
-                                        local_only || is_busy,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.download_and_install_update(cx);
-                                        });
-                                    })),
-                                )
-                            })
-                            .child(
-                                StudioButton::new(
-                                    "settings-check-updates-btn",
-                                    if matches!(status, UpdateStatus::Checking) {
-                                        "Checking…"
-                                    } else {
-                                        "Check for updates"
-                                    },
-                                    t,
-                                    ButtonVariant::Hairline,
-                                    Some(StudioIcon::Refresh),
-                                    local_only || is_busy,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.bridge.update(cx, |b, cx| {
-                                        b.check_for_updates(cx);
-                                    });
-                                })),
-                            ),
-                    ),
-            )
+            .child(version_card)
             // Status callout
             .when_some(status_callout, |col, (tone, title, detail)| {
-                col.child(StudioCallout::render(
-                    t,
-                    tone,
-                    title,
-                    detail.map(SharedString::from),
-                    None,
-                ))
+                let callout =
+                    StudioCallout::render(t, tone, title, detail.map(SharedString::from), None);
+                #[cfg(test)]
+                let callout = callout.child(probe_card(
+                    self.bounds_capture.clone(),
+                    "updates.status_callout",
+                ));
+                col.child(callout)
             })
             // Automatic startup check toggle
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(if auto_check && !local_only {
-                        t.pyrite
-                    } else {
-                        t.grid_minor
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(div().pt(px(2.0)).child(icon(
-                                StudioIcon::Shield,
-                                15.0,
-                                if auto_check && !local_only {
-                                    t.pyrite
-                                } else {
-                                    t.ink_muted
-                                },
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink_bright)
-                                            .child("Check automatically on startup"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_secondary)
-                                            .child("Shows a non-intrusive toast when a newer GPUI release is found. Always skipped in Local-only mode."),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        StudioButton::new(
-                            "settings-auto-update-toggle",
-                            if auto_check { "Enabled" } else { "Off" },
-                            t,
-                            if auto_check {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Hairline
-                            },
-                            None,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| {
-                                b.set_check_updates_on_startup(!auto_check, cx);
-                            });
-                        })),
-                    ),
-            )
+            .child(auto_update_card)
     }
 }
 
 impl Render for SettingsModalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.bounds_capture.borrow_mut().cards.clear();
+        }
         let (t, active_tab) = self
             .bridge
             .read_with(cx, |b, _| (b.theme(), b.settings_tab));
         let bridge_for_backdrop = self.bridge.clone();
 
+        let scroll_id = match active_tab {
+            SettingsTab::Providers => "settings-providers-scroll",
+            SettingsTab::Appearance => "settings-appearance-scroll",
+            SettingsTab::Updates => "settings-updates-pane",
+        };
+        let tab_content = match active_tab {
+            SettingsTab::Providers => self.render_providers_tab(t, cx).into_any_element(),
+            SettingsTab::Appearance => self.render_appearance_tab(t, cx).into_any_element(),
+            SettingsTab::Updates => self.render_updates_tab(t, cx).into_any_element(),
+        };
+
+        let content_viewport = div()
+            .id(scroll_id)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .pl(px(20.0))
+            .pr(px(24.0))
+            .py(px(20.0))
+            .child(tab_content);
+        #[cfg(test)]
+        let content_viewport = content_viewport
+            .child(probe_slot(self.bounds_capture.clone(), |cap, b| {
+                cap.content_viewport = Some(b)
+            }));
+
+        let tab_rail = div()
+            .id("settings-tab-rail")
+            .relative()
+            .w(px(180.0))
+            .h_full()
+            .flex_shrink_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(t.surface)
+            .border_r_1()
+            .border_color(t.grid_major)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.render_tab_btn(
+                SettingsTab::Providers,
+                active_tab,
+                "Providers",
+                StudioIcon::Spark,
+                t,
+                cx,
+            ))
+            .child(self.render_tab_btn(
+                SettingsTab::Appearance,
+                active_tab,
+                "Appearance",
+                StudioIcon::Settings,
+                t,
+                cx,
+            ))
+            .child(self.render_tab_btn(
+                SettingsTab::Updates,
+                active_tab,
+                "Updates",
+                StudioIcon::Refresh,
+                t,
+                cx,
+            ));
+        #[cfg(test)]
+        let tab_rail = tab_rail.child(probe_slot(self.bounds_capture.clone(), |cap, b| {
+            cap.tab_rail = Some(b)
+        }));
+
         let body = div()
+            .relative()
             .w_full()
             .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             // Modal header
             .child(
                 div()
                     .h(px(46.0))
+                    .flex_shrink_0()
                     .w_full()
+                    .min_w_0()
                     .px(px(16.0))
                     .bg(t.surface)
                     .border_b_1()
@@ -1278,59 +1638,21 @@ impl Render for SettingsModalView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .bg(t.ground)
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .h_full()
-                            .flex_shrink_0()
-                            .bg(t.surface)
-                            .border_r_1()
-                            .border_color(t.grid_major)
-                            .p(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(self.render_tab_btn(
-                                SettingsTab::Providers,
-                                active_tab,
-                                "Providers",
-                                StudioIcon::Spark,
-                                t,
-                                cx,
-                            ))
-                            .child(self.render_tab_btn(
-                                SettingsTab::Appearance,
-                                active_tab,
-                                "Appearance",
-                                StudioIcon::Settings,
-                                t,
-                                cx,
-                            ))
-                            .child(self.render_tab_btn(
-                                SettingsTab::Updates,
-                                active_tab,
-                                "Updates",
-                                StudioIcon::Refresh,
-                                t,
-                                cx,
-                            )),
-                    )
-                    .child(match active_tab {
-                        SettingsTab::Providers => {
-                            self.render_providers_tab(t, cx).into_any_element()
-                        }
-                        SettingsTab::Appearance => {
-                            self.render_appearance_tab(t, cx).into_any_element()
-                        }
-                        SettingsTab::Updates => self.render_updates_tab(t, cx).into_any_element(),
-                    }),
-            )
-            .into_any_element();
+                    .child(tab_rail)
+                    .child(content_viewport),
+            );
+        #[cfg(test)]
+        let body = body.child(probe_slot(self.bounds_capture.clone(), |cap, b| {
+            cap.modal_body = Some(b)
+        }));
+        let body = body.into_any_element();
 
         StudioModal::render(
             "settings-modal-overlay",
@@ -1424,5 +1746,294 @@ mod tests {
             cx.notify();
         });
         vcx.run_until_parked();
+    }
+
+    fn assert_no_overflow(
+        label: &str,
+        viewport_w: f32,
+        viewport_h: f32,
+        check_vertical_fit: bool,
+        cap: &SettingsBoundsCapture,
+        rows: &[crate::ui::primitives::RowBoundsSnapshot],
+    ) {
+        let eps = 0.5;
+        let modal = cap.modal_body.expect("modal_body bounds");
+        let rail = cap.tab_rail.expect("tab_rail bounds");
+        let content = cap.content_viewport.expect("content_viewport bounds");
+
+        assert!(
+            f32::from(modal.left()) >= -eps
+                && f32::from(modal.right()) <= viewport_w + eps
+                && f32::from(modal.top()) >= -eps
+                && f32::from(modal.bottom()) <= viewport_h + eps,
+            "[{label}] modal_body {modal:?} escaped window {viewport_w}x{viewport_h}"
+        );
+        assert!(
+            f32::from(rail.left()) >= f32::from(modal.left()) - eps
+                && f32::from(rail.right()) <= f32::from(content.left()) + eps
+                && f32::from(rail.top()) >= f32::from(modal.top()) - eps
+                && f32::from(rail.bottom()) <= f32::from(modal.bottom()) + eps,
+            "[{label}] tab_rail {rail:?} overflowed modal {modal:?} or overlapped content {content:?}"
+        );
+        assert!(
+            f32::from(content.right()) <= f32::from(modal.right()) + eps
+                && f32::from(content.top()) >= f32::from(modal.top()) - eps
+                && f32::from(content.bottom()) <= f32::from(modal.bottom()) + eps,
+            "[{label}] content_viewport {content:?} overflowed modal_body {modal:?}"
+        );
+
+        assert!(
+            !cap.cards.is_empty(),
+            "[{label}] expected probed cards to be non-empty"
+        );
+        for (name, b) in &cap.cards {
+            assert!(
+                f32::from(b.left()) >= f32::from(content.left()) - eps,
+                "[{label}] card `{name}` {b:?} overflowed left of content_viewport {content:?}"
+            );
+            assert!(
+                f32::from(b.right()) <= f32::from(content.right()) - 12.0 + eps,
+                "[{label}] card `{name}` {b:?} overflowed right padding / scrollbar gutter of content_viewport {content:?}"
+            );
+            assert!(
+                f32::from(b.right()) <= f32::from(modal.right()) + eps,
+                "[{label}] card `{name}` {b:?} overflowed modal_body right edge {modal:?}"
+            );
+            if check_vertical_fit {
+                assert!(
+                    f32::from(b.bottom()) <= f32::from(content.bottom()) + eps,
+                    "[{label}] card `{name}` {b:?} overflowed bottom of content_viewport {content:?}"
+                );
+                assert!(
+                    f32::from(b.bottom()) <= f32::from(modal.bottom()) + eps,
+                    "[{label}] card `{name}` {b:?} overflowed bottom of modal_body {modal:?}"
+                );
+            }
+        }
+
+        for row in rows {
+            let card = row
+                .card
+                .unwrap_or_else(|| panic!("[{label}] row `{}` missing card bounds", row.label));
+            let text_col = row
+                .text_col
+                .unwrap_or_else(|| panic!("[{label}] row `{}` missing text_col bounds", row.label));
+
+            assert!(
+                f32::from(card.left()) >= f32::from(content.left()) - eps
+                    && f32::from(card.right()) <= f32::from(content.right()) - 12.0 + eps,
+                "[{label}] row `{}` card {card:?} escaped content_viewport {content:?}",
+                row.label
+            );
+            assert!(
+                f32::from(text_col.left()) >= f32::from(card.left()) - eps
+                    && f32::from(text_col.right()) <= f32::from(card.right()) - 10.0 + eps,
+                "[{label}] row `{}` text_col {text_col:?} clipped against card {card:?}",
+                row.label
+            );
+            assert!(
+                f32::from(text_col.top()) >= f32::from(card.top()) - eps
+                    && f32::from(text_col.bottom()) <= f32::from(card.bottom()) + eps,
+                "[{label}] row `{}` text_col {text_col:?} clipped vertically inside card {card:?}",
+                row.label
+            );
+            if let Some(action) = row.action {
+                assert!(
+                    f32::from(text_col.right()) <= f32::from(action.left()) + eps,
+                    "[{label}] row `{}` text_col {text_col:?} overlapped action {action:?}",
+                    row.label
+                );
+                assert!(
+                    f32::from(action.right()) <= f32::from(card.right()) + eps
+                        && f32::from(action.bottom()) <= f32::from(card.bottom()) + eps,
+                    "[{label}] row `{}` action {action:?} overflowed card {card:?}",
+                    row.label
+                );
+            }
+        }
+    }
+
+    async fn run_bounds_sweep_for_size(
+        cx: &mut gpui::TestAppContext,
+        width: f32,
+        height: f32,
+        expect_updates_fit_vertically: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path,
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(width), px(height)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, _| {
+                            b.provider_feedback = Some(Err(
+                                "Endpoint timed out while validating API key against https://very-long-gateway.example.invalid/v1/models with extended diagnostic context."
+                                    .to_string(),
+                            ));
+                            b.bootstrap.models.push(skarn_protocol::ModelDto {
+                                id: "moonshotai/kimi-k3.1-pro-ultra-long-context-preview".into(),
+                                display_name:
+                                    "moonshotai/kimi-k3.1-pro-ultra-long-context-preview".into(),
+                                available: true,
+                                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                                tool_support_status:
+                                    skarn_protocol::ToolSupportStatusDto::Verified,
+                                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                                context_window: Some(128_000),
+                                reasoning_capability:
+                                    skarn_protocol::ReasoningCapabilityDto::default(),
+                                supports_vision: false,
+                            });
+                            b.selected_model_id =
+                                Some("moonshotai/kimi-k3.1-pro-ultra-long-context-preview".into());
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open settings bounds window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).expect("settings root");
+        let bridge = view.read_with(&vcx, |v, _| v.bridge.clone());
+
+        // 1. Providers tab
+        bridge.update(&mut vcx, |b, cx| {
+            b.open_settings(SettingsTab::Providers, cx);
+            b.provider_feedback = Some(Err(
+                "Endpoint timed out while validating API key against https://very-long-gateway.example.invalid/v1/models with extended diagnostic context."
+                    .to_string(),
+            ));
+            cx.notify();
+        });
+        crate::ui::primitives::begin_row_bounds_capture();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let rows = crate::ui::primitives::take_row_bounds_capture();
+        let cap = view.read_with(&vcx, |v, _| v.bounds_capture.borrow().clone());
+        assert_no_overflow(
+            &format!("{width}x{height}/providers"),
+            width,
+            height,
+            false,
+            &cap,
+            &rows,
+        );
+        assert!(
+            rows.iter().any(|r| r.label.contains("Connection failed")),
+            "expected provider error callout to be measured"
+        );
+
+        // 2. Appearance tab across all 3 mineral themes
+        bridge.update(&mut vcx, |b, cx| {
+            b.open_settings(SettingsTab::Appearance, cx);
+        });
+        for variant in ThemeVariant::ALL {
+            bridge.update(&mut vcx, |b, cx| b.set_theme(variant, cx));
+            crate::ui::primitives::begin_row_bounds_capture();
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+            let rows = crate::ui::primitives::take_row_bounds_capture();
+            let cap = view.read_with(&vcx, |v, _| v.bounds_capture.borrow().clone());
+            assert_no_overflow(
+                &format!("{width}x{height}/appearance/{}", variant.settings_key()),
+                width,
+                height,
+                false,
+                &cap,
+                &rows,
+            );
+            assert!(
+                rows.len() >= 2,
+                "expected both appearance toggle rows to be measured"
+            );
+        }
+
+        // 3. Updates tab (Disabled state)
+        bridge.update(&mut vcx, |b, cx| {
+            b.open_settings(SettingsTab::Updates, cx);
+            b.update_status = UpdateStatus::Disabled(
+                "In-app updates are disabled in this build (release channel not configured yet)."
+                    .into(),
+            );
+            cx.notify();
+        });
+        crate::ui::primitives::begin_row_bounds_capture();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let rows = crate::ui::primitives::take_row_bounds_capture();
+        let cap = view.read_with(&vcx, |v, _| v.bounds_capture.borrow().clone());
+        assert_no_overflow(
+            &format!("{width}x{height}/updates/disabled"),
+            width,
+            height,
+            expect_updates_fit_vertically,
+            &cap,
+            &rows,
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label.contains("Release channel not active"))
+                && rows
+                    .iter()
+                    .any(|r| r.label.contains("Check automatically on startup")),
+            "expected both updates callout and auto-check toggle row to be measured"
+        );
+
+        // 4. Updates tab (UpdateAvailable with both action buttons)
+        bridge.update(&mut vcx, |b, cx| {
+            b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
+                current_version: "0.1.0".into(),
+                latest_tag: "v0.1.1".into(),
+                newer: true,
+                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
+                installer_available: true,
+                installer: Some(ReleaseAsset {
+                    name: "Skarn-Setup-0.1.1.exe".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe".into(),
+                    size: 1024,
+                }),
+                checksum: Some(ReleaseAsset {
+                    name: "Skarn-Setup-0.1.1.exe.sha256".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe.sha256".into(),
+                    size: 64,
+                }),
+            });
+            cx.notify();
+        });
+        crate::ui::primitives::begin_row_bounds_capture();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let rows = crate::ui::primitives::take_row_bounds_capture();
+        let cap = view.read_with(&vcx, |v, _| v.bounds_capture.borrow().clone());
+        assert_no_overflow(
+            &format!("{width}x{height}/updates/available"),
+            width,
+            height,
+            expect_updates_fit_vertically,
+            &cap,
+            &rows,
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_modal_all_tabs_zero_overflow_compact_and_standard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        run_bounds_sweep_for_size(cx, 900.0, 620.0, true).await;
+        run_bounds_sweep_for_size(cx, 1280.0, 800.0, true).await;
+        run_bounds_sweep_for_size(cx, 640.0, 460.0, false).await;
     }
 }

@@ -10,5 +10,5 @@ pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 pub use icons::{icon, StudioAssetSource, StudioIcon};
 pub use primitives::{
     ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioModal,
-    StudioPopover, StudioTextInput,
+    StudioPopover, StudioTextInput, StudioToggleRow,
 };

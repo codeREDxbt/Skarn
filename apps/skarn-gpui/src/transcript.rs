@@ -25,7 +25,10 @@ use skarn_protocol::{
 
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
-use crate::markdown::{parse_markdown, render_markdown_blocks_with_menu};
+use crate::markdown::{
+    render_cached_markdown_blocks, MarkdownBlockCache, MarkdownRenderOptions, OpenFileChipCallback,
+    ResolveFileChipCallback, RunCodeCallback, ToggleWrapCallback,
+};
 use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
     build_transcript_items_with_timings, extract_structured_plan,
@@ -123,8 +126,14 @@ pub struct TranscriptView {
     in_editor: bool,
     list_state: ListState,
     last_session_id: Option<SessionId>,
+    last_transcript_epoch: u64,
+    last_delta_seq: u64,
+    cached_items: Vec<TranscriptItem>,
     last_item_count: usize,
     last_tail_fingerprint: usize,
+    live_follow: bool,
+    md_cache: MarkdownBlockCache,
+    wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
     image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
@@ -208,8 +217,14 @@ impl TranscriptView {
             in_editor,
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             last_session_id: None,
+            last_transcript_epoch: u64::MAX,
+            last_delta_seq: u64::MAX,
+            cached_items: Vec::new(),
             last_item_count: 0,
             last_tail_fingerprint: 0,
+            live_follow: true,
+            md_cache: MarkdownBlockCache::new(),
+            wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
             image_cache: HashMap::new(),
             copied_key: None,
@@ -277,7 +292,7 @@ impl TranscriptView {
     }
 
     fn recompute_search_matches(&mut self, cx: &gpui::App) {
-        let (_, _, items) = self.current_items(cx);
+        let (_, items) = self.rebuild_cached_items(cx);
         self.search_matches = find_transcript_matches(&items, &self.search_query);
         if self.search_active >= self.search_matches.len() {
             self.search_active = 0;
@@ -372,17 +387,91 @@ impl TranscriptView {
         &self,
         cx: &gpui::App,
     ) -> (Option<SessionId>, TranscriptViewMode, Vec<TranscriptItem>) {
+        let mode = self.bridge.read(cx).view_mode;
+        (
+            self.last_session_id.clone(),
+            mode,
+            self.cached_items.clone(),
+        )
+    }
+
+    fn rebuild_cached_items(&mut self, cx: &gpui::App) -> (Option<SessionId>, Vec<TranscriptItem>) {
         self.bridge.read_with(cx, |b, _| {
             let sid = b.active_session_id.clone();
-            let mode = b.view_mode;
             let timings = b.active_turn_timings();
             let now = now_unix_ms();
             let items = b
                 .active_session()
                 .map(|session| build_transcript_items_with_timings(session, &timings, now))
                 .unwrap_or_default();
-            (sid, mode, items)
+            (sid, items)
         })
+    }
+
+    /// Fast-path streaming tail updater: updates ONLY the active streaming assistant turn
+    /// instead of rebuilding the full transcript list on every coalesced token frame.
+    fn patch_streaming_tail(&mut self, cx: &gpui::App) -> bool {
+        let Some(last) = self.cached_items.last_mut() else {
+            return false;
+        };
+        let TranscriptItem::AssistantTurn {
+            prose,
+            work,
+            is_streaming,
+            ..
+        } = last
+        else {
+            return false;
+        };
+        let patched = self.bridge.read_with(cx, |b, _| {
+            let session = b.active_session()?;
+            // Grab the latest streaming ChatDelta text for the active turn without rebuilding prior turns.
+            let active_turn_id = session.active_turn_id.as_ref().map(|t| t.as_str());
+            let mut turn_text = String::new();
+            let mut matched = false;
+            for entry in &session.timeline {
+                if let skarn_protocol::AgentTimelineEventDto::Message(delta) = &entry.event {
+                    let same_turn = active_turn_id.is_none_or(|tid| delta.turn_id.as_str() == tid);
+                    if same_turn {
+                        turn_text.push_str(&delta.text);
+                        matched = true;
+                    }
+                }
+            }
+            if !matched {
+                return None;
+            }
+            let (thought, visible) =
+                crate::runtime_bridge::split_thinking_blocks_for_turn(&turn_text, true);
+            Some((thought, visible.trim().to_string()))
+        });
+        let Some((thought, visible)) = patched else {
+            return false;
+        };
+        *prose = visible;
+        *is_streaming = true;
+        if let Some(w) = work.as_deref_mut() {
+            if !thought.trim().is_empty() {
+                w.thought = thought;
+            }
+            w.is_streaming = true;
+        }
+        true
+    }
+
+    fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.live_follow = true;
+        let count = self.cached_items.len();
+        if count > 0 {
+            self.list_state.scroll_to_reveal_item(count - 1);
+        }
+        cx.notify();
+    }
+
+    fn distance_from_bottom(&self) -> f32 {
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
+        let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
+        (max_y - cur_y).max(0.0)
     }
 
     fn get_or_decode_image(&mut self, dto: &MessageImageAttachmentDto) -> Option<PreviewImageData> {
@@ -541,16 +630,72 @@ impl TranscriptView {
     }
 
     fn sync_list_state(&mut self, cx: &gpui::App) {
-        let (sid, _, items) = self.current_items(cx);
+        let (sid, epoch, delta_seq, delta_sid) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.active_session_id.clone(),
+                b.transcript_epoch,
+                b.streaming_delta_seq,
+                b.last_delta_only_session_id.clone(),
+            )
+        });
+
+        let session_changed = sid != self.last_session_id;
+        let can_fast_patch = !session_changed
+            && epoch == self.last_transcript_epoch
+            && delta_seq != self.last_delta_seq
+            && delta_sid == sid
+            && !self.cached_items.is_empty();
+
+        if can_fast_patch && self.patch_streaming_tail(cx) {
+            self.last_delta_seq = delta_seq;
+            let new_tail = Self::tail_fingerprint(&self.cached_items);
+            if new_tail != self.last_tail_fingerprint {
+                let last_idx = self.cached_items.len() - 1;
+                self.list_state.splice(last_idx..self.cached_items.len(), 1);
+                if self.live_follow {
+                    self.list_state.scroll_to_reveal_item(last_idx);
+                }
+                self.last_tail_fingerprint = new_tail;
+            }
+            return;
+        }
+
+        // Only rebuild the full transcript list when session/epoch changed (never on pure delta ticks).
+        if !session_changed
+            && epoch == self.last_transcript_epoch
+            && delta_seq == self.last_delta_seq
+            && self.last_transcript_epoch != u64::MAX
+        {
+            return;
+        }
+
+        let (_, items) = self.rebuild_cached_items(cx);
         let new_count = items.len();
         let new_tail = Self::tail_fingerprint(&items);
+        let prev_user_count = self
+            .cached_items
+            .iter()
+            .filter(|i| matches!(i, TranscriptItem::UserMessage { .. }))
+            .count();
+        let next_user_count = items
+            .iter()
+            .filter(|i| matches!(i, TranscriptItem::UserMessage { .. }))
+            .count();
+        self.cached_items = items;
+        self.last_transcript_epoch = epoch;
+        self.last_delta_seq = delta_seq;
 
-        if sid != self.last_session_id {
+        if session_changed {
             self.list_state.reset(new_count);
             self.last_session_id = sid;
             self.last_item_count = new_count;
             self.last_tail_fingerprint = new_tail;
+            self.live_follow = true;
             return;
+        }
+
+        if next_user_count > prev_user_count {
+            self.live_follow = true;
         }
 
         if new_count != self.last_item_count {
@@ -561,11 +706,17 @@ impl TranscriptView {
             } else {
                 self.list_state.reset(new_count);
             }
+            if self.live_follow && new_count > 0 {
+                self.list_state.scroll_to_reveal_item(new_count - 1);
+            }
             self.last_item_count = new_count;
             self.last_tail_fingerprint = new_tail;
         } else if new_count > 0 && new_tail != self.last_tail_fingerprint {
             let last_idx = new_count - 1;
             self.list_state.splice(last_idx..new_count, 1);
+            if self.live_follow {
+                self.list_state.scroll_to_reveal_item(last_idx);
+            }
             self.last_tail_fingerprint = new_tail;
         }
     }
@@ -1901,6 +2052,69 @@ impl TranscriptView {
                         });
                     },
                 );
+                let bridge_for_run = self.bridge.clone();
+                let on_run_code: RunCodeCallback = std::sync::Arc::new(
+                    move |command: String, _win: &mut Window, app: &mut gpui::App| {
+                        bridge_for_run.update(app, |b, cx| {
+                            b.run_command_in_terminal(&command, cx);
+                        });
+                    },
+                );
+                let weak_for_wrap = cx.weak_entity();
+                let on_toggle_wrap: ToggleWrapCallback = std::sync::Arc::new(
+                    move |key: String, _win: &mut Window, app: &mut gpui::App| {
+                        let _ = weak_for_wrap.update(app, |view, cx| {
+                            if !view.wrapped_code_blocks.insert(key.clone()) {
+                                view.wrapped_code_blocks.remove(&key);
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+                let bridge_for_resolve = self.bridge.clone();
+                let ws_root_snapshot = bridge_for_resolve.read(cx).bootstrap.workspace.root.clone();
+                let resolve_file_path: ResolveFileChipCallback =
+                    std::sync::Arc::new(move |raw: &str| {
+                        let root_str = ws_root_snapshot.as_deref()?;
+                        let root = std::fs::canonicalize(root_str).ok()?;
+                        let cleaned = raw
+                            .trim()
+                            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+                        let cleaned = cleaned
+                            .strip_prefix("./")
+                            .or_else(|| cleaned.strip_prefix(".\\"))
+                            .unwrap_or(cleaned);
+                        let path_part = crate::runtime_bridge::strip_line_col_suffix(cleaned);
+                        if path_part.is_empty()
+                            || path_part.contains('\0')
+                            || path_part.starts_with("http://")
+                            || path_part.starts_with("https://")
+                            || path_part.starts_with("mailto:")
+                        {
+                            return None;
+                        }
+                        let candidate = std::path::Path::new(path_part);
+                        let joined = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else {
+                            root.join(candidate)
+                        };
+                        let canonical = std::fs::canonicalize(&joined).ok()?;
+                        if !canonical.starts_with(&root) || !canonical.is_file() {
+                            return None;
+                        }
+                        let rel = canonical.strip_prefix(&root).ok()?;
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        (!rel_str.is_empty()).then_some(rel_str)
+                    });
+                let bridge_for_open = self.bridge.clone();
+                let on_open_file: OpenFileChipCallback = std::sync::Arc::new(
+                    move |rel_path: String, _win: &mut Window, app: &mut gpui::App| {
+                        bridge_for_open.update(app, |b, cx| {
+                            b.open_file_preview(&rel_path, false, FilePreviewMode::Preview, cx);
+                        });
+                    },
+                );
                 let weak_for_code_menu = cx.weak_entity();
                 let on_code_menu: crate::markdown::CodeBlockContextMenuCallback =
                     std::sync::Arc::new(
@@ -1969,15 +2183,16 @@ impl TranscriptView {
                         },
                     );
 
-                let blocks = if prose.is_empty() {
+                let cached_blocks = if prose.is_empty() {
                     Vec::new()
                 } else {
-                    parse_markdown(prose)
+                    self.md_cache.parse_incremental(prose, t).blocks
                 };
-                let has_code_or_artifact = blocks
-                    .iter()
-                    .any(|b| matches!(b, crate::markdown::MdBlock::CodeBlock { .. }))
-                    || prose.len() > 240;
+                let has_code_or_artifact = cached_blocks.iter().any(|cb| {
+                    cb.blocks
+                        .iter()
+                        .any(|b| matches!(b, crate::markdown::MdBlock::CodeBlock { .. }))
+                }) || prose.len() > 240;
                 let extracted_plan = if !*is_streaming {
                     extract_structured_plan(id, prose)
                 } else {
@@ -2062,15 +2277,18 @@ impl TranscriptView {
                     .when_some(work.as_deref(), |el, w| {
                         el.child(self.render_work_summary(w, mode, t, cx))
                     })
-                    .when(!blocks.is_empty(), |el| {
-                        el.child(render_markdown_blocks_with_menu(
-                            id,
-                            &blocks,
-                            t,
-                            self.copied_key.as_deref(),
-                            &on_copy_code,
-                            Some(&on_code_menu),
-                        ))
+                    .when(!cached_blocks.is_empty(), |el| {
+                        let opts = MarkdownRenderOptions {
+                            copied_key: self.copied_key.as_deref(),
+                            wrapped_keys: Some(&self.wrapped_code_blocks),
+                            on_copy_code: &on_copy_code,
+                            on_run_code: Some(&on_run_code),
+                            on_toggle_wrap: Some(&on_toggle_wrap),
+                            on_code_context_menu: Some(&on_code_menu),
+                            resolve_file_path: Some(&resolve_file_path),
+                            on_open_file: Some(&on_open_file),
+                        };
+                        el.child(render_cached_markdown_blocks(id, &cached_blocks, t, &opts))
                     })
                     .when_some(extracted_plan, |el, plan| {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
@@ -2176,7 +2394,7 @@ impl TranscriptView {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(820.0))
+                    .max_w(px(760.0))
                     .when(is_search_match, |el| {
                         el.rounded(px(RADIUS_MD))
                             .p(px(4.0))
@@ -2350,6 +2568,11 @@ impl Render for TranscriptView {
         let current_offset = -self.list_state.scroll_px_offset_for_scrollbar().y;
         let viewport_height = self.list_state.viewport_bounds().size.height;
         let show_scrollbar = max_offset > px(1.0) && viewport_height > px(0.0);
+        let dist_from_bottom = (f32::from(max_offset) - f32::from(current_offset)).max(0.0);
+        if show_scrollbar && dist_from_bottom <= 36.0 && !self.live_follow {
+            self.live_follow = true;
+        }
+        let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 48.0;
         let fraction = if max_offset > px(0.0) {
             (current_offset / max_offset).clamp(0.0, 1.0)
         } else {
@@ -2380,6 +2603,7 @@ impl Render for TranscriptView {
 
         let menu_el = self.context_menu.clone();
         div()
+            .id("transcript-viewport-root")
             .relative()
             .flex_1()
             .min_h_0()
@@ -2388,6 +2612,19 @@ impl Render for TranscriptView {
             .flex()
             .flex_row()
             .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
+                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                if dy > 2.0 {
+                    // User manually scrolled upward: pause live-follow immediately.
+                    if this.live_follow {
+                        this.live_follow = false;
+                        cx.notify();
+                    }
+                } else if dy < -2.0 && this.distance_from_bottom() <= 48.0 && !this.live_follow {
+                    this.live_follow = true;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -2425,13 +2662,47 @@ impl Render for TranscriptView {
                                 .children(answered_receipts.into_iter().map(|receipt| {
                                     div()
                                         .w_full()
-                                        .max_w(px(820.0))
+                                        .max_w(px(760.0))
                                         .child(render_answered_receipt(&receipt, t))
                                 })),
                         )
                     }),
             )
             .when_some(search_bar, |el, bar| el.child(bar))
+            .when(show_jump_pill, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("transcript-jump-to-latest")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(t.surface_floating)
+                                .border_1()
+                                .border_color(t.grid_major)
+                                .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_bright)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_to_latest(cx);
+                                }))
+                                .child(icon(StudioIcon::ChevronDown, 12.0, t.pyrite))
+                                .child("Jump to latest"),
+                        ),
+                )
+            })
             .when(show_scrollbar, |el| {
                 el.child(
                     div()
@@ -2640,6 +2911,7 @@ mod tests {
                         bridge.update(cx, |b, cx| {
                             b.active_session_id = Some(sid_for_open.clone());
                             b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
                             let per_sess = b.turn_timings.entry(sid_for_open.clone()).or_default();
                             per_sess.insert(
                                 "t_r1".into(),
@@ -2859,6 +3131,7 @@ mod tests {
                         bridge.update(cx, |b, cx| {
                             b.active_session_id = Some(sid_for_open.clone());
                             b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
                             cx.notify();
                         });
                         *bridge_sink.borrow_mut() = Some(bridge.clone());

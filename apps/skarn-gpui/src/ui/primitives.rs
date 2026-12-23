@@ -189,6 +189,68 @@ pub enum CalloutTone {
 /// concise headline, optional detail, and optional trailing action.
 pub struct StudioCallout;
 
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowBoundsSnapshot {
+    pub label: String,
+    pub card: Option<Bounds<Pixels>>,
+    pub text_col: Option<Bounds<Pixels>>,
+    pub action: Option<Bounds<Pixels>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROW_BOUNDS: std::cell::RefCell<Option<Vec<RowBoundsSnapshot>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn begin_row_bounds_capture() {
+    TEST_ROW_BOUNDS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_row_bounds_capture() -> Vec<RowBoundsSnapshot> {
+    TEST_ROW_BOUNDS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn alloc_row_probe(label: impl Into<String>) -> Option<usize> {
+    TEST_ROW_BOUNDS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let list = guard.as_mut()?;
+        let idx = list.len();
+        list.push(RowBoundsSnapshot {
+            label: label.into(),
+            ..Default::default()
+        });
+        Some(idx)
+    })
+}
+
+#[cfg(test)]
+fn record_row_probe(
+    idx: usize,
+    apply: impl FnOnce(&mut RowBoundsSnapshot, Bounds<Pixels>) + 'static,
+) -> AnyElement {
+    gpui::canvas(
+        move |bounds, _, _| {
+            TEST_ROW_BOUNDS.with(|slot| {
+                if let Some(list) = slot.borrow_mut().as_mut() {
+                    if let Some(entry) = list.get_mut(idx) {
+                        apply(entry, bounds);
+                    }
+                }
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
 impl StudioCallout {
     pub fn render(
         theme: StudioTheme,
@@ -204,17 +266,22 @@ impl StudioCallout {
             CalloutTone::Warn => (theme.warn, theme.warn_well, StudioIcon::Warning),
             CalloutTone::Error => (theme.err, theme.err_well, StudioIcon::Error),
         };
+        let headline: SharedString = headline.into();
+        #[cfg(test)]
+        let probe_idx = alloc_row_probe(format!("callout:{headline}"));
 
-        div()
+        let card = div()
             .relative()
             .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .rounded(px(RADIUS_SM))
             .bg(well)
             .border_1()
             .border_color(theme.grid_minor)
             .overflow_hidden()
             .pl(px(14.0))
-            .pr(px(12.0))
+            .pr(px(14.0))
             .py(px(10.0))
             .flex()
             .items_center()
@@ -236,34 +303,177 @@ impl StudioCallout {
                     .gap(px(8.0))
                     .min_w_0()
                     .flex_1()
-                    .child(div().pt(px(2.0)).child(icon(icon_kind, 14.0, stripe)))
+                    .overflow_hidden()
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .pt(px(2.0))
+                            .child(icon(icon_kind, 14.0, stripe)),
+                    )
+                    .child({
+                        let text_col = div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .min_w_0()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.ink_bright)
-                                    .child(headline.into()),
+                                    .child(headline),
                             )
                             .when_some(detail, |col, text| {
                                 col.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .text_size(px(12.0))
                                         .text_color(theme.ink_secondary)
                                         .child(text),
                                 )
-                            }),
-                    ),
+                            });
+                        #[cfg(test)]
+                        let text_col = if let Some(idx) = probe_idx {
+                            text_col.child(record_row_probe(idx, |e, b| e.text_col = Some(b)))
+                        } else {
+                            text_col
+                        };
+                        text_col
+                    }),
             )
             .when_some(action, |row, act| {
-                row.child(div().flex_shrink_0().child(act))
-            })
+                let act_wrap = div().relative().flex_shrink_0().child(act);
+                #[cfg(test)]
+                let act_wrap = if let Some(idx) = probe_idx {
+                    act_wrap.child(record_row_probe(idx, |e, b| e.action = Some(b)))
+                } else {
+                    act_wrap
+                };
+                row.child(act_wrap)
+            });
+
+        #[cfg(test)]
+        let card = if let Some(idx) = probe_idx {
+            card.child(record_row_probe(idx, |e, b| e.card = Some(b)))
+        } else {
+            card
+        };
+        card
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StudioToggleRow
+// ---------------------------------------------------------------------------
+
+/// Studio v3 horizontal settings row card with leading icon, wrapping text
+/// column (`flex_1().min_w_0().overflow_hidden()`), and non-shrinking trailing
+/// control so long descriptions never clip against borders or buttons.
+pub struct StudioToggleRow;
+
+impl StudioToggleRow {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        theme: StudioTheme,
+        icon_kind: StudioIcon,
+        icon_color: gpui::Rgba,
+        border_color: gpui::Rgba,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        control: AnyElement,
+    ) -> Div {
+        let title: SharedString = title.into();
+        #[cfg(test)]
+        let probe_idx = alloc_row_probe(format!("toggle:{title}"));
+
+        let card = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(12.0))
+            .rounded(px(RADIUS_SM))
+            .bg(theme.elevated)
+            .border_1()
+            .border_color(border_color)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(2.0))
+                            .child(icon(icon_kind, 15.0, icon_color)),
+                    )
+                    .child({
+                        let text_col = div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink_bright)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.ink_secondary)
+                                    .child(description.into()),
+                            );
+                        #[cfg(test)]
+                        let text_col = if let Some(idx) = probe_idx {
+                            text_col.child(record_row_probe(idx, |e, b| e.text_col = Some(b)))
+                        } else {
+                            text_col
+                        };
+                        text_col
+                    }),
+            )
+            .child({
+                let act_wrap = div().relative().flex_shrink_0().child(control);
+                #[cfg(test)]
+                let act_wrap = if let Some(idx) = probe_idx {
+                    act_wrap.child(record_row_probe(idx, |e, b| e.action = Some(b)))
+                } else {
+                    act_wrap
+                };
+                act_wrap
+            });
+
+        #[cfg(test)]
+        let card = if let Some(idx) = probe_idx {
+            card.child(record_row_probe(idx, |e, b| e.card = Some(b)))
+        } else {
+            card
+        };
+        card
     }
 }
 
@@ -305,12 +515,18 @@ impl StudioEmptyState {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(4.0))
                     .child(
                         div()
+                            .max_w_full()
+                            .min_w_0()
+                            .text_center()
                             .text_size(px(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.ink_primary)
@@ -319,6 +535,8 @@ impl StudioEmptyState {
                     .child(
                         div()
                             .max_w(px(340.0))
+                            .w_full()
+                            .min_w_0()
                             .text_center()
                             .text_size(px(12.0))
                             .text_color(theme.ink_muted)
@@ -352,6 +570,7 @@ impl StudioModal {
                 .id(id)
                 .absolute()
                 .inset_0()
+                .overflow_hidden()
                 .bg(theme.scrim)
                 .flex()
                 .items_center()
@@ -363,8 +582,10 @@ impl StudioModal {
                         .id("studio-modal-surface")
                         .w(px(width_px))
                         .max_w_full()
+                        .min_w_0()
                         .h(px(height_px))
                         .max_h_full()
+                        .min_h_0()
                         .rounded(px(RADIUS_LG))
                         .bg(theme.surface_floating)
                         .border_1()
@@ -375,7 +596,17 @@ impl StudioModal {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(body),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(body),
+                        ),
                 ),
         )
         .priority(50)

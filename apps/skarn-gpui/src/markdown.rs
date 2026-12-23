@@ -4,6 +4,8 @@
 //! Gracefully renders unclosed in-flight code fences while streaming so blocks
 //! remain visually stable without flickering.
 
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use gpui::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::theme::{StudioTheme, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_SM};
+use crate::theme::{StudioTheme, ThemeVariant, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_SM};
 use crate::ui::icons::{icon, StudioIcon};
 
 /// Inline text span carrying semantic formatting flags.
@@ -25,6 +27,7 @@ pub struct MdSpan {
     pub strikethrough: bool,
     pub code: bool,
     pub link: bool,
+    pub link_dest: Option<String>,
 }
 
 /// One item in an ordered, unordered, or GFM task list.
@@ -60,8 +63,9 @@ pub enum MdBlock {
     Rule,
 }
 
-/// Detect whether raw Markdown ends inside an unclosed fenced code block (` ``` ` or `~~~`).
-pub fn has_unclosed_code_fence(markdown: &str) -> bool {
+/// Detect whether raw Markdown ends inside an unclosed fenced code block (` ``` ` or `~~~`),
+/// returning the opening `(fence_char, fence_len)` when unclosed.
+pub fn unclosed_code_fence_marker(markdown: &str) -> Option<(char, usize)> {
     let mut open_fence: Option<(char, usize)> = None;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
@@ -84,7 +88,418 @@ pub fn has_unclosed_code_fence(markdown: &str) -> bool {
             }
         }
     }
-    open_fence.is_some()
+    open_fence
+}
+
+/// Detect whether raw Markdown ends inside an unclosed fenced code block (` ``` ` or `~~~`).
+pub fn has_unclosed_code_fence(markdown: &str) -> bool {
+    unclosed_code_fence_marker(markdown).is_some()
+}
+
+/// Split raw Markdown into contiguous top-level raw block slices so completed prefix blocks
+/// can be memoized independently during token-by-token streaming.
+pub fn split_top_level_blocks(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+
+    let line_end =
+        |pos: usize| -> usize { input[pos..].find('\n').map_or(len, |off| pos + off + 1) };
+    let is_blank = |line: &str| line.trim().is_empty();
+    let is_fence_open = |line: &str| -> Option<(char, usize)> {
+        let trimmed = line.trim_start();
+        let ch = trimmed.chars().next()?;
+        if !matches!(ch, '`' | '~') {
+            return None;
+        }
+        let count = trimmed.chars().take_while(|&c| c == ch).count();
+        if count < 3 {
+            return None;
+        }
+        let info = &trimmed[count * ch.len_utf8()..];
+        if ch == '`' && info.contains('`') {
+            return None;
+        }
+        Some((ch, count))
+    };
+    let is_fence_close = |line: &str, fence_char: char, fence_len: usize| -> bool {
+        let trimmed = line.trim_start();
+        let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+        count >= fence_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty()
+    };
+    let is_atx_heading = |line: &str| -> bool {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        (1..=6).contains(&hashes)
+            && trimmed
+                .as_bytes()
+                .get(hashes)
+                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    };
+    let is_rule = |line: &str| -> bool {
+        let trimmed = line.trim();
+        let mut chars = trimmed.chars().filter(|c| !c.is_whitespace());
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !matches!(first, '-' | '*' | '_') {
+            return false;
+        }
+        let rest_count = chars.take_while(|&c| c == first).count();
+        rest_count >= 2 && trimmed.chars().all(|c| c == first || c.is_whitespace())
+    };
+    let is_table_line = |line: &str| line.trim_start().contains('|');
+    let is_list_line = |line: &str| -> bool {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            let _ = rest;
+            return true;
+        }
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0
+            && trimmed[digits..]
+                .strip_prefix(". ")
+                .or_else(|| trimmed[digits..].strip_prefix(") "))
+                .is_some()
+    };
+
+    while i < len {
+        // Skip leading blank lines between top-level blocks.
+        let mut end = line_end(i);
+        while i < len && is_blank(&input[i..end]) {
+            i = end;
+            if i < len {
+                end = line_end(i);
+            }
+        }
+        if i >= len {
+            break;
+        }
+        let block_start = i;
+        let first_line = &input[i..end];
+
+        // 1. Fenced code block: consume until matching closing fence or EOF.
+        if let Some((fch, flen)) = is_fence_open(first_line) {
+            i = end;
+            while i < len {
+                let le = line_end(i);
+                let line = &input[i..le];
+                i = le;
+                if is_fence_close(line, fch, flen) {
+                    break;
+                }
+            }
+            blocks.push(input[block_start..i].trim_end_matches(['\r', '\n']));
+            continue;
+        }
+
+        // 2. ATX heading or horizontal rule: single line block.
+        if is_atx_heading(first_line) || is_rule(first_line) {
+            i = end;
+            blocks.push(input[block_start..i].trim_end_matches(['\r', '\n']));
+            continue;
+        }
+
+        // 3. Blockquote: consume consecutive `>` lines (or blank lines only if next line is `>`).
+        if first_line.trim_start().starts_with('>') {
+            i = end;
+            while i < len {
+                let le = line_end(i);
+                let line = &input[i..le];
+                if line.trim_start().starts_with('>') {
+                    i = le;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(input[block_start..i].trim_end_matches(['\r', '\n']));
+            continue;
+        }
+
+        // 4. List block: keep consecutive list items and indented continuations together.
+        if is_list_line(first_line) {
+            i = end;
+            let mut open_inner_fence: Option<(char, usize)> = None;
+            while i < len {
+                let le = line_end(i);
+                let line = &input[i..le];
+                if let Some((fch, flen)) = open_inner_fence {
+                    i = le;
+                    if is_fence_close(line, fch, flen) {
+                        open_inner_fence = None;
+                    }
+                    continue;
+                }
+                if is_blank(line) {
+                    // Peek next non-blank line; continue only if indented or another list item.
+                    let mut peek = le;
+                    let mut found_cont = false;
+                    while peek < len {
+                        let pe = line_end(peek);
+                        let pline = &input[peek..pe];
+                        if is_blank(pline) {
+                            peek = pe;
+                            continue;
+                        }
+                        if pline.starts_with("  ") || pline.starts_with('\t') || is_list_line(pline)
+                        {
+                            found_cont = true;
+                        }
+                        break;
+                    }
+                    if found_cont {
+                        i = le;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(fence) = is_fence_open(line) {
+                    open_inner_fence = Some(fence);
+                    i = le;
+                    continue;
+                }
+                if is_list_line(line) || line.starts_with("  ") || line.starts_with('\t') {
+                    i = le;
+                } else if is_atx_heading(line)
+                    || is_rule(line)
+                    || line.trim_start().starts_with('>')
+                {
+                    break;
+                } else {
+                    // Tight lazy continuation line inside list item.
+                    i = le;
+                }
+            }
+            blocks.push(input[block_start..i].trim_end_matches(['\r', '\n']));
+            continue;
+        }
+
+        // 5. GFM table or paragraph: consume until blank line or block starter.
+        let started_table = is_table_line(first_line);
+        i = end;
+        while i < len {
+            let le = line_end(i);
+            let line = &input[i..le];
+            if is_blank(line) {
+                break;
+            }
+            if is_fence_open(line).is_some()
+                || is_atx_heading(line)
+                || line.trim_start().starts_with('>')
+                || is_list_line(line)
+            {
+                break;
+            }
+            if started_table && !is_table_line(line) {
+                break;
+            }
+            if is_rule(line) {
+                // Setext underline (`---` or `===`) stays attached to paragraph.
+                let t = line.trim();
+                if t.chars().all(|c| c == '-' || c == '=') {
+                    i = le;
+                }
+                break;
+            }
+            i = le;
+        }
+        blocks.push(input[block_start..i].trim_end_matches(['\r', '\n']));
+    }
+
+    blocks
+}
+
+fn hash_block_key(raw: &str, unclosed: bool) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    unclosed.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Memoized parsed + syntax-highlighted top-level Markdown block.
+pub struct CachedMdBlock {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub hash: u64,
+    pub blocks: Vec<MdBlock>,
+    /// Pre-highlighted `TextRun` vectors indexed in DFS traversal order of `MdBlock::CodeBlock`.
+    pub highlighted_runs: Vec<Vec<TextRun>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub unclosed: bool,
+}
+
+fn collect_highlighted_code(blocks: &[MdBlock], theme: StudioTheme, out: &mut Vec<Vec<TextRun>>) {
+    for block in blocks {
+        match block {
+            MdBlock::CodeBlock { lang, code, .. } => {
+                out.push(compute_highlighted_code_runs(code, lang.as_deref(), theme));
+            }
+            MdBlock::BlockQuote(inner) => collect_highlighted_code(inner, theme, out),
+            MdBlock::List { items, .. } => {
+                for item in items {
+                    collect_highlighted_code(&item.blocks, theme, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Result of an incremental block-memoized parse.
+pub struct IncrementalMarkdownResult {
+    pub blocks: Vec<Arc<CachedMdBlock>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub reused_prefix_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub parsed_tail_count: usize,
+}
+
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 512;
+
+/// Block-memoized Markdown parser & syntax-highlighting cache keyed by `(block_hash, theme_id)`.
+#[derive(Default)]
+pub struct MarkdownBlockCache {
+    entries: HashMap<(u64, ThemeVariant), Arc<CachedMdBlock>>,
+}
+
+impl MarkdownBlockCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Incrementally split and parse `markdown`, reusing cached prefix blocks verbatim and
+    /// parsing/highlighting only uncached blocks (typically just the final streaming block).
+    pub fn parse_incremental(
+        &mut self,
+        markdown: &str,
+        theme: StudioTheme,
+    ) -> IncrementalMarkdownResult {
+        if markdown.trim().is_empty() {
+            return IncrementalMarkdownResult {
+                blocks: Vec::new(),
+                reused_prefix_count: 0,
+                parsed_tail_count: 0,
+            };
+        }
+        let raw_blocks = split_top_level_blocks(markdown);
+        let mut out = Vec::with_capacity(raw_blocks.len());
+        let mut reused_prefix_count = 0usize;
+        let mut parsed_tail_count = 0usize;
+        let mut still_in_prefix = true;
+        let last_idx = raw_blocks.len().saturating_sub(1);
+
+        for (idx, raw) in raw_blocks.into_iter().enumerate() {
+            let unclosed_marker = if idx == last_idx {
+                unclosed_code_fence_marker(raw)
+            } else {
+                None
+            };
+            let unclosed = unclosed_marker.is_some();
+            let hash = hash_block_key(raw, unclosed);
+            let key = (hash, theme.variant);
+
+            if let Some(cached) = self.entries.get(&key) {
+                if still_in_prefix {
+                    reused_prefix_count += 1;
+                }
+                out.push(Arc::clone(cached));
+                continue;
+            }
+
+            still_in_prefix = false;
+            parsed_tail_count += 1;
+
+            // Close unclosed streaming fence cleanly before parsing so code blocks render
+            // immediately without raw backtick flicker mid-generation.
+            let mut parsed_blocks = if let Some((ch, count)) = unclosed_marker {
+                let closing: String = std::iter::repeat_n(ch, count).collect();
+                let synthetic = format!("{raw}\n{closing}");
+                let mut b = parse_markdown(&synthetic);
+                mark_last_code_block_unclosed(&mut b);
+                b
+            } else {
+                parse_markdown(raw)
+            };
+            if unclosed {
+                mark_last_code_block_unclosed(&mut parsed_blocks);
+            }
+            let mut highlighted_runs = Vec::new();
+            collect_highlighted_code(&parsed_blocks, theme, &mut highlighted_runs);
+
+            let entry = Arc::new(CachedMdBlock {
+                hash,
+                blocks: parsed_blocks,
+                highlighted_runs,
+                unclosed,
+            });
+            if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
+                // Evict oldest quarter cheaply to keep memory bounded during long sessions.
+                let drop_n = MAX_MARKDOWN_CACHE_ENTRIES / 4;
+                let victims: Vec<_> = self.entries.keys().take(drop_n).copied().collect();
+                for v in victims {
+                    self.entries.remove(&v);
+                }
+            }
+            self.entries.insert(key, Arc::clone(&entry));
+            out.push(entry);
+        }
+
+        IncrementalMarkdownResult {
+            blocks: out,
+            reused_prefix_count,
+            parsed_tail_count,
+        }
+    }
+}
+
+/// Returns `true` for fenced code block languages eligible for the header `Run` action.
+pub fn is_shell_language(lang: Option<&str>) -> bool {
+    let Some(raw) = lang else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "shell"
+            | "console"
+            | "pwsh"
+            | "powershell"
+            | "ps1"
+            | "cmd"
+            | "bat"
+            | "dos"
+    )
+}
+
+/// Lightweight heuristic checking whether an inline code or link token could be a workspace file path.
+pub fn looks_like_file_path(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.contains('\n')
+        || trimmed.contains(' ')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        return false;
+    }
+    // Must contain a path separator or a dot-extension (e.g. `Cargo.toml`, `src/main.rs:42`).
+    let core = trimmed
+        .rsplit_once(':')
+        .filter(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(trimmed, |(h, _)| h);
+    core.contains('/') || core.contains('\\') || {
+        core.rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 12)
+    }
 }
 
 /// Parse GFM Markdown into a clean block tree for GPUI rendering.
@@ -381,28 +796,32 @@ fn parse_list_item_blocks(
                 style.strike = style.strike.saturating_sub(1);
                 *idx += 1;
             }
-            Event::Start(Tag::Link { .. }) => {
+            Event::Start(Tag::Link { dest_url, .. }) => {
                 style.link += 1;
+                style.link_dest = Some(dest_url.to_string());
                 *idx += 1;
             }
             Event::End(TagEnd::Link) => {
                 style.link = style.link.saturating_sub(1);
+                if style.link == 0 {
+                    style.link_dest = None;
+                }
                 *idx += 1;
             }
             Event::Text(t) => {
-                push_span(&mut loose_spans, t, style, false);
+                push_span(&mut loose_spans, t, &style, false);
                 *idx += 1;
             }
             Event::Code(c) => {
-                push_span(&mut loose_spans, c, style, true);
+                push_span(&mut loose_spans, c, &style, true);
                 *idx += 1;
             }
             Event::SoftBreak => {
-                push_span(&mut loose_spans, " ", style, false);
+                push_span(&mut loose_spans, " ", &style, false);
                 *idx += 1;
             }
             Event::HardBreak => {
-                push_span(&mut loose_spans, "\n", style, false);
+                push_span(&mut loose_spans, "\n", &style, false);
                 *idx += 1;
             }
             _ => {
@@ -477,15 +896,16 @@ fn flush_spans(spans: &mut Vec<MdSpan>, blocks: &mut Vec<MdBlock>) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct InlineStyle {
     bold: usize,
     italic: usize,
     strike: usize,
     link: usize,
+    link_dest: Option<String>,
 }
 
-fn push_span(out: &mut Vec<MdSpan>, text: &str, style: InlineStyle, code: bool) {
+fn push_span(out: &mut Vec<MdSpan>, text: &str, style: &InlineStyle, code: bool) {
     if text.is_empty() {
         return;
     }
@@ -496,6 +916,7 @@ fn push_span(out: &mut Vec<MdSpan>, text: &str, style: InlineStyle, code: bool) 
         strikethrough: style.strike > 0,
         code,
         link: style.link > 0,
+        link_dest: (style.link > 0).then(|| style.link_dest.clone()).flatten(),
     };
     if let Some(last) = out.last_mut() {
         if last.bold == next.bold
@@ -503,6 +924,7 @@ fn push_span(out: &mut Vec<MdSpan>, text: &str, style: InlineStyle, code: bool) 
             && last.strikethrough == next.strikethrough
             && last.code == next.code
             && last.link == next.link
+            && last.link_dest == next.link_dest
         {
             last.text.push_str(&next.text);
             return;
@@ -531,12 +953,20 @@ fn parse_inline_until(
             Event::End(TagEnd::Emphasis) => style.italic = style.italic.saturating_sub(1),
             Event::Start(Tag::Strikethrough) => style.strike += 1,
             Event::End(TagEnd::Strikethrough) => style.strike = style.strike.saturating_sub(1),
-            Event::Start(Tag::Link { .. }) => style.link += 1,
-            Event::End(TagEnd::Link) => style.link = style.link.saturating_sub(1),
-            Event::Text(t) => push_span(&mut out, t, style, false),
-            Event::Code(c) => push_span(&mut out, c, style, true),
-            Event::SoftBreak => push_span(&mut out, " ", style, false),
-            Event::HardBreak => push_span(&mut out, "\n", style, false),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                style.link += 1;
+                style.link_dest = Some(dest_url.to_string());
+            }
+            Event::End(TagEnd::Link) => {
+                style.link = style.link.saturating_sub(1);
+                if style.link == 0 {
+                    style.link_dest = None;
+                }
+            }
+            Event::Text(t) => push_span(&mut out, t, &style, false),
+            Event::Code(c) => push_span(&mut out, c, &style, true),
+            Event::SoftBreak => push_span(&mut out, " ", &style, false),
+            Event::HardBreak => push_span(&mut out, "\n", &style, false),
             _ => {}
         }
         *idx += 1;
@@ -959,8 +1389,12 @@ pub fn tokenize_code_line(lang: Option<&str>, line: &str) -> Vec<(Range<usize>, 
     tokens
 }
 
-/// Build a GPUI `StyledText` for highlighted code with `CommitMono`.
-pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioTheme) -> StyledText {
+/// Compute syntax-highlighted `TextRun`s for code with `CommitMono` (memoizable across frames).
+pub fn compute_highlighted_code_runs(
+    code: &str,
+    lang: Option<&str>,
+    theme: StudioTheme,
+) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let lines: Vec<&str> = code.split('\n').collect();
     let last_idx = lines.len().saturating_sub(1);
@@ -1011,7 +1445,12 @@ pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioThem
         }
     }
 
-    StyledText::new(code.to_string()).with_runs(runs)
+    runs
+}
+
+/// Build a GPUI `StyledText` for highlighted code with `CommitMono`.
+pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioTheme) -> StyledText {
+    StyledText::new(code.to_string()).with_runs(compute_highlighted_code_runs(code, lang, theme))
 }
 
 /// Build a GPUI `StyledText` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
@@ -1051,7 +1490,7 @@ pub fn render_inline_spans(
             Font {
                 family: FONT_UI.into(),
                 weight: if span.bold {
-                    FontWeight::SEMIBOLD
+                    FontWeight::BOLD
                 } else {
                     base_weight
                 },
@@ -1095,13 +1534,35 @@ pub fn render_inline_spans(
 pub type CopyCodeCallback =
     Arc<dyn Fn(String, String, &mut gpui::Window, &mut gpui::App) + 'static>;
 
+pub type RunCodeCallback = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + 'static>;
+
+pub type ToggleWrapCallback = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + 'static>;
+
+pub type ResolveFileChipCallback = Arc<dyn Fn(&str) -> Option<String> + 'static>;
+
+pub type OpenFileChipCallback = Arc<dyn Fn(String, &mut gpui::Window, &mut gpui::App) + 'static>;
+
 pub type CodeBlockContextMenuCallback = Arc<
     dyn Fn(Option<String>, String, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App)
         + 'static,
 >;
 
+/// Options bundle for upgraded Markdown rendering (memoized highlight reuse, wrap toggle,
+/// shell `Run`, workspace file chips, and context menus).
+pub struct MarkdownRenderOptions<'a> {
+    pub copied_key: Option<&'a str>,
+    pub wrapped_keys: Option<&'a HashSet<String>>,
+    pub on_copy_code: &'a CopyCodeCallback,
+    pub on_run_code: Option<&'a RunCodeCallback>,
+    pub on_toggle_wrap: Option<&'a ToggleWrapCallback>,
+    pub on_code_context_menu: Option<&'a CodeBlockContextMenuCallback>,
+    pub resolve_file_path: Option<&'a ResolveFileChipCallback>,
+    pub on_open_file: Option<&'a OpenFileChipCallback>,
+}
+
 /// Render parsed Markdown blocks into a vertical GPUI element tree.
 /// `on_copy_code` receives `(block_key, code_string)` when a user clicks a fenced code block's Copy button.
+#[allow(dead_code)]
 pub fn render_markdown_blocks(
     msg_id: &str,
     blocks: &[MdBlock],
@@ -1121,51 +1582,174 @@ pub fn render_markdown_blocks_with_menu(
     on_copy_code: &CopyCodeCallback,
     on_code_context_menu: Option<&CodeBlockContextMenuCallback>,
 ) -> AnyElement {
+    let opts = MarkdownRenderOptions {
+        copied_key,
+        wrapped_keys: None,
+        on_copy_code,
+        on_run_code: None,
+        on_toggle_wrap: None,
+        on_code_context_menu,
+        resolve_file_path: None,
+        on_open_file: None,
+    };
     let mut code_counter = 0usize;
+    let mut hl_cursor = 0usize;
     render_block_slice(
         msg_id,
         blocks,
         theme,
-        copied_key,
+        None,
+        &mut hl_cursor,
         &mut code_counter,
-        on_copy_code,
-        on_code_context_menu,
+        &opts,
     )
+}
+
+/// Render block-memoized Markdown blocks reusing pre-highlighted `StyledText` runs per cached block.
+pub fn render_cached_markdown_blocks(
+    msg_id: &str,
+    cached_blocks: &[Arc<CachedMdBlock>],
+    theme: StudioTheme,
+    opts: &MarkdownRenderOptions<'_>,
+) -> AnyElement {
+    let mut container = div().w_full().flex().flex_col().gap(px(10.0));
+    let mut code_counter = 0usize;
+    for (ci, cached) in cached_blocks.iter().enumerate() {
+        let mut hl_cursor = 0usize;
+        container = container.child(render_block_slice(
+            &format!("{msg_id}-b{ci}"),
+            &cached.blocks,
+            theme,
+            Some(&cached.highlighted_runs),
+            &mut hl_cursor,
+            &mut code_counter,
+            opts,
+        ));
+    }
+    container.into_any_element()
+}
+
+fn render_inline_paragraph(
+    scope_id: &str,
+    spans: &[MdSpan],
+    theme: StudioTheme,
+    base_weight: FontWeight,
+    base_color: gpui::Rgba,
+    opts: &MarkdownRenderOptions<'_>,
+) -> AnyElement {
+    let has_chips = opts.resolve_file_path.is_some()
+        && opts.on_open_file.is_some()
+        && spans.iter().any(|s| {
+            (s.code && looks_like_file_path(&s.text))
+                || (s.link && s.link_dest.as_deref().is_some_and(looks_like_file_path))
+        });
+    if !has_chips {
+        return div()
+            .w_full()
+            .child(render_inline_spans(spans, theme, base_weight, base_color))
+            .into_any_element();
+    }
+
+    let resolver = opts.resolve_file_path.expect("checked");
+    let opener = opts.on_open_file.expect("checked");
+    let mut row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(2.0))
+        .gap_y(px(2.0));
+    let mut pending: Vec<MdSpan> = Vec::new();
+    let mut chip_idx = 0usize;
+
+    for span in spans {
+        let candidate = if span.code && looks_like_file_path(&span.text) {
+            Some(span.text.as_str())
+        } else if span.link {
+            span.link_dest
+                .as_deref()
+                .filter(|d| looks_like_file_path(d))
+        } else {
+            None
+        };
+        if let Some(resolved) = candidate.and_then(|c| resolver(c)) {
+            if !pending.is_empty() {
+                let text = std::mem::take(&mut pending);
+                row = row.child(render_inline_spans(&text, theme, base_weight, base_color));
+            }
+            let open_cb = Arc::clone(opener);
+            let open_path = resolved.clone();
+            let chip_label = span.text.clone();
+            let chip_id = SharedString::from(format!("{scope_id}-filechip-{chip_idx}"));
+            chip_idx += 1;
+            row = row.child(
+                div()
+                    .id(chip_id)
+                    .h(px(19.0))
+                    .px(px(5.0))
+                    .rounded(px(RADIUS_2))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.grid_minor)
+                    .hover(|s| s.bg(theme.surface_hover).border_color(theme.pyrite))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(12.0))
+                    .text_color(theme.ink_bright)
+                    .on_click(move |_, window, cx| {
+                        open_cb(open_path.clone(), window, cx);
+                    })
+                    .child(icon(StudioIcon::File, 10.5, theme.pyrite))
+                    .child(chip_label),
+            );
+        } else {
+            pending.push(span.clone());
+        }
+    }
+    if !pending.is_empty() {
+        row = row.child(render_inline_spans(
+            &pending,
+            theme,
+            base_weight,
+            base_color,
+        ));
+    }
+    row.into_any_element()
 }
 
 fn render_block_slice(
     scope_id: &str,
     blocks: &[MdBlock],
     theme: StudioTheme,
-    copied_key: Option<&str>,
+    prehighlighted: Option<&[Vec<TextRun>]>,
+    hl_cursor: &mut usize,
     code_counter: &mut usize,
-    on_copy_code: &CopyCodeCallback,
-    on_code_context_menu: Option<&CodeBlockContextMenuCallback>,
+    opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
-    let mut container = div().w_full().flex().flex_col().gap(px(8.0));
+    let mut container = div().w_full().flex().flex_col().gap(px(10.0));
 
     for (bi, block) in blocks.iter().enumerate() {
         match block {
             MdBlock::Heading { level, spans } => {
-                let (font_size, lh, pt) = match level {
-                    1 => (18.0, 26.0, 6.0),
-                    2 => (15.5, 22.0, 5.0),
-                    3 => (14.0, 20.0, 4.0),
-                    _ => (13.0, 19.0, 3.0),
+                let (font_size, lh, pt, pb, weight) = match level {
+                    1 => (20.0, 28.0, 10.0, 2.0, FontWeight::BOLD),
+                    2 => (16.5, 24.0, 8.0, 1.0, FontWeight::BOLD),
+                    3 => (14.5, 21.0, 6.0, 0.0, FontWeight::SEMIBOLD),
+                    _ => (13.5, 20.0, 4.0, 0.0, FontWeight::SEMIBOLD),
                 };
                 container = container.child(
                     div()
                         .w_full()
                         .pt(px(pt))
+                        .pb(px(pb))
                         .text_size(px(font_size))
                         .line_height(px(lh))
                         .text_color(theme.ink_bright)
-                        .child(render_inline_spans(
-                            spans,
-                            theme,
-                            FontWeight::SEMIBOLD,
-                            theme.ink_bright,
-                        )),
+                        .child(render_inline_spans(spans, theme, weight, theme.ink_bright)),
                 );
             }
             MdBlock::Paragraph(spans) => {
@@ -1175,11 +1759,13 @@ fn render_block_slice(
                         .text_size(px(13.5))
                         .line_height(px(21.0))
                         .text_color(theme.ink_primary)
-                        .child(render_inline_spans(
+                        .child(render_inline_paragraph(
+                            &format!("{scope_id}-p-{bi}"),
                             spans,
                             theme,
                             FontWeight::NORMAL,
                             theme.ink_primary,
+                            opts,
                         )),
                 );
             }
@@ -1188,17 +1774,17 @@ fn render_block_slice(
                     &format!("{scope_id}-bq-{bi}"),
                     inner,
                     theme,
-                    copied_key,
+                    prehighlighted,
+                    hl_cursor,
                     code_counter,
-                    on_copy_code,
-                    on_code_context_menu,
+                    opts,
                 );
                 container = container.child(
                     div()
                         .w_full()
                         .pl(px(12.0))
-                        .pr(px(8.0))
-                        .py(px(6.0))
+                        .pr(px(10.0))
+                        .py(px(7.0))
                         .rounded_r(px(RADIUS_2))
                         .bg(theme.faint)
                         .border_l_2()
@@ -1213,7 +1799,17 @@ fn render_block_slice(
             } => {
                 let block_key = format!("{scope_id}-code-{}", *code_counter);
                 *code_counter += 1;
-                let is_copied = copied_key == Some(block_key.as_str());
+                let highlighted = prehighlighted
+                    .and_then(|arr| arr.get(*hl_cursor))
+                    .map(|runs| StyledText::new(code.clone()).with_runs(runs.clone()))
+                    .unwrap_or_else(|| render_highlighted_code(code, lang.as_deref(), theme));
+                *hl_cursor += 1;
+
+                let is_copied = opts.copied_key == Some(block_key.as_str());
+                let is_wrapped = opts
+                    .wrapped_keys
+                    .is_some_and(|set| set.contains(&block_key));
+                let is_shell = is_shell_language(lang.as_deref());
                 let lang_label = lang
                     .as_deref()
                     .filter(|s| !s.is_empty())
@@ -1221,10 +1817,28 @@ fn render_block_slice(
                     .to_string();
                 let copy_key = block_key.clone();
                 let copy_text = code.clone();
-                let copy_cb = Arc::clone(on_copy_code);
-                let menu_cb = on_code_context_menu.cloned();
+                let copy_cb = Arc::clone(opts.on_copy_code);
+                let run_cb = opts.on_run_code.cloned().filter(|_| is_shell && !*unclosed);
+                let run_text = code.clone();
+                let wrap_cb = opts.on_toggle_wrap.cloned();
+                let wrap_key = block_key.clone();
+                let menu_cb = opts.on_code_context_menu.cloned();
                 let menu_lang = lang.clone();
                 let menu_code = code.clone();
+
+                let mut body = div()
+                    .id(SharedString::from(format!("code-scroll-{block_key}")))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .bg(theme.well)
+                    .font_family(FONT_MONO)
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .child(highlighted);
+                if !is_wrapped {
+                    body = body.overflow_x_scroll();
+                }
 
                 container = container.child(
                     div()
@@ -1252,7 +1866,7 @@ fn render_block_slice(
                                 );
                             })
                         })
-                        // Language header strip + 1-click Copy button
+                        // Language header strip + compact borderless actions (Run / Wrap / Copy)
                         .child(
                             div()
                                 .h(px(28.0))
@@ -1292,59 +1906,114 @@ fn render_block_slice(
                                 )
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("copy-code-{block_key}")))
-                                        .h(px(22.0))
-                                        .px(px(7.0))
-                                        .rounded(px(RADIUS_2))
-                                        .hover(|s| s.bg(theme.surface_hover))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(px(11.0))
-                                        .text_color(if is_copied {
-                                            theme.ok
-                                        } else {
-                                            theme.ink_secondary
+                                        .gap(px(2.0))
+                                        .when_some(run_cb, |actions, cb| {
+                                            actions.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "run-code-{block_key}"
+                                                    )))
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(RADIUS_2))
+                                                    .hover(|s| s.bg(theme.surface_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.pyrite)
+                                                    .on_click(move |_, window, cx| {
+                                                        cb(run_text.clone(), window, cx);
+                                                    })
+                                                    .child(icon(
+                                                        StudioIcon::Play,
+                                                        10.0,
+                                                        theme.pyrite,
+                                                    ))
+                                                    .child("Run"),
+                                            )
                                         })
-                                        .on_click(move |_, window, cx| {
-                                            copy_cb(
-                                                copy_key.clone(),
-                                                copy_text.clone(),
-                                                window,
-                                                cx,
-                                            );
+                                        .when_some(wrap_cb, |actions, cb| {
+                                            actions.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "wrap-code-{block_key}"
+                                                    )))
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(RADIUS_2))
+                                                    .when(is_wrapped, |b| {
+                                                        b.bg(theme.surface_active)
+                                                    })
+                                                    .hover(|s| s.bg(theme.surface_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(if is_wrapped {
+                                                        theme.ink_bright
+                                                    } else {
+                                                        theme.ink_secondary
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        cb(wrap_key.clone(), window, cx);
+                                                    })
+                                                    .child(if is_wrapped {
+                                                        "No wrap"
+                                                    } else {
+                                                        "Wrap"
+                                                    }),
+                                            )
                                         })
-                                        .child(icon(
-                                            if is_copied {
-                                                StudioIcon::Check
-                                            } else {
-                                                StudioIcon::Copy
-                                            },
-                                            11.0,
-                                            if is_copied {
-                                                theme.ok
-                                            } else {
-                                                theme.ink_secondary
-                                            },
-                                        ))
-                                        .child(if is_copied { "Copied" } else { "Copy" }),
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "copy-code-{block_key}"
+                                                )))
+                                                .h(px(22.0))
+                                                .px(px(7.0))
+                                                .rounded(px(RADIUS_2))
+                                                .hover(|s| s.bg(theme.surface_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(if is_copied {
+                                                    theme.ok
+                                                } else {
+                                                    theme.ink_secondary
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    copy_cb(
+                                                        copy_key.clone(),
+                                                        copy_text.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .child(icon(
+                                                    if is_copied {
+                                                        StudioIcon::Check
+                                                    } else {
+                                                        StudioIcon::Copy
+                                                    },
+                                                    11.0,
+                                                    if is_copied {
+                                                        theme.ok
+                                                    } else {
+                                                        theme.ink_secondary
+                                                    },
+                                                ))
+                                                .child(if is_copied { "Copied" } else { "Copy" }),
+                                        ),
                                 ),
                         )
                         // Code body
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("code-scroll-{block_key}")))
-                                .w_full()
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .bg(theme.well)
-                                .overflow_x_scroll()
-                                .font_family(FONT_MONO)
-                                .text_size(px(12.5))
-                                .line_height(px(19.0))
-                                .child(render_highlighted_code(code, lang.as_deref(), theme)),
-                        ),
+                        .child(body),
                 );
             }
             MdBlock::List {
@@ -1352,7 +2021,7 @@ fn render_block_slice(
                 start,
                 items,
             } => {
-                let mut list_col = div().w_full().flex().flex_col().gap(px(4.0)).pl(px(4.0));
+                let mut list_col = div().w_full().flex().flex_col().gap(px(5.0)).pl(px(4.0));
                 for (li, item) in items.iter().enumerate() {
                     let marker: AnyElement = if let Some(checked) = item.task_checked {
                         div()
@@ -1396,10 +2065,10 @@ fn render_block_slice(
                         &format!("{scope_id}-li-{bi}-{li}"),
                         &item.blocks,
                         theme,
-                        copied_key,
+                        prehighlighted,
+                        hl_cursor,
                         code_counter,
-                        on_copy_code,
-                        on_code_context_menu,
+                        opts,
                     );
 
                     list_col = list_col.child(
@@ -1444,7 +2113,7 @@ fn render_block_slice(
                                 .child(render_inline_spans(
                                     cell,
                                     theme,
-                                    FontWeight::SEMIBOLD,
+                                    FontWeight::BOLD,
                                     theme.ink_bright,
                                 )),
                         );
@@ -1473,11 +2142,13 @@ fn render_block_slice(
                                 .py(px(6.0))
                                 .text_size(px(12.0))
                                 .text_color(theme.ink_primary)
-                                .child(render_inline_spans(
+                                .child(render_inline_paragraph(
+                                    &format!("{scope_id}-td-{bi}-{ri}"),
                                     cell,
                                     theme,
                                     FontWeight::NORMAL,
                                     theme.ink_primary,
+                                    opts,
                                 )),
                         );
                     }
@@ -1588,5 +2259,82 @@ Hello **bold** *italic* ~~old~~ `code`!
         assert!(json_tokens.iter().any(|(_, k)| *k == SyntaxKind::Attr));
         assert!(json_tokens.iter().any(|(_, k)| *k == SyntaxKind::Keyword));
         assert!(json_tokens.iter().any(|(_, k)| *k == SyntaxKind::Number));
+    }
+
+    #[test]
+    fn block_memoized_cache_reuses_completed_prefix_and_renders_unclosed_fence_mid_stream() {
+        let mut cache = MarkdownBlockCache::new();
+        let dark = ThemeVariant::BasaltDark.palette();
+        let light = ThemeVariant::AlabasterDaylight.palette();
+
+        let prefix = "# Heading\n\nFirst paragraph with **bold** text.\n\n";
+        let frame1 = format!("{prefix}```rust\nfn main() {{\n");
+        let r1 = cache.parse_incremental(&frame1, dark);
+        assert_eq!(r1.blocks.len(), 3);
+        assert_eq!(r1.reused_prefix_count, 0);
+        assert_eq!(r1.parsed_tail_count, 3);
+        assert!(r1.blocks[2].unclosed);
+        assert!(matches!(
+            &r1.blocks[2].blocks[0],
+            MdBlock::CodeBlock {
+                lang: Some(l),
+                unclosed: true,
+                ..
+            } if l == "rust"
+        ));
+
+        // Append more streaming tokens to the final code block: prefix blocks MUST be reused verbatim.
+        let frame2 = format!("{frame1}    println!(\"hello\");");
+        let r2 = cache.parse_incremental(&frame2, dark);
+        assert_eq!(r2.blocks.len(), 3);
+        assert_eq!(
+            r2.reused_prefix_count, 2,
+            "both completed prefix blocks must be reused"
+        );
+        assert_eq!(
+            r2.parsed_tail_count, 1,
+            "only the final incomplete block should re-parse"
+        );
+        assert_eq!(r2.blocks[0].hash, r1.blocks[0].hash);
+        assert_eq!(r2.blocks[1].hash, r1.blocks[1].hash);
+        assert!(Arc::ptr_eq(&r2.blocks[0], &r1.blocks[0]));
+        assert!(Arc::ptr_eq(&r2.blocks[1], &r1.blocks[1]));
+        assert!(r2.blocks[2].unclosed);
+
+        // Closing the fence transitions unclosed -> false while preserving prefix cache hits.
+        let frame3 = format!("{frame2}\n}}\n```");
+        let r3 = cache.parse_incremental(&frame3, dark);
+        assert_eq!(r3.reused_prefix_count, 2);
+        assert!(!r3.blocks[2].unclosed);
+
+        // Theme switch caches separately keyed by (hash, theme_variant).
+        let r_light = cache.parse_incremental(&frame3, light);
+        assert_eq!(r_light.blocks.len(), 3);
+        assert!(!Arc::ptr_eq(&r_light.blocks[0], &r3.blocks[0]));
+    }
+
+    #[test]
+    fn shell_language_and_file_path_heuristics_classify_accurately() {
+        for lang in [
+            "sh",
+            "bash",
+            "zsh",
+            "shell",
+            "pwsh",
+            "powershell",
+            "ps1",
+            "cmd",
+        ] {
+            assert!(is_shell_language(Some(lang)), "{lang} should be shell");
+        }
+        assert!(!is_shell_language(Some("rust")));
+        assert!(!is_shell_language(Some("json")));
+        assert!(!is_shell_language(None));
+
+        assert!(looks_like_file_path("apps/skarn-gpui/src/main.rs"));
+        assert!(looks_like_file_path("Cargo.toml"));
+        assert!(looks_like_file_path("src/lib.rs:42"));
+        assert!(!looks_like_file_path("https://example.com/a/b.rs"));
+        assert!(!looks_like_file_path("plain word"));
     }
 }
