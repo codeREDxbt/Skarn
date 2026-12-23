@@ -250,10 +250,13 @@ mod tests {
         fs::write(outside.path().join("secret.txt"), "secret").expect("write secret");
 
         let alias_ws = holder.path().join("alias-repo");
-        let status = std::process::Command::new("cmd")
+        let mut cmd = std::process::Command::new("cmd");
+        crate::net::apply_no_window(&mut cmd);
+        let status = cmd
             .args(["/C", "mklink", "/J"])
             .arg(&alias_ws)
             .arg(&real_ws)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !status.status.success() {
@@ -261,10 +264,13 @@ mod tests {
             return;
         }
         let inner_link = real_ws.join("escape-link");
-        let inner_status = std::process::Command::new("cmd")
+        let mut inner_cmd = std::process::Command::new("cmd");
+        crate::net::apply_no_window(&mut inner_cmd);
+        let inner_status = inner_cmd
             .args(["/C", "mklink", "/J"])
             .arg(&inner_link)
             .arg(outside.path())
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !inner_status.status.success() {

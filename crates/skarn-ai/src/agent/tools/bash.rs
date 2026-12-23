@@ -41,10 +41,6 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// §17.5: max per-command timeout (a larger `timeout_secs` is clamped).
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 
-/// Windows `CREATE_NO_WINDOW` — never flash a console for a tool run.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// §17.5: the only environment variables the child may see. This is an
 /// allowlist, not a denylist: anything not here (the Skarn key, app
 /// secrets, tokens) is *structurally* absent from the child's environment.
@@ -309,11 +305,7 @@ pub(crate) async fn run_bash(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
-    }
+    skarn_core::apply_no_window_group(cmd.as_std_mut());
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -686,6 +678,48 @@ mod tests {
         let failed = run_bash(&ctx, "call_2", "exit 3", Some(30), None).await;
         assert!(failed.ok);
         assert!(failed.content.contains("(exit code 3)"));
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn bash_runs_cmd_and_powershell_echo_ok_without_console() {
+        let root = temp_root("bash-no-window");
+        let ctx = ctx(&root, &[]);
+
+        let cmd_res = run_bash(&ctx, "call_cmd", "cmd.exe /C echo ok", Some(30), None).await;
+        assert!(cmd_res.ok, "{}", cmd_res.content);
+        assert!(
+            cmd_res.content.contains("(exit code 0)"),
+            "expected exit 0, got: {}",
+            cmd_res.content
+        );
+        assert_eq!(
+            cmd_res.content.replace("(exit code 0)\n", "").trim(),
+            "ok",
+            "expected cmd.exe stdout ok, got: {}",
+            cmd_res.content
+        );
+
+        let ps_res = run_bash(
+            &ctx,
+            "call_ps",
+            "powershell.exe -NoProfile -Command \"Write-Output ok\"",
+            Some(30),
+            None,
+        )
+        .await;
+        assert!(ps_res.ok, "{}", ps_res.content);
+        assert!(
+            ps_res.content.contains("(exit code 0)"),
+            "expected exit 0, got: {}",
+            ps_res.content
+        );
+        assert_eq!(
+            ps_res.content.replace("(exit code 0)\n", "").trim(),
+            "ok",
+            "expected powershell.exe stdout ok, got: {}",
+            ps_res.content
+        );
     }
 
     #[tokio::test]

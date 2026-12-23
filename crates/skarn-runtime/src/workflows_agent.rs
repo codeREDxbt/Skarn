@@ -1631,10 +1631,13 @@ mod tests {
             .expect_err("cancelled");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let probe = std::process::Command::new(super::super::powershell_program())
+            let probe = skarn_core::hidden_std_command(super::super::powershell_program())
                 .args(["-NoProfile", "-NonInteractive", "-Command", &format!(
                     "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}"
-                )]).output().expect("probe process");
+                )])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("probe process");
             if probe.status.success() {
                 break;
             }

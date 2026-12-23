@@ -60,8 +60,9 @@ mod tests {
             "{} | ForEach-Object {{ -join ([int[]][char[]]$_ | ForEach-Object {{ \"$_,\" }}) }}",
             invocation("Write-Output", &[argument.to_owned()]).unwrap()
         );
-        let output = std::process::Command::new("powershell")
+        let output = skarn_core::hidden_std_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("Windows PowerShell is available");
         assert!(output.status.success());
@@ -75,8 +76,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_preserves_supported_native_argument_boundaries() {
-        if std::process::Command::new("node")
+        if skarn_core::hidden_std_command("node")
             .arg("--version")
+            .stdin(std::process::Stdio::null())
             .output()
             .is_err()
         {
@@ -95,8 +97,9 @@ mod tests {
         ];
         arguments.extend(values.iter().map(|value| (*value).to_owned()));
         let script = invocation("node", &arguments).unwrap();
-        let output = std::process::Command::new("powershell")
+        let output = skarn_core::hidden_std_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
         assert!(output.status.success());

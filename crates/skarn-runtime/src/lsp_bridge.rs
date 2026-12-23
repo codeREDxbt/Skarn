@@ -1398,10 +1398,11 @@ mod tests {
         let real_ws = holder.path().join("real-workspace");
         std::fs::create_dir_all(&real_ws).expect("mkdir");
         let alias_ws = holder.path().join("alias-workspace");
-        let status = std::process::Command::new("cmd")
+        let status = skarn_core::hidden_std_command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&alias_ws)
             .arg(&real_ws)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !status.status.success() {

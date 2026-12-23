@@ -414,14 +414,29 @@ pub fn search_in_files_regex_interactive(
     search_in_files_regex_cancellable(root, query, guard.cancel_token())
 }
 
+/// Apply `CREATE_NO_WINDOW` to background `rg` subprocesses on Windows.
+/// `skarn-fs` does not depend on `skarn-core` to keep the crate graph minimal.
+fn apply_no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Whether an `rg` binary resolves on PATH (probed once per process).
 fn rg_on_path() -> bool {
     static RG: OnceLock<bool> = OnceLock::new();
     *RG.get_or_init(|| {
-        Command::new("rg")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
+        let mut command = Command::new("rg");
+        command.arg("--version").stdin(std::process::Stdio::null());
+        apply_no_window(&mut command);
+        command.output().is_ok_and(|output| output.status.success())
     })
 }
 
@@ -495,6 +510,7 @@ fn run_rg_source(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    apply_no_window(&mut command);
 
     let mut child = command.spawn()?;
     let stdout = child

@@ -296,12 +296,7 @@ impl GitRepo {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        apply_no_window_group(&mut command);
 
         let child = command.spawn().map_err(|err| GitError::Network {
             operation: operation.as_str(),
@@ -470,6 +465,37 @@ fn drain(pipe: Option<Receiver<Vec<u8>>>) -> String {
     }
 }
 
+/// Apply `CREATE_NO_WINDOW` to background child processes on Windows.
+/// `skarn-git` depends on no other workspace crate.
+pub(crate) fn apply_no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+/// Apply `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` in one call on Windows
+/// so process-tree cancellation works without flashing a console or losing flags.
+pub(crate) fn apply_no_window_group(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Stop a timed-out run and reap it.
 ///
 /// `child.kill` alone leaves git's transport helper (`ssh`, `git-remote-https`)
@@ -478,16 +504,15 @@ fn drain(pipe: Option<Receiver<Vec<u8>>>) -> String {
 fn terminate_tree(child: &mut Child) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
+        let mut command = Command::new("taskkill");
+        command
             .args(["/T", "/F", "/PID", pid.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .stderr(Stdio::null());
+        apply_no_window(&mut command);
+        let _ = command.status();
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -670,13 +695,14 @@ mod tests {
     /// bounded-wait and kill paths are exercised without any network.
     #[cfg(windows)]
     fn silent_child() -> Child {
-        Command::new("cmd")
+        let mut command = Command::new("cmd");
+        command
             .args(["/C", "ping -n 30 127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn a silent child")
+            .stderr(Stdio::piped());
+        apply_no_window_group(&mut command);
+        command.spawn().expect("spawn a silent child")
     }
 
     #[cfg(unix)]

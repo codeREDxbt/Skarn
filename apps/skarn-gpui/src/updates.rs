@@ -330,7 +330,7 @@ pub async fn download_and_verify_update(
 #[cfg(windows)]
 pub fn verify_authenticode(setup: &Path) -> Result<(), UpdateError> {
     // Pass path through environment variable, never interpolated into PowerShell command text.
-    let output = std::process::Command::new("powershell.exe")
+    let output = skarn_core::hidden_std_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -338,6 +338,7 @@ pub fn verify_authenticode(setup: &Path) -> Result<(), UpdateError> {
             "if ((Get-AuthenticodeSignature -LiteralPath $env:SKARN_UPDATE_INSTALLER).Status -ne 'Valid') { exit 1 }",
         ])
         .env("SKARN_UPDATE_INSTALLER", setup)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| UpdateError::Failed(format!("Could not verify installer signature: {e}")))?;
     if output.status.success() {
@@ -372,12 +373,7 @@ pub fn launch_installer(setup: &Path) -> Result<(), UpdateError> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    skarn_core::apply_no_window(&mut command);
 
     command.spawn().map_err(|e| {
         UpdateError::Failed(format!("Could not start the downloaded installer: {e}"))

@@ -2162,7 +2162,9 @@ mod tests {
         };
         // The mock never reads its output; null the pipes so the child
         // never blocks on a full one.
+        skarn_core::apply_no_window(command.as_std_mut());
         command
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         command.spawn().expect("spawn the slow child")

@@ -406,13 +406,7 @@ pub fn spawn_process(spec: &ServerSpec) -> Result<LaunchedServer, SkarnError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        // CREATE_NO_WINDOW: never flash a console for a background server.
-        // (tokio's own `creation_flags`, no std trait import needed.)
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    skarn_core::apply_no_window(command.as_std_mut());
     let mut child = command.spawn().map_err(SkarnError::Io)?;
     let stdin = child
         .stdin

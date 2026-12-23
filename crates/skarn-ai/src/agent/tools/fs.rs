@@ -1614,10 +1614,11 @@ mod tests {
         // A junction (directory link) inside the root pointing outside.
         // Junctions need no admin rights, unlike symlinks.
         let link = root.join("link");
-        let status = std::process::Command::new("cmd")
+        let status = skarn_core::hidden_std_command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&outside)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !status.status.success() {
@@ -1660,10 +1661,11 @@ mod tests {
         touch(&outside, "secret.txt", "secrets");
 
         let alias_ws = holder.join("alias-workspace");
-        let status = std::process::Command::new("cmd")
+        let status = skarn_core::hidden_std_command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&alias_ws)
             .arg(&real_ws)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !status.status.success() {
@@ -1671,10 +1673,11 @@ mod tests {
             return;
         }
         let inner_link = real_ws.join("escape-link");
-        let inner_status = std::process::Command::new("cmd")
+        let inner_status = skarn_core::hidden_std_command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&inner_link)
             .arg(&outside)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn cmd");
         if !inner_status.status.success() {

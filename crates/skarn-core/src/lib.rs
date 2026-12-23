@@ -11,8 +11,12 @@
 
 mod buffer;
 mod error;
+mod process;
 mod workspace;
 
 pub use buffer::{Buffer, BufferId, Position};
 pub use error::SkarnError;
+pub use process::{apply_no_window, apply_no_window_group, hidden_std_command};
+#[cfg(windows)]
+pub use process::{no_window_group_flags, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 pub use workspace::Workspace;

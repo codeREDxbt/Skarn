@@ -936,8 +936,10 @@ mod tests {
     }
 
     fn git_available() -> bool {
-        std::process::Command::new("git")
-            .arg("--version")
+        let mut command = std::process::Command::new("git");
+        command.arg("--version").stdin(std::process::Stdio::null());
+        crate::net::apply_no_window(&mut command);
+        command
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false)

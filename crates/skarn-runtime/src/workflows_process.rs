@@ -1118,7 +1118,7 @@ mod tests {
         ffi::OsString,
         fs,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Stdio,
         sync::Mutex,
         time::{Duration, Instant},
     };
@@ -1127,7 +1127,7 @@ mod tests {
     };
 
     fn powershell() -> &'static str {
-        if Command::new("pwsh")
+        if skarn_core::hidden_std_command("pwsh")
             .args(["-NoProfile", "-Command", "exit 0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1222,7 +1222,7 @@ mod tests {
     }
 
     fn process_alive(pid: u32) -> bool {
-        let output = Command::new("tasklist")
+        let output = skarn_core::hidden_std_command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .stdin(Stdio::null())
             .output()

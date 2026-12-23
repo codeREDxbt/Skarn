@@ -370,10 +370,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let link = dir.path().join("junction");
-        let output = std::process::Command::new("cmd.exe")
+        let output = skarn_core::hidden_std_command("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(outside.path())
+            .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
         assert!(

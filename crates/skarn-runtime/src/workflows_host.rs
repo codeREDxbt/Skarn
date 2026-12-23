@@ -103,7 +103,7 @@ use std::{
     fmt,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -711,7 +711,7 @@ impl WorkflowHost {
     /// Run a fixed, read-only git command in the workspace, with the gateway
     /// key removed from the child's environment.
     fn git_command(&self, args: &[String]) -> Result<std::process::Output, HostError> {
-        let mut command = Command::new("git");
+        let mut command = skarn_core::hidden_std_command("git");
         command
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -2032,8 +2032,9 @@ mod tests {
     }
 
     fn git_available() -> bool {
-        Command::new("git")
+        skarn_core::hidden_std_command("git")
             .arg("--version")
+            .stdin(Stdio::null())
             .output()
             .is_ok_and(|output| output.status.success())
     }
@@ -2478,7 +2479,7 @@ mod tests {
 
     #[cfg(windows)]
     fn process_alive(pid: u32) -> bool {
-        let output = Command::new("tasklist")
+        let output = skarn_core::hidden_std_command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .stdin(Stdio::null())
             .output()

@@ -649,7 +649,14 @@ fn aliased_workspace_root_preserves_rel_display_and_checkpoint_undo() {
     std::fs::write(outside.path().join("secret.txt"), b"secret").expect("write secret");
 
     let alias_ws = holder.path().join("alias-workspace");
-    let status = std::process::Command::new("cmd")
+    let hidden_cmd = || {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.stdin(std::process::Stdio::null());
+        cmd
+    };
+    let status = hidden_cmd()
         .args(["/C", "mklink", "/J"])
         .arg(&alias_ws)
         .arg(&real_ws)
@@ -660,7 +667,7 @@ fn aliased_workspace_root_preserves_rel_display_and_checkpoint_undo() {
         return;
     }
     let inner_link = real_ws.join("escape-link");
-    let inner_status = std::process::Command::new("cmd")
+    let inner_status = hidden_cmd()
         .args(["/C", "mklink", "/J"])
         .arg(&inner_link)
         .arg(outside.path())
