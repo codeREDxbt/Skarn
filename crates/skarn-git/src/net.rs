@@ -465,6 +465,7 @@ fn drain(pipe: Option<Receiver<Vec<u8>>>) -> String {
 
 /// Apply `CREATE_NO_WINDOW` to background child processes on Windows.
 /// `skarn-git` depends on no other workspace crate.
+#[cfg(any(windows, test))]
 pub(crate) fn apply_no_window(command: &mut Command) {
     #[cfg(windows)]
     {
