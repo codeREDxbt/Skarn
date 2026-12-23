@@ -61,7 +61,6 @@ pub fn hidden_std_command(program: impl AsRef<OsStr>) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
 
     #[test]
     fn helpers_configure_std_command_cross_platform() {
@@ -88,6 +87,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hidden_std_command_runs_cmd_echo_cleanly() {
+        use std::process::Stdio;
         let mut cmd = hidden_std_command("cmd.exe");
         apply_no_window_group(&mut cmd);
         let output = cmd
