@@ -186,10 +186,8 @@ impl GitRepo {
     pub fn remotes(&self) -> Result<Vec<String>, GitError> {
         let mut out = Vec::new();
         let remotes = self.repo.remotes()?;
-        for name in remotes.iter() {
-            if let Ok(Some(name)) = name {
-                out.push(name.to_owned());
-            }
+        for name in remotes.iter().flatten() {
+            out.push(name.to_owned());
         }
         out.sort();
         Ok(out)

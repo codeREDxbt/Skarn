@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/codeREDxbt/Skarn"
@@ -43,7 +43,7 @@ ed25519-dalek = "3"
 lsp-types = "0.97"
 # Git bindings (skarn-git): PLAN.md §4.6 — vendored libgit2 so Windows
 # builds don't need a system libgit2.
-git2 = { version = "0.21", features = ["vendored-libgit2"] }
+git2 = { version = "0.22", features = ["vendored-libgit2"] }
 # OS keyring (skarn-settings): the API key's only home (PLAN.md §4.8 —
 # never a file). Windows Credential Manager behind the platform-agnostic API.
 keyring = "3"

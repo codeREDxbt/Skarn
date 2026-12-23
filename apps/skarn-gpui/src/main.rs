@@ -1144,7 +1144,7 @@ mod tests {
 
         // Init real git2 repository with initial commit
         let mut init_opts = git2::RepositoryInitOptions::new();
-        init_opts.initial_head("main");
+        init_opts.initial_head("main").expect("initial_head");
         let repo = git2::Repository::init_opts(&ws_root, &init_opts).expect("git init");
         {
             let mut cfg = repo.config().expect("config");
@@ -1976,7 +1976,7 @@ mod tests {
 
         // Init real git2 repository with an uncommitted edit so diff loading resolves cleanly.
         let mut init_opts = git2::RepositoryInitOptions::new();
-        init_opts.initial_head("main");
+        init_opts.initial_head("main").expect("initial_head");
         let repo = git2::Repository::init_opts(&ws_root, &init_opts).expect("git init");
         let mut index = repo.index().expect("index");
         index

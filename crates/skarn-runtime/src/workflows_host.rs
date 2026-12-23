@@ -1997,7 +1997,7 @@ mod tests {
 
     fn init_repo(root: &Path) -> git2::Repository {
         let mut options = git2::RepositoryInitOptions::new();
-        options.initial_head("main");
+        options.initial_head("main").expect("initial_head");
         let repo = git2::Repository::init_opts(root, &options).expect("git init");
         {
             let mut config = repo.config().expect("repo config");

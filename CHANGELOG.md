@@ -3,6 +3,52 @@
 All notable changes to Skarn are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/) and semantic versioning.
 
+## [0.1.1] - 2026-12-23
+
+Native GPUI polish, harness reliability, and CI/release hygiene update
+(`Skarn.exe` / `Skarn-Setup-0.1.1.exe`). Auto-update checks remain disabled
+(`UPDATES_ENABLED = false`) pending release signing configuration.
+
+### Added
+
+- **Workspace Lifecycle & Right Inspector (`be7ed35`)**: Added Scratch mode,
+  verbatim `\\?\` path cleanup, and a multi-tab Right Inspector with live
+  subagent observability.
+- **Turn Summary, Context Telemetry & Auto-Titling (`cbe5bbb`)**: Grouped tool
+  activity into a single `TurnWorkSummary`, added live context telemetry, and
+  enabled instant session auto-titling.
+- **Image Attachments & Preview Window (`599ec83`)**: Added image attachments,
+  `BMP -> PNG` clipboard paste conversion, model vision gating, and a frameless
+  `ImagePreviewWindow`.
+- **Plan Mode, Command Palette & Search (`69044f9`)**: Added `Shift+Tab` Plan
+  Mode with `PlanCard` approval flow, inline file-change strip, `Ctrl+K`
+  Command Palette, mid-flight steering, and `Ctrl+F` transcript search.
+- **Trust Gate, Permission Modes & QuestionCard (`fb5627f`)**: Added workspace
+  trust gating, composer permission modes (`Read-Only` / `Ask` / `Accept Edits`
+  / `Turbo`), and interactive `QuestionCard` prompts.
+- **Preview | Diff Pane & Context Menus (`0f29113`)**: Added readable
+  `Preview | Diff` file pane switching and universal right-click context menus.
+
+### Fixed
+
+- **Harness SSE & Final-Answer Visibility (`bec2c7c`)**: Hardened SSE tool
+  assembly, decoupled interactive user questions from blocking turns, and kept
+  final answers visible.
+- **Composer & Input Overflow (`0f29113`)**: Fixed composer and input overflow
+  clipping.
+- **Windows Console Flash Suppression (`1f7bd23`)**: Applied
+  `CREATE_NO_WINDOW` across background child processes on Windows.
+- **Dependency Security Fix (`RUSTSEC-2026-0706`)**: Upgraded `git2` from
+  `0.21.0` to `0.22` to resolve the unsound advisory in
+  `DiffBinaryFile::data()`.
+
+### Changed
+
+- **Release Workflow Action Hygiene**: Updated `actions/checkout`,
+  `Swatinem/rust-cache`, and `actions/upload-artifact` in
+  `.github/workflows/release.yml` to Node 24-compatible versions matching
+  `ci.yml` and `build-preview.yml` (`@v6`, `@v2`, `@v7`).
+
 ## [0.1.0] - 2026-12-19
 
 First native **GPUI** release of Skarn. Resets the version line to `0.1.0` for the

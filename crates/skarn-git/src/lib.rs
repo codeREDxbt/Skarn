@@ -251,7 +251,7 @@ impl GitRepo {
         let index = self.repo.index()?;
         let mut options = git2::DiffOptions::new();
         options
-            .pathspec(rel.to_string_lossy().into_owned())
+            .pathspec(rel.to_string_lossy().into_owned())?
             .include_untracked(true)
             .recurse_untracked_dirs(true)
             // Without this libgit2 lists an untracked delta but prints no
@@ -297,7 +297,7 @@ impl GitRepo {
         };
         let mut options = git2::DiffOptions::new();
         options
-            .pathspec(rel.to_string_lossy().into_owned())
+            .pathspec(rel.to_string_lossy().into_owned())?
             .max_size(MAX_DIFF_BYTES as i64);
         let diff =
             self.repo
@@ -432,7 +432,7 @@ mod tests {
     fn init_repo() -> (tempfile::TempDir, GitRepo) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut options = git2::RepositoryInitOptions::new();
-        options.initial_head("main");
+        options.initial_head("main").expect("initial_head");
         let raw = git2::Repository::init_opts(dir.path(), &options).expect("git init");
         let mut config = raw.config().expect("config");
         config

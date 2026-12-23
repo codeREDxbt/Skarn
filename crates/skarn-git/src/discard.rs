@@ -79,7 +79,7 @@ impl GitRepo {
             self.repo
                 .reset_default(head.as_ref(), [rel.to_string_lossy().into_owned()])?;
             let mut options = git2::build::CheckoutBuilder::new();
-            options.force().path(&rel);
+            options.force().path(&rel)?;
             self.repo.checkout_index(None, Some(&mut options))?;
             return Ok(());
         }
@@ -132,7 +132,7 @@ impl GitRepo {
             // Tracked: rebuild the file from the index (this is the discard).
             // Checkout paths are repo-relative pathspecs.
             let mut options = git2::build::CheckoutBuilder::new();
-            options.force().path(rel);
+            options.force().path(rel)?;
             self.repo.checkout_index(None, Some(&mut options))?;
             return Ok(());
         }

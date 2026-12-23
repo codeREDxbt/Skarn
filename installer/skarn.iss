@@ -6,7 +6,7 @@
 ; runtime DLLs beside the exe, and invokes ISCC with /DMyAppVersion,
 ; /DMyTargetDir, /DMyCrtDlls, and an absolute /O.
 ; CI passes the tag's version and runs the same staging steps before calling:
-;     ISCC.exe /DMyAppVersion=0.1.0 /O<repo>\installer\output installer\skarn.iss
+;     ISCC.exe /DMyAppVersion=0.1.1 /O<repo>\installer\output installer\skarn.iss
 ;
 ; Requires Inno Setup 6.3 or newer, or 7.x (x64compatible architectures).
 

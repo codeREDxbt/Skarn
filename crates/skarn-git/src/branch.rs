@@ -252,7 +252,7 @@ mod tests {
         let repo_dir = dir.path().join("repo");
         std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
         let mut init_opts = git2::RepositoryInitOptions::new();
-        init_opts.initial_head("main");
+        init_opts.initial_head("main").expect("initial_head");
         let raw = git2::Repository::init_opts(&repo_dir, &init_opts).expect("init");
         let mut cfg = raw.config().expect("cfg");
         cfg.set_str("user.name", "Skarn Test").expect("name");
