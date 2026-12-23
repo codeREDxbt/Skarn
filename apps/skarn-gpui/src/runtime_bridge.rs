@@ -1580,6 +1580,22 @@ impl TurnWorkSummaryData {
             }
             if let Some(tool) = &self.active_tool_label {
                 s.push_str(&format!(" · {tool} ..."));
+                return s;
+            }
+            if let Some(last_step) = self.steps.last() {
+                let single_line = last_step.lines().next().unwrap_or(last_step).trim();
+                let preview = if single_line.chars().count() > 64 {
+                    let clipped: String = single_line.chars().take(64).collect();
+                    format!("{clipped}…")
+                } else {
+                    single_line.to_string()
+                };
+                if !preview.is_empty() {
+                    s.push_str(&format!(" · Thinking: {preview}"));
+                    return s;
+                }
+            } else if !self.thought.trim().is_empty() {
+                s.push_str(" · Thinking…");
             }
             return s;
         }
@@ -2744,8 +2760,11 @@ pub struct RuntimeBridge {
     pub transcript_epoch: u64,
     pub streaming_delta_seq: u64,
     pub last_delta_only_session_id: Option<SessionId>,
+    last_stream_message_id: Option<String>,
     stream_flush_scheduled: bool,
+    has_pending_stream_deltas: bool,
     pending_delta_session: Option<SessionId>,
+    turn_timer_running: bool,
 
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
@@ -3103,8 +3122,11 @@ impl RuntimeBridge {
             transcript_epoch: 0,
             streaming_delta_seq: 0,
             last_delta_only_session_id: None,
+            last_stream_message_id: None,
             stream_flush_scheduled: false,
+            has_pending_stream_deltas: false,
             pending_delta_session: None,
+            turn_timer_running: false,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
             _connect_task: Task::ready(()),
@@ -3170,9 +3192,13 @@ impl RuntimeBridge {
     }
 
     fn ensure_turn_timer(&mut self, cx: &mut Context<Self>) {
+        if self.turn_timer_running {
+            return;
+        }
         if !self.is_active_turn_running() && self.pending_turn_start_ms.is_empty() {
             return;
         }
+        self.turn_timer_running = true;
         self._turn_timer_task =
             cx.spawn(
                 async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
@@ -3185,6 +3211,8 @@ impl RuntimeBridge {
                                 || !bridge.pending_turn_start_ms.is_empty();
                             if running {
                                 cx.notify();
+                            } else {
+                                bridge.turn_timer_running = false;
                             }
                             running
                         })
@@ -3206,12 +3234,17 @@ impl RuntimeBridge {
 
     /// Returns `true` when callers should emit an immediate `cx.notify()`.
     /// High-frequency `TurnDelta`-only batches are coalesced on a smooth ~36ms frame cadence.
-    fn apply_runtime_events(&mut self, events: Vec<RuntimeEvent>, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn apply_runtime_events(
+        &mut self,
+        events: Vec<RuntimeEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut needs_snapshot = false;
         let mut needs_bootstrap = false;
         let mut turn_activity_seen = false;
         let mut delta_only = !events.is_empty();
         let mut delta_session: Option<SessionId> = None;
+        let mut starts_new_message = false;
 
         for event in &events {
             if !matches!(event, RuntimeEvent::TurnDelta { .. }) {
@@ -3222,6 +3255,13 @@ impl RuntimeBridge {
                     self.projection.apply(envelope);
                     if let Some(sid) = &envelope.session_id {
                         if let FrontendEvent::ChatDelta(delta) = &envelope.payload {
+                            let msg_id = delta.message_id.as_str();
+                            if delta.sequence <= 1
+                                || self.last_stream_message_id.as_deref() != Some(msg_id)
+                            {
+                                starts_new_message = true;
+                                self.last_stream_message_id = Some(msg_id.to_string());
+                            }
                             self.record_turn_event_timing(sid, delta.turn_id.as_str(), false);
                             turn_activity_seen = true;
                             delta_session = Some(sid.clone());
@@ -3239,14 +3279,17 @@ impl RuntimeBridge {
                                 self.record_turn_event_timing(sid, done.turn_id.as_str(), true);
                                 self.active_turn_anchor.remove(sid);
                                 self.pending_turn_start_ms.remove(sid);
+                                self.last_stream_message_id = None;
                             }
                             FrontendEvent::ChatFailed(fail) => {
                                 self.record_turn_event_timing(sid, fail.turn_id.as_str(), true);
                                 self.active_turn_anchor.remove(sid);
                                 self.pending_turn_start_ms.remove(sid);
+                                self.last_stream_message_id = None;
                             }
                             FrontendEvent::ChatCompleted(done) => {
                                 self.record_turn_event_timing(sid, done.turn_id.as_str(), true);
+                                self.last_stream_message_id = None;
                             }
                             _ => {}
                         }
@@ -3787,10 +3830,11 @@ impl RuntimeBridge {
             }
         }
 
-        if delta_only && !needs_bootstrap && !needs_snapshot {
+        if delta_only && !needs_bootstrap && !needs_snapshot && !starts_new_message {
             if let Some(sid) = delta_session {
                 self.pending_delta_session = Some(sid);
             }
+            self.has_pending_stream_deltas = true;
             if turn_activity_seen {
                 self.ensure_turn_timer(cx);
             }
@@ -3798,8 +3842,11 @@ impl RuntimeBridge {
             return false;
         }
 
-        // Urgent/non-delta event arrived: cancel any coalesced wait and flush immediately.
+        // Urgent/non-delta event (or first delta of a new streaming message):
+        // flush any coalesced deltas synchronously instead of dropping them.
+        let had_pending_deltas = self.has_pending_stream_deltas || delta_session.is_some();
         self.stream_flush_scheduled = false;
+        self.has_pending_stream_deltas = false;
         self._stream_flush_task = Task::ready(());
         self.pending_delta_session = None;
         self.last_delta_only_session_id = None;
@@ -3826,6 +3873,9 @@ impl RuntimeBridge {
             } else if self.selected_model_id.is_none() {
                 self.selected_model_id = self.bootstrap.active_model_id.clone();
             }
+            if had_pending_deltas {
+                self.projection.hydrate(&mut self.snapshot.sessions);
+            }
         } else {
             self.projection.hydrate(&mut self.snapshot.sessions);
         }
@@ -3847,6 +3897,7 @@ impl RuntimeBridge {
                     .timer(Duration::from_millis(STREAM_COALESCE_MS))
                     .await;
                 let _ = this.update(cx, |bridge, cx| {
+                    bridge.stream_flush_scheduled = false;
                     bridge.flush_stream_deltas(cx);
                 });
             });
@@ -3854,6 +3905,12 @@ impl RuntimeBridge {
 
     pub fn flush_stream_deltas(&mut self, cx: &mut Context<Self>) {
         self.stream_flush_scheduled = false;
+        let had_deltas = self.has_pending_stream_deltas || self.pending_delta_session.is_some();
+        self.has_pending_stream_deltas = false;
+        if !had_deltas {
+            self.pending_delta_session = None;
+            return;
+        }
         self.projection.hydrate(&mut self.snapshot.sessions);
         self.streaming_delta_seq = self.streaming_delta_seq.wrapping_add(1);
         self.last_delta_only_session_id = self.pending_delta_session.take();
@@ -3878,6 +3935,7 @@ impl RuntimeBridge {
         } else {
             self.selected_model_id = self.bootstrap.active_model_id.clone();
         }
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
     }
 
     pub fn active_session(&self) -> Option<&AgentSessionLiveDto> {

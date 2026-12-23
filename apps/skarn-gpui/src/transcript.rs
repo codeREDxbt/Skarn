@@ -408,13 +408,18 @@ impl TranscriptView {
         })
     }
 
-    /// Fast-path streaming tail updater: updates ONLY the active streaming assistant turn
-    /// instead of rebuilding the full transcript list on every coalesced token frame.
+    /// Fast-path streaming tail updater: updates ONLY the active single-message streaming
+    /// assistant turn in place; returns `false` on any structural transition so callers fall
+    /// back immediately to a full rebuild + `list_state` sync.
     fn patch_streaming_tail(&mut self, cx: &gpui::App) -> bool {
+        if self.list_state.item_count() != self.cached_items.len() {
+            return false;
+        }
         let Some(last) = self.cached_items.last_mut() else {
             return false;
         };
         let TranscriptItem::AssistantTurn {
+            turn_id,
             prose,
             work,
             is_streaming,
@@ -423,36 +428,65 @@ impl TranscriptView {
         else {
             return false;
         };
+        if !*is_streaming {
+            return false;
+        }
+        let target_turn_id = turn_id.clone();
+        let has_work = work.is_some();
         let patched = self.bridge.read_with(cx, |b, _| {
             let session = b.active_session()?;
-            // Grab the latest streaming ChatDelta text for the active turn without rebuilding prior turns.
-            let active_turn_id = session.active_turn_id.as_ref().map(|t| t.as_str());
-            let mut turn_text = String::new();
-            let mut matched = false;
+            // Bail out to full rebuild if the active turn has tools or multiple messages.
+            let mut single_msg_text: Option<&str> = None;
+            let mut msg_count = 0usize;
             for entry in &session.timeline {
-                if let skarn_protocol::AgentTimelineEventDto::Message(delta) = &entry.event {
-                    let same_turn = active_turn_id.is_none_or(|tid| delta.turn_id.as_str() == tid);
-                    if same_turn {
-                        turn_text.push_str(&delta.text);
-                        matched = true;
+                match &entry.event {
+                    skarn_protocol::AgentTimelineEventDto::ToolCallStarted(ev)
+                        if ev.turn_id.as_str() == target_turn_id =>
+                    {
+                        return None;
                     }
+                    skarn_protocol::AgentTimelineEventDto::ToolResult(ev)
+                        if ev.turn_id.as_str() == target_turn_id =>
+                    {
+                        return None;
+                    }
+                    skarn_protocol::AgentTimelineEventDto::Message(delta)
+                        if delta.turn_id.as_str() == target_turn_id =>
+                    {
+                        msg_count += 1;
+                        if msg_count > 1 {
+                            return None;
+                        }
+                        single_msg_text = Some(delta.text.as_str());
+                    }
+                    _ => {}
                 }
             }
-            if !matched {
-                return None;
-            }
+            let text = single_msg_text?;
             let (thought, visible) =
-                crate::runtime_bridge::split_thinking_blocks_for_turn(&turn_text, true);
-            Some((thought, visible.trim().to_string()))
+                crate::runtime_bridge::split_thinking_blocks_for_turn(text, true);
+            let elapsed_s = b
+                .active_turn_timings()
+                .get(&target_turn_id)
+                .map(|t| t.elapsed_seconds(now_unix_ms()));
+            Some((thought, visible.trim().to_string(), elapsed_s))
         });
-        let Some((thought, visible)) = patched else {
+        let Some((thought, visible, elapsed_s)) = patched else {
             return false;
         };
+        // Transition from no work drawer to a `<think>` reasoning drawer needs full rebuild.
+        if !thought.trim().is_empty() && !has_work {
+            return false;
+        }
         *prose = visible;
         *is_streaming = true;
         if let Some(w) = work.as_deref_mut() {
             if !thought.trim().is_empty() {
-                w.thought = thought;
+                w.thought = thought.trim().to_string();
+                w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
+            }
+            if let Some(secs) = elapsed_s {
+                w.duration_seconds = secs.max(0.0);
             }
             w.is_streaming = true;
         }
@@ -596,37 +630,55 @@ impl TranscriptView {
     }
 
     fn tail_fingerprint(items: &[TranscriptItem]) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        items.len().hash(&mut hasher);
         match items.last() {
             Some(TranscriptItem::AssistantTurn {
+                id,
                 prose,
                 work,
                 is_streaming,
                 error,
                 ..
             }) => {
-                prose.len()
-                    + work.as_ref().map_or(0, |w| {
-                        w.thought.len()
-                            + w.tools.len() * 31
-                            + w.interim_narrations.len() * 17
-                            + w.unresolved_issues * 7
-                            + w.recovered_issues * 11
-                            + ((w.duration_seconds * 10.0) as usize) * 3
-                    })
-                    + usize::from(*is_streaming) * 13
-                    + error.as_ref().map_or(0, String::len)
+                0u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+                prose.hash(&mut hasher);
+                is_streaming.hash(&mut hasher);
+                error.hash(&mut hasher);
+                if let Some(w) = work.as_deref() {
+                    true.hash(&mut hasher);
+                    w.thought.hash(&mut hasher);
+                    w.tools.len().hash(&mut hasher);
+                    w.interim_narrations.len().hash(&mut hasher);
+                    w.unresolved_issues.hash(&mut hasher);
+                    w.recovered_issues.hash(&mut hasher);
+                    ((w.duration_seconds * 10.0) as u64).hash(&mut hasher);
+                    w.active_tool_label.hash(&mut hasher);
+                } else {
+                    false.hash(&mut hasher);
+                }
             }
-            Some(TranscriptItem::UserMessage { text, images, .. }) => {
-                text.len() + images.len() * 17
+            Some(TranscriptItem::UserMessage { id, text, images }) => {
+                1u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+                text.hash(&mut hasher);
+                images.len().hash(&mut hasher);
             }
             Some(TranscriptItem::ApprovalCard { approval, .. }) => {
-                approval.approval_id.as_str().len()
+                2u8.hash(&mut hasher);
+                approval.approval_id.as_str().hash(&mut hasher);
             }
             Some(TranscriptItem::UserQuestionCard { question, .. }) => {
-                question.approval_id.as_str().len() + 31
+                3u8.hash(&mut hasher);
+                question.approval_id.as_str().hash(&mut hasher);
             }
-            None => 0,
+            None => {
+                4u8.hash(&mut hasher);
+            }
         }
+        hasher.finish() as usize
     }
 
     fn sync_list_state(&mut self, cx: &gpui::App) {
@@ -651,7 +703,7 @@ impl TranscriptView {
             let new_tail = Self::tail_fingerprint(&self.cached_items);
             if new_tail != self.last_tail_fingerprint {
                 let last_idx = self.cached_items.len() - 1;
-                self.list_state.splice(last_idx..self.cached_items.len(), 1);
+                self.list_state.splice(last_idx..last_idx + 1, 1);
                 if self.live_follow {
                     self.list_state.scroll_to_reveal_item(last_idx);
                 }
@@ -666,6 +718,32 @@ impl TranscriptView {
             && delta_seq == self.last_delta_seq
             && self.last_transcript_epoch != u64::MAX
         {
+            // Keep the live `Working · Xs` timer ticking while streaming between token chunks.
+            if let Some(TranscriptItem::AssistantTurn {
+                turn_id,
+                work: Some(w),
+                is_streaming: true,
+                ..
+            }) = self.cached_items.last_mut()
+            {
+                let elapsed_opt = self.bridge.read_with(cx, |b, _| {
+                    b.active_turn_timings()
+                        .get(turn_id)
+                        .map(|t| t.elapsed_seconds(now_unix_ms()))
+                });
+                if let Some(secs) = elapsed_opt {
+                    let prev_tenth = (w.duration_seconds * 10.0) as u64;
+                    let next_tenth = (secs.max(0.0) * 10.0) as u64;
+                    if next_tenth != prev_tenth {
+                        w.duration_seconds = secs.max(0.0);
+                        let last_idx = self.cached_items.len() - 1;
+                        if self.list_state.item_count() == self.cached_items.len() {
+                            self.list_state.splice(last_idx..last_idx + 1, 1);
+                        }
+                        self.last_tail_fingerprint = Self::tail_fingerprint(&self.cached_items);
+                    }
+                }
+            }
             return;
         }
 
@@ -3181,5 +3259,258 @@ mod tests {
                 "interactive UserQuestionPrompt must NEVER be misrouted into ApprovalCard"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn live_streaming_deltas_render_incrementally_before_turn_done_or_stop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_live_stream").expect("sid");
+        let req = RequestId::new("req_live_stream").expect("req");
+        let turn = TurnId::new("t_live_stream").expect("turn");
+        let msg = MessageId::new("m_live_stream").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Live streaming test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_stream").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Explain block memoization with a Rust snippet".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // 1. First delta creates the streaming assistant row immediately (NO TurnDone/Stop).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let notify_now = b.apply_runtime_events(vec![make_delta(1, 1, "First ")], cx);
+                assert!(
+                    notify_now,
+                    "first delta of a streaming message must flush immediately"
+                );
+                cx.notify();
+            });
+        });
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(900.0), px(640.0)),
+            |_, _| gpui::div(),
+        );
+        let prose_1 = root.read_with(&vcx, |view, _| {
+            assert_eq!(view.cached_items.len(), 2);
+            assert_eq!(view.list_state.item_count(), 2);
+            match &view.cached_items[1] {
+                TranscriptItem::AssistantTurn {
+                    prose,
+                    is_streaming,
+                    ..
+                } => {
+                    assert!(*is_streaming);
+                    prose.clone()
+                }
+                other => panic!("expected AssistantTurn, got {other:?}"),
+            }
+        });
+        assert!(prose_1.starts_with("First"));
+
+        // 2. Subsequent deltas go through the real 36ms coalescing path and MUST appear after flush.
+        let epoch_before = bridge.read_with(&vcx, |b, _| b.transcript_epoch);
+        let delta_seq_before = bridge.read_with(&vcx, |b, _| b.streaming_delta_seq);
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let notify_now = b.apply_runtime_events(
+                    vec![
+                        make_delta(2, 2, "chunk.\n\n```rust\n"),
+                        make_delta(3, 3, "fn stream() {}"),
+                    ],
+                    cx,
+                );
+                assert!(
+                    !notify_now,
+                    "subsequent deltas should coalesce on the 36ms timer"
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(900.0), px(640.0)),
+            |_, _| gpui::div(),
+        );
+        let (epoch_after, delta_seq_after) =
+            bridge.read_with(&vcx, |b, _| (b.transcript_epoch, b.streaming_delta_seq));
+        assert_eq!(
+            epoch_after, epoch_before,
+            "pure delta flush should stay on fast path"
+        );
+        assert!(
+            delta_seq_after > delta_seq_before,
+            "36ms flush must bump streaming_delta_seq"
+        );
+        let prose_2 = root.read_with(&vcx, |view, _| {
+            assert_eq!(view.cached_items.len(), 2);
+            assert_eq!(view.list_state.item_count(), 2);
+            match &view.cached_items[1] {
+                TranscriptItem::AssistantTurn {
+                    prose,
+                    is_streaming,
+                    ..
+                } => {
+                    assert!(*is_streaming);
+                    prose.clone()
+                }
+                other => panic!("expected AssistantTurn, got {other:?}"),
+            }
+        });
+        assert!(
+            prose_2.len() > prose_1.len(),
+            "streamed prose must grow before TurnDone"
+        );
+        assert!(prose_2.contains("fn stream() {}"));
+
+        // 3. An unrelated non-delta event arriving during coalescing must NOT drop pending deltas.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let notify_now =
+                    b.apply_runtime_events(vec![make_delta(4, 4, "\n```\n\nDone.")], cx);
+                assert!(!notify_now);
+                let urgent_notify = b.apply_runtime_events(
+                    vec![RuntimeEvent::Protocol {
+                        envelope: EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            session_id: None,
+                            request_id: None,
+                            sequence: 5,
+                            payload: FrontendEvent::DiagnosticsChanged(Vec::new()),
+                        },
+                    }],
+                    cx,
+                );
+                assert!(urgent_notify);
+                cx.notify();
+            });
+        });
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(900.0), px(640.0)),
+            |_, _| gpui::div(),
+        );
+        let prose_3 = root.read_with(&vcx, |view, _| match &view.cached_items[1] {
+            TranscriptItem::AssistantTurn {
+                prose,
+                is_streaming,
+                ..
+            } => {
+                assert!(
+                    *is_streaming,
+                    "still streaming with zero TurnDone/Stop sent"
+                );
+                prose.clone()
+            }
+            other => panic!("expected AssistantTurn, got {other:?}"),
+        });
+        assert!(
+            prose_3.contains("Done."),
+            "pending delta must survive unrelated non-delta event"
+        );
     }
 }
