@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use gpui::{
     actions, div, img, list, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity,
-    FocusHandle, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, ObjectFit, Render,
-    SharedString, Task, Window,
+    FocusHandle, FollowMode, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton,
+    ObjectFit, Render, SharedString, Task, Window,
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
@@ -26,7 +26,8 @@ use skarn_protocol::{
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{
-    render_cached_markdown_blocks, MarkdownBlockCache, MarkdownRenderOptions, OpenFileChipCallback,
+    render_cached_markdown_blocks, render_single_cached_markdown_block, split_top_level_blocks,
+    unclosed_code_fence_marker, MarkdownBlockCache, MarkdownRenderOptions, OpenFileChipCallback,
     ResolveFileChipCallback, RunCodeCallback, ToggleWrapCallback,
 };
 use crate::question_card::{render_answered_receipt, QuestionCardView};
@@ -75,6 +76,9 @@ pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usi
                         .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
                     || work.as_deref().is_some_and(|w| {
                         w.thought.to_ascii_lowercase().contains(&q)
+                            || w.interim_narrations
+                                .iter()
+                                .any(|n| n.to_ascii_lowercase().contains(&q))
                             || w.tools.iter().any(|t| {
                                 t.tool_name.to_ascii_lowercase().contains(&q)
                                     || t.target_hint().to_ascii_lowercase().contains(&q)
@@ -82,6 +86,36 @@ pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usi
                                         .as_deref()
                                         .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
                             })
+                    })
+            }
+            TranscriptItem::AssistantWork { work, .. } => {
+                work.thought.to_ascii_lowercase().contains(&q)
+                    || work
+                        .interim_narrations
+                        .iter()
+                        .any(|n| n.to_ascii_lowercase().contains(&q))
+                    || work.tools.iter().any(|t| {
+                        t.tool_name.to_ascii_lowercase().contains(&q)
+                            || t.target_hint().to_ascii_lowercase().contains(&q)
+                            || t.result_summary
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+            }
+            TranscriptItem::AssistantReasoningStep { text, .. } => {
+                text.to_ascii_lowercase().contains(&q)
+            }
+            TranscriptItem::AssistantBlock { raw_markdown, .. } => {
+                raw_markdown.to_ascii_lowercase().contains(&q)
+            }
+            TranscriptItem::AssistantFooter { error, work, .. } => {
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                    || work.as_deref().is_some_and(|w| {
+                        w.file_changes
+                            .iter()
+                            .any(|f| f.path.to_ascii_lowercase().contains(&q))
                     })
             }
             TranscriptItem::ApprovalCard { approval, .. } => {
@@ -128,17 +162,25 @@ pub struct TranscriptView {
     last_session_id: Option<SessionId>,
     last_transcript_epoch: u64,
     last_delta_seq: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
+    last_view_mode: TranscriptViewMode,
+    last_has_provider: bool,
+    last_answered_count: usize,
+    last_timer_whole_secs: Option<u64>,
     cached_items: Vec<TranscriptItem>,
     last_item_count: usize,
-    last_tail_fingerprint: usize,
     live_follow: bool,
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
-    thinking_scroll_handles: HashMap<String, gpui::ScrollHandle>,
-    thinking_auto_follow: HashMap<String, bool>,
     #[cfg(test)]
     splice_count: usize,
+    #[cfg(test)]
+    spliced_ranges: Vec<(std::ops::Range<usize>, usize)>,
+    #[cfg(test)]
+    notify_count: usize,
+    #[cfg(test)]
+    render_count: usize,
     image_cache: HashMap<String, PreviewImageData>,
     copied_key: Option<String>,
     question_cards: HashMap<String, Entity<QuestionCardView>>,
@@ -205,35 +247,86 @@ impl TranscriptView {
                 })
         });
 
+        let initial_mode = bridge.read(cx).view_mode;
+        let initial_has_provider = bridge.read(cx).has_configured_provider();
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
-            this.sync_list_state(cx);
-            if this.search_open {
+            let (t, mode, has_provider, answered_count) = b.read_with(cx, |br, _| {
+                let answered = br
+                    .active_session_id
+                    .as_ref()
+                    .map(|sid| br.answered_questions_for_session(sid).len())
+                    .unwrap_or(0);
+                (
+                    br.theme(),
+                    br.view_mode,
+                    br.has_configured_provider(),
+                    answered,
+                )
+            });
+            let mut should_notify = false;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+                should_notify = true;
+            }
+            let mode_changed = mode != this.last_view_mode;
+            if mode_changed {
+                this.last_view_mode = mode;
+                should_notify = true;
+            }
+            if has_provider != this.last_has_provider {
+                this.last_has_provider = has_provider;
+                should_notify = true;
+            }
+            if answered_count != this.last_answered_count {
+                this.last_answered_count = answered_count;
+                should_notify = true;
+            }
+            if this.sync_list_state(mode_changed, cx) {
+                should_notify = true;
+            }
+            if this.search_open && should_notify {
                 this.recompute_search_matches(cx);
             }
-            cx.notify();
+            if should_notify {
+                #[cfg(test)]
+                {
+                    this.notify_count += 1;
+                }
+                cx.notify();
+            }
         })
         .detach();
+
+        let list_state = ListState::new(0, ListAlignment::Bottom, px(400.0));
+        list_state.set_follow_mode(FollowMode::Tail);
 
         let mut view = Self {
             bridge,
             in_editor,
-            list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            list_state,
             last_session_id: None,
             last_transcript_epoch: u64::MAX,
             last_delta_seq: u64::MAX,
+            last_theme_variant: t.variant,
+            last_view_mode: initial_mode,
+            last_has_provider: initial_has_provider,
+            last_answered_count: 0,
+            last_timer_whole_secs: None,
             cached_items: Vec::new(),
             last_item_count: 0,
-            last_tail_fingerprint: 0,
             live_follow: true,
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
-            thinking_scroll_handles: HashMap::new(),
-            thinking_auto_follow: HashMap::new(),
             #[cfg(test)]
             splice_count: 0,
+            #[cfg(test)]
+            spliced_ranges: Vec::new(),
+            #[cfg(test)]
+            notify_count: 0,
+            #[cfg(test)]
+            render_count: 0,
             image_cache: HashMap::new(),
             copied_key: None,
             question_cards: HashMap::new(),
@@ -247,7 +340,7 @@ impl TranscriptView {
             context_menu: None,
             _copy_reset_task: Task::ready(()),
         };
-        view.sync_list_state(cx);
+        view.sync_list_state(false, cx);
         view
     }
 
@@ -300,8 +393,8 @@ impl TranscriptView {
     }
 
     fn recompute_search_matches(&mut self, cx: &gpui::App) {
-        let (_, items) = self.rebuild_cached_items(cx);
-        self.search_matches = find_transcript_matches(&items, &self.search_query);
+        let _ = cx;
+        self.search_matches = find_transcript_matches(&self.cached_items, &self.search_query);
         if self.search_active >= self.search_matches.len() {
             self.search_active = 0;
         }
@@ -403,63 +496,247 @@ impl TranscriptView {
         )
     }
 
+    fn flatten_turn_items(
+        &self,
+        raw_items: Vec<TranscriptItem>,
+        mode: TranscriptViewMode,
+    ) -> Vec<TranscriptItem> {
+        let mut flat = Vec::with_capacity(raw_items.len() * 2);
+        for item in raw_items {
+            match item {
+                TranscriptItem::AssistantTurn {
+                    id,
+                    turn_id,
+                    work,
+                    prose,
+                    is_streaming,
+                    error,
+                } => {
+                    let has_work = work.is_some();
+                    let is_expanded = self.expanded_turns.contains(&turn_id);
+                    let show_flat_reasoning = match work.as_deref() {
+                        Some(w) if !w.steps.is_empty() => {
+                            let is_live_thinking = w.is_streaming && !w.has_visible_prose;
+                            !is_live_thinking
+                                && (is_expanded
+                                    || matches!(
+                                        mode,
+                                        TranscriptViewMode::Thinking | TranscriptViewMode::Verbose
+                                    ))
+                        }
+                        _ => false,
+                    };
+
+                    if let Some(w) = &work {
+                        flat.push(TranscriptItem::AssistantWork {
+                            id: format!("{id}-work"),
+                            turn_id: turn_id.clone(),
+                            work: w.clone(),
+                        });
+                        if show_flat_reasoning {
+                            for (si, step) in w.steps.iter().enumerate() {
+                                flat.push(TranscriptItem::AssistantReasoningStep {
+                                    id: format!("{id}-reason-{si}"),
+                                    turn_id: turn_id.clone(),
+                                    step_index: si,
+                                    text: step.clone(),
+                                });
+                            }
+                        }
+                    }
+
+                    let trimmed_prose = prose.trim();
+                    let raw_blocks = if trimmed_prose.is_empty() {
+                        Vec::new()
+                    } else {
+                        split_top_level_blocks(trimmed_prose)
+                    };
+                    let block_count = raw_blocks.len();
+                    for (bi, raw) in raw_blocks.into_iter().enumerate() {
+                        let is_last = bi + 1 == block_count;
+                        let is_unclosed_fence =
+                            is_last && unclosed_code_fence_marker(raw).is_some();
+                        flat.push(TranscriptItem::AssistantBlock {
+                            id: format!("{id}-b{bi}"),
+                            turn_id: turn_id.clone(),
+                            block_index: bi,
+                            raw_markdown: raw.to_string(),
+                            is_unclosed_fence,
+                            is_streaming_tail: is_streaming && is_last,
+                            is_first_in_turn: bi == 0 && !has_work,
+                            turn_finished: !is_streaming,
+                        });
+                    }
+
+                    let has_file_changes =
+                        work.as_deref().is_some_and(|w| !w.file_changes.is_empty());
+                    let has_plan = !is_streaming
+                        && !trimmed_prose.is_empty()
+                        && extract_structured_plan(&id, trimmed_prose).is_some();
+                    let needs_footer = if is_streaming {
+                        error.is_some() || (block_count == 0 && !has_work)
+                    } else {
+                        !trimmed_prose.is_empty() || has_file_changes || has_plan || error.is_some()
+                    };
+                    if needs_footer {
+                        flat.push(TranscriptItem::AssistantFooter {
+                            id: format!("{id}-footer"),
+                            turn_id,
+                            full_prose: Arc::from(trimmed_prose),
+                            work: has_file_changes.then_some(work).flatten(),
+                            is_streaming,
+                            error,
+                            has_work,
+                        });
+                    }
+                }
+                other => flat.push(other),
+            }
+        }
+        flat
+    }
+
     fn rebuild_cached_items(&mut self, cx: &gpui::App) -> (Option<SessionId>, Vec<TranscriptItem>) {
-        self.bridge.read_with(cx, |b, _| {
+        let (sid, mode, raw) = self.bridge.read_with(cx, |b, _| {
             let sid = b.active_session_id.clone();
+            let mode = b.view_mode;
             let timings = b.active_turn_timings();
             let now = now_unix_ms();
             let items = b
                 .active_session()
                 .map(|session| build_transcript_items_with_timings(session, &timings, now))
                 .unwrap_or_default();
-            (sid, items)
-        })
+            (sid, mode, items)
+        });
+        (sid, self.flatten_turn_items(raw, mode))
     }
 
-    /// Fast-path streaming tail updater: updates ONLY the active single-message streaming
-    /// assistant turn in place; returns `false` on any structural transition so callers fall
-    /// back immediately to a full rebuild + `list_state` sync.
-    fn patch_streaming_tail(&mut self, cx: &gpui::App) -> bool {
-        if self.list_state.item_count() != self.cached_items.len() {
-            return false;
+    /// Collect the full concatenated markdown prose for a turn across its flattened `AssistantBlock`s.
+    fn collect_turn_prose(&self, turn_id: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for item in &self.cached_items {
+            if let TranscriptItem::AssistantBlock {
+                turn_id: tid,
+                raw_markdown,
+                ..
+            } = item
+            {
+                if tid == turn_id {
+                    parts.push(raw_markdown.as_str());
+                }
+            }
         }
-        let Some(last) = self.cached_items.last_mut() else {
-            return false;
-        };
-        let TranscriptItem::AssistantTurn {
-            turn_id,
-            prose,
-            work,
-            is_streaming,
-            ..
-        } = last
-        else {
-            return false;
-        };
-        if !*is_streaming {
-            return false;
+        parts.join("\n\n")
+    }
+
+    /// O(1) tail-only streaming updater:
+    /// - Updates ONLY the active `AssistantWork` (including `timeline_steps`) when thinking advances.
+    /// - Updates/splices ONLY the final `AssistantBlock` while streaming inside a block.
+    /// - Seals the previous block once and appends a new `AssistantBlock` when a new top-level block opens.
+    /// - Prefix blocks remain completely immutable and are NEVER spliced or re-shaped.
+    ///
+    /// Returns `None` on structural transitions (tool calls, multi-message turn, turn completion,
+    /// new `<think>` drawer insertion, or shrinking block count) so callers fall back to full rebuild.
+    fn patch_streaming_tail(&mut self, cx: &gpui::App) -> Option<bool> {
+        if self.list_state.item_count() != self.cached_items.len() || self.cached_items.is_empty() {
+            return None;
         }
-        let target_turn_id = turn_id.clone();
-        let has_work = work.is_some();
+
+        // Identify the active tail turn slice in `cached_items`.
+        let tail_turn_id = match self.cached_items.last()? {
+            TranscriptItem::AssistantBlock {
+                turn_id,
+                turn_finished,
+                ..
+            } if !*turn_finished => turn_id.clone(),
+            TranscriptItem::AssistantWork { turn_id, work, .. } if work.is_streaming => {
+                turn_id.clone()
+            }
+            TranscriptItem::AssistantFooter {
+                turn_id,
+                is_streaming: true,
+                ..
+            } => turn_id.clone(),
+            _ => return None,
+        };
+
+        let mut turn_start = self.cached_items.len();
+        while turn_start > 0 {
+            let matches_turn = match &self.cached_items[turn_start - 1] {
+                TranscriptItem::AssistantWork { turn_id, .. }
+                | TranscriptItem::AssistantReasoningStep { turn_id, .. }
+                | TranscriptItem::AssistantBlock { turn_id, .. }
+                | TranscriptItem::AssistantFooter { turn_id, .. } => turn_id == &tail_turn_id,
+                _ => false,
+            };
+            if matches_turn {
+                turn_start -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut work_idx: Option<usize> = None;
+        let mut block_indices: Vec<usize> = Vec::new();
+        let mut footer_idx: Option<usize> = None;
+        let mut has_flat_reasoning = false;
+        for (idx, item) in self.cached_items.iter().enumerate().skip(turn_start) {
+            match item {
+                TranscriptItem::AssistantWork { .. } => work_idx = Some(idx),
+                TranscriptItem::AssistantReasoningStep { .. } => has_flat_reasoning = true,
+                TranscriptItem::AssistantBlock { .. } => block_indices.push(idx),
+                TranscriptItem::AssistantFooter { .. } => footer_idx = Some(idx),
+                _ => return None,
+            }
+        }
+
         let patched = self.bridge.read_with(cx, |b, _| {
             let session = b.active_session()?;
-            // Bail out to full rebuild if the active turn has tools or multiple messages.
+            // Bail out if turn is no longer running.
+            let still_running = session.active_request_id.is_some()
+                || matches!(
+                    session.state.as_ref().map(|s| s.state),
+                    Some(
+                        skarn_protocol::AgentPhase::Thinking
+                            | skarn_protocol::AgentPhase::RunningTool
+                            | skarn_protocol::AgentPhase::AwaitingApproval
+                    )
+                );
+            if !still_running {
+                return None;
+            }
+            // Bail out to full rebuild if the active turn has tools, multiple messages, or completed.
             let mut single_msg_text: Option<&str> = None;
             let mut msg_count = 0usize;
             for entry in &session.timeline {
                 match &entry.event {
                     skarn_protocol::AgentTimelineEventDto::ToolCallStarted(ev)
-                        if ev.turn_id.as_str() == target_turn_id =>
+                        if ev.turn_id.as_str() == tail_turn_id =>
                     {
                         return None;
                     }
                     skarn_protocol::AgentTimelineEventDto::ToolResult(ev)
-                        if ev.turn_id.as_str() == target_turn_id =>
+                        if ev.turn_id.as_str() == tail_turn_id =>
+                    {
+                        return None;
+                    }
+                    skarn_protocol::AgentTimelineEventDto::ChatCompleted(ev)
+                        if ev.turn_id.as_str() == tail_turn_id =>
+                    {
+                        return None;
+                    }
+                    skarn_protocol::AgentTimelineEventDto::ChatFailed(ev)
+                        if ev.turn_id.as_str() == tail_turn_id =>
+                    {
+                        return None;
+                    }
+                    skarn_protocol::AgentTimelineEventDto::AgentTurnDone(ev)
+                        if ev.turn_id.as_str() == tail_turn_id =>
                     {
                         return None;
                     }
                     skarn_protocol::AgentTimelineEventDto::Message(delta)
-                        if delta.turn_id.as_str() == target_turn_id =>
+                        if delta.turn_id.as_str() == tail_turn_id =>
                     {
                         msg_count += 1;
                         if msg_count > 1 {
@@ -475,39 +752,176 @@ impl TranscriptView {
                 crate::runtime_bridge::split_thinking_blocks_for_turn(text, true);
             let elapsed_s = b
                 .active_turn_timings()
-                .get(&target_turn_id)
+                .get(&tail_turn_id)
                 .map(|t| t.elapsed_seconds(now_unix_ms()));
             Some((thought, visible.trim().to_string(), elapsed_s))
-        });
-        let Some((thought, visible, elapsed_s)) = patched else {
-            return false;
+        })?;
+
+        let (thought, visible, elapsed_s) = patched;
+        let has_visible_prose = !visible.is_empty();
+
+        // Transition from no work header to `<think>` reasoning needs a rebuild once.
+        if !thought.trim().is_empty() && work_idx.is_none() {
+            return None;
+        }
+        // Placeholder `Thinking…` footer transitioning to real prose needs a rebuild once.
+        if footer_idx.is_some() && has_visible_prose && block_indices.is_empty() {
+            return None;
+        }
+        // If flat reasoning rows exist while streaming without prose (rare), rebuild cleanly.
+        if has_flat_reasoning && !has_visible_prose {
+            return None;
+        }
+
+        let mut any_visual_change = false;
+        let mut work_secs_changed = false;
+
+        // 1. Surgically update `AssistantWork` (including `timeline_steps` so live thinking advances!).
+        if let Some(wi) = work_idx {
+            let mut work_content_changed = false;
+            if let Some(TranscriptItem::AssistantWork { work: w, .. }) =
+                self.cached_items.get_mut(wi)
+            {
+                let trimmed_thought = thought.trim();
+                if !trimmed_thought.is_empty() && w.thought != trimmed_thought {
+                    w.thought = trimmed_thought.to_string();
+                    w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
+                    w.timeline_steps = w.steps.iter().cloned().map(WorkStep::Reasoning).collect();
+                    w.active_tool_label = Some("thinking".to_string());
+                    work_content_changed = true;
+                }
+                if w.has_visible_prose != has_visible_prose {
+                    w.has_visible_prose = has_visible_prose;
+                    work_content_changed = true;
+                }
+                if let Some(secs) = elapsed_s {
+                    let prev_whole = w.duration_seconds.max(0.0).floor() as u64;
+                    let next_whole = secs.max(0.0).floor() as u64;
+                    w.duration_seconds = secs.max(0.0);
+                    if prev_whole != next_whole {
+                        work_secs_changed = true;
+                        self.last_timer_whole_secs = Some(next_whole);
+                    }
+                }
+                w.is_streaming = true;
+            }
+            if work_content_changed {
+                self.splice_preserving_scroll(wi..wi + 1, 1);
+                any_visual_change = true;
+            } else if work_secs_changed {
+                // Whole-second label tick only — repaint without calling `splice`.
+                any_visual_change = true;
+            }
+        }
+
+        // 2. Surgically update/append `AssistantBlock`s (prefix blocks stay completely immutable!).
+        let raw_blocks = if visible.is_empty() {
+            Vec::new()
+        } else {
+            split_top_level_blocks(&visible)
         };
-        // Transition from no work drawer to a `<think>` reasoning drawer needs full rebuild.
-        if !thought.trim().is_empty() && !has_work {
-            return false;
+        let prev_block_count = block_indices.len();
+
+        if raw_blocks.len() < prev_block_count {
+            return None;
         }
-        *prose = visible.clone();
-        *is_streaming = true;
-        if let Some(w) = work.as_deref_mut() {
-            if !thought.trim().is_empty() {
-                w.thought = thought.trim().to_string();
-                w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
-            }
-            if let Some(secs) = elapsed_s {
-                w.duration_seconds = secs.max(0.0);
-            }
-            w.has_visible_prose = !visible.trim().is_empty();
-            w.is_streaming = true;
+
+        if raw_blocks.is_empty() {
+            return Some(any_visual_change);
         }
-        true
+
+        let has_work = work_idx.is_some();
+        let insert_base = block_indices
+            .first()
+            .copied()
+            .unwrap_or(self.cached_items.len());
+
+        if raw_blocks.len() == prev_block_count {
+            // Common case: tokens appended to the single active tail block.
+            let tail_pos = prev_block_count - 1;
+            let tail_idx = block_indices[tail_pos];
+            let last_raw = raw_blocks[tail_pos];
+            let last_unclosed = unclosed_code_fence_marker(last_raw).is_some();
+            let mut changed = false;
+            if let Some(TranscriptItem::AssistantBlock {
+                raw_markdown,
+                is_unclosed_fence,
+                is_streaming_tail,
+                ..
+            }) = self.cached_items.get_mut(tail_idx)
+            {
+                if raw_markdown != last_raw
+                    || *is_unclosed_fence != last_unclosed
+                    || !*is_streaming_tail
+                {
+                    *raw_markdown = last_raw.to_string();
+                    *is_unclosed_fence = last_unclosed;
+                    *is_streaming_tail = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.splice_preserving_scroll(tail_idx..tail_idx + 1, 1);
+                any_visual_change = true;
+            }
+        } else {
+            // New top-level block(s) started: seal the previous tail block once, then append new block(s).
+            if prev_block_count > 0 {
+                let prev_pos = prev_block_count - 1;
+                let prev_idx = block_indices[prev_pos];
+                let prev_raw = raw_blocks[prev_pos];
+                let mut sealed_changed = false;
+                if let Some(TranscriptItem::AssistantBlock {
+                    raw_markdown,
+                    is_unclosed_fence,
+                    is_streaming_tail,
+                    ..
+                }) = self.cached_items.get_mut(prev_idx)
+                {
+                    if raw_markdown != prev_raw || *is_unclosed_fence || *is_streaming_tail {
+                        *raw_markdown = prev_raw.to_string();
+                        *is_unclosed_fence = false;
+                        *is_streaming_tail = false;
+                        sealed_changed = true;
+                    }
+                }
+                if sealed_changed {
+                    self.splice_preserving_scroll(prev_idx..prev_idx + 1, 1);
+                }
+            }
+
+            let insert_idx = insert_base + prev_block_count;
+            let new_count = raw_blocks.len();
+            let added = new_count - prev_block_count;
+            let mut new_items = Vec::with_capacity(added);
+            for (offset, raw) in raw_blocks[prev_block_count..].iter().enumerate() {
+                let bi = prev_block_count + offset;
+                let is_last = bi + 1 == new_count;
+                let is_unclosed_fence = is_last && unclosed_code_fence_marker(raw).is_some();
+                new_items.push(TranscriptItem::AssistantBlock {
+                    id: format!("turn-{tail_turn_id}-b{bi}"),
+                    turn_id: tail_turn_id.clone(),
+                    block_index: bi,
+                    raw_markdown: (*raw).to_string(),
+                    is_unclosed_fence,
+                    is_streaming_tail: is_last,
+                    is_first_in_turn: bi == 0 && !has_work,
+                    turn_finished: false,
+                });
+            }
+            self.cached_items.splice(insert_idx..insert_idx, new_items);
+            self.splice_preserving_scroll(insert_idx..insert_idx, added);
+            self.last_item_count = self.cached_items.len();
+            any_visual_change = true;
+        }
+
+        Some(any_visual_change)
     }
 
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.live_follow = true;
-        let count = self.cached_items.len();
-        if count > 0 {
-            self.list_state.scroll_to_reveal_item(count - 1);
-        }
+        self.list_state.set_follow_mode(FollowMode::Tail);
+        self.list_state.scroll_to_end();
         cx.notify();
     }
 
@@ -638,79 +1052,47 @@ impl TranscriptView {
         )
     }
 
-    /// Hash structural/content state of the tail item EXCLUDING live elapsed duration so
-    /// timer-only ticks repaint the `tabular-nums` clock in place without calling `splice`.
-    fn tail_fingerprint(items: &[TranscriptItem]) -> usize {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        items.len().hash(&mut hasher);
-        match items.last() {
-            Some(TranscriptItem::AssistantTurn {
-                id,
-                prose,
-                work,
-                is_streaming,
-                error,
-                ..
-            }) => {
-                0u8.hash(&mut hasher);
-                id.hash(&mut hasher);
-                prose.hash(&mut hasher);
-                is_streaming.hash(&mut hasher);
-                error.hash(&mut hasher);
-                if let Some(w) = work.as_deref() {
-                    true.hash(&mut hasher);
-                    w.thought.hash(&mut hasher);
-                    w.tools.len().hash(&mut hasher);
-                    w.interim_narrations.len().hash(&mut hasher);
-                    w.unresolved_issues.hash(&mut hasher);
-                    w.recovered_issues.hash(&mut hasher);
-                    w.has_visible_prose.hash(&mut hasher);
-                    w.active_tool_label.hash(&mut hasher);
-                } else {
-                    false.hash(&mut hasher);
-                }
-            }
-            Some(TranscriptItem::UserMessage { id, text, images }) => {
-                1u8.hash(&mut hasher);
-                id.hash(&mut hasher);
-                text.hash(&mut hasher);
-                images.len().hash(&mut hasher);
-            }
-            Some(TranscriptItem::ApprovalCard { approval, .. }) => {
-                2u8.hash(&mut hasher);
-                approval.approval_id.as_str().hash(&mut hasher);
-            }
-            Some(TranscriptItem::UserQuestionCard { question, .. }) => {
-                3u8.hash(&mut hasher);
-                question.approval_id.as_str().hash(&mut hasher);
-            }
-            None => {
-                4u8.hash(&mut hasher);
-            }
-        }
-        hasher.finish() as usize
-    }
-
     fn splice_preserving_scroll(&mut self, range: std::ops::Range<usize>, count: usize) {
         #[cfg(test)]
         {
             self.splice_count += 1;
+            self.spliced_ranges.push((range.clone(), count));
         }
         if self.live_follow {
+            // `ListAlignment::Bottom` + `FollowMode::Tail` anchors the bottom edge during layout
+            // itself — zero post-layout `scroll_to_reveal_item` bounce on line wraps.
             self.list_state.splice(range, count);
-            if !self.cached_items.is_empty() {
-                self.list_state
-                    .scroll_to_reveal_item(self.cached_items.len() - 1);
-            }
         } else {
             let prev_offset = self.list_state.logical_scroll_top();
+            let range_start = range.start;
             self.list_state.splice(range, count);
-            self.list_state.scroll_to(prev_offset);
+            if range_start <= prev_offset.item_ix {
+                self.list_state.scroll_to(prev_offset);
+            }
         }
     }
 
-    fn sync_list_state(&mut self, cx: &gpui::App) {
+    fn toggle_turn_expanded(&mut self, turn_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_turns.remove(&turn_id) {
+            self.expanded_turns.insert(turn_id);
+        }
+        let (_, items) = self.rebuild_cached_items(cx);
+        let new_count = items.len();
+        let prev_offset = self.list_state.logical_scroll_top();
+        self.cached_items = items;
+        self.last_item_count = new_count;
+        if self.live_follow {
+            self.list_state.reset(new_count);
+            self.list_state.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.list_state.reset(new_count);
+            self.list_state.scroll_to(prev_offset);
+        }
+        cx.notify();
+    }
+
+    /// Returns `true` when `TranscriptView` should schedule a repaint (`cx.notify()`).
+    fn sync_list_state(&mut self, force_rebuild: bool, cx: &gpui::App) -> bool {
         let (sid, epoch, delta_seq, delta_sid) = self.bridge.read_with(cx, |b, _| {
             (
                 b.active_session_id.clone(),
@@ -721,53 +1103,57 @@ impl TranscriptView {
         });
 
         let session_changed = sid != self.last_session_id;
-        let can_fast_patch = !session_changed
+        let can_fast_patch = !force_rebuild
+            && !session_changed
             && epoch == self.last_transcript_epoch
             && delta_seq != self.last_delta_seq
             && delta_sid == sid
             && !self.cached_items.is_empty();
 
-        if can_fast_patch && self.patch_streaming_tail(cx) {
-            self.last_delta_seq = delta_seq;
-            let new_tail = Self::tail_fingerprint(&self.cached_items);
-            if new_tail != self.last_tail_fingerprint {
-                let last_idx = self.cached_items.len() - 1;
-                self.splice_preserving_scroll(last_idx..last_idx + 1, 1);
-                self.last_tail_fingerprint = new_tail;
+        if can_fast_patch {
+            if let Some(changed) = self.patch_streaming_tail(cx) {
+                self.last_delta_seq = delta_seq;
+                return changed;
             }
-            return;
         }
 
-        // Only rebuild the full transcript list when session/epoch changed (never on pure delta ticks).
-        if !session_changed
+        // Only rebuild the full transcript list when session/epoch/mode changed (never on pure timer ticks).
+        if !force_rebuild
+            && !session_changed
             && epoch == self.last_transcript_epoch
             && delta_seq == self.last_delta_seq
             && self.last_transcript_epoch != u64::MAX
         {
-            // Update `Working · Xs` elapsed time in place; CommitMono `tabular-nums` never changes
-            // row height, so do NOT call `list_state.splice` on timer-only ticks.
-            if let Some(TranscriptItem::AssistantTurn {
-                turn_id,
-                work: Some(w),
-                is_streaming: true,
-                ..
-            }) = self.cached_items.last_mut()
-            {
+            // Update `Working · Xs` elapsed time in place on whole-second changes only;
+            // CommitMono `tabular-nums` never changes row height, so do NOT call `list_state.splice`.
+            let mut timer_changed = false;
+            if let Some(TranscriptItem::AssistantWork {
+                turn_id, work: w, ..
+            }) = self.cached_items.iter_mut().rev().find(|it| {
+                matches!(
+                    it,
+                    TranscriptItem::AssistantWork { work, .. } if work.is_streaming
+                )
+            }) {
                 let elapsed_opt = self.bridge.read_with(cx, |b, _| {
                     b.active_turn_timings()
                         .get(turn_id)
                         .map(|t| t.elapsed_seconds(now_unix_ms()))
                 });
                 if let Some(secs) = elapsed_opt {
+                    let next_whole = secs.max(0.0).floor() as u64;
                     w.duration_seconds = secs.max(0.0);
+                    if self.last_timer_whole_secs != Some(next_whole) {
+                        self.last_timer_whole_secs = Some(next_whole);
+                        timer_changed = true;
+                    }
                 }
             }
-            return;
+            return timer_changed;
         }
 
         let (_, items) = self.rebuild_cached_items(cx);
         let new_count = items.len();
-        let new_tail = Self::tail_fingerprint(&items);
         let prev_user_count = self
             .cached_items
             .iter()
@@ -777,43 +1163,61 @@ impl TranscriptView {
             .iter()
             .filter(|i| matches!(i, TranscriptItem::UserMessage { .. }))
             .count();
+
+        // Find the first index that changed so prefix items remain untouched when possible.
+        let common_prefix = self
+            .cached_items
+            .iter()
+            .zip(items.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_len = self.cached_items.len();
+
         self.cached_items = items;
         self.last_transcript_epoch = epoch;
         self.last_delta_seq = delta_seq;
 
         if session_changed {
             self.list_state.reset(new_count);
+            self.list_state.set_follow_mode(FollowMode::Tail);
             self.last_session_id = sid;
             self.last_item_count = new_count;
-            self.last_tail_fingerprint = new_tail;
+            self.last_timer_whole_secs = None;
             self.live_follow = true;
-            return;
+            return true;
         }
 
         if next_user_count > prev_user_count {
             self.live_follow = true;
+            self.list_state.set_follow_mode(FollowMode::Tail);
         }
 
-        if new_count != self.last_item_count {
-            if new_count > self.last_item_count && self.last_item_count > 0 {
-                let tail_start = self.last_item_count - 1;
-                self.splice_preserving_scroll(
-                    tail_start..self.last_item_count,
-                    new_count - tail_start,
-                );
+        if force_rebuild {
+            let prev_offset = self.list_state.logical_scroll_top();
+            self.list_state.reset(new_count);
+            if self.live_follow {
+                self.list_state.set_follow_mode(FollowMode::Tail);
             } else {
-                self.list_state.reset(new_count);
-                if self.live_follow && new_count > 0 {
-                    self.list_state.scroll_to_reveal_item(new_count - 1);
-                }
+                self.list_state.scroll_to(prev_offset);
             }
             self.last_item_count = new_count;
-            self.last_tail_fingerprint = new_tail;
-        } else if new_count > 0 && new_tail != self.last_tail_fingerprint {
-            let last_idx = new_count - 1;
-            self.splice_preserving_scroll(last_idx..new_count, 1);
-            self.last_tail_fingerprint = new_tail;
+            return true;
         }
+
+        if common_prefix == old_len && old_len == new_count {
+            return false;
+        }
+
+        if old_len == 0 || new_count == 0 {
+            self.list_state.reset(new_count);
+            if self.live_follow && new_count > 0 {
+                self.list_state.set_follow_mode(FollowMode::Tail);
+            }
+        } else {
+            self.splice_preserving_scroll(common_prefix..old_len, new_count - common_prefix);
+        }
+        self.last_item_count = new_count;
+        true
     }
 
     fn render_tool_row(
@@ -1101,48 +1505,105 @@ impl TranscriptView {
             .into_any_element()
     }
 
+    /// Extract the trailing live thinking window (last 8 non-empty lines, softly capped at
+    /// ~480 trailing characters on a char boundary) so live thinking renders smoothly at a
+    /// guaranteed non-zero height with zero nested scrollbars and zero viewport wobble.
+    fn live_thinking_tail_lines(raw_thought: &str) -> Vec<String> {
+        let trimmed = raw_thought.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = crate::runtime_bridge::extract_reasoning_steps(trimmed);
+        if lines.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+        const MAX_LINES: usize = 8;
+        if lines.len() > MAX_LINES {
+            lines = lines.split_off(lines.len() - MAX_LINES);
+        }
+        // Softly cap total characters from the tail so a single huge paragraph stays compact.
+        const MAX_CHARS: usize = 480;
+        let total_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
+        if total_chars > MAX_CHARS {
+            let mut keep: Vec<String> = Vec::new();
+            let mut used = 0usize;
+            for line in lines.into_iter().rev() {
+                let c = line.chars().count();
+                if used + c <= MAX_CHARS {
+                    used += c;
+                    keep.push(line);
+                } else {
+                    let rem = MAX_CHARS.saturating_sub(used);
+                    if rem > 20 {
+                        let tail: String = line
+                            .chars()
+                            .rev()
+                            .take(rem)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        keep.push(format!("…{tail}"));
+                    }
+                    break;
+                }
+            }
+            keep.reverse();
+            lines = keep;
+        }
+        lines
+    }
+
+    /// Render a non-scrolling live tail well while thinking tokens arrive before visible prose.
+    /// Zero `overflow_y_scroll()` so GPUI never collapses the box to 0px inside `list()` and
+    /// mousewheel events flow straight to the outer transcript list.
+    fn render_live_thinking_tail(&self, raw_thought: &str, t: StudioTheme) -> AnyElement {
+        let lines = Self::live_thinking_tail_lines(raw_thought);
+        div()
+            .id("live-thinking-tail-well")
+            .debug_selector(|| "live-thinking-tail-well".to_string())
+            .w_full()
+            .min_h(px(36.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.faint)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .children(lines.into_iter().map(|line| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(t.ink_secondary)
+                    .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
+                    .child(div().flex_1().min_w_0().child(line))
+            }))
+            .into_any_element()
+    }
+
+    /// Render reasoning steps as flat, natural-height rows with ZERO nested `overflow_y_scroll()`.
     fn render_reasoning_steps(
         &mut self,
         turn_id: &str,
         batch_ix: usize,
         steps: &[String],
-        is_streaming: bool,
+        _is_streaming: bool,
         t: StudioTheme,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = format!("{turn_id}-reason-{batch_ix}");
-        let scroll_handle = self
-            .thinking_scroll_handles
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        let auto_follow = *self.thinking_auto_follow.get(&key).unwrap_or(&true);
-        if is_streaming && auto_follow {
-            scroll_handle.scroll_to_bottom();
-        }
-        let scroll_key = key.clone();
-        let scroll_handle_for_ev = scroll_handle.clone();
-
         div()
-            .id(SharedString::from(format!("thinking-scroll-{key}")))
+            .id(SharedString::from(format!(
+                "thinking-steps-{turn_id}-{batch_ix}"
+            )))
             .w_full()
-            .max_h(px(260.0))
-            .overflow_y_scroll()
-            .track_scroll(&scroll_handle)
-            .on_scroll(
-                cx.listener(move |this, ev: &gpui::ScrollEvent, _window, _cx| {
-                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                    if dy > 2.0 {
-                        this.thinking_auto_follow.insert(scroll_key.clone(), false);
-                    } else if dy < -2.0 {
-                        let max_y = f32::from(scroll_handle_for_ev.max_offset().y).max(0.0);
-                        let cur_y = f32::from(-scroll_handle_for_ev.offset().y).max(0.0);
-                        if (max_y - cur_y) <= 24.0 {
-                            this.thinking_auto_follow.insert(scroll_key.clone(), true);
-                        }
-                    }
-                }),
-            )
+            .min_h(px(28.0))
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(RADIUS_SM))
@@ -1158,8 +1619,9 @@ impl TranscriptView {
                     .items_start()
                     .gap(px(6.0))
                     .text_size(px(12.0))
+                    .line_height(px(17.0))
                     .text_color(t.ink_secondary)
-                    .child(div().text_color(t.pyrite).child("•"))
+                    .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
                     .child(div().flex_1().min_w_0().child(step.clone()))
             }))
             .into_any_element()
@@ -1258,17 +1720,46 @@ impl TranscriptView {
         &mut self,
         work: &TurnWorkSummaryData,
         mode: TranscriptViewMode,
+        flatten_reasoning: bool,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_expanded = self.expanded_turns.contains(&work.turn_id);
         let turn_id = work.turn_id.clone();
+        let is_live_thinking =
+            work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty();
+
+        // Always render a visible, non-scrolling live tail well while thinking tokens stream
+        // before visible prose arrives (zero 0px collapse, zero nested scrollbars, zero wobble).
+        if is_live_thinking {
+            let show_header = true;
+            let live_tail = self.render_live_thinking_tail(&work.thought, t);
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .when(show_header, |el| {
+                    el.child(self.render_disclosure_drawer(
+                        &turn_id,
+                        &work.collapsed_label(),
+                        work,
+                        false,
+                        false,
+                        true,
+                        t,
+                        cx,
+                    ))
+                })
+                .child(live_tail)
+                .into_any_element();
+        }
 
         if mode == TranscriptViewMode::Verbose {
             let children = self.render_chronological_work_steps(
                 &turn_id,
                 &work.timeline_steps,
-                true,
+                !flatten_reasoning,
                 true,
                 true,
                 work.is_streaming,
@@ -1288,7 +1779,7 @@ impl TranscriptView {
             let thought_and_interim = self.render_chronological_work_steps(
                 &turn_id,
                 &work.timeline_steps,
-                true,
+                !flatten_reasoning,
                 true,
                 false,
                 work.is_streaming,
@@ -1321,6 +1812,7 @@ impl TranscriptView {
                         &label,
                         work,
                         is_expanded,
+                        false,
                         false,
                         t,
                         cx,
@@ -1357,7 +1849,8 @@ impl TranscriptView {
                     &work.summary_toggle_label(),
                     work,
                     is_expanded,
-                    true,
+                    !flatten_reasoning,
+                    false,
                     t,
                     cx,
                 ))
@@ -1369,7 +1862,8 @@ impl TranscriptView {
             &work.collapsed_label(),
             work,
             is_expanded,
-            true,
+            !flatten_reasoning,
+            false,
             t,
             cx,
         )
@@ -1383,6 +1877,7 @@ impl TranscriptView {
         work: &TurnWorkSummaryData,
         is_expanded: bool,
         include_reasoning: bool,
+        hide_body: bool,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1412,12 +1907,7 @@ impl TranscriptView {
                     .justify_between()
                     .gap(px(8.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.expanded_turns.contains(&toggle_id) {
-                            this.expanded_turns.remove(&toggle_id);
-                        } else {
-                            this.expanded_turns.insert(toggle_id.clone());
-                        }
-                        cx.notify();
+                        this.toggle_turn_expanded(toggle_id.clone(), cx);
                     }))
                     .child(
                         div()
@@ -1470,7 +1960,7 @@ impl TranscriptView {
                         )
                     }),
             )
-            .when(is_expanded, |el| {
+            .when(is_expanded && !hide_body, |el| {
                 let body_items = self.render_chronological_work_steps(
                     turn_id,
                     &work.timeline_steps,
@@ -1481,16 +1971,20 @@ impl TranscriptView {
                     t,
                     cx,
                 );
-                el.child(
-                    div()
-                        .p(px(8.0))
-                        .border_t_1()
-                        .border_color(t.grid_minor)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .children(body_items),
-                )
+                if body_items.is_empty() {
+                    el
+                } else {
+                    el.child(
+                        div()
+                            .p(px(8.0))
+                            .border_t_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(body_items),
+                    )
+                }
             })
             .into_any_element()
     }
@@ -2191,6 +2685,376 @@ impl TranscriptView {
                     )
                     .into_any_element()
             }
+            TranscriptItem::AssistantWork { work, .. } => {
+                self.render_work_summary(work, mode, true, t, cx)
+            }
+            TranscriptItem::AssistantReasoningStep {
+                id,
+                step_index,
+                text,
+                ..
+            } => div()
+                .id(SharedString::from(format!("flat-reason-{id}")))
+                .w_full()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(RADIUS_1))
+                .bg(t.faint)
+                .border_l_2()
+                .border_color(t.pyrite.alpha(0.55))
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(t.ink_secondary)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(FONT_MONO)
+                        .font_features(tabular_nums())
+                        .text_size(px(10.0))
+                        .text_color(t.ink_muted)
+                        .child(format!("{:02}", step_index + 1)),
+                )
+                .child(div().flex_1().min_w_0().child(text.clone()))
+                .into_any_element(),
+            TranscriptItem::AssistantBlock {
+                id,
+                turn_id,
+                block_index,
+                raw_markdown,
+                is_unclosed_fence,
+                ..
+            } => {
+                let block_turn_id = turn_id.clone();
+                let weak_self = cx.weak_entity();
+                let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
+                    move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
+                        let _ = weak_self.update(app, |view, cx| {
+                            view.copy_with_feedback(key, code, cx);
+                        });
+                    },
+                );
+                let bridge_for_run = self.bridge.clone();
+                let on_run_code: RunCodeCallback = std::sync::Arc::new(
+                    move |command: String, _win: &mut Window, app: &mut gpui::App| {
+                        bridge_for_run.update(app, |b, cx| {
+                            b.run_command_in_terminal(&command, cx);
+                        });
+                    },
+                );
+                let weak_for_wrap = cx.weak_entity();
+                let on_toggle_wrap: ToggleWrapCallback = std::sync::Arc::new(
+                    move |key: String, _win: &mut Window, app: &mut gpui::App| {
+                        let _ = weak_for_wrap.update(app, |view, cx| {
+                            if !view.wrapped_code_blocks.insert(key.clone()) {
+                                view.wrapped_code_blocks.remove(&key);
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+                let bridge_for_resolve = self.bridge.clone();
+                let ws_root_snapshot = bridge_for_resolve.read(cx).bootstrap.workspace.root.clone();
+                let resolve_file_path: ResolveFileChipCallback =
+                    std::sync::Arc::new(move |raw: &str| {
+                        let root_str = ws_root_snapshot.as_deref()?;
+                        let root = std::fs::canonicalize(root_str).ok()?;
+                        let cleaned = raw
+                            .trim()
+                            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+                        let cleaned = cleaned
+                            .strip_prefix("./")
+                            .or_else(|| cleaned.strip_prefix(".\\"))
+                            .unwrap_or(cleaned);
+                        let path_part = crate::runtime_bridge::strip_line_col_suffix(cleaned);
+                        if path_part.is_empty()
+                            || path_part.contains('\0')
+                            || path_part.starts_with("http://")
+                            || path_part.starts_with("https://")
+                            || path_part.starts_with("mailto:")
+                        {
+                            return None;
+                        }
+                        let candidate = std::path::Path::new(path_part);
+                        let joined = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else {
+                            root.join(candidate)
+                        };
+                        let canonical = std::fs::canonicalize(&joined).ok()?;
+                        if !canonical.starts_with(&root) || !canonical.is_file() {
+                            return None;
+                        }
+                        let rel = canonical.strip_prefix(&root).ok()?;
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        (!rel_str.is_empty()).then_some(rel_str)
+                    });
+                let bridge_for_open = self.bridge.clone();
+                let on_open_file: OpenFileChipCallback = std::sync::Arc::new(
+                    move |rel_path: String, _win: &mut Window, app: &mut gpui::App| {
+                        bridge_for_open.update(app, |b, cx| {
+                            b.open_file_preview(&rel_path, false, FilePreviewMode::Preview, cx);
+                        });
+                    },
+                );
+                let weak_for_code_menu = cx.weak_entity();
+                let on_code_menu: crate::markdown::CodeBlockContextMenuCallback =
+                    std::sync::Arc::new(
+                        move |lang: Option<String>,
+                              code: String,
+                              pos: gpui::Point<gpui::Pixels>,
+                              win: &mut Window,
+                              app: &mut gpui::App| {
+                            let _ = weak_for_code_menu.update(app, |view, cx| {
+                                let c_plain = code.clone();
+                                let fence_lang = lang.clone().unwrap_or_default();
+                                let fenced = format!("```{fence_lang}\n{code}\n```");
+                                let p_code = code.clone();
+                                let p_lang = lang.clone();
+                                let bridge = view.bridge.clone();
+                                let entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy",
+                                            "Copy Code",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_plain.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy-fenced",
+                                            "Copy Block with Fence",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    fenced.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::Code),
+                                    ),
+                                    ContextMenuEntry::Separator,
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-open-preview",
+                                            "Open in Preview",
+                                            move |_, cx| {
+                                                let title = p_lang
+                                                    .as_deref()
+                                                    .map(|l| format!("snippet.{l}"))
+                                                    .unwrap_or_else(|| "snippet.txt".into());
+                                                bridge.update(cx, |b, cx| {
+                                                    b.open_inline_preview(
+                                                        title,
+                                                        p_code.clone(),
+                                                        p_lang.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .with_icon(StudioIcon::File),
+                                    ),
+                                ];
+                                view.show_context_menu(pos, entries, win, cx);
+                            });
+                        },
+                    );
+
+                let cached_block =
+                    self.md_cache
+                        .parse_single_block(raw_markdown, *is_unclosed_fence, t);
+                let opts = MarkdownRenderOptions {
+                    copied_key: self.copied_key.as_deref(),
+                    wrapped_keys: Some(&self.wrapped_code_blocks),
+                    on_copy_code: &on_copy_code,
+                    on_run_code: Some(&on_run_code),
+                    on_toggle_wrap: Some(&on_toggle_wrap),
+                    on_code_context_menu: Some(&on_code_menu),
+                    resolve_file_path: Some(&resolve_file_path),
+                    on_open_file: Some(&on_open_file),
+                };
+                let scope_id = format!("{id}-blk-{block_index}");
+                div()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let full_md = this.collect_turn_prose(&block_turn_id);
+                            if full_md.is_empty() {
+                                return;
+                            }
+                            let c_resp = full_md.clone();
+                            let c_md = full_md.clone();
+                            let c_prev = full_md.clone();
+                            let has_artifact = full_md.contains("```") || full_md.len() > 240;
+                            let bridge_prev = this.bridge.clone();
+                            let mut entries = vec![
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "asst-copy-response",
+                                        "Copy Response",
+                                        move |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                c_resp.clone(),
+                                            ));
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::Copy),
+                                ),
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "asst-copy-md",
+                                        "Copy as Markdown",
+                                        move |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                c_md.clone(),
+                                            ));
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::Code),
+                                ),
+                            ];
+                            if has_artifact {
+                                entries.push(ContextMenuEntry::Separator);
+                                entries.push(ContextMenuEntry::Action(
+                                    ContextMenuItem::new(
+                                        "asst-open-preview",
+                                        "Open in Preview",
+                                        move |_, cx| {
+                                            bridge_prev.update(cx, |b, cx| {
+                                                b.open_inline_preview(
+                                                    "response.md".into(),
+                                                    c_prev.clone(),
+                                                    Some("markdown".into()),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                    .with_icon(StudioIcon::File),
+                                ));
+                            }
+                            this.show_context_menu(ev.position, entries, window, cx);
+                        }),
+                    )
+                    .child(render_single_cached_markdown_block(
+                        &scope_id,
+                        &cached_block,
+                        t,
+                        &opts,
+                    ))
+                    .into_any_element()
+            }
+            TranscriptItem::AssistantFooter {
+                id,
+                full_prose,
+                work,
+                is_streaming,
+                error,
+                has_work,
+                ..
+            } => {
+                let copy_key = format!("asst-{id}");
+                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
+                let copy_prose = full_prose.to_string();
+                let group_name = SharedString::from(format!("asst-footer-{id}"));
+                let extracted_plan = if !*is_streaming && !full_prose.is_empty() {
+                    extract_structured_plan(id, full_prose)
+                } else {
+                    None
+                };
+                let plan_approved = extracted_plan
+                    .as_ref()
+                    .is_some_and(|p| self.bridge.read(cx).approved_plan_ids.contains(&p.id));
+                let file_change_strip = if !*is_streaming {
+                    work.as_deref()
+                        .filter(|w| !w.file_changes.is_empty())
+                        .map(|w| self.render_file_change_strip(id, w, t, cx))
+                } else {
+                    None
+                };
+                div()
+                    .group(group_name.clone())
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when_some(extracted_plan, |el, plan| {
+                        el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
+                    })
+                    .when_some(file_change_strip, |el, strip| el.child(strip))
+                    .when(!full_prose.is_empty() && !*is_streaming, |el| {
+                        el.child(
+                            div().flex().items_center().child(
+                                div()
+                                    .id(SharedString::from(format!("copy-asst-{id}")))
+                                    .opacity(if is_copied { 1.0 } else { 0.0 })
+                                    .group_hover(group_name, |s| s.opacity(1.0))
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(RADIUS_2))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_feedback(
+                                            copy_key.clone(),
+                                            copy_prose.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(
+                                        if is_copied {
+                                            StudioIcon::Check
+                                        } else {
+                                            StudioIcon::Copy
+                                        },
+                                        11.0,
+                                        if is_copied { t.ok } else { t.ink_muted },
+                                    ))
+                                    .child(if is_copied {
+                                        "Copied response"
+                                    } else {
+                                        "Copy response"
+                                    }),
+                            ),
+                        )
+                    })
+                    .when(*is_streaming && full_prose.is_empty() && !*has_work, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .text_color(t.ink_muted)
+                                .child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
+                                .child("Thinking…"),
+                        )
+                    })
+                    .when_some(error.as_ref(), |el, err| {
+                        el.child(StudioCallout::render(
+                            t,
+                            CalloutTone::Error,
+                            "Turn failed",
+                            Some(err.clone().into()),
+                            None,
+                        ))
+                    })
+                    .into_any_element()
+            }
             TranscriptItem::AssistantTurn {
                 id,
                 work,
@@ -2437,7 +3301,7 @@ impl TranscriptView {
                         )
                     })
                     .when_some(work.as_deref(), |el, w| {
-                        el.child(self.render_work_summary(w, mode, t, cx))
+                        el.child(self.render_work_summary(w, mode, false, t, cx))
                     })
                     .when(!cached_blocks.is_empty(), |el| {
                         let opts = MarkdownRenderOptions {
@@ -2548,11 +3412,25 @@ impl TranscriptView {
         };
 
         let is_last_item = idx + 1 == self.cached_items.len();
+        let (pt_px, pb_px) = match item {
+            TranscriptItem::AssistantBlock {
+                is_first_in_turn, ..
+            } => (
+                if *is_first_in_turn { 8.0 } else { 5.0 },
+                if is_last_item { 28.0 } else { 5.0 },
+            ),
+            TranscriptItem::AssistantWork { .. } => (8.0, if is_last_item { 28.0 } else { 4.0 }),
+            TranscriptItem::AssistantReasoningStep { .. } => {
+                (2.0, if is_last_item { 28.0 } else { 2.0 })
+            }
+            TranscriptItem::AssistantFooter { .. } => (4.0, if is_last_item { 28.0 } else { 8.0 }),
+            _ => (8.0, if is_last_item { 28.0 } else { 8.0 }),
+        };
         div()
             .w_full()
             .px(px(24.0))
-            .pt(px(8.0))
-            .pb(px(if is_last_item { 28.0 } else { 8.0 }))
+            .pt(px(pt_px))
+            .pb(px(pb_px))
             .flex()
             .justify_center()
             .child(
@@ -2660,6 +3538,10 @@ impl TranscriptView {
 
 impl Render for TranscriptView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
         let t = self.theme(cx);
         let (_, mode, items) = self.current_items(cx);
         let has_provider = self.bridge.read(cx).has_configured_provider();
@@ -2735,6 +3617,7 @@ impl Render for TranscriptView {
         let dist_from_bottom = (f32::from(max_offset) - f32::from(current_offset)).max(0.0);
         if show_scrollbar && dist_from_bottom <= 24.0 && !self.live_follow {
             self.live_follow = true;
+            self.list_state.set_follow_mode(FollowMode::Tail);
         }
         let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 24.0;
         let fraction = if max_offset > px(0.0) {
@@ -2782,10 +3665,20 @@ impl Render for TranscriptView {
                     // User manually scrolled upward: pause live-follow immediately.
                     if this.live_follow {
                         this.live_follow = false;
+                        this.list_state.pause_following_tail();
+                        #[cfg(test)]
+                        {
+                            this.notify_count += 1;
+                        }
                         cx.notify();
                     }
                 } else if dy < -2.0 && this.distance_from_bottom() <= 24.0 && !this.live_follow {
                     this.live_follow = true;
+                    this.list_state.set_follow_mode(FollowMode::Tail);
+                    #[cfg(test)]
+                    {
+                        this.notify_count += 1;
+                    }
                     cx.notify();
                 }
             }))
@@ -3124,16 +4017,33 @@ mod tests {
                     |_, _| gpui::div(),
                 );
                 let items = root.read_with(&vcx, |view, cx| view.current_items(cx).2);
-                assert_eq!(items.len(), 2);
-                let TranscriptItem::AssistantTurn { work, prose, .. } = &items[1] else {
-                    panic!("expected AssistantTurn");
-                };
-                let w = work.as_ref().expect("single TurnWorkSummaryData");
+                let works: Vec<_> = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        TranscriptItem::AssistantWork { work, .. } => Some(work.as_ref()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    works.len(),
+                    1,
+                    "expected single TurnWorkSummaryData in {mode:?}"
+                );
+                let w = works[0];
                 assert_eq!(w.unresolved_issues, 0);
                 assert_eq!(w.recovered_issues, 1);
                 assert!((w.duration_seconds - 18.6).abs() < 0.01);
-                assert_eq!(prose, "Fixed cleanly after relaunch.");
                 assert_eq!(w.interim_narrations, vec![relaunch.to_string()]);
+                let prose_blocks: Vec<_> = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        TranscriptItem::AssistantBlock { raw_markdown, .. } => {
+                            Some(raw_markdown.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(prose_blocks, vec!["Fixed cleanly after relaunch."]);
             }
         }
     }
@@ -3323,11 +4233,25 @@ mod tests {
                 |_, _| gpui::div(),
             );
             let items = root.read_with(&vcx, |view, cx| view.current_items(cx).2);
-            assert_eq!(items.len(), 3, "user + assistant + question card");
-            let TranscriptItem::AssistantTurn { work, prose, .. } = &items[1] else {
-                panic!("expected AssistantTurn");
+            let work_idx = items
+                .iter()
+                .position(|it| matches!(it, TranscriptItem::AssistantWork { .. }))
+                .expect("AssistantWork");
+            let block_idx = items
+                .iter()
+                .position(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                .expect("AssistantBlock");
+            let question_idx = items
+                .iter()
+                .position(|it| matches!(it, TranscriptItem::UserQuestionCard { .. }))
+                .expect("interactive UserQuestionPrompt must NEVER be misrouted into ApprovalCard");
+            assert!(
+                work_idx < block_idx && block_idx < question_idx,
+                "expected Work < Block < Question order"
+            );
+            let TranscriptItem::AssistantWork { work: w, .. } = &items[work_idx] else {
+                unreachable!();
             };
-            let w = work.as_ref().expect("TurnWorkSummaryData");
             assert!(
                 w.thought.contains("Verifying all edge cases"),
                 "reasoning should stay inside TurnWorkSummary"
@@ -3336,13 +4260,12 @@ mod tests {
                 w.interim_narrations.is_empty(),
                 "final summary must NOT be trapped inside interim_narrations"
             );
+            let TranscriptItem::AssistantBlock { raw_markdown, .. } = &items[block_idx] else {
+                unreachable!();
+            };
             assert_eq!(
-                prose, "All three hotfix items are implemented and passing.",
+                raw_markdown, "All three hotfix items are implemented and passing.",
                 "final summary must render visibly below TurnWorkSummary in {mode:?}"
-            );
-            assert!(
-                matches!(items[2], TranscriptItem::UserQuestionCard { .. }),
-                "interactive UserQuestionPrompt must NEVER be misrouted into ApprovalCard"
             );
         }
     }
@@ -3480,20 +4403,20 @@ mod tests {
             assert_eq!(view.cached_items.len(), 2);
             assert_eq!(view.list_state.item_count(), 2);
             match &view.cached_items[1] {
-                TranscriptItem::AssistantTurn {
-                    prose,
-                    is_streaming,
+                TranscriptItem::AssistantBlock {
+                    raw_markdown,
+                    turn_finished,
                     ..
                 } => {
-                    assert!(*is_streaming);
-                    prose.clone()
+                    assert!(!*turn_finished);
+                    raw_markdown.clone()
                 }
-                other => panic!("expected AssistantTurn, got {other:?}"),
+                other => panic!("expected AssistantBlock, got {other:?}"),
             }
         });
         assert!(prose_1.starts_with("First"));
 
-        // 2. Subsequent deltas go through the real 36ms coalescing path and MUST appear after flush.
+        // 2. Subsequent deltas go through the real 50ms coalescing path and MUST appear after flush.
         let epoch_before = bridge.read_with(&vcx, |b, _| b.transcript_epoch);
         let delta_seq_before = bridge.read_with(&vcx, |b, _| b.streaming_delta_seq);
         vcx.update(|_, cx| {
@@ -3507,7 +4430,7 @@ mod tests {
                 );
                 assert!(
                     !notify_now,
-                    "subsequent deltas should coalesce on the 36ms timer"
+                    "subsequent deltas should coalesce on the 50ms timer"
                 );
             });
         });
@@ -3528,22 +4451,27 @@ mod tests {
         );
         assert!(
             delta_seq_after > delta_seq_before,
-            "36ms flush must bump streaming_delta_seq"
+            "coalesced flush must bump streaming_delta_seq"
         );
         let prose_2 = root.read_with(&vcx, |view, _| {
-            assert_eq!(view.cached_items.len(), 2);
-            assert_eq!(view.list_state.item_count(), 2);
-            match &view.cached_items[1] {
-                TranscriptItem::AssistantTurn {
-                    prose,
-                    is_streaming,
-                    ..
-                } => {
-                    assert!(*is_streaming);
-                    prose.clone()
-                }
-                other => panic!("expected AssistantTurn, got {other:?}"),
-            }
+            assert_eq!(view.cached_items.len(), 3, "user + paragraph + code block");
+            assert_eq!(view.list_state.item_count(), 3);
+            let joined: Vec<&str> = view
+                .cached_items
+                .iter()
+                .filter_map(|it| match it {
+                    TranscriptItem::AssistantBlock {
+                        raw_markdown,
+                        turn_finished,
+                        ..
+                    } => {
+                        assert!(!*turn_finished);
+                        Some(raw_markdown.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            joined.join("\n\n")
         });
         assert!(
             prose_2.len() > prose_1.len(),
@@ -3580,19 +4508,25 @@ mod tests {
             gpui::size(px(900.0), px(640.0)),
             |_, _| gpui::div(),
         );
-        let prose_3 = root.read_with(&vcx, |view, _| match &view.cached_items[1] {
-            TranscriptItem::AssistantTurn {
-                prose,
-                is_streaming,
-                ..
-            } => {
-                assert!(
-                    *is_streaming,
-                    "still streaming with zero TurnDone/Stop sent"
-                );
-                prose.clone()
-            }
-            other => panic!("expected AssistantTurn, got {other:?}"),
+        let prose_3 = root.read_with(&vcx, |view, _| {
+            view.cached_items
+                .iter()
+                .filter_map(|it| match it {
+                    TranscriptItem::AssistantBlock {
+                        raw_markdown,
+                        turn_finished,
+                        ..
+                    } => {
+                        assert!(
+                            !*turn_finished,
+                            "still streaming with zero TurnDone/Stop sent"
+                        );
+                        Some(raw_markdown.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
         });
         assert!(
             prose_3.contains("Done."),
@@ -3731,10 +4665,10 @@ mod tests {
         });
         vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
 
-        // Scroll manually inside item 1 with live_follow paused.
+        // Scroll manually inside item 10 with live_follow paused.
         let target_offset = gpui::ListOffset {
-            item_ix: 1,
-            offset_in_item: px(180.0),
+            item_ix: 10,
+            offset_in_item: px(8.0),
         };
         let splices_before = root.update(&mut vcx, |view, cx| {
             view.live_follow = false;
@@ -3765,9 +4699,9 @@ mod tests {
                 "timer-only ticks must NOT call list_state.splice"
             );
             let off = view.list_state.logical_scroll_top();
-            assert_eq!(off.item_ix, 1);
+            assert_eq!(off.item_ix, 10);
             assert!(
-                (f32::from(off.offset_in_item) - 180.0).abs() < 1.0,
+                (f32::from(off.offset_in_item) - 8.0).abs() < 1.0,
                 "timer-only tick must preserve scroll offset, got {off:?}"
             );
         });
@@ -3797,12 +4731,601 @@ mod tests {
             );
             let off = view.list_state.logical_scroll_top();
             assert_eq!(
-                off.item_ix, 1,
+                off.item_ix, 10,
                 "splice while !live_follow must preserve item_ix"
             );
             assert!(
-                (f32::from(off.offset_in_item) - 180.0).abs() < 1.0,
+                (f32::from(off.offset_in_item) - 8.0).abs() < 1.0,
                 "splice while !live_follow must NOT snap offset_in_item back to 0, got {off:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn thinking_block_renders_non_zero_height_and_advances_live_before_prose(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_think_vis").expect("sid");
+        let req = RequestId::new("req_think_vis").expect("req");
+        let turn = TurnId::new("t_think_vis").expect("turn");
+        let msg = MessageId::new("m_think_vis").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Thinking visibility".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_think").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Think through this problem first".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open thinking window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // Flush 1: `<think>` tokens with ZERO visible prose yet.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let notify_now = b.apply_runtime_events(
+                    vec![make_delta(1, 1, "<think>Inspecting layout constraints.")],
+                    cx,
+                );
+                assert!(notify_now);
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let well_height_1 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("live-thinking-tail-well must be laid out in real window")
+            .size
+            .height;
+        let (thought_1, timeline_len_1) = root.read_with(&vcx, |view, _| {
+            let work_idx = view
+                .cached_items
+                .iter()
+                .position(|it| matches!(it, TranscriptItem::AssistantWork { .. }))
+                .expect("AssistantWork must exist during <think>");
+            let TranscriptItem::AssistantWork { work, .. } = &view.cached_items[work_idx] else {
+                unreachable!();
+            };
+            assert!(
+                !work.has_visible_prose,
+                "zero visible prose should be present yet"
+            );
+            (work.thought.clone(), work.timeline_steps.len())
+        });
+        assert!(
+            well_height_1 > px(24.0),
+            "live thinking tail well itself must NEVER collapse to 0px inside list(); got {well_height_1:?}"
+        );
+        assert!(thought_1.contains("Inspecting layout constraints."));
+        assert_eq!(timeline_len_1, 1);
+
+        // Flush 2: more `<think>` tokens arrive through coalescing timer (zero visible prose still).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        2,
+                        2,
+                        "\nChecking tail splice invariants.\nDrafting regression tests.",
+                    )],
+                    cx,
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let well_height_2 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("live-thinking-tail-well must remain laid out after flush 2")
+            .size
+            .height;
+        let (thought_2, timeline_len_2) = root.read_with(&vcx, |view, _| {
+            let work_idx = view
+                .cached_items
+                .iter()
+                .position(|it| matches!(it, TranscriptItem::AssistantWork { .. }))
+                .expect("AssistantWork");
+            let TranscriptItem::AssistantWork { work, .. } = &view.cached_items[work_idx] else {
+                unreachable!();
+            };
+            (work.thought.clone(), work.timeline_steps.len())
+        });
+        assert!(
+            well_height_2 > px(24.0) && well_height_2 > well_height_1,
+            "live thinking tail well must visibly grow as lines arrive ({well_height_1:?} -> {well_height_2:?})"
+        );
+        assert!(
+            thought_2.contains("Drafting regression tests."),
+            "thinking text must advance on flush 2"
+        );
+        assert_eq!(
+            timeline_len_2, 3,
+            "patch_streaming_tail MUST advance timeline_steps so thinking never appears stuck"
+        );
+    }
+
+    #[gpui::test]
+    async fn per_block_virtualization_and_tail_only_splice(cx: &mut gpui::TestAppContext) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_per_block").expect("sid");
+        let req = RequestId::new("req_per_block").expect("req");
+        let turn = TurnId::new("t_per_block").expect("turn");
+        let msg = MessageId::new("m_per_block").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Per-block virtualization".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_blk").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Write a 4-block markdown response".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open per-block window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // Stream 4 blocks: H1 + paragraph + Rust code block + final paragraph.
+        let four_blocks = "\
+# Architecture
+
+First paragraph explaining virtualization.
+
+```rust
+fn main() {
+    println!(\"fast\");
+}
+```
+
+Final paragraph start";
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, 1, four_blocks)], cx);
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        let (item_count, tail_idx) = root.update(&mut vcx, |view, _| {
+            assert_eq!(
+                view.cached_items.len(),
+                5,
+                "user + 4 separate AssistantBlock items"
+            );
+            assert_eq!(view.list_state.item_count(), 5);
+            for bi in 0..4 {
+                assert!(matches!(
+                    &view.cached_items[1 + bi],
+                    TranscriptItem::AssistantBlock { block_index, .. } if *block_index == bi
+                ));
+            }
+            view.spliced_ranges.clear();
+            (view.cached_items.len(), view.cached_items.len() - 1)
+        });
+        assert_eq!(item_count, 5);
+        assert_eq!(tail_idx, 4);
+
+        // Append tokens to block 4 only -> MUST splice ONLY index 4..5, NEVER 1, 2, or 3.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(2, 2, " with more tokens.")], cx);
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.spliced_ranges,
+                vec![(4..5, 1)],
+                "appending tokens to block 4 must ONLY splice the final block index (4..5, 1)"
+            );
+            match &view.cached_items[4] {
+                TranscriptItem::AssistantBlock { raw_markdown, .. } => {
+                    assert!(raw_markdown.contains("with more tokens."));
+                }
+                other => panic!("expected tail AssistantBlock, got {other:?}"),
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn scroll_smoothness_and_anchor_stability_while_streaming(cx: &mut gpui::TestAppContext) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_scroll_smooth").expect("sid");
+        let req = RequestId::new("req_scroll_smooth").expect("req");
+        let turn = TurnId::new("t_scroll_smooth").expect("turn");
+        let msg = MessageId::new("m_scroll_smooth").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Scroll smoothness".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_smooth").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Generate many paragraphs".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(420.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open scroll smoothness window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        let tall_md = (1..=40)
+            .map(|i| format!("Section {i} paragraph with enough text to overflow viewport.\n\n"))
+            .collect::<String>();
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, 1, &tall_md)], cx);
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        // Scroll up via wheel event -> flips live_follow to false (1 notify).
+        let center = gpui::point(px(450.0), px(210.0));
+        let notifies_before = root.read_with(&vcx, |view, _| {
+            assert!(view.live_follow);
+            view.notify_count
+        });
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(40.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let (notifies_after_flip, offset_anchor) = root.read_with(&vcx, |view, _| {
+            assert!(!view.live_follow, "scroll up must pause live_follow");
+            (view.notify_count, view.list_state.logical_scroll_top())
+        });
+        assert_eq!(
+            notifies_after_flip,
+            notifies_before + 1,
+            "flipping live_follow true->false notifies exactly once"
+        );
+
+        // Subsequent upward wheel ticks while already !live_follow MUST NOT call cx.notify().
+        for _ in 0..5 {
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(30.0))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+        }
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let (notifies_after_more_wheels, offset_after_wheels) = root.read_with(&vcx, |view, _| {
+            assert!(!view.live_follow);
+            (view.notify_count, view.list_state.logical_scroll_top())
+        });
+        assert_eq!(
+            notifies_after_more_wheels, notifies_after_flip,
+            "wheel ticks keeping live_follow==false must NOT trigger redundant cx.notify() rebuilds"
+        );
+
+        // Streaming new tail deltas MUST NOT shift or shake the visible scroll position.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        2,
+                        2,
+                        "\n\nTail appendix paragraph 41.\n\nTail appendix paragraph 42.",
+                    )],
+                    cx,
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        root.read_with(&vcx, |view, _| {
+            let after_delta = view.list_state.logical_scroll_top();
+            assert_eq!(
+                after_delta.item_ix, offset_after_wheels.item_ix,
+                "tail delta must not shift item_ix (was {offset_anchor:?})"
+            );
+            assert!(
+                (f32::from(after_delta.offset_in_item)
+                    - f32::from(offset_after_wheels.offset_in_item))
+                .abs()
+                    < 1.0,
+                "tail delta must not shake offset_in_item: before={offset_after_wheels:?}, after={after_delta:?}"
             );
         });
     }

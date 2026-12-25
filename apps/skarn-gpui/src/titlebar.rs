@@ -17,14 +17,25 @@ use crate::ui::{icon, ButtonVariant, StudioButton, StudioIcon, StudioPopover};
 pub struct TitlebarView {
     bridge: Entity<RuntimeBridge>,
     view_menu_open: bool,
+    last_observer_key: u64,
 }
 
 impl TitlebarView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        let initial_observer_key = bridge.read(cx).titlebar_observer_key();
+        cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).titlebar_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             view_menu_open: false,
+            last_observer_key: initial_observer_key,
         }
     }
 

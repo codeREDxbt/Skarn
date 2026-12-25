@@ -371,6 +371,50 @@ impl MarkdownBlockCache {
         Self::default()
     }
 
+    /// Parse or retrieve a single top-level raw Markdown block from the memoized cache.
+    pub fn parse_single_block(
+        &mut self,
+        raw: &str,
+        unclosed: bool,
+        theme: StudioTheme,
+    ) -> Arc<CachedMdBlock> {
+        let hash = hash_block_key(raw, unclosed);
+        let key = (hash, theme.variant);
+        if let Some(cached) = self.entries.get(&key) {
+            return Arc::clone(cached);
+        }
+        let unclosed_marker = unclosed.then(|| unclosed_code_fence_marker(raw)).flatten();
+        let mut parsed_blocks = if let Some((ch, count)) = unclosed_marker {
+            let closing: String = std::iter::repeat_n(ch, count).collect();
+            let synthetic = format!("{raw}\n{closing}");
+            let mut b = parse_markdown(&synthetic);
+            mark_last_code_block_unclosed(&mut b);
+            b
+        } else {
+            parse_markdown(raw)
+        };
+        if unclosed {
+            mark_last_code_block_unclosed(&mut parsed_blocks);
+        }
+        let mut highlighted_runs = Vec::new();
+        collect_highlighted_code(&parsed_blocks, theme, &mut highlighted_runs);
+        let entry = Arc::new(CachedMdBlock {
+            hash,
+            blocks: parsed_blocks,
+            highlighted_runs,
+            unclosed,
+        });
+        if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
+            let drop_n = MAX_MARKDOWN_CACHE_ENTRIES / 4;
+            let victims: Vec<_> = self.entries.keys().take(drop_n).copied().collect();
+            for v in victims {
+                self.entries.remove(&v);
+            }
+        }
+        self.entries.insert(key, Arc::clone(&entry));
+        entry
+    }
+
     /// Incrementally split and parse `markdown`, reusing cached prefix blocks verbatim and
     /// parsing/highlighting only uncached blocks (typically just the final streaming block).
     pub fn parse_incremental(
@@ -1618,7 +1662,28 @@ pub fn render_markdown_blocks_with_menu(
     )
 }
 
+/// Render a single pre-cached top-level Markdown block reusing its memoized syntax runs.
+pub fn render_single_cached_markdown_block(
+    scope_id: &str,
+    cached: &Arc<CachedMdBlock>,
+    theme: StudioTheme,
+    opts: &MarkdownRenderOptions<'_>,
+) -> AnyElement {
+    let mut hl_cursor = 0usize;
+    let mut code_counter = 0usize;
+    render_block_slice(
+        scope_id,
+        &cached.blocks,
+        theme,
+        Some(&cached.highlighted_runs),
+        &mut hl_cursor,
+        &mut code_counter,
+        opts,
+    )
+}
+
 /// Render block-memoized Markdown blocks reusing pre-highlighted `StyledText` runs per cached block.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_cached_markdown_blocks(
     msg_id: &str,
     cached_blocks: &[Arc<CachedMdBlock>],

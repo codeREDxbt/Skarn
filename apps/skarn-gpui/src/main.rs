@@ -242,6 +242,7 @@ pub struct AgentsWindow {
     settings_modal: Entity<SettingsModalView>,
     command_palette: Entity<CommandPaletteModal>,
     was_settings_open: bool,
+    last_observer_key: u64,
     focus_handle: FocusHandle,
 }
 
@@ -274,8 +275,15 @@ impl AgentsWindow {
         let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
+        let initial_observer_key = bridge.read(cx).agents_window_observer_key();
         cx.observe(&bridge, |this, bridge, cx| {
-            if bridge.read(cx).settings_open {
+            let (key, settings_open) =
+                bridge.read_with(cx, |b, _| (b.agents_window_observer_key(), b.settings_open));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if settings_open {
                 this.settings_modal
                     .update(cx, |m, cx| m.sync_from_runtime(cx));
             }
@@ -296,6 +304,7 @@ impl AgentsWindow {
             settings_modal,
             command_palette,
             was_settings_open: false,
+            last_observer_key: initial_observer_key,
             focus_handle: cx.focus_handle(),
         }
     }

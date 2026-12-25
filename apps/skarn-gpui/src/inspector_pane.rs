@@ -28,6 +28,7 @@ pub struct InspectorPaneView {
     resizing: bool,
     drag_start_x: f32,
     drag_start_width: f32,
+    last_observer_key: u64,
 }
 
 impl InspectorPaneView {
@@ -38,7 +39,16 @@ impl InspectorPaneView {
     ) -> Self {
         let explorer_pane = cx.new(|cx| ExplorerPaneView::new(bridge.clone(), cx));
         let file_preview_pane = cx.new(|cx| FilePreviewPaneView::new(bridge.clone(), cx));
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        let initial_observer_key = bridge.read(cx).inspector_observer_key();
+        cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).inspector_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             git_pane,
@@ -47,6 +57,7 @@ impl InspectorPaneView {
             resizing: false,
             drag_start_x: 0.0,
             drag_start_width: 380.0,
+            last_observer_key: initial_observer_key,
         }
     }
 

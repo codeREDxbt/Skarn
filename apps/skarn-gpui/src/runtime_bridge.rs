@@ -867,8 +867,8 @@ fn default_true() -> bool {
     true
 }
 
-/// Coalescing window for high-frequency token streaming deltas (~28 Hz, 33–50 ms target).
-pub const STREAM_COALESCE_MS: u64 = 36;
+/// Coalescing window for high-frequency token streaming deltas (20 Hz smooth bursts).
+pub const STREAM_COALESCE_MS: u64 = 50;
 
 /// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -1566,7 +1566,8 @@ impl TurnWorkSummaryData {
 
     pub fn collapsed_label(&self) -> String {
         if self.is_streaming {
-            let mut s = format!("Working · {:.1}s", self.duration_seconds);
+            let secs = self.duration_seconds.max(0.0).floor() as u64;
+            let mut s = format!("Working · {secs}s");
             if let Some(narration) = &self.latest_interim_narration {
                 let single_line = narration.lines().next().unwrap_or(narration).trim();
                 let preview = if single_line.chars().count() > 72 {
@@ -1659,6 +1660,9 @@ pub enum TranscriptItem {
         text: String,
         images: Vec<MessageImageAttachmentDto>,
     },
+    /// Logical assistant turn emitted by `build_transcript_items_with_timings` and
+    /// flattened by `TranscriptView` into `AssistantWork`, optional `AssistantReasoningStep`,
+    /// per-block `AssistantBlock`, and `AssistantFooter` items.
     AssistantTurn {
         id: String,
         turn_id: String,
@@ -1666,6 +1670,43 @@ pub enum TranscriptItem {
         prose: String,
         is_streaming: bool,
         error: Option<String>,
+    },
+    /// Work/thinking header (plus live tail window while actively thinking) for an assistant turn.
+    AssistantWork {
+        id: String,
+        turn_id: String,
+        work: Box<TurnWorkSummaryData>,
+    },
+    /// Single flat reasoning step emitted as an outer `ListState` item when expanded or in
+    /// `Thinking` / `Verbose` modes on completed turns (zero nested scrollbars).
+    AssistantReasoningStep {
+        id: String,
+        turn_id: String,
+        step_index: usize,
+        text: String,
+    },
+    /// Single top-level Markdown block from `split_top_level_blocks`, virtualized as its own
+    /// `ListState` item so completed prefix blocks stay immutable during streaming.
+    AssistantBlock {
+        id: String,
+        turn_id: String,
+        block_index: usize,
+        raw_markdown: String,
+        is_unclosed_fence: bool,
+        is_streaming_tail: bool,
+        is_first_in_turn: bool,
+        turn_finished: bool,
+    },
+    /// Compact footer item rendered after a turn's blocks (PlanCard, FileChangeStrip,
+    /// Copy response, Error callout, or initial `Thinking…` spinner).
+    AssistantFooter {
+        id: String,
+        turn_id: String,
+        full_prose: Arc<str>,
+        work: Option<Box<TurnWorkSummaryData>>,
+        is_streaming: bool,
+        error: Option<String>,
+        has_work: bool,
     },
     ApprovalCard {
         id: String,
@@ -3213,7 +3254,7 @@ impl RuntimeBridge {
             cx.spawn(
                 async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(120))
+                        .timer(Duration::from_millis(1000))
                         .await;
                     let keep_going = this
                         .update(cx, |bridge, cx| {
@@ -3243,7 +3284,7 @@ impl RuntimeBridge {
     }
 
     /// Returns `true` when callers should emit an immediate `cx.notify()`.
-    /// High-frequency `TurnDelta`-only batches are coalesced on a smooth ~36ms frame cadence.
+    /// High-frequency `TurnDelta`-only batches are coalesced on a smooth ~50ms frame cadence.
     pub(crate) fn apply_runtime_events(
         &mut self,
         events: Vec<RuntimeEvent>,
@@ -3951,6 +3992,215 @@ impl RuntimeBridge {
     pub fn active_session(&self) -> Option<&AgentSessionLiveDto> {
         let sid = self.active_session_id.as_ref()?;
         self.snapshot.sessions.iter().find(|s| &s.session_id == sid)
+    }
+
+    /// Lightweight state digest for `SidebarView` observers so pure streaming delta flushes
+    /// and 1s timer ticks never rebuild the session rail.
+    pub fn sidebar_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.sidebar_open.hash(&mut h);
+        (self.agents_sidebar_tab as u8).hash(&mut h);
+        self.sidebar_search.hash(&mut h);
+        self.active_session_id
+            .as_ref()
+            .map(SessionId::as_str)
+            .hash(&mut h);
+        self.unread_sessions.len().hash(&mut h);
+        for sid in &self.unread_sessions {
+            sid.as_str().hash(&mut h);
+        }
+        self.bootstrap.active_project_path.hash(&mut h);
+        self.bootstrap.workspace.root.hash(&mut h);
+        self.bootstrap.workspace.display_name.hash(&mut h);
+        self.snapshot.sessions.len().hash(&mut h);
+        for s in &self.snapshot.sessions {
+            s.session_id.as_str().hash(&mut h);
+            s.title.hash(&mut h);
+            s.updated_at.hash(&mut h);
+            s.pinned.hash(&mut h);
+            s.project_path.hash(&mut h);
+            s.active_request_id.is_some().hash(&mut h);
+            s.state
+                .as_ref()
+                .map(|st| std::mem::discriminant(&st.state))
+                .hash(&mut h);
+            s.approvals.len().hash(&mut h);
+            s.last_error
+                .as_ref()
+                .map(|e| (&e.code, &e.message))
+                .hash(&mut h);
+        }
+        self.bootstrap.agent_sessions.len().hash(&mut h);
+        for s in &self.bootstrap.agent_sessions {
+            s.session_id.as_str().hash(&mut h);
+            s.title.hash(&mut h);
+            s.updated_at.hash(&mut h);
+            s.pinned.hash(&mut h);
+            s.project_path.hash(&mut h);
+            s.message_count.hash(&mut h);
+            s.pending.is_some().hash(&mut h);
+        }
+        self.workflow_runs.len().hash(&mut h);
+        for run in &self.workflow_runs {
+            run.run_id.hash(&mut h);
+            std::mem::discriminant(&run.status).hash(&mut h);
+        }
+        self.recent_workspaces.hash(&mut h);
+        h.finish()
+    }
+
+    /// Lightweight state digest for `InspectorPaneView` observers so pure streaming delta
+    /// flushes never rebuild the right inspector pane.
+    pub fn inspector_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.inspector_open.hash(&mut h);
+        (self.inspector_tab as u8).hash(&mut h);
+        self.inspector_width_px.to_bits().hash(&mut h);
+        self.active_session_id
+            .as_ref()
+            .map(SessionId::as_str)
+            .hash(&mut h);
+        self.file_preview_revision.hash(&mut h);
+        self.file_preview
+            .as_ref()
+            .map(|fp| (&fp.rel_path, fp.mode as u8, fp.staged))
+            .hash(&mut h);
+        self.focused_subagent_id.hash(&mut h);
+        self.subagent_order.len().hash(&mut h);
+        for id in &self.subagent_order {
+            id.hash(&mut h);
+            if let Some(sa) = self.subagents.get(id) {
+                sa.status.map(|s| s.label()).hash(&mut h);
+                sa.step.hash(&mut h);
+                sa.max_steps.hash(&mut h);
+                sa.active_tool.hash(&mut h);
+                sa.stop_requested.hash(&mut h);
+                sa.logs.len().hash(&mut h);
+                (sa.elapsed_ms / 1000).hash(&mut h);
+            }
+        }
+        self.git_entries.len().hash(&mut h);
+        self.git_branch.hash(&mut h);
+        self.file_tree
+            .root
+            .as_ref()
+            .map(|r| (&r.name, r.children.len()))
+            .hash(&mut h);
+        if let Some(session) = self.active_session() {
+            std::mem::discriminant(&session.plan_phase).hash(&mut h);
+            session.plan.as_ref().map(|p| p.steps.len()).hash(&mut h);
+            session.todos.len().hash(&mut h);
+            for todo in &session.todos {
+                todo.id.hash(&mut h);
+                todo.title.hash(&mut h);
+                std::mem::discriminant(&todo.status).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Lightweight state digest for `ComposerView` observers so pure streaming delta flushes
+    /// and 1s timer ticks never rebuild the composer.
+    pub fn composer_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.active_session_id
+            .as_ref()
+            .map(SessionId::as_str)
+            .hash(&mut h);
+        (self.work_mode as u8).hash(&mut h);
+        std::mem::discriminant(&self.permission_mode).hash(&mut h);
+        self.is_active_turn_running().hash(&mut h);
+        self.rich_composer_enabled.hash(&mut h);
+        self.local_only.hash(&mut h);
+        self.effective_model_id().hash(&mut h);
+        self.active_reasoning_effort().hash(&mut h);
+        self.has_configured_provider().hash(&mut h);
+        self.active_model_supports_vision().hash(&mut h);
+        self.pending_composer_context.is_some().hash(&mut h);
+        self.bootstrap.models.len().hash(&mut h);
+        self.bootstrap.discovered_models.len().hash(&mut h);
+        self.bootstrap.available_skills.len().hash(&mut h);
+        self.bootstrap.workspace.root.hash(&mut h);
+        if let Some(sid) = self.active_session_id.as_ref() {
+            if let Some(notes) = self.steering_notes.get(sid) {
+                notes.len().hash(&mut h);
+                for n in notes {
+                    n.id.hash(&mut h);
+                }
+            }
+        }
+        if let Some(session) = self.active_session() {
+            session.queue.len().hash(&mut h);
+            session.approvals.len().hash(&mut h);
+            session
+                .last_error
+                .as_ref()
+                .map(|e| (&e.code, &e.message))
+                .hash(&mut h);
+            session.subagents.len().hash(&mut h);
+            // Bucket context metrics so ring updates only when percentage or subagent count changes.
+            let ctx = self.active_context_metrics();
+            ctx.percent_rounded.hash(&mut h);
+            ctx.subagent_count.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Lightweight state digest for `TitlebarView` observers so pure streaming delta flushes
+    /// and 1s timer ticks never rebuild the custom titlebar.
+    pub fn titlebar_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        (self.view_mode as u8).hash(&mut h);
+        self.active_session_title().hash(&mut h);
+        self.sidebar_open.hash(&mut h);
+        self.inspector_open.hash(&mut h);
+        self.bottom_dock_open.hash(&mut h);
+        self.window_focused.hash(&mut h);
+        self.is_active_turn_running().hash(&mut h);
+        self.running_subagents_count().hash(&mut h);
+        self.workspace_badge_label().hash(&mut h);
+        std::mem::discriminant(&self.update_status).hash(&mut h);
+        h.finish()
+    }
+
+    /// Lightweight state digest for `AgentsWindow` observers so pure streaming delta flushes
+    /// and 1s timer ticks only repaint `TranscriptView` instead of the full window chrome.
+    pub fn agents_window_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.sidebar_open.hash(&mut h);
+        self.inspector_open.hash(&mut h);
+        self.inspector_width_px.to_bits().hash(&mut h);
+        self.bottom_dock_open.hash(&mut h);
+        (self.bottom_dock_tab as u8).hash(&mut h);
+        self.bottom_dock_height_px.to_bits().hash(&mut h);
+        self.settings_open.hash(&mut h);
+        self.command_palette_open.hash(&mut h);
+        self.lightbox_image.is_some().hash(&mut h);
+        self.active_session_id
+            .as_ref()
+            .map(SessionId::as_str)
+            .hash(&mut h);
+        self.window_focused.hash(&mut h);
+        self.is_scratch_mode().hash(&mut h);
+        (self.work_mode as u8).hash(&mut h);
+        let toasts = self.toasts.items();
+        toasts.len().hash(&mut h);
+        for toast in toasts {
+            toast.id.hash(&mut h);
+        }
+        self.trust_banner_dismissed_for.hash(&mut h);
+        self.bootstrap.workspace.root.hash(&mut h);
+        h.finish()
     }
 
     pub fn active_session_title(&self) -> String {

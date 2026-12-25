@@ -936,6 +936,7 @@ pub struct ComposerView {
     undo_stack: Vec<ComposerUndoEntry>,
     is_drag_over: bool,
     pending_trust_prompt_mode: Option<AgentModeDto>,
+    last_observer_key: u64,
     #[cfg(test)]
     pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
 }
@@ -950,6 +951,7 @@ impl ComposerView {
     }
 
     fn new_with_mode(bridge: Entity<RuntimeBridge>, compact: bool, cx: &mut Context<Self>) -> Self {
+        let initial_observer_key = bridge.read(cx).composer_observer_key();
         cx.observe(&bridge, |this, b, cx| {
             let injected = b.update(cx, |br, _| br.take_composer_context());
             if let Some(ctx_block) = injected {
@@ -963,7 +965,15 @@ impl ComposerView {
                 this.content = next.into();
                 this.selected_range = len..len;
                 this.selection_reversed = false;
+                this.last_observer_key = b.read(cx).composer_observer_key();
+                cx.notify();
+                return;
             }
+            let key = b.read(cx).composer_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
             cx.notify();
         })
         .detach();
@@ -1003,6 +1013,7 @@ impl ComposerView {
             undo_stack: Vec::new(),
             is_drag_over: false,
             pending_trust_prompt_mode: None,
+            last_observer_key: initial_observer_key,
             #[cfg(test)]
             last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
                 ComposerFooterBounds::default(),

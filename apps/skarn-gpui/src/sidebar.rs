@@ -39,6 +39,8 @@ pub struct SidebarView {
     collapsed_groups: HashSet<String>,
     workspace_menu_open: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl SidebarView {
@@ -55,11 +57,20 @@ impl SidebarView {
         });
         let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), true, cx));
 
+        let initial_observer_key = bridge.read(cx).sidebar_observer_key();
+        let initial_theme_variant = theme.variant;
         cx.observe(&bridge, |this, bridge, cx| {
-            let t = bridge.read(cx).theme();
-            this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
-            if let Some(ren) = &this.rename_input {
-                ren.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = bridge.read_with(cx, |b, _| (b.sidebar_observer_key(), b.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.search_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+                if let Some(ren) = &this.rename_input {
+                    ren.update(cx, |inp, cx| inp.set_theme(t, cx));
+                }
             }
             cx.notify();
         })
@@ -74,6 +85,8 @@ impl SidebarView {
             collapsed_groups: HashSet::new(),
             workspace_menu_open: false,
             context_menu: None,
+            last_observer_key: initial_observer_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 
