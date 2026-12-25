@@ -11,7 +11,7 @@ use gpui::{
     Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     SharedString, Window,
 };
-use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoStatusDto};
+use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoDto, TodoStatusDto};
 
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use crate::explorer_pane::ExplorerPaneView;
@@ -22,6 +22,202 @@ use crate::runtime_bridge::{
 };
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
 use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+
+/// Shared Studio v3 todo checklist row used by both the Right Inspector `Tasks`
+/// tab and the Composer's Active Task Mini-Popover.
+pub(crate) fn render_todo_row(
+    id_prefix: &str,
+    idx: usize,
+    todo: &TodoDto,
+    is_streaming: bool,
+    t: StudioTheme,
+) -> AnyElement {
+    let todo_id = todo.id.clone();
+    let is_active_running = todo.status == TodoStatusDto::InProgress && is_streaming;
+    let is_interrupted = todo.status == TodoStatusDto::InProgress && !is_streaming;
+
+    if is_active_running {
+        let rail_id = SharedString::from(format!("{id_prefix}-active-rail-{idx}-{todo_id}"));
+        let dot_id = SharedString::from(format!("{id_prefix}-active-dot-{idx}-{todo_id}"));
+        let pulse_anim = || {
+            Animation::new(Duration::from_millis(1200))
+                .repeat_synced()
+                .with_easing(ease_in_out)
+        };
+        return div()
+            .id(SharedString::from(format!(
+                "{id_prefix}-row-{idx}-{todo_id}"
+            )))
+            .debug_selector(move || format!("{id_prefix}-row-active-{todo_id}"))
+            .relative()
+            .overflow_hidden()
+            .pl(px(10.0))
+            .pr(px(8.0))
+            .py(px(7.0))
+            .rounded(px(RADIUS_2))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.grid_major)
+            .flex()
+            .items_start()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .id(rail_id.clone())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(t.pyrite)
+                    .with_animation(rail_id, pulse_anim(), |el, delta| {
+                        let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                        el.opacity(0.45 + 0.55 * wave)
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id(dot_id.clone())
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(t.pyrite)
+                            .with_animation(dot_id, pulse_anim(), |el, delta| {
+                                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                                let sz = 5.0 + 1.8 * wave;
+                                el.w(px(sz)).h(px(sz)).opacity(0.4 + 0.6 * wave)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(t.ink_bright)
+                    .child(todo.title.clone()),
+            )
+            .into_any_element();
+    }
+
+    if is_interrupted {
+        return div()
+            .id(SharedString::from(format!(
+                "{id_prefix}-row-{idx}-{todo_id}"
+            )))
+            .debug_selector(move || format!("{id_prefix}-row-interrupted-{todo_id}"))
+            .relative()
+            .overflow_hidden()
+            .pl(px(10.0))
+            .pr(px(8.0))
+            .py(px(7.0))
+            .rounded(px(RADIUS_2))
+            .bg(t.faint)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .items_start()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(t.warn.alpha(0.55)),
+            )
+            .child(
+                // Calm static pause bars — never appears still executing.
+                div()
+                    .w(px(12.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(t.warn.alpha(0.85)),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(t.warn.alpha(0.85)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(t.ink_secondary)
+                    .child(todo.title.clone()),
+            )
+            .into_any_element();
+    }
+
+    let (ic, col_color) = match todo.status {
+        TodoStatusDto::Completed => (StudioIcon::Check, t.ok),
+        TodoStatusDto::Pending => (StudioIcon::Minus, t.ink_muted),
+        TodoStatusDto::Blocked => (StudioIcon::Warning, t.warn),
+        TodoStatusDto::InProgress => unreachable!(),
+    };
+    div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-row-{idx}-{todo_id}"
+        )))
+        .pl(px(10.0))
+        .pr(px(8.0))
+        .py(px(7.0))
+        .rounded(px(RADIUS_2))
+        .bg(t.faint)
+        .border_1()
+        .border_color(t.grid_minor)
+        .flex()
+        .items_start()
+        .gap(px(7.0))
+        .child(
+            div()
+                .w(px(12.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(ic, 11.5, col_color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(if todo.status == TodoStatusDto::Completed {
+                    t.ink_muted
+                } else {
+                    t.ink_primary
+                })
+                .child(todo.title.clone()),
+        )
+        .into_any_element()
+}
 
 pub struct InspectorPaneView {
     bridge: Entity<RuntimeBridge>,
@@ -627,202 +823,7 @@ impl InspectorPaneView {
                                 ),
                         )
                         .children(todos.into_iter().enumerate().map(|(idx, todo)| {
-                            let todo_id = todo.id.clone();
-                            let is_active_running =
-                                todo.status == TodoStatusDto::InProgress && is_streaming;
-                            let is_interrupted =
-                                todo.status == TodoStatusDto::InProgress && !is_streaming;
-
-                            if is_active_running {
-                                let rail_id =
-                                    SharedString::from(format!("task-active-rail-{idx}-{todo_id}"));
-                                let dot_id =
-                                    SharedString::from(format!("task-active-dot-{idx}-{todo_id}"));
-                                let pulse_anim = || {
-                                    Animation::new(Duration::from_millis(1200))
-                                        .repeat_synced()
-                                        .with_easing(ease_in_out)
-                                };
-                                return div()
-                                    .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
-                                    .debug_selector(move || format!("task-row-active-{todo_id}"))
-                                    .relative()
-                                    .overflow_hidden()
-                                    .pl(px(10.0))
-                                    .pr(px(8.0))
-                                    .py(px(7.0))
-                                    .rounded(px(RADIUS_2))
-                                    .bg(t.elevated)
-                                    .border_1()
-                                    .border_color(t.grid_major)
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .id(rail_id.clone())
-                                            .absolute()
-                                            .left_0()
-                                            .top_0()
-                                            .bottom_0()
-                                            .w(px(2.0))
-                                            .bg(t.pyrite)
-                                            .with_animation(rail_id, pulse_anim(), |el, delta| {
-                                                let wave = 0.5
-                                                    - 0.5 * (delta * std::f32::consts::TAU).cos();
-                                                el.opacity(0.45 + 0.55 * wave)
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(12.0))
-                                            .h(px(16.0))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .id(dot_id.clone())
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(t.pyrite)
-                                                    .with_animation(
-                                                        dot_id,
-                                                        pulse_anim(),
-                                                        |el, delta| {
-                                                            let wave = 0.5
-                                                                - 0.5
-                                                                    * (delta
-                                                                        * std::f32::consts::TAU)
-                                                                        .cos();
-                                                            let sz = 5.0 + 1.8 * wave;
-                                                            el.w(px(sz))
-                                                                .h(px(sz))
-                                                                .opacity(0.4 + 0.6 * wave)
-                                                        },
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(11.5))
-                                            .line_height(px(16.0))
-                                            .text_color(t.ink_bright)
-                                            .child(todo.title),
-                                    )
-                                    .into_any_element();
-                            }
-
-                            if is_interrupted {
-                                return div()
-                                    .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
-                                    .debug_selector(move || {
-                                        format!("task-row-interrupted-{todo_id}")
-                                    })
-                                    .relative()
-                                    .overflow_hidden()
-                                    .pl(px(10.0))
-                                    .pr(px(8.0))
-                                    .py(px(7.0))
-                                    .rounded(px(RADIUS_2))
-                                    .bg(t.faint)
-                                    .border_1()
-                                    .border_color(t.grid_minor)
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .top_0()
-                                            .bottom_0()
-                                            .w(px(2.0))
-                                            .bg(t.warn.alpha(0.55)),
-                                    )
-                                    .child(
-                                        // Calm static pause bars — never appears still executing.
-                                        div()
-                                            .w(px(12.0))
-                                            .h(px(16.0))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .w(px(1.5))
-                                                    .h(px(7.0))
-                                                    .rounded_full()
-                                                    .bg(t.warn.alpha(0.85)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(1.5))
-                                                    .h(px(7.0))
-                                                    .rounded_full()
-                                                    .bg(t.warn.alpha(0.85)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(11.5))
-                                            .line_height(px(16.0))
-                                            .text_color(t.ink_secondary)
-                                            .child(todo.title),
-                                    )
-                                    .into_any_element();
-                            }
-
-                            let (ic, col_color) = match todo.status {
-                                TodoStatusDto::Completed => (StudioIcon::Check, t.ok),
-                                TodoStatusDto::Pending => (StudioIcon::Minus, t.ink_muted),
-                                TodoStatusDto::Blocked => (StudioIcon::Warning, t.warn),
-                                TodoStatusDto::InProgress => unreachable!(),
-                            };
-                            div()
-                                .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
-                                .pl(px(10.0))
-                                .pr(px(8.0))
-                                .py(px(7.0))
-                                .rounded(px(RADIUS_2))
-                                .bg(t.faint)
-                                .border_1()
-                                .border_color(t.grid_minor)
-                                .flex()
-                                .items_start()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .w(px(12.0))
-                                        .h(px(16.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon(ic, 11.5, col_color)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.0))
-                                        .text_color(if todo.status == TodoStatusDto::Completed {
-                                            t.ink_muted
-                                        } else {
-                                            t.ink_primary
-                                        })
-                                        .child(todo.title),
-                                )
-                                .into_any_element()
+                            render_todo_row("task", idx, &todo, is_streaming, t)
                         })),
                 )
             })
