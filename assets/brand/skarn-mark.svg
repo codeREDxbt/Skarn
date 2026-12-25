@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <title>Skarn Studio — Split Hexagonal Mineral Monolith</title>
+  <!-- Dark mineral cleavage core (strictly inside hex; outer background transparent) -->
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#12110F"/>
+  <!-- Left basalt half: 3-plane honed chisel bevel (exact 3px perpendicular cleavage clearance) -->
+  <polygon points="29,5.75 8,18 8,46 29,58.25 29,47.26 36,43.26 36,37.74 22,29.74 22,17.26 29,13.26" fill="#383735"/>
+  <polygon points="8,18 17,23.25 17,40.75 8,46" fill="#24231F"/>
+  <polygon points="8,46 17,40.75 29,47.75 29,58.25" fill="#1C1B18"/>
+  <!-- Right alabaster half: 180-degree symmetric honed bevel planes -->
+  <polygon points="35,5.75 56,18 56,46 35,58.25 35,50.74 42,46.74 42,34.26 28,26.26 28,20.74 35,16.74" fill="#EDEAE2"/>
+  <polygon points="56,18 47,23.25 47,40.75 56,46" fill="#D5D1C5"/>
+  <!-- 180-degree symmetric tapered pyrite S-vein at 30-degree cleavage angles -->
+  <polygon points="32,5 30.55,14.16 23.55,18.16 23.55,28.84 37.55,36.84 37.55,44.16 30.55,48.16 32,59 33.45,49.84 40.45,45.84 40.45,35.16 26.45,27.16 26.45,19.84 33.45,15.84" fill="#C9A24B"/>
+</svg>

@@ -1,8 +1,11 @@
 ﻿<div align="center">
-  <img src="apps/skarn-gpui/assets/icons/128x128.png" alt="Skarn" width="64" height="64" />
-  <h1>Skarn</h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/skarn-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/skarn-wordmark-light.svg" />
+    <img src="assets/brand/skarn-wordmark-dark.svg" alt="Skarn" width="264" />
+  </picture>
   <p>
-    <strong>Windows desktop code editor and deterministic AI agent workbench</strong>
+    <strong>Pure-Rust native GPUI desktop coding-agent workstation for Windows</strong>
   </p>
   <p>
     Rust · GPUI (native) · Windows 10 / 11 (x64) · MIT
@@ -11,50 +14,52 @@
 
 ---
 
-Skarn pairs a native Rust core with a pure-Rust GPUI workstation shell. Instead of bolting an unconstrained chat box onto a text editor, Skarn routes file edits, shell commands, and model handoffs through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and a dual-surface UI where the **Code Editor** and **Standalone Agents Window** operate as independent peer windows.
+Skarn is a **100% pure-Rust, native GPUI** desktop coding-agent workstation built for speed, tactile restraint, and deterministic control. File mutations, shell commands, and model handoffs flow through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and dual peer surfaces (`AgentsWindow` + `EditorWindow`) without an Electron or WebView2 runtime tax.
 
-*Current release line: `v0.1.0` (native GPUI era) on `main` (see [CHANGELOG.md](CHANGELOG.md)). This project began as Selora IDE.*
+- **~80 MB idle RAM** and a **~10.8 MB Windows installer** (no Chromium / WebView2 bootstrapper)
+- **Studio v3 Craft mineral themes** (`Basalt Dark`, `Alabaster Daylight`, `Cordierite Galaxy`) with bundled `Schibsted Grotesk` and `CommitMono` (`tabular-nums`) typography
+- **Per-block virtualized streaming** with non-hijacking sticky scroll and native GPUI **Cleavage Shear** monolith activity indicator
+- **Workspace HUD** with active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
+- **Multi-block native text selection** across streamed prose, diffs, and code blocks
+- **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY terminal and built-in `git2` workbench
 
----
-
-## Core Capabilities
-
-### 1. Dual-Surface Workbench (`Code Editor` + `Agents Window`)
-- **Independent Peer Windows**: Launch into the Code Editor, the Standalone Agents Window (`?surface=agents`), or **Restore Last**, and override per invocation with `--editor` or `--agents`. Closing the Code Editor does not terminate an open Agents window.
-- **1-Click Editor Jumps**: Jump straight from agent file previews, unified diffs, or window headers into the Code Editor via **Open Editor** / **Open in Editor**.
-- **System Tray Persistence**: Optional **Keep Skarn running in system tray** mode with bundled desktop and tray icon assets (`icon.ico`, `32x32.png`, `128x128.png`, `icon.png`).
-
-### 2. Deterministic Decision Kernel & Safety Boundaries (`skarn-decision`)
-- **Four Explicit Permission Modes**: Cycle or select strictly between `Read-only`, `Ask before changes`, `Auto-edit`, and `Full access`.
-- **Asymmetric Risk Gating**: High- and critical-risk actions always require explicit user approval regardless of model confidence. Workspace snapshots are re-verified right before mutation to prevent TOCTOU buffer drift.
-- **CAS Turn Checkpoints & Undo**: Every turn's file mutations are backed by content-addressed snapshots with preflight conflict detection, allowing clean **Undo turn** and **Reapply** rollbacks without relying solely on `git checkout`.
-- **Scoped Approvals & Trace Inspector**: Grant narrowly scoped session or project rules, answer clocked structured questions, and audit every decision lifecycle step in the **Decisions** inspector.
-
-### 3. Agent Workbench, Context Telemetry & Streaming
-- **Claude Code-Style Context Window Indicator**: Real-time `ContextWindowUsageDto` telemetry projected from provider token receipts (falling back to post-compaction estimates), rendered as a compact radial ring and breakdown popover (`System & tools`, `Messages`, `Attachments`, `Auto-compact buffer`, `Free space`) with 1-click **Compact context** (`/compact`).
-- **Anti-Slop Smooth Streaming Engine**: Adaptive `requestAnimationFrame` token reveal (`useSmoothStreamText`), `React.memo`-isolated settled Markdown blocks (`StreamingMarkdown`) with balanced unclosed 3/4-backtick code fences, and non-hijacking sticky-bottom scroll (`useStickyAutoScroll`) with a **Jump to latest** control.
-- **Project-Scoped Threads & Subagents**: Switch active folders or work in `No Project` scratch mode via a viewport-clamped project switcher, spawn background child subagents (visible in the title bar and inspectable read-only), and run multi-phase JavaScript workflow scripts (`skarn-workflow`).
-- **Composer Commands & Mentions**: Built-in slash commands (`/compact`, `/plan`, `/review`, `/deepen`, `/browser`, `/new`) and `@` context mentions (`@file`, `@folder`, `@diff`, `@browser`, etc.), plus mid-session model switching with carried or compacted handoffs.
-
-### 4. Editor, LSP, Git, Live Browser & Terminal
-- **Editor & Language Intelligence**: CodeMirror 6 multi-tab workspace with breadcrumbs, Find/Replace, workspace regex search, and Rust (`rust-analyzer`) / TypeScript (`typescript-language-server`) LSP diagnostics and go-to-definition (`F12`).
-- **Built-in Git (`git2`)**: Stage, unstage, commit, switch branches, stash changes, inspect unified/split diffs, and resolve merge conflicts with Ours/Theirs actions.
-- **Embedded Live Browser & ConPTY Terminal**: Inspect local web previews and capture browser context/errors directly into the composer, alongside a multi-tab Windows ConPTY terminal (`PowerShell 7` / `Windows PowerShell`).
-- **BYOK Multi-Provider Gateway**: Connect Anthropic, OpenAI, DeepSeek, OpenRouter, GLM, Ollama, or custom OpenAI-compatible endpoints, plus optional decision-tier routing (`Laya`, `Jev`, `Gemini Decisions`, or custom endpoints) and workspace `local-only` privacy enforcement.
-- **Studio v3 Mineral Interface**: Three mineral themes (`Basalt Dark`, `Galaxy`, `Daylight`) using bundled `Schibsted Grotesk` and `CommitMono` (`tabular-nums`) typography.
+*Current release line: `v0.1.1` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
 
 ---
 
-## Recent Releases
+## Screenshot
 
-| Version | Highlights | Details |
-|---|---|---|
-| **v1.0.1** | Decoupled peer `Agents Window` + `Open in Editor` jumps, configurable Startup Surface & `--agents` / `--editor` flags, tray persistence, `ContextWindowIndicator` + Rust telemetry projection, smooth `rAF` block-memoized streaming Markdown & sticky scroll, viewport-clamped left-rail Project Switcher, `Customizations` / `Automations` Studio v3 polish, bundled PNG icons | [CHANGELOG.md](CHANGELOG.md#101---2026-12-11) |
-| **v1.0.0** | Completed Skarn v1.0.0 identity migration (`app.skarn.desktop`, `Skarn-Setup-1.0.0.exe`), Windows Credential Manager (`skarn-ide`) migration with read-back verification, `SKARN_*` env vars, `skarn-dark` theme, Studio v3 token audit | [CHANGELOG.md](CHANGELOG.md#100---2026-11-26) |
+<!-- Drop a fresh Basalt Dark screenshot at docs/assets/skarn-basalt-dark.png and uncomment before tagging v0.1.1.
+![Skarn — Basalt Dark](docs/assets/skarn-basalt-dark.png)
+-->
+> Screenshot slot: add a fresh **Basalt Dark** capture at `docs/assets/skarn-basalt-dark.png` (and uncomment the image line above) before tagging `v0.1.1`.
 
 ---
 
-## Workspace Structure
+## Windows Installation & Verification
+
+Download `Skarn-Setup-<version>.exe` and its companion `.sha256` checksum from the [Releases](https://github.com/codeREDxbt/Skarn/releases) page (Windows 10 build 17763 / 1809+ or Windows 11, x64).
+
+Verify the downloaded installer with PowerShell before running it:
+
+```powershell
+$installer = ".\Skarn-Setup-0.1.1.exe"
+$expected  = (Get-Content "$installer.sha256" -Raw).Trim().Split()[0].ToUpper()
+$actual    = (Get-FileHash $installer -Algorithm SHA256).Hash.ToUpper()
+
+if ($actual -ne $expected) {
+    throw "SHA-256 mismatch! Expected $expected, got $actual"
+}
+Write-Host "SHA-256 verified: $actual" -ForegroundColor Green
+```
+
+> **Signing note:** Early `0.1.x` builds are unsigned (`NotSigned`). Always verify the published SHA-256 checksum above before installing. Background auto-update checks remain disabled (`UPDATES_ENABLED = false`) until Authenticode signing is enabled; see [SIGNING.md](SIGNING.md) and [SECURITY.md](SECURITY.md).
+
+---
+
+## Workspace Architecture
+
+11 workspace members: 1 native GPUI desktop application + 10 pure-Rust library crates.
 
 ```text
 apps/
@@ -70,108 +75,49 @@ crates/
   skarn-protocol/      Versioned backend DTOs and command/event contracts
   skarn-settings/      Config persistence and Windows Credential Manager keyring store
   skarn-runtime/       Shell-agnostic runtime host powering skarn-gpui
-installer/             Inno Setup script (skarn.iss) and staging batch scripts
+assets/
+  brand/               Master Split Hexagonal Mineral Monolith SVGs and wordmarks
+  icons/               Generated multi-resolution skarn.ico and Inno Setup wizard BMPs
+installer/             Inno Setup script (skarn.iss) and CRT staging batch scripts
 scripts/               Release metadata and CI validation helpers
 ```
 
 ---
 
-## First Run & CLI Launch
+## Local Development
 
-1. Launch Skarn (or pass `--agents` / `--editor` to target a specific surface).
-2. Open a project folder from the **Files** sidebar or the **Project Switcher** (or choose **Work without a project** for scratch sessions).
-3. Configure an AI provider in **Settings > Trust & Providers** or **Connect** (gateway URL + API key, verified with a connection test).
-4. Press `Ctrl+S` to save files, `Ctrl+L` to toggle the Agent dock, or `Ctrl+Shift+Alt+A` to open the standalone Agents Window.
-
-### Launch Flags
-
-| Flag | Behavior |
-|---|---|
-| `--agents` | Opens directly into the standalone Agents Window, overriding Startup Surface. |
-| `--editor` | Opens directly into the Code Editor, overriding Startup Surface. |
-
----
-
-## Keyboard Shortcuts
-
-### Code Editor Scope
-
-| Shortcut | Action |
-|---|---|
-| `Ctrl+Shift+P` | Open Command Palette *(rebindable)* |
-| `Ctrl+P` | Find in Files *(rebindable)* |
-| `Ctrl+L` | Toggle Agent Dock *(rebindable)* |
-| `Ctrl+S` | Save Active File *(rebindable)* |
-| `Ctrl+Shift+Alt+A` | Open Standalone Agents Window |
-| `Ctrl+B` | Toggle Primary Sidebar |
-| `Ctrl+J` | Toggle Bottom Dock |
-| `Ctrl+Shift+E` / `F` / `G` / `M` | Show Files / Search / Git / Problems |
-| `Ctrl+Shift+H` | Toggle Agent Thread History |
-| `Ctrl+F` | Find in Editor |
-| `F12` | Go to Definition |
-| `Ctrl+Comma` | Open Settings |
-| `Ctrl+/` | Keyboard Shortcuts Cheatsheet |
-| `Ctrl+F4` | Close Active Editor |
-
-### Standalone Agents Window & Composer
-
-| Shortcut | Action |
-|---|---|
-| `Ctrl+N` | New Session |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Session |
-| `Ctrl+B` / `Ctrl+Alt+B` | Toggle Navigation Rail / Context Pane |
-| `Ctrl+O` | Cycle Transcript Density |
-| `Ctrl+J` | Toggle Quick Terminal |
-| `Shift+Tab` | Cycle Permission Mode (`Read-only` → `Ask before changes` → `Auto-edit` → `Full access`) |
-| `Ctrl+Enter` | Steer Active Turn Mid-Flight |
-
----
-
-## Honest Limitations
-
-- **Windows-only**: Built around WebView2, Windows ConPTY, and Windows Credential Manager; macOS and Linux targets are not supported.
-- **Permanent Explorer deletion**: Deleting a file from the **Files** sidebar removes it directly rather than moving it to the Windows Recycle Bin.
-- **Unsaved editor buffers**: Open tab paths restore across restarts, but unsaved in-memory buffer edits do not persist after closing.
-- **LSP scope**: Language server integration targets Rust and TypeScript; other file types use syntax highlighting only.
-- **Limited keybinding rebinding**: Only four global shortcuts (`Ctrl+Shift+P`, `Ctrl+P`, `Ctrl+L`, `Ctrl+S`) are currently user-rebindable.
-- **Unsigned early builds**: Release installers are currently unsigned (`NotSigned` — verify published SHA-256 checksums before running) and background auto-update is disabled (`UPDATES_ENABLED = false`).
-
----
-
-## Build & Verify from Source
-
-**Requirements:** Windows 10 or 11 (64-bit), Rust stable (`MSVC` toolchain via [rust-toolchain.toml](rust-toolchain.toml)), and Inno Setup 6.3+ (for installer packaging).
-
-### Build & Run
+**Requirements:** Windows 10/11 (x64), Rust stable (`MSVC` toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml)), Node.js (for hygiene/brand gates), and Inno Setup 6.3+ (optional, for installer packaging).
 
 ```powershell
+# Run in debug/release
+cargo run -p skarn-gpui --locked
 cargo build --release -p skarn-gpui --locked
-```
 
-- Run locally via `start.bat`.
-- Package the Windows installer via `installer\prebuild.bat`; output lands in `installer\output\Skarn-Setup-0.1.0.exe`.
-
-### Full Verification Suite
-
-```powershell
-# Static decision hygiene, supply-chain, and release metadata gates
-node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
-node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-release-metadata.ps1 -RequireChangelog
-
-# Rust dependency policy, formatting, strict Clippy, and tests
+# Low-RAM verification gates (-j 2)
 cargo deny check
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked --target-dir target -- -D warnings
-cargo test -p skarn-gpui --locked --target-dir target
+cargo clippy --workspace --all-targets --locked --target-dir target -j 2 -- -D warnings
+cargo test -p skarn-gpui --locked --target-dir target -j 2
+node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs
+node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, Conventional Commits, and Studio v3 Craft rules.
 
 ---
 
-## Privacy & Credentials
+## Roadmap
 
-Never commit API keys, tokens, or `.env` files. Skarn stores provider keys in Windows Credential Manager (`skarn-ide`) and scrubs credentials across logs, transcripts, and telemetry events. Workspace `local-only` privacy mode blocks cloud inference at the orchestrator boundary.
+| Release | Focus |
+|---|---|
+| **`v0.2.0`** | **Coding Planes**: pure-Rust `skarn-acp` transport for Antigravity & Claude Code plus per-session Git worktrees |
+| **`v0.2.1`** | **Native Codex App-Server**: direct structured app-server plane integration |
+| **`v0.2.2`** | **Verification & Terminal Polish**: raw PTY toggle, turn checkpoints UI, and LSP closed-loop verification |
 
-## License
+---
 
-MIT. See [LICENSE](LICENSE).
+## Privacy & License
+
+Provider API keys live exclusively in Windows Credential Manager (`skarn-ide`) and are scrubbed from logs, transcripts, and telemetry events. Workspace `local-only` mode blocks outbound cloud inference at the orchestrator boundary.
+
+Licensed under the [MIT License](LICENSE).

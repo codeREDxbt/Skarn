@@ -1,25 +1,26 @@
 ## What
 
-<!-- What does this PR do? One paragraph. -->
+<!-- Brief summary of the change and why it is needed. -->
 
 ## Scope
 
-<!-- Which area does this touch: editor, workspace, terminal, git, LSP, AI,
-     workflows, decisions, installer, GPUI UI? -->
+<!-- Which area(s) does this touch: apps/skarn-gpui, skarn-runtime, skarn-ai,
+     skarn-decision, skarn-git, skarn-lsp, skarn-workflow, assets/brand, installer, CI? -->
 
-## Gate
+## Verification Gates
 
 - [ ] `cargo deny check`
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- [ ] `cargo test --workspace --locked`
+- [ ] `cargo clippy --workspace --all-targets --locked --target-dir target -j 2 -- -D warnings`
+- [ ] `cargo test -p skarn-gpui --locked --target-dir target -j 2`
+- [ ] `node .agents/skills/skarn-decision-invariants/scripts/check-decision-hygiene.mjs` & `node .agents/skills/skarn-supply-chain-gate/scripts/check-legacy-refs.mjs --strict`
 
-## Design
+## Invariants
 
-- [ ] Colors, fonts, spacing, and radii come from the Studio v3 design tokens in
-      `apps/skarn-gpui/src/theme.rs` (no hardcoded visual values)
-- [ ] No secrets in files or logs (the API key lives in the OS keyring only)
+- [ ] Colors, fonts, radii, and motion follow Studio v3 Craft tokens (`apps/skarn-gpui/src/theme.rs`, `reduce_motion` respected)
+- [ ] Any background Windows child process sets `CREATE_NO_WINDOW` (no console flash)
+- [ ] No secrets, tokens, or `.env` files committed
 
 ## Notes for the reviewer
 
-<!-- Risks, follow-ups, and anything intentionally left out of scope. -->
+<!-- Risks, screenshots (Basalt Dark / Alabaster Daylight if UI changed), and intentional non-goals. -->
