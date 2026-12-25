@@ -48,8 +48,8 @@ use crate::theme::{
     RADIUS_SM,
 };
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioButton,
-    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput, ThinkingOrbs,
+    icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
+    MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
 };
 
 actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
@@ -2663,9 +2663,11 @@ impl TranscriptView {
                                 t.ink_muted,
                             ))
                             .when(work.is_streaming, |el| {
-                                el.child(ThinkingOrbs::render(
-                                    format!("work-orbs-{turn_id}"),
-                                    t.pyrite,
+                                el.child(MonolithIndicator::render(
+                                    format!("work-monolith-{turn_id}"),
+                                    t,
+                                    16.0,
+                                    MonolithState::Working,
                                 ))
                             })
                             .when(!work.is_streaming, |el| {
@@ -3859,7 +3861,12 @@ impl TranscriptView {
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(t.ink_muted)
-                                .child(ThinkingOrbs::render(format!("footer-orbs-{id}"), t.pyrite))
+                                .child(MonolithIndicator::render(
+                                    format!("footer-monolith-{id}"),
+                                    t,
+                                    24.0,
+                                    MonolithState::Working,
+                                ))
                                 .child("Thinking…"),
                         )
                     })
@@ -4202,7 +4209,12 @@ impl TranscriptView {
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(t.ink_muted)
-                                .child(ThinkingOrbs::render(format!("turn-orbs-{id}"), t.pyrite))
+                                .child(MonolithIndicator::render(
+                                    format!("turn-monolith-{id}"),
+                                    t,
+                                    24.0,
+                                    MonolithState::Working,
+                                ))
                                 .child("Thinking…"),
                         )
                     })

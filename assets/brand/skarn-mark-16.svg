@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="16" height="16" fill="none">
+  <title>Skarn Studio — Optical Small Mark (16-24px)</title>
+  <!-- Dark cleavage channel core (transparent outside hex) -->
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#12110F"/>
+  <!-- Left basalt flat plane -->
+  <polygon points="29,5.75 8,18 8,46 29,58.25 29,47.26 36,43.26 36,37.74 22,29.74 22,17.26 29,13.26" fill="#34322E"/>
+  <!-- Right alabaster flat plane -->
+  <polygon points="35,5.75 56,18 56,46 35,58.25 35,50.74 42,46.74 42,34.26 28,26.26 28,20.74 35,16.74" fill="#EDEAE2"/>
+  <!-- Bolder pyrite S-vein for crisp HiDPI legibility at 16-24px -->
+  <polyline points="32,4 32,15 25,19 25,28 39,36 39,45 32,49 32,60" fill="none" stroke="#C9A24B" stroke-width="4" stroke-linejoin="miter" stroke-linecap="butt"/>
+</svg>

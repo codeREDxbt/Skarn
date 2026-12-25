@@ -1,25 +1,22 @@
 # icons — raster derivatives
 
-`selora-ide-mono.svg` is the hand-authored source mark. The raster <!-- skarn-allow-legacy-fixture -->
-derivatives are generated from it, never edited directly.
+Source-of-truth vector marks live in `assets/brand/`:
 
-Generated files (committed; regenerate with the script after any SVG change):
+- `assets/brand/skarn-mark.svg` — full 3-plane beveled Split Hexagonal Mineral Monolith (32–256px)
+- `assets/brand/skarn-mark-16.svg` — optical simplified small mark (16–24px)
+- `assets/brand/skarn-wordmark-dark.svg` / `skarn-wordmark-light.svg` — horizontal lockups
 
-- `skarn.ico` — Windows app icon (16/32/48 BMP + 256 PNG entries), used
-  by the installer (`installer/skarn.iss`) and available for the window
-  exe.
-- `skarn-256.png` — 256px raster.
-- `skarn-512.png` — 512px raster.
+Generated raster files (committed; regenerate after any brand SVG change):
 
-## How they are generated
+- `assets/icons/skarn.ico` — multi-resolution Windows icon (`16, 24, 32, 48, 64, 128, 256` px), used by `installer/skarn.iss`
+- `apps/skarn-gpui/assets/icons/icon.ico` — embedded Windows exe resource (`apps/skarn-gpui/build.rs`)
+- `apps/skarn-gpui/assets/icons/32x32.png`, `128x128.png`, `icon.png`
+- `assets/icons/wizard_large.bmp`, `assets/icons/wizard_small.bmp` — Inno Setup wizard art
 
-`generate_icons.py` (this directory) replicates the SVG's construction with
-Pillow on a 4x-supersampled canvas — no SVG rasterizer needed:
+## Regeneration
 
-```sh
+```powershell
 python assets/icons/generate_icons.py
 ```
 
-The IDE chrome itself does **not** import these rasters: the title-bar /
-splash / about instances of the mark are painted in code
-(`crates/skarn-ui/src/brand.rs`) per DESIGN_TOKENS.md §9.
+Inside the GPUI app itself, UI chrome uses native vector icons (`apps/skarn-gpui/src/ui/icons.rs`) and the pure-GPUI Cleavage Shear indicator (`apps/skarn-gpui/src/ui/primitives.rs`).

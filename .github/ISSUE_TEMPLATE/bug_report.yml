@@ -1,0 +1,69 @@
+name: Bug report
+description: Report a crash, visual defect, or unexpected behavior in Skarn.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please search existing issues first and omit any API keys, tokens, or `.env` contents from logs.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Clear description of the bug and what you expected instead.
+      placeholder: Expected..., actual...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal sequence to trigger the issue.
+      placeholder: |
+        1. Open...
+        2. Run...
+        3. Observe...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Skarn version
+      description: About dialog version or installer filename (e.g., Skarn-Setup-0.1.1.exe).
+      placeholder: 0.1.1
+    validations:
+      required: true
+  - type: dropdown
+    id: theme
+    attributes:
+      label: Active mineral theme
+      options:
+        - Basalt Dark
+        - Alabaster Daylight
+        - Cordierite Galaxy
+        - Not sure / N/A
+    validations:
+      required: false
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Output of `winver` (e.g., Windows 11 24H2 build 26100).
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / panic output
+      description: Console output, toast message, or error details (redact secrets first).
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots (optional)
+      description: Drag and drop screenshots or clips if this is a visual or layout issue.
+    validations:
+      required: false

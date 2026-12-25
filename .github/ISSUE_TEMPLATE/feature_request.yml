@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose a capability, workflow improvement, or design refinement for Skarn.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem this solves
+      description: Describe the workflow gap or friction you hit.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Skarn do, and where does it live (Agents Window, Editor, HUD, Settings, CLI)?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other designs you considered.
+    validations:
+      required: false
+  - type: textarea
+    id: craft_fit
+    attributes:
+      label: Studio v3 Craft & performance fit
+      description: How does this stay lean (pure Rust, matte mineral surfaces, zero unnecessary runtime deps)?
+    validations:
+      required: false

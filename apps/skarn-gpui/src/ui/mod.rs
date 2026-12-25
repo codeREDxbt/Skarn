@@ -9,6 +9,6 @@ pub use context_menu::register_context_menu_keybindings;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 pub use icons::{icon, StudioAssetSource, StudioIcon};
 pub use primitives::{
-    ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioModal,
-    StudioPopover, StudioTextInput, StudioToggleRow, ThinkingOrbs,
+    ButtonVariant, CalloutTone, MonolithIndicator, MonolithState, StudioButton, StudioCallout,
+    StudioEmptyState, StudioModal, StudioPopover, StudioTextInput, StudioToggleRow,
 };

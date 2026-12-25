@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 64" width="264" height="64" fill="none">
+  <title>Skarn</title>
+  <!-- Split Hexagonal Mineral Monolith mark (light theme lockup) -->
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#12110F"/>
+  <polygon points="29,5.75 8,18 8,46 29,58.25 29,47.26 36,43.26 36,37.74 22,29.74 22,17.26 29,13.26" fill="#383735"/>
+  <polygon points="8,18 17,23.25 17,40.75 8,46" fill="#24231F"/>
+  <polygon points="8,46 17,40.75 29,47.75 29,58.25" fill="#1C1B18"/>
+  <polygon points="35,5.75 56,18 56,46 35,58.25 35,50.74 42,46.74 42,34.26 28,26.26 28,20.74 35,16.74" fill="#EDEAE2"/>
+  <polygon points="56,18 47,23.25 47,40.75 56,46" fill="#D5D1C5"/>
+  <polygon points="32,5 30.55,14.16 23.55,18.16 23.55,28.84 37.55,36.84 37.55,44.16 30.55,48.16 32,59 33.45,49.84 40.45,45.84 40.45,35.16 26.45,27.16 26.45,19.84 33.45,15.84" fill="#C9A24B"/>
+  <!-- Hairline anchor only on light surfaces so the alabaster half reads cleanly on white -->
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="none" stroke="#1C1B18" stroke-width="1" stroke-opacity="0.28"/>
+  <!-- Bold geometric SKARN lettering (#1C1B18) -->
+  <g fill="#1C1B18">
+    <polygon points="72,17 99,17 99,23.5 79,23.5 79,28.5 99,28.5 99,47 72,47 72,40.5 92,40.5 92,35.5 72,35.5"/>
+    <polygon points="109,17 116,17 116,29.5 130.5,17 139.5,17 123.5,30.5 140,47 130.5,47 116,32.5 116,47 109,47"/>
+    <path fill-rule="evenodd" d="M158,17 L166,17 L180,47 L172,47 L169,40 L155,40 L152,47 L144,47 Z M162,24.5 L157.4,34.5 L166.6,34.5 Z"/>
+    <path fill-rule="evenodd" d="M188,17 L207,17 C213,17 216.5,20.5 216.5,26 C216.5,30.6 213.8,33.6 209.6,34.6 L217.5,47 L209.5,47 L202.5,35.2 L195,35.2 L195,47 L188,47 Z M195,23 L195,29.5 L205.8,29.5 C208.1,29.5 209.4,28.3 209.4,26.25 C209.4,24.2 208.1,23 205.8,23 Z"/>
+    <polygon points="225,17 232,17 248,36.5 248,17 255,17 255,47 248,47 232,27.5 232,47 225,47"/>
+  </g>
+</svg>
