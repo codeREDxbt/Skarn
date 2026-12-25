@@ -406,7 +406,7 @@ pub fn spawn_process(spec: &ServerSpec) -> Result<LaunchedServer, SkarnError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    skarn_core::apply_no_window(command.as_std_mut());
+    // `launch_command` applies `CREATE_NO_WINDOW` on Windows.
     let mut child = command.spawn().map_err(SkarnError::Io)?;
     let stdin = child
         .stdin
@@ -441,11 +441,13 @@ fn launch_command(program: &str, args: &[String]) -> tokio::process::Command {
         if is_batch_script(program) {
             let mut command = tokio::process::Command::new("cmd.exe");
             command.arg("/C").raw_arg(batch_command_line(program, args));
+            skarn_core::apply_no_window(command.as_std_mut());
             return command;
         }
     }
     let mut command = tokio::process::Command::new(program);
     command.args(args);
+    skarn_core::apply_no_window(command.as_std_mut());
     command
 }
 

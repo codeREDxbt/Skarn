@@ -6763,11 +6763,9 @@ impl RuntimeBridge {
         }
         self._toast_task = cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                skarn_runtime::async_rt::spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                })
-                .await
-                .ok();
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
                 let keep_going = this
                     .update(cx, |bridge, cx| {
                         if bridge.toasts.tick(std::time::Instant::now()) {
