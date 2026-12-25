@@ -113,6 +113,8 @@ Filename: "{app}\Skarn.exe"; Description: "{cm:LaunchProgram,Skarn}"; Flags: now
 [InstallDelete]
 Type: files; Name: "{app}\{#LegacyDesktopExe}"
 Type: files; Name: "{app}\{#LegacyTauriExe}"
+Type: files; Name: "{app}\skarn-gpui.exe"
+Type: files; Name: "{app}\skarn-gpui.exe.sha256"
 Type: files; Name: "{app}\{#LegacyIconFile}"
 Type: files; Name: "{userappdata}\Microsoft\Windows\Start Menu\Programs\{#LegacyStartMenuLnk}"
 

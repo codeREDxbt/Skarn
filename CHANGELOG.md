@@ -3,14 +3,30 @@
 All notable changes to Skarn are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/) and semantic versioning.
 
-## [0.1.1] - 2026-12-23
+## [0.1.1] - 2026-12-25
 
-Native GPUI polish, harness reliability, and CI/release hygiene update
+Native GPUI polish, virtualized streaming, rich composer ergonomics, brand
+refinements, harness reliability, and Windows packaging/release hygiene update
 (`Skarn.exe` / `Skarn-Setup-0.1.1.exe`). Auto-update checks remain disabled
 (`UPDATES_ENABLED = false`) pending release signing configuration.
 
 ### Added
 
+- **Per-Block Virtualized Streaming (`68b3af3`, `45db50f`, `fa48f94`, `4ab57e1`, `03908aa`)**:
+  Added `FollowMode::Tail` anchoring, 50ms coalesced streaming with pending
+  delta preservation and observer guards, `MarkdownBlockCache` block
+  memoization, clickable wrapped workspace file chips, and a 3-state live
+  thinking toggle.
+- **Smart Rich Composer (`68b3af3`)**: Added live Markdown styling,
+  auto-fencing with 1-keystroke `Ctrl+Z` revert, and large-paste snippet chips.
+- **Native Multi-Block Text Selection (`03908aa`)**: Added native multi-block
+  I-Beam text selection with clipboard copy across live streaming output.
+- **Composer Workspace HUD & Active Task Peek (`03908aa`, `7011010`)**: Added
+  the Composer Workspace HUD and Active Task Peek popovers (V1) alongside an
+  auto-opening animated Tasks inspector tab.
+- **Split Hexagonal Mineral Monolith Brand & Indicator (`b0b8ab4`)**: Added the
+  Split Hexagonal Mineral Monolith brand mark (SVG/PNG/ICO/BMP assets) and the
+  pure-GPUI vector Cleavage Shear thinking indicator (`MonolithIndicator`).
 - **Workspace Lifecycle & Right Inspector (`be7ed35`)**: Added Scratch mode,
   verbatim `\\?\` path cleanup, and a multi-tab Right Inspector with live
   subagent observability.
@@ -31,20 +47,32 @@ Native GPUI polish, harness reliability, and CI/release hygiene update
 
 ### Fixed
 
+- **Settings & Primitive Zero-Overflow Hardening (`0f29113`, `68b3af3`)**:
+  Hardened Settings layouts, composer/input fields, and shared UI primitives
+  for zero overflow across all 3 mineral themes.
 - **Harness SSE & Final-Answer Visibility (`bec2c7c`)**: Hardened SSE tool
   assembly, decoupled interactive user questions from blocking turns, and kept
   final answers visible.
-- **Composer & Input Overflow (`0f29113`)**: Fixed composer and input overflow
-  clipping.
+- **Streaming Stability & Scroll Wobble (`45db50f`, `fa48f94`)**: Eliminated
+  coalesced streaming stalls and thinking/streaming scroll wobble, and fixed
+  turn timer accounting.
 - **Windows Console Flash Suppression (`1f7bd23`)**: Applied
-  `CREATE_NO_WINDOW` across background child processes on Windows.
+  `CREATE_NO_WINDOW` across background child processes on Windows, and moved
+  the guard directly into `skarn-lsp`'s `launch_command` during the release
+  subprocess audit.
 - **Dependency Security Fix (`RUSTSEC-2026-0706`)**: Upgraded `git2` from
-  `0.21.0` to `0.22` to resolve the unsound advisory in
+  `0.21.0` to `0.22.0` to resolve the unsound advisory in
   `DiffBinaryFile::data()`.
 
 ### Changed
 
-- **Release Workflow Action Hygiene**: Updated `actions/checkout`,
+- **Windows Packaging & Release Hygiene (`installer/skarn.iss`, `apps/skarn-gpui/build.rs`)**:
+  Embedded Windows `VERSIONINFO` metadata (`FileVersion`, `ProductVersion`,
+  `ProductName = "Skarn Studio"`, `FileDescription = "Skarn Studio"`,
+  `OriginalFilename = "Skarn.exe"`) sourced from `CARGO_PKG_VERSION`, and added
+  `{app}\skarn-gpui.exe` and `{app}\skarn-gpui.exe.sha256` to `[InstallDelete]`
+  to clean up stale filenames on upgrade.
+- **Release Workflow Action Hygiene (`7a03d2a`)**: Updated `actions/checkout`,
   `Swatinem/rust-cache`, and `actions/upload-artifact` in
   `.github/workflows/release.yml` to Node 24-compatible versions matching
   `ci.yml` and `build-preview.yml` (`@v6`, `@v2`, `@v7`).
