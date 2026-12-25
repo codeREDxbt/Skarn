@@ -9,19 +9,25 @@
 //!   - Compact Context Window Indicator (`tabular-nums` percentage + clickable
 //!     breakdown popover with 1-click `Compact context`)
 
+use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use gpui::{
-    actions, anchored, deferred, div, fill, img, point, prelude::*, px, relative, size, Anchor,
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, Font,
-    FontStyle, FontWeight, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, PathPromptOptions, Pixels, Point, Render,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, anchored, deferred, div, ease_in_out, fill, img, point, prelude::*, px, relative,
+    size, Anchor, Animation, AnimationExt, App, Bounds, ClipboardEntry, ClipboardItem, Context,
+    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PaintQuad, PathPromptOptions, Pixels, Point, Render, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use skarn_protocol::{
     AgentModeDto, MentionCandidateDto, MentionEntryKindDto, ReasoningKindDto, SkillSourceDto,
+    TodoDto, TodoStatusDto,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -30,9 +36,11 @@ use crate::image_attachments::{
     PendingImageAttachment, MAX_IMAGES_PER_MESSAGE,
 };
 use crate::image_preview_window::open_image_preview_window;
+use crate::inspector_pane::render_todo_row;
 use crate::markdown::{syntax_color, tokenize_code_line};
 use crate::runtime_bridge::{
-    format_compact_tokens, visible_reasoning_levels, ComposerWorkMode, ContextTone, RuntimeBridge,
+    format_compact_tokens, visible_reasoning_levels, ComposerWorkMode, ContextTone, InspectorTab,
+    RuntimeBridge,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
@@ -40,8 +48,8 @@ use crate::theme::{
 };
 use crate::toasts::ToastTone;
 use crate::ui::{
-    icon, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu,
-    StudioIcon, StudioPopover,
+    context_menu::reveal_in_file_explorer, icon, CalloutTone, ContextMenuEntry, ContextMenuItem,
+    StudioCallout, StudioContextMenu, StudioIcon,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -744,7 +752,7 @@ pub fn register_keybindings(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePopover {
     Model,
     Reasoning,
@@ -752,7 +760,128 @@ enum ActivePopover {
     Mention,
     Slash,
     Workspace,
+    Tasks,
     PermissionMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DetectedEditor {
+    label: &'static str,
+    bin: &'static str,
+}
+
+fn find_executable_on_path(stem: &str) -> Option<&'static str> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: &[&str] = if cfg!(windows) {
+        match stem {
+            "code" => &["code.cmd", "code.exe", "code"],
+            "cursor" => &["cursor.cmd", "cursor.exe", "cursor"],
+            _ => &[],
+        }
+    } else {
+        match stem {
+            "code" => &["code"],
+            "cursor" => &["cursor"],
+            _ => &[],
+        }
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(match stem {
+                    "code" => {
+                        if cfg!(windows) {
+                            "code.cmd"
+                        } else {
+                            "code"
+                        }
+                    }
+                    "cursor" => {
+                        if cfg!(windows) {
+                            "cursor.cmd"
+                        } else {
+                            "cursor"
+                        }
+                    }
+                    _ => return None,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn detected_external_editors() -> &'static [DetectedEditor] {
+    static DETECTED: OnceLock<Vec<DetectedEditor>> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            if let Some(bin) = find_executable_on_path("code") {
+                out.push(DetectedEditor {
+                    label: "Open in VS Code",
+                    bin,
+                });
+            }
+            if let Some(bin) = find_executable_on_path("cursor") {
+                out.push(DetectedEditor {
+                    label: "Open in Cursor",
+                    bin,
+                });
+            }
+            out
+        })
+        .as_slice()
+}
+
+fn spawn_external_editor(bin: &str, workspace_root: &str) {
+    let clean = skarn_fs::strip_verbatim_prefix(workspace_root).into_owned();
+    let _ = skarn_core::hidden_std_command(bin).arg(clean).spawn();
+}
+
+struct ActiveTodoSummary {
+    completed: usize,
+    total: usize,
+    has_in_progress: bool,
+    all_completed: bool,
+    active_title: Option<String>,
+}
+
+fn summarize_todos(todos: &[TodoDto]) -> ActiveTodoSummary {
+    let total = todos.len();
+    let completed = todos
+        .iter()
+        .filter(|td| td.status == TodoStatusDto::Completed)
+        .count();
+    let in_progress = todos
+        .iter()
+        .find(|td| td.status == TodoStatusDto::InProgress);
+    let has_in_progress = in_progress.is_some();
+    let all_completed = total > 0 && completed == total;
+    let active_title = in_progress
+        .map(|td| td.title.clone())
+        .or_else(|| {
+            todos
+                .iter()
+                .find(|td| {
+                    td.status == TodoStatusDto::Pending || td.status == TodoStatusDto::Blocked
+                })
+                .map(|td| td.title.clone())
+        })
+        .or_else(|| {
+            if all_completed {
+                Some("All tasks completed".to_string())
+            } else {
+                None
+            }
+        });
+    ActiveTodoSummary {
+        completed,
+        total,
+        has_in_progress,
+        all_completed,
+        active_title,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -904,6 +1033,18 @@ pub struct ComposerFooterBounds {
     pub send: Option<Bounds<Pixels>>,
 }
 
+/// Recorded micro-bar and floating HUD popover bounds for headless tests.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct ComposerHudBounds {
+    pub strip: Option<Bounds<Pixels>>,
+    pub workspace_pill: Option<Bounds<Pixels>>,
+    pub diff_pill: Option<Bounds<Pixels>>,
+    pub tasks_pill: Option<Bounds<Pixels>>,
+    pub workspace_popover: Option<Bounds<Pixels>>,
+    pub tasks_popover: Option<Bounds<Pixels>>,
+}
+
 pub struct ComposerView {
     bridge: Entity<RuntimeBridge>,
     focus_handle: FocusHandle,
@@ -923,6 +1064,9 @@ pub struct ComposerView {
     is_selecting: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
     active_popover: Option<ActivePopover>,
+    workspace_launch_menu_open: bool,
+    ws_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     mention_range: Option<Range<usize>>,
     mention_query: String,
     mention_items: Vec<MentionCandidateDto>,
@@ -939,6 +1083,8 @@ pub struct ComposerView {
     last_observer_key: u64,
     #[cfg(test)]
     pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
+    #[cfg(test)]
+    pub last_hud_bounds: std::rc::Rc<std::cell::RefCell<ComposerHudBounds>>,
 }
 
 impl ComposerView {
@@ -1000,6 +1146,9 @@ impl ComposerView {
             is_selecting: false,
             context_menu: None,
             active_popover: None,
+            workspace_launch_menu_open: false,
+            ws_pill_bounds: Rc::new(Cell::new(None)),
+            tasks_pill_bounds: Rc::new(Cell::new(None)),
             mention_range: None,
             mention_query: String::new(),
             mention_items: Vec::new(),
@@ -1018,6 +1167,10 @@ impl ComposerView {
             last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
                 ComposerFooterBounds::default(),
             )),
+            #[cfg(test)]
+            last_hud_bounds: std::rc::Rc::new(
+                std::cell::RefCell::new(ComposerHudBounds::default()),
+            ),
         }
     }
 
@@ -1937,6 +2090,8 @@ impl ComposerView {
     fn cancel_turn(&mut self, _: &CancelTurn, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_popover.is_some() {
             self.active_popover = None;
+            self.workspace_launch_menu_open = false;
+            self.pending_trust_prompt_mode = None;
             cx.notify();
             return;
         }
@@ -2885,162 +3040,775 @@ impl ComposerView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_project, badge_label, recent, active_trusted) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.active_project(),
-                    b.workspace_badge_label(),
-                    b.recent_workspace_entries(),
-                    b.is_active_workspace_trusted(),
-                )
-            });
+        let (
+            active_project,
+            recent,
+            active_trusted,
+            diff_stats,
+            todos,
+            is_streaming,
+            inspector_open,
+            inspector_tab,
+        ) = self.bridge.read_with(cx, |b, _| {
+            let todos = b
+                .active_session()
+                .map(|s| s.todos.clone())
+                .unwrap_or_default();
+            (
+                b.active_project(),
+                b.recent_workspace_entries(),
+                b.is_active_workspace_trusted(),
+                b.git_diff_stats,
+                todos,
+                b.is_active_turn_running(),
+                b.inspector_open,
+                b.inspector_tab,
+            )
+        });
+
         let is_scratch = active_project.is_none();
         let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
-        let open = self.active_popover == Some(ActivePopover::Workspace);
+        let ws_open = self.active_popover == Some(ActivePopover::Workspace);
+        let tasks_open = self.active_popover == Some(ActivePopover::Tasks);
+        let launch_open = self.workspace_launch_menu_open;
+        let tasks_inspector_open = inspector_open && inspector_tab == InspectorTab::Tasks;
+        let has_todos = !todos.is_empty();
+        let todo_summary = summarize_todos(&todos);
+
+        let ws_pill_label = match &active_project {
+            Some(proj) => match proj.branch.as_deref().filter(|b| !b.is_empty()) {
+                Some(branch) => format!("{} · {branch}", proj.name),
+                None => proj.name.clone(),
+            },
+            None => "Scratch".to_string(),
+        };
+
+        let ws_pill_sink = self.ws_pill_bounds.clone();
+        let ws_pill_out_check = self.ws_pill_bounds.clone();
+        let tasks_pill_sink = self.tasks_pill_bounds.clone();
+        let tasks_pill_out_check = self.tasks_pill_bounds.clone();
+
+        #[cfg(test)]
+        {
+            let mut hb = self.last_hud_bounds.borrow_mut();
+            hb.workspace_popover = None;
+            hb.tasks_popover = None;
+            hb.diff_pill = None;
+            hb.tasks_pill = None;
+        }
+        #[cfg(test)]
+        let hud_strip_sink = self.last_hud_bounds.clone();
+        #[cfg(test)]
+        let hud_ws_pill_sink = self.last_hud_bounds.clone();
+        #[cfg(test)]
+        let hud_diff_pill_sink = self.last_hud_bounds.clone();
+        #[cfg(test)]
+        let hud_tasks_pill_sink = self.last_hud_bounds.clone();
+        #[cfg(test)]
+        let hud_ws_pop_sink = self.last_hud_bounds.clone();
+        #[cfg(test)]
+        let hud_tasks_pop_sink = self.last_hud_bounds.clone();
+
+        let show_diff_pill = !is_scratch && diff_stats.is_dirty();
+        let external_editors = detected_external_editors();
+
+        // Compact pill status dot/icon for Active Task Peek Pill
+        let task_pill_indicator = if todo_summary.all_completed {
+            icon(StudioIcon::Check, 10.5, t.ok).into_any_element()
+        } else if todo_summary.has_in_progress && is_streaming {
+            let dot_id = SharedString::from("composer-task-pill-pulse");
+            div()
+                .w(px(8.0))
+                .h(px(8.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id(dot_id.clone())
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(t.pyrite)
+                        .with_animation(
+                            dot_id,
+                            Animation::new(Duration::from_millis(1200))
+                                .repeat_synced()
+                                .with_easing(ease_in_out),
+                            |el, delta| {
+                                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                                let sz = 4.5 + 1.8 * wave;
+                                el.w(px(sz)).h(px(sz)).opacity(0.4 + 0.6 * wave)
+                            },
+                        ),
+                )
+                .into_any_element()
+        } else if todo_summary.has_in_progress {
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(t.warn.alpha(0.85))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(5.5))
+                .h(px(5.5))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(t.ink_muted.alpha(0.75))
+                .into_any_element()
+        };
 
         div()
             .id("composer-grounding-strip")
             .relative()
             .w_full()
             .min_w_0()
+            .h(px(26.0))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .pb(px(4.0))
+            .when(cfg!(test), |el| {
+                #[cfg(test)]
+                {
+                    el.child(
+                        gpui::canvas(
+                            move |b, _, _| {
+                                hud_strip_sink.borrow_mut().strip = Some(b);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                }
+                #[cfg(not(test))]
+                {
+                    el
+                }
+            })
+            // Left cluster: Workspace & Branch pill + Live Working-Tree Diff pill
             .child(
                 div()
-                    .id("composer-workspace-badge")
-                    .max_w(px(320.0))
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(if open { t.elevated } else { t.surface })
-                    .border_1()
-                    .border_color(if open { t.pyrite } else { t.grid_minor })
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_popover =
-                            if this.active_popover == Some(ActivePopover::Workspace) {
-                                None
-                            } else {
-                                Some(ActivePopover::Workspace)
-                            };
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if is_git_repo {
-                            StudioIcon::GitBranch
-                        } else {
-                            StudioIcon::Folder
-                        },
-                        11.0,
-                        if is_scratch { t.ink_muted } else { t.pyrite },
-                    ))
+                    .min_w_0()
+                    .overflow_hidden()
+                    // 1. Workspace & Branch Pill
                     .child(
                         div()
-                            .truncate()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.5))
-                            .text_color(if is_scratch {
-                                t.ink_muted
-                            } else {
-                                t.ink_secondary
-                            })
-                            .child(badge_label),
-                    )
-                    .child(icon(
-                        if open {
-                            StudioIcon::ChevronDown
-                        } else {
-                            StudioIcon::ChevronUp
-                        },
-                        9.5,
-                        t.ink_muted,
-                    )),
-            )
-            .when(open, |strip| {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if this.active_popover == Some(ActivePopover::Workspace) {
-                            this.active_popover = None;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("composer-ws-open-folder")
-                            .h(px(28.0))
-                            .px(px(8.0))
+                            .id("composer-workspace-badge")
+                            .relative()
+                            .max_w(px(240.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .h(px(22.0))
+                            .px(px(7.0))
                             .rounded(px(RADIUS_SM))
-                            .hover(|s| s.bg(t.surface_hover))
+                            .bg(if ws_open { t.elevated } else { t.surface })
+                            .border_1()
+                            .border_color(if ws_open { t.pyrite } else { t.grid_minor })
+                            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_popover = None;
-                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                            .gap(px(5.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.workspace_launch_menu_open = false;
+                                if this.active_popover == Some(ActivePopover::Workspace) {
+                                    this.active_popover = None;
+                                } else {
+                                    this.active_popover = Some(ActivePopover::Workspace);
+                                    window.focus(&this.focus_handle, cx);
+                                }
                                 cx.notify();
                             }))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(t.ink_bright)
-                                    .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
-                                    .child("Open Folder…"),
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        ws_pill_sink.set(Some(b));
+                                        #[cfg(test)]
+                                        {
+                                            hud_ws_pill_sink.borrow_mut().workspace_pill = Some(b);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
                             )
+                            .child(icon(
+                                if is_git_repo {
+                                    StudioIcon::GitBranch
+                                } else {
+                                    StudioIcon::Folder
+                                },
+                                11.0,
+                                if is_scratch { t.ink_muted } else { t.pyrite },
+                            ))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(t.ink_muted)
-                                    .child("Ctrl+Shift+O"),
-                            ),
+                                    .text_size(px(10.5))
+                                    .text_color(if is_scratch {
+                                        t.ink_muted
+                                    } else {
+                                        t.ink_secondary
+                                    })
+                                    .child(ws_pill_label),
+                            )
+                            .child(icon(
+                                if ws_open {
+                                    StudioIcon::ChevronUp
+                                } else {
+                                    StudioIcon::ChevronDown
+                                },
+                                9.5,
+                                t.ink_muted,
+                            )),
                     )
-                    .when(is_git_repo, |col| {
-                        col.child(
+                    // 2. Live Working-Tree Diff Pill (+A -D)
+                    .when(show_diff_pill, |left| {
+                        left.child(
                             div()
-                                .id("composer-ws-new-worktree")
-                                .h(px(26.0))
-                                .px(px(8.0))
+                                .id("composer-diff-pill")
+                                .relative()
+                                .h(px(22.0))
+                                .px(px(6.0))
                                 .rounded(px(RADIUS_SM))
-                                .hover(|s| s.bg(t.surface_hover))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.5))
-                                .text_color(t.ink_primary)
+                                .gap(px(4.0))
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_popover = None;
-                                    this.bridge
-                                        .update(cx, |b, cx| b.new_session_in_worktree(cx));
+                                    this.workspace_launch_menu_open = false;
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.set_inspector_tab(InspectorTab::Changes, cx);
+                                    });
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::GitBranch, 11.5, t.ink_secondary))
-                                .child("New Session in Worktree"),
+                                .when(cfg!(test), |el| {
+                                    #[cfg(test)]
+                                    {
+                                        el.child(
+                                            gpui::canvas(
+                                                move |b, _, _| {
+                                                    hud_diff_pill_sink.borrow_mut().diff_pill =
+                                                        Some(b);
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full(),
+                                        )
+                                    }
+                                    #[cfg(not(test))]
+                                    {
+                                        el
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .text_color(t.ok)
+                                        .child(format!("+{}", diff_stats.additions)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.err)
+                                        .child(format!("-{}", diff_stats.deletions)),
+                                ),
                         )
+                    }),
+            )
+            // 3. Right cluster: Active Task Peek Pill
+            .when(has_todos, |strip| {
+                let count_label = format!("{}/{}", todo_summary.completed, todo_summary.total);
+                let step_label = (!tasks_inspector_open)
+                    .then(|| todo_summary.active_title.clone())
+                    .flatten();
+                strip.child(
+                    div()
+                        .id("composer-task-peek-pill")
+                        .debug_selector(|| "composer-task-peek-pill".into())
+                        .relative()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .max_w(if tasks_inspector_open {
+                            px(96.0)
+                        } else {
+                            px(280.0)
+                        })
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(if tasks_open { t.elevated } else { t.surface })
+                        .border_1()
+                        .border_color(if tasks_open { t.pyrite } else { t.grid_minor })
+                        .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.workspace_launch_menu_open = false;
+                            if this.active_popover == Some(ActivePopover::Tasks) {
+                                this.active_popover = None;
+                            } else {
+                                this.active_popover = Some(ActivePopover::Tasks);
+                                window.focus(&this.focus_handle, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            gpui::canvas(
+                                move |b, _, _| {
+                                    tasks_pill_sink.set(Some(b));
+                                    #[cfg(test)]
+                                    {
+                                        hud_tasks_pill_sink.borrow_mut().tasks_pill = Some(b);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
+                        .child(task_pill_indicator)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.0))
+                                .text_color(if todo_summary.all_completed {
+                                    t.ok
+                                } else {
+                                    t.ink_secondary
+                                })
+                                .child(count_label),
+                        )
+                        .when_some(step_label, |pill, title| {
+                            pill.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if todo_summary.has_in_progress && is_streaming {
+                                        t.ink_bright
+                                    } else {
+                                        t.ink_muted
+                                    })
+                                    .child(format!("· {title}")),
+                            )
+                        })
+                        .child(icon(
+                            if tasks_open {
+                                StudioIcon::ChevronUp
+                            } else {
+                                StudioIcon::ChevronDown
+                            },
+                            9.5,
+                            t.ink_muted,
+                        )),
+                )
+            })
+            // Workspace & Run Popover (296px, click-only, viewport-clamped)
+            .when(ws_open, |strip| {
+                let active_root = active_project
+                    .as_ref()
+                    .map(|p| p.root.clone())
+                    .unwrap_or_default();
+                let clean_root = skarn_fs::strip_verbatim_prefix(&active_root).into_owned();
+                let branch_label = if !is_git_repo {
+                    "No git repository".to_string()
+                } else {
+                    active_project
+                        .as_ref()
+                        .and_then(|p| p.branch.clone())
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| "Detached HEAD".to_string())
+                };
+                let pct = if todo_summary.total > 0 {
+                    ((todo_summary.completed as f32) / (todo_summary.total as f32)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                let ws_root_for_explorer = clean_root.clone();
+                let ws_root_for_explorer_sub = clean_root.clone();
+                let ws_root_for_copy = clean_root.clone();
+                let trust_root = active_root.clone();
+
+                let body = div()
+                    .id("composer-workspace-popover")
+                    .relative()
+                    .w(px(296.0))
+                    .max_w_full()
+                    .p(px(6.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_major)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
                     })
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if let Some(b) = ws_pill_out_check.get() {
+                            if b.contains(&ev.position) {
+                                return;
+                            }
+                        }
+                        if this.active_popover == Some(ActivePopover::Workspace) {
+                            this.active_popover = None;
+                            this.workspace_launch_menu_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .when(cfg!(test), |el| {
+                        #[cfg(test)]
+                        {
+                            el.child(
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        hud_ws_pop_sink.borrow_mut().workspace_popover = Some(b);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            el
+                        }
+                    })
+                    // Zone 1 — Workspace Header & Quick Launch
                     .when(!is_scratch, |col| {
-                        let active_root = active_project
+                        let proj_name = active_project
                             .as_ref()
-                            .map(|p| p.root.clone())
+                            .map(|p| p.name.clone())
                             .unwrap_or_default();
                         col.child(
                             div()
-                                .id("composer-ws-trust-toggle")
+                                .px(px(6.0))
+                                .py(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.surface)
+                                                .border_1()
+                                                .border_color(t.grid_minor)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(StudioIcon::Monitor, 12.5, t.pyrite)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.ink_bright)
+                                                        .child(proj_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.ink_muted)
+                                                        .child("Local checkout"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("composer-ws-trust-toggle")
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .rounded(px(RADIUS_2))
+                                        .bg(if active_trusted {
+                                            t.ok_well
+                                        } else {
+                                            t.warn_well
+                                        })
+                                        .border_1()
+                                        .border_color(if active_trusted {
+                                            t.ok.alpha(0.4)
+                                        } else {
+                                            t.warn.alpha(0.55)
+                                        })
+                                        .hover(|s| s.opacity(0.88))
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if active_trusted { t.ok } else { t.warn })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| {
+                                                if active_trusted {
+                                                    b.revoke_workspace_trust_path(&trust_root, cx);
+                                                } else {
+                                                    b.trust_workspace_path(&trust_root, cx);
+                                                }
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if active_trusted {
+                                                StudioIcon::Shield
+                                            } else {
+                                                StudioIcon::Warning
+                                            },
+                                            10.0,
+                                            if active_trusted { t.ok } else { t.warn },
+                                        ))
+                                        .child(if active_trusted {
+                                            "Trusted"
+                                        } else {
+                                            "Untrusted"
+                                        }),
+                                ),
+                        )
+                        // Split row: Open in File Explorer | Chevron sub-picker
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .h(px(28.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("composer-ws-open-explorer")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .px(px(8.0))
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.5))
+                                        .text_color(t.ink_primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            reveal_in_file_explorer(Path::new(
+                                                &ws_root_for_explorer,
+                                            ));
+                                            this.active_popover = None;
+                                            this.workspace_launch_menu_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(StudioIcon::Folder, 12.0, t.ink_secondary))
+                                        .child(div().truncate().child("Open in File Explorer")),
+                                )
+                                .child(div().w(px(1.0)).h_full().bg(t.grid_minor))
+                                .child(
+                                    div()
+                                        .id("composer-ws-launch-chevron")
+                                        .w(px(26.0))
+                                        .h_full()
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_launch_menu_open =
+                                                !this.workspace_launch_menu_open;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if launch_open {
+                                                StudioIcon::ChevronUp
+                                            } else {
+                                                StudioIcon::ChevronDown
+                                            },
+                                            10.5,
+                                            t.ink_muted,
+                                        )),
+                                ),
+                        )
+                        // Expanded launcher sub-picker
+                        .when(launch_open, |sub| {
+                            sub.child(
+                                div()
+                                    .id("composer-ws-launch-subpicker")
+                                    .mt(px(2.0))
+                                    .p(px(3.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.faint)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .id("composer-ws-sub-explorer")
+                                            .h(px(25.0))
+                                            .px(px(7.0))
+                                            .rounded(px(RADIUS_2))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                reveal_in_file_explorer(Path::new(
+                                                    &ws_root_for_explorer_sub,
+                                                ));
+                                                this.active_popover = None;
+                                                this.workspace_launch_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
+                                            .child("Open in File Explorer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-ws-sub-terminal")
+                                            .h(px(25.0))
+                                            .px(px(7.0))
+                                            .rounded(px(RADIUS_2))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_primary)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_popover = None;
+                                                this.workspace_launch_menu_open = false;
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.open_agents_terminal_drawer(cx);
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(StudioIcon::Terminal, 11.0, t.ink_muted))
+                                            .child("Open in Integrated Terminal"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-ws-sub-copy-path")
+                                            .h(px(25.0))
+                                            .px(px(7.0))
+                                            .rounded(px(RADIUS_2))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    ws_root_for_copy.clone(),
+                                                ));
+                                                this.active_popover = None;
+                                                this.workspace_launch_menu_open = false;
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.push_toast(
+                                                        ToastTone::Ok,
+                                                        "Workspace path copied",
+                                                        Some(ws_root_for_copy.clone()),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(StudioIcon::Copy, 11.0, t.ink_muted))
+                                            .child("Copy Workspace Path"),
+                                    )
+                                    .children(external_editors.iter().enumerate().map(
+                                        |(idx, ed)| {
+                                            let ed_bin = ed.bin;
+                                            let ed_root = clean_root.clone();
+                                            div()
+                                                .id(("composer-ws-sub-editor", idx))
+                                                .h(px(25.0))
+                                                .px(px(7.0))
+                                                .rounded(px(RADIUS_2))
+                                                .hover(|s| s.bg(t.surface_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(px(11.0))
+                                                .text_color(t.ink_primary)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    spawn_external_editor(ed_bin, &ed_root);
+                                                    this.active_popover = None;
+                                                    this.workspace_launch_menu_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(StudioIcon::Code, 11.0, t.ink_muted))
+                                                .child(ed.label)
+                                        },
+                                    )),
+                            )
+                        })
+                        // Workflows / + Add project script entry point
+                        .child(
+                            div()
+                                .id("composer-ws-workflows")
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .rounded(px(RADIUS_SM))
@@ -3050,14 +3818,11 @@ impl ComposerView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_popover = None;
+                                    this.workspace_launch_menu_open = false;
                                     this.bridge.update(cx, |b, cx| {
-                                        if active_trusted {
-                                            b.revoke_workspace_trust_path(&active_root, cx);
-                                        } else {
-                                            b.trust_workspace_path(&active_root, cx);
-                                        }
+                                        b.open_agents_workflows_drawer(cx);
                                     });
                                     cx.notify();
                                 }))
@@ -3067,54 +3832,348 @@ impl ComposerView {
                                         .items_center()
                                         .gap(px(6.0))
                                         .text_size(px(11.5))
-                                        .text_color(if active_trusted { t.ok } else { t.warn })
-                                        .child(icon(
-                                            if active_trusted {
-                                                StudioIcon::Shield
-                                            } else {
-                                                StudioIcon::Warning
-                                            },
-                                            11.5,
-                                            if active_trusted { t.ok } else { t.warn },
-                                        ))
-                                        .child(if active_trusted {
-                                            "Trusted"
-                                        } else {
-                                            "Untrusted — Trust…"
-                                        }),
+                                        .text_color(t.ink_primary)
+                                        .child(icon(StudioIcon::Plus, 11.5, t.ink_muted))
+                                        .child("Add project script"),
                                 )
                                 .child(
                                     div()
                                         .font_family(FONT_MONO)
                                         .text_size(px(9.5))
                                         .text_color(t.ink_muted)
-                                        .child(if active_trusted { "Revoke" } else { "Grant" }),
+                                        .child("Workflows"),
                                 ),
                         )
                     })
+                    // Scratch mode quick Open Folder action
+                    .when(is_scratch, |col| {
+                        col.child(
+                            div()
+                                .id("composer-ws-open-folder")
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_popover = None;
+                                    this.workspace_launch_menu_open = false;
+                                    this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(12.0))
+                                        .text_color(t.ink_bright)
+                                        .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
+                                        .child("Open Folder…"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(t.ink_muted)
+                                        .child("Ctrl+Shift+O"),
+                                ),
+                        )
+                    })
+                    // Zone 2 — Git & Live Diff
+                    .when(!is_scratch, |col| {
+                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(
+                                        StudioIcon::GitBranch,
+                                        11.5,
+                                        if is_git_repo {
+                                            t.ink_secondary
+                                        } else {
+                                            t.ink_disabled
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .text_color(if is_git_repo {
+                                                t.ink_primary
+                                            } else {
+                                                t.ink_muted
+                                            })
+                                            .child(branch_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-ws-changes-row")
+                                    .debug_selector(|| "composer-ws-changes-row".into())
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        this.workspace_launch_menu_open = false;
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.set_inspector_tab(InspectorTab::Changes, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(t.ink_primary)
+                                            .child(icon(StudioIcon::Diff, 11.5, t.ink_secondary))
+                                            .child("Changes"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .font_family(FONT_MONO)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(10.0))
+                                            .when(diff_stats.files > 0, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_color(t.ink_muted)
+                                                        .child(format!("{}f", diff_stats.files)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_color(if diff_stats.additions > 0 {
+                                                        t.ok
+                                                    } else {
+                                                        t.ink_disabled
+                                                    })
+                                                    .child(format!("+{}", diff_stats.additions)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(if diff_stats.deletions > 0 {
+                                                        t.err
+                                                    } else {
+                                                        t.ink_disabled
+                                                    })
+                                                    .child(format!("-{}", diff_stats.deletions)),
+                                            ),
+                                    ),
+                            )
+                    })
+                    // Zone 3 — Compact Tasks Summary (shown only when todos.len() > 0)
+                    .when(has_todos, |col| {
+                        let summary_step = todo_summary
+                            .active_title
+                            .clone()
+                            .unwrap_or_else(|| "Tasks".to_string());
+                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .id("composer-ws-tasks-summary")
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workspace_launch_menu_open = false;
+                                        this.active_popover = Some(ActivePopover::Tasks);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.ink_muted)
+                                                    .child("TASKS"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .font_features(tabular_nums())
+                                                    .text_size(px(10.0))
+                                                    .text_color(if todo_summary.all_completed {
+                                                        t.ok
+                                                    } else {
+                                                        t.ink_secondary
+                                                    })
+                                                    .child(format!(
+                                                        "{}/{}",
+                                                        todo_summary.completed, todo_summary.total
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(3.0))
+                                            .rounded_full()
+                                            .bg(t.surface)
+                                            .overflow_hidden()
+                                            .child(
+                                                div().h_full().w(relative(pct)).rounded_full().bg(
+                                                    if todo_summary.all_completed {
+                                                        t.ok
+                                                    } else {
+                                                        t.pyrite
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_primary)
+                                            .child(summary_step),
+                                    ),
+                            )
+                    })
+                    // Compact secondary actions (Open Folder / Worktree / Close Project / Recent)
+                    .when(!is_scratch, |col| {
+                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
+                            .child(
+                                div()
+                                    .id("composer-ws-open-folder")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        this.workspace_launch_menu_open = false;
+                                        this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.ink_secondary)
+                                            .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
+                                            .child("Switch Folder…"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.0))
+                                            .text_color(t.ink_disabled)
+                                            .child("Ctrl+Shift+O"),
+                                    ),
+                            )
+                            .when(is_git_repo, |col| {
+                                col.child(
+                                    div()
+                                        .id("composer-ws-new-worktree")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_popover = None;
+                                            this.workspace_launch_menu_open = false;
+                                            this.bridge
+                                                .update(cx, |b, cx| b.new_session_in_worktree(cx));
+                                            cx.notify();
+                                        }))
+                                        .child(icon(StudioIcon::GitBranch, 11.0, t.ink_muted))
+                                        .child("New Session in Worktree"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("composer-ws-close-project")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_muted)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_popover = None;
+                                        this.workspace_launch_menu_open = false;
+                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
+                                        cx.notify();
+                                    }))
+                                    .child(icon(StudioIcon::Close, 10.5, t.ink_muted))
+                                    .child("Close Project"),
+                            )
+                    })
                     .when(!recent.is_empty(), |col| {
-                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(t.grid_minor))
+                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
                             .child(
                                 div()
                                     .px(px(8.0))
-                                    .text_size(px(10.0))
+                                    .py(px(1.0))
+                                    .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_muted)
                                     .child("RECENT PROJECTS"),
                             )
-                            .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                            .children(recent.into_iter().take(4).enumerate().map(|(i, proj)| {
                                 let target_path = proj.path.clone();
                                 let trust_path = proj.path.clone();
                                 let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("composer-ws-recent", i))
-                                    .h(px(28.0))
+                                    .h(px(25.0))
                                     .px(px(8.0))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if proj.is_active {
                                         t.surface_active
                                     } else {
-                                        t.surface_floating
+                                        t.elevated
                                     })
                                     .hover(|s| s.bg(t.surface_hover))
                                     .cursor_pointer()
@@ -3124,6 +4183,7 @@ impl ComposerView {
                                     .gap(px(6.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_popover = None;
+                                        this.workspace_launch_menu_open = false;
                                         this.bridge.update(cx, |b, cx| {
                                             b.open_folder_at(target_path.clone(), cx);
                                         });
@@ -3134,7 +4194,7 @@ impl ComposerView {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.0))
                                             .text_color(if proj.is_active {
                                                 t.ink_bright
                                             } else {
@@ -3146,7 +4206,7 @@ impl ComposerView {
                                         div()
                                             .id(("composer-ws-recent-trust", i))
                                             .px(px(4.0))
-                                            .py(px(1.5))
+                                            .py(px(1.0))
                                             .rounded(px(RADIUS_2))
                                             .bg(if proj_trusted { t.ok_well } else { t.warn_well })
                                             .border_1()
@@ -3181,45 +4241,168 @@ impl ComposerView {
                                             }),
                                     )
                                     .when(proj.is_active, |row| {
-                                        row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
+                                        row.child(icon(StudioIcon::Check, 10.5, t.pyrite))
                                     })
                             }))
+                    });
+
+                strip.child(
+                    div().absolute().bottom(px(28.0)).left_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::BottomLeft)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(body),
+                        )
+                        .priority(30),
+                    ),
+                )
+            })
+            // Active Task Mini-Popover (max_w 340px, max_h 320px, scrollable, viewport-clamped)
+            .when(tasks_open && has_todos, |strip| {
+                let count_label = format!("{}/{}", todo_summary.completed, todo_summary.total);
+                let body = div()
+                    .id("composer-tasks-popover")
+                    .relative()
+                    .w(px(340.0))
+                    .max_w_full()
+                    .max_h(px(320.0))
+                    .rounded(px(RADIUS_MD))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.grid_major)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
                     })
-                    .when(!is_scratch, |col| {
-                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(t.grid_minor))
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if let Some(b) = tasks_pill_out_check.get() {
+                            if b.contains(&ev.position) {
+                                return;
+                            }
+                        }
+                        if this.active_popover == Some(ActivePopover::Tasks) {
+                            this.active_popover = None;
+                            cx.notify();
+                        }
+                    }))
+                    .when(cfg!(test), |el| {
+                        #[cfg(test)]
+                        {
+                            el.child(
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        hud_tasks_pop_sink.borrow_mut().tasks_popover = Some(b);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            el
+                        }
+                    })
+                    // Header: TASKS · N/M + Open in Inspector button
+                    .child(
+                        div()
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(t.grid_minor)
+                            .bg(t.surface)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .id("composer-ws-close-project")
-                                    .h(px(26.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_size(px(11.5))
-                                    .text_color(t.ink_secondary)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_muted)
+                                            .child("TASKS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(10.5))
+                                            .text_color(if todo_summary.all_completed {
+                                                t.ok
+                                            } else {
+                                                t.ink_secondary
+                                            })
+                                            .child(count_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-tasks-open-inspector")
+                                    .debug_selector(|| "composer-tasks-open-inspector".into())
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_primary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.active_popover = None;
-                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.set_inspector_tab(InspectorTab::Tasks, cx);
+                                        });
                                         cx.notify();
                                     }))
-                                    .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
-                                    .child("Close Project"),
-                            )
-                    })
-                    .into_any_element();
+                                    .child("Open in Inspector")
+                                    .child(icon(StudioIcon::ArrowRight, 10.0, t.ink_muted)),
+                            ),
+                    )
+                    // Scrollable checklist reusing InspectorPaneView's exact row language
+                    .child(
+                        div()
+                            .id("composer-tasks-popover-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(todos.iter().enumerate().map(|(idx, todo)| {
+                                render_todo_row("peek-task", idx, todo, is_streaming, t)
+                            })),
+                    );
 
-                strip.child(div().absolute().bottom(px(26.0)).left_0().child(
-                    StudioPopover::render(
-                        "composer-workspace-popover",
-                        t,
-                        Anchor::BottomLeft,
-                        240.0,
-                        body,
+                strip.child(
+                    div().absolute().bottom(px(28.0)).right_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::BottomRight)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(body),
+                        )
+                        .priority(30),
                     ),
-                ))
+                )
             })
     }
 
@@ -5240,7 +6423,7 @@ mod tests {
                         window_bounds: Some(gpui::WindowBounds::Windowed(bounds_opt)),
                         ..Default::default()
                     },
-                    |_, cx| {
+                    move |_, cx| {
                         let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
                         bridge.update(cx, |b, _| {
                             b.selected_model_id = Some("moonshotai/kimi-k3.1-pro".to_string());
@@ -5384,7 +6567,7 @@ mod tests {
                         window_bounds: Some(gpui::WindowBounds::Windowed(bounds_opt)),
                         ..Default::default()
                     },
-                    |_, cx| {
+                    move |_, cx| {
                         let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
                         bridge.update(cx, |b, _| {
                             b.selected_model_id = Some("deepseek-chat".to_string());
@@ -5546,7 +6729,7 @@ mod tests {
                         window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     },
-                    |_, cx| {
+                    move |_, cx| {
                         let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
                         cx.new(|cx| ComposerView::new_compact(bridge, cx))
                     },
@@ -5851,5 +7034,330 @@ mod tests {
                 assert!(v.content.ends_with("\n```\n"));
             });
         });
+    }
+
+    fn make_hud_test_session(
+        sid: &skarn_protocol::SessionId,
+        todos: Vec<TodoDto>,
+    ) -> skarn_protocol::AgentSessionLiveDto {
+        skarn_protocol::AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "HUD Test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: Vec::new(),
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos,
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        }
+    }
+
+    fn make_hud_test_todo(id: &str, title: &str, status: TodoStatusDto) -> TodoDto {
+        TodoDto {
+            id: id.into(),
+            title: title.into(),
+            status,
+            active_form: None,
+            updated_at: 1,
+        }
+    }
+
+    fn assert_bounds_inside_window(b: Bounds<Pixels>, width: f32, height: f32, label: &str) {
+        assert!(
+            f32::from(b.left()) >= -0.5
+                && f32::from(b.top()) >= -0.5
+                && f32::from(b.right()) <= width + 0.5
+                && f32::from(b.bottom()) <= height + 0.5,
+            "{label} {b:?} escaped window ({width}x{height})"
+        );
+    }
+
+    fn init_dirty_git_workspace(dir: &std::path::Path) {
+        std::fs::write(dir.join("README.md"), "line 1\nline 2\n").expect("write readme");
+        let repo = git2::Repository::init(dir).expect("git init");
+        let sig = git2::Signature::now("Skarn", "skarn@example.com").expect("sig");
+        let mut index = repo.index().expect("index");
+        index
+            .add_path(std::path::Path::new("README.md"))
+            .expect("add");
+        index.write().expect("write index");
+        let tree_id = index.write_tree().expect("write tree");
+        let tree = repo.find_tree(tree_id).expect("find tree");
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .expect("commit");
+        // Modify tracked file so working-tree diff pill has live +A -D stats.
+        std::fs::write(dir.join("README.md"), "line 1\nline 2 updated\nline 3\n")
+            .expect("modify readme");
+    }
+
+    async fn open_hud_test_window(
+        cx: &mut gpui::TestAppContext,
+        ws_dir: &std::path::Path,
+        width: f32,
+        height: f32,
+        todos: Vec<TodoDto>,
+    ) -> (
+        gpui::WindowHandle<ComposerView>,
+        gpui::VisualTestContext,
+        Entity<ComposerView>,
+        Entity<RuntimeBridge>,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let settings_path = settings_dir.path().join("settings.json");
+        std::mem::forget(settings_dir);
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path,
+        ));
+        let ws_str = ws_dir.to_string_lossy().to_string();
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(width), px(height)),
+        };
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.open_folder_at(ws_str.clone(), cx);
+                            b.reload_git_repo_entries();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| ComposerView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open hud window");
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        // Drain any async runtime event emitted by `open_folder_at` before seeding test todos,
+        // otherwise the pump's `resync_from_runtime()` overwrites `b.snapshot.sessions`.
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                if !todos.is_empty() {
+                    let sid = skarn_protocol::SessionId::new("sess_hud").expect("sid");
+                    b.snapshot.sessions = vec![make_hud_test_session(&sid, todos)];
+                    b.active_session_id = Some(sid);
+                }
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let root = window.root(&mut vcx).expect("composer root");
+        (window, vcx, root, bridge)
+    }
+
+    #[gpui::test]
+    async fn workspace_hud_popover_clamps_to_viewport_and_dismisses_on_esc_and_outside_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+
+        for (w, h) in [(900.0, 620.0), (1280.0, 800.0)] {
+            let (_window, mut vcx, root, bridge) =
+                open_hud_test_window(cx, ws.path(), w, h, Vec::new()).await;
+
+            // Live diff stats should populate from git workdir diff.
+            let diff_stats = bridge.read_with(&vcx, |b, _| b.git_diff_stats);
+            assert!(
+                diff_stats.is_dirty(),
+                "expected dirty diff stats on git repo"
+            );
+
+            let ws_pill = root
+                .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_pill)
+                .expect("workspace pill bounds");
+            let pill_center = ws_pill.center();
+
+            // Click workspace pill -> opens popover.
+            vcx.simulate_click(pill_center, gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                root.read_with(&vcx, |v, _| v.active_popover),
+                Some(ActivePopover::Workspace)
+            );
+            let pop = root
+                .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_popover)
+                .expect("workspace popover bounds");
+            assert_bounds_inside_window(pop, w, h, "workspace popover");
+
+            // Esc dismisses popover.
+            vcx.simulate_keystrokes("escape");
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+
+            // Re-open, then click outside -> dismisses cleanly.
+            vcx.simulate_click(pill_center, gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                root.read_with(&vcx, |v, _| v.active_popover),
+                Some(ActivePopover::Workspace)
+            );
+            vcx.simulate_click(point(px(12.0), px(12.0)), gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+        }
+    }
+
+    #[gpui::test]
+    async fn task_peek_pill_opens_mini_popover_and_collapses_when_inspector_tasks_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let todos = vec![
+            make_hud_test_todo("1", "Audit bridge", TodoStatusDto::Completed),
+            make_hud_test_todo(
+                "2",
+                "Implement workspace HUD popover and active task peek",
+                TodoStatusDto::InProgress,
+            ),
+            make_hud_test_todo("3", "Verify gates", TodoStatusDto::Pending),
+        ];
+
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 900.0, 620.0, todos).await;
+
+        let pill_full = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_pill)
+            .expect("tasks pill bounds");
+        let ws_pill = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_pill)
+            .expect("workspace pill bounds");
+
+        // Clicking Task Peek pill opens mini-popover WITHOUT opening Right Inspector.
+        vcx.simulate_click(pill_full.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Tasks)
+        );
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.inspector_open),
+            "Task Peek mini-popover must NOT force Right Inspector open"
+        );
+        let tasks_pop = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_popover)
+            .expect("tasks popover bounds");
+        assert_bounds_inside_window(tasks_pop, 900.0, 620.0, "tasks popover");
+
+        // Mutual exclusion: clicking Workspace pill closes Tasks popover and opens Workspace popover.
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Workspace)
+        );
+
+        // Opening Right Inspector -> Tasks collapses the peek pill to compact count-only width.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_inspector_tab(InspectorTab::Tasks, cx);
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let pill_compact = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_pill)
+            .expect("compact tasks pill bounds");
+        assert!(
+            f32::from(pill_compact.size.width) + 20.0 < f32::from(pill_full.size.width),
+            "expected compact tasks pill ({:?}) to be strictly narrower than full pill ({:?})",
+            pill_compact.size.width,
+            pill_full.size.width
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_hud_changes_row_opens_inspector_changes_and_closes_popover(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 900.0, 620.0, Vec::new()).await;
+
+        let ws_pill = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_pill)
+            .expect("workspace pill bounds");
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Workspace)
+        );
+
+        let changes_row = vcx
+            .debug_bounds("composer-ws-changes-row")
+            .expect("Changes row bounds inside Workspace HUD");
+        vcx.simulate_click(changes_row.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+        assert!(bridge.read_with(&vcx, |b, _| b.inspector_open));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.inspector_tab),
+            InspectorTab::Changes
+        );
     }
 }

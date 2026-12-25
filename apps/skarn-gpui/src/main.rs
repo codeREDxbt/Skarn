@@ -723,6 +723,12 @@ impl Render for AgentsWindow {
                 let _ = b.maybe_auto_surface_inspector(viewport_w);
             });
         }
+        if self.bridge.read(cx).pending_terminal_focus {
+            self.bridge.update(cx, |b, _| {
+                b.pending_terminal_focus = false;
+            });
+            self.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+        }
 
         let (
             t,

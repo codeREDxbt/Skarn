@@ -2713,6 +2713,20 @@ pub fn filter_project_groups(groups: Vec<ProjectGroupView>, query: &str) -> Vec<
 }
 
 /// Live GPUI entity bridging `Arc<SkarnRuntime>` and the Standalone Agents UI.
+/// Aggregate working-tree + index diff stats for the composer micro-bar & Workspace HUD.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkingTreeDiffStats {
+    pub files: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl WorkingTreeDiffStats {
+    pub fn is_dirty(self) -> bool {
+        self.files > 0 || self.additions > 0 || self.deletions > 0
+    }
+}
+
 pub struct RuntimeBridge {
     runtime: Arc<SkarnRuntime>,
     gpui_prefs_path: Option<PathBuf>,
@@ -2754,6 +2768,7 @@ pub struct RuntimeBridge {
     pub git_entries: Vec<skarn_git::FileStatus>,
     pub git_branch: Option<String>,
     pub git_is_repo: bool,
+    pub git_diff_stats: WorkingTreeDiffStats,
     pub git_feedback: Option<Result<String, String>>,
     pub diffs: HashMap<(String, bool), ActiveDiffState>,
     pub diagnostics: Vec<DiagnosticDto>,
@@ -2792,6 +2807,7 @@ pub struct RuntimeBridge {
     pub toasts: ToastQueue,
     pub agents_sidebar_tab: AgentsSidebarTab,
     pub agents_bottom_drawer_open: bool,
+    pub pending_terminal_focus: bool,
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
     pub bottom_dock_height_px: f32,
@@ -3018,7 +3034,7 @@ impl RuntimeBridge {
         let git_branch = git_status.branch.clone();
         let diagnostics = bootstrap.diagnostics.clone();
         let lsp_servers = bootstrap.lsp_servers.clone();
-        let (git_is_repo, git_entries, rich_branch) =
+        let (git_is_repo, git_entries, rich_branch, git_diff_stats) =
             read_git_repo_entries(bootstrap.workspace.root.as_deref());
         let initial_grants = bootstrap.scoped_grants.clone();
         let initial_runs: Vec<WorkflowRunDto> = bootstrap
@@ -3139,6 +3155,7 @@ impl RuntimeBridge {
             git_entries,
             git_branch: rich_branch.or(git_branch),
             git_is_repo,
+            git_diff_stats,
             git_feedback: None,
             diffs: HashMap::new(),
             diagnostics,
@@ -3174,6 +3191,7 @@ impl RuntimeBridge {
             toasts: ToastQueue::new(),
             agents_sidebar_tab: AgentsSidebarTab::Sessions,
             agents_bottom_drawer_open: false,
+            pending_terminal_focus: false,
             bottom_dock_open: false,
             bottom_dock_tab: BottomDockTab::Terminal,
             bottom_dock_height_px: BOTTOM_DOCK_DEFAULT_HEIGHT_PX,
@@ -4155,6 +4173,14 @@ impl RuntimeBridge {
         self.bootstrap.discovered_models.len().hash(&mut h);
         self.bootstrap.available_skills.len().hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
+        self.is_active_workspace_trusted().hash(&mut h);
+        self.git_is_repo.hash(&mut h);
+        self.git_branch.hash(&mut h);
+        self.git_diff_stats.files.hash(&mut h);
+        self.git_diff_stats.additions.hash(&mut h);
+        self.git_diff_stats.deletions.hash(&mut h);
+        self.inspector_open.hash(&mut h);
+        (self.inspector_tab as u8).hash(&mut h);
         if let Some(sid) = self.active_session_id.as_ref() {
             if let Some(notes) = self.steering_notes.get(sid) {
                 notes.len().hash(&mut h);
@@ -4172,6 +4198,12 @@ impl RuntimeBridge {
                 .map(|e| (&e.code, &e.message))
                 .hash(&mut h);
             session.subagents.len().hash(&mut h);
+            session.todos.len().hash(&mut h);
+            for todo in &session.todos {
+                todo.id.hash(&mut h);
+                todo.title.hash(&mut h);
+                std::mem::discriminant(&todo.status).hash(&mut h);
+            }
             // Bucket context metrics so ring updates only when percentage or subagent count changes.
             let ctx = self.active_context_metrics();
             ctx.percent_rounded.hash(&mut h);
@@ -4209,6 +4241,8 @@ impl RuntimeBridge {
         self.inspector_open.hash(&mut h);
         self.inspector_width_px.to_bits().hash(&mut h);
         self.bottom_dock_open.hash(&mut h);
+        self.agents_bottom_drawer_open.hash(&mut h);
+        self.pending_terminal_focus.hash(&mut h);
         (self.bottom_dock_tab as u8).hash(&mut h);
         self.bottom_dock_height_px.to_bits().hash(&mut h);
         self.settings_open.hash(&mut h);
@@ -5474,10 +5508,11 @@ impl RuntimeBridge {
     }
 
     pub fn reload_git_repo_entries(&mut self) {
-        let (is_repo, entries, branch) =
+        let (is_repo, entries, branch, diff_stats) =
             read_git_repo_entries(self.bootstrap.workspace.root.as_deref());
         self.git_is_repo = is_repo;
         self.git_entries = entries;
+        self.git_diff_stats = diff_stats;
         if branch.is_some() {
             self.git_branch = branch;
         } else if self.git_status.branch.is_some() {
@@ -5570,6 +5605,7 @@ impl RuntimeBridge {
         self.git_entries.clear();
         self.git_branch = None;
         self.git_is_repo = false;
+        self.git_diff_stats = WorkingTreeDiffStats::default();
         self.trust_banner_dismissed_for = None;
         self.resync_from_runtime();
         self.permission_mode = self.runtime.effective_permission_mode();
@@ -6774,6 +6810,19 @@ impl RuntimeBridge {
         cx.notify();
     }
 
+    pub fn open_agents_terminal_drawer(&mut self, cx: &mut Context<Self>) {
+        self.bottom_dock_tab = BottomDockTab::Terminal;
+        self.agents_bottom_drawer_open = true;
+        self.pending_terminal_focus = true;
+        cx.notify();
+    }
+
+    pub fn open_agents_workflows_drawer(&mut self, cx: &mut Context<Self>) {
+        self.bottom_dock_tab = BottomDockTab::Workflows;
+        self.agents_bottom_drawer_open = true;
+        cx.notify();
+    }
+
     pub fn create_terminal(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
         let safe_cols = cols.clamp(2, 1000);
         let safe_rows = rows.clamp(1, 1000);
@@ -7208,17 +7257,72 @@ impl RuntimeBridge {
     }
 }
 
-fn read_git_repo_entries(root: Option<&str>) -> (bool, Vec<skarn_git::FileStatus>, Option<String>) {
+fn read_git_repo_entries(
+    root: Option<&str>,
+) -> (
+    bool,
+    Vec<skarn_git::FileStatus>,
+    Option<String>,
+    WorkingTreeDiffStats,
+) {
     let Some(root_str) = root.filter(|s| !s.trim().is_empty()) else {
-        return (false, Vec::new(), None);
+        return (false, Vec::new(), None, WorkingTreeDiffStats::default());
     };
     let Ok(repo) = skarn_git::GitRepo::open(Path::new(root_str)) else {
-        return (false, Vec::new(), None);
+        return (false, Vec::new(), None, WorkingTreeDiffStats::default());
     };
     match repo.status() {
-        Ok(status) => (true, status.entries, status.branch),
-        Err(_) => (true, Vec::new(), None),
+        Ok(status) => {
+            let stats = compute_working_tree_diff_stats(&repo, &status.entries);
+            (true, status.entries, status.branch, stats)
+        }
+        Err(_) => (true, Vec::new(), None, WorkingTreeDiffStats::default()),
     }
+}
+
+fn compute_working_tree_diff_stats(
+    repo: &skarn_git::GitRepo,
+    entries: &[skarn_git::FileStatus],
+) -> WorkingTreeDiffStats {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    const MAX_DIFF_STAT_FILES: usize = 64;
+    for entry in entries.iter().take(MAX_DIFF_STAT_FILES) {
+        if entry.staged != skarn_git::Slot::Unmodified {
+            if let Ok(diff) = repo.diff_index(&entry.path) {
+                let (a, d) = count_file_diff_lines(&diff);
+                additions += a;
+                deletions += d;
+            }
+        }
+        if entry.worktree != skarn_git::Slot::Unmodified {
+            if let Ok(diff) = repo.diff_workdir(&entry.path) {
+                let (a, d) = count_file_diff_lines(&diff);
+                additions += a;
+                deletions += d;
+            }
+        }
+    }
+    WorkingTreeDiffStats {
+        files: entries.len(),
+        additions,
+        deletions,
+    }
+}
+
+fn count_file_diff_lines(diff: &skarn_git::FileDiff) -> (usize, usize) {
+    let mut add = 0usize;
+    let mut del = 0usize;
+    for hunk in &diff.hunks {
+        for line in &hunk.lines {
+            match line.origin {
+                '+' => add += 1,
+                '-' => del += 1,
+                _ => {}
+            }
+        }
+    }
+    (add, del)
 }
 
 #[cfg(test)]
