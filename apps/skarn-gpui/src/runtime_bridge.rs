@@ -880,6 +880,8 @@ struct GpuiPreferences {
     sound_cues_enabled: bool,
     #[serde(default = "default_true")]
     rich_composer: bool,
+    #[serde(default = "default_true")]
+    auto_open_task_list: bool,
     check_updates_on_startup: bool,
     recent_workspaces: Vec<String>,
     last_workspace: Option<PathBuf>,
@@ -893,6 +895,7 @@ impl Default for GpuiPreferences {
             editor_right_dock_open: true,
             sound_cues_enabled: true,
             rich_composer: true,
+            auto_open_task_list: true,
             check_updates_on_startup: true,
             recent_workspaces: Vec::new(),
             last_workspace: None,
@@ -2763,6 +2766,9 @@ pub struct RuntimeBridge {
     pub inspector_width_px: f32,
     pub inspector_pinned_closed_sessions: HashSet<SessionId>,
     pub auto_surface_inspector_pending: bool,
+    pub last_auto_opened_task_turn_key: HashMap<SessionId, String>,
+    pub last_seen_task_count: HashMap<SessionId, usize>,
+    pub last_seen_task_fingerprint: HashMap<SessionId, u64>,
     pub focused_subagent_id: Option<String>,
     pub subagents: BTreeMap<String, SubagentCardState>,
     pub subagent_order: Vec<String>,
@@ -2778,6 +2784,7 @@ pub struct RuntimeBridge {
     // Stage G5: Integrated terminal, workflows, decisions, toasts, sound cues, lazy live browser
     pub sound_cues_enabled: bool,
     pub rich_composer_enabled: bool,
+    pub auto_open_task_list: bool,
     // Stage G6: Native GPUI auto-updater preferences & state
     pub check_updates_on_startup: bool,
     pub update_status: UpdateStatus,
@@ -2916,6 +2923,7 @@ impl RuntimeBridge {
         let editor_right_dock_open = loaded_prefs.editor_right_dock_open;
         let sound_cues_enabled = loaded_prefs.sound_cues_enabled;
         let rich_composer_enabled = loaded_prefs.rich_composer;
+        let auto_open_task_list = loaded_prefs.auto_open_task_list;
         let check_updates_on_startup = loaded_prefs.check_updates_on_startup;
         let initial_update_status = if local_only {
             UpdateStatus::BlockedLocalOnly
@@ -3079,6 +3087,19 @@ impl RuntimeBridge {
 
         let permission_mode = runtime.effective_permission_mode();
 
+        let mut last_auto_opened_task_turn_key = HashMap::new();
+        let mut last_seen_task_count = HashMap::new();
+        let mut last_seen_task_fingerprint = HashMap::new();
+        for session in &snapshot.sessions {
+            let sid = session.session_id.clone();
+            let count = session.todos.len();
+            let fp = Self::session_task_fingerprint(session);
+            last_seen_task_count.insert(sid.clone(), count);
+            last_seen_task_fingerprint.insert(sid.clone(), fp);
+            if count > 0 {
+                last_auto_opened_task_turn_key.insert(sid, Self::session_task_turn_key(session));
+            }
+        }
         Self {
             runtime,
             gpui_prefs_path,
@@ -3130,6 +3151,9 @@ impl RuntimeBridge {
             inspector_width_px: INSPECTOR_DEFAULT_WIDTH_PX,
             inspector_pinned_closed_sessions: HashSet::new(),
             auto_surface_inspector_pending: false,
+            last_auto_opened_task_turn_key,
+            last_seen_task_count,
+            last_seen_task_fingerprint,
             focused_subagent_id: None,
             subagents: BTreeMap::new(),
             subagent_order: Vec::new(),
@@ -3143,6 +3167,7 @@ impl RuntimeBridge {
             editor_right_width_px: EDITOR_AGENT_DOCK_WIDTH_PX,
             sound_cues_enabled,
             rich_composer_enabled,
+            auto_open_task_list,
             check_updates_on_startup,
             update_status: initial_update_status,
             window_focused: true,
@@ -3930,6 +3955,7 @@ impl RuntimeBridge {
         } else {
             self.projection.hydrate(&mut self.snapshot.sessions);
         }
+        let _ = self.sync_auto_open_task_list();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         if turn_activity_seen {
             self.ensure_turn_timer(cx);
@@ -3986,6 +4012,7 @@ impl RuntimeBridge {
         } else {
             self.selected_model_id = self.bootstrap.active_model_id.clone();
         }
+        self.seed_task_auto_open_state();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
     }
 
@@ -4085,6 +4112,7 @@ impl RuntimeBridge {
         }
         self.git_entries.len().hash(&mut h);
         self.git_branch.hash(&mut h);
+        self.is_active_turn_running().hash(&mut h);
         self.file_tree
             .root
             .as_ref()
@@ -4449,6 +4477,7 @@ impl RuntimeBridge {
                 editor_right_dock_open: self.editor_right_dock_open,
                 sound_cues_enabled: self.sound_cues_enabled,
                 rich_composer: self.rich_composer_enabled,
+                auto_open_task_list: self.auto_open_task_list,
                 check_updates_on_startup: self.check_updates_on_startup,
                 recent_workspaces: self
                     .recent_workspaces
@@ -6315,6 +6344,109 @@ impl RuntimeBridge {
         true
     }
 
+    fn session_task_turn_key(session: &AgentSessionLiveDto) -> String {
+        if let Some(turn_id) = session.active_turn_id.as_ref() {
+            turn_id.as_str().to_string()
+        } else if let Some(req_id) = session.active_request_id.as_ref() {
+            req_id.as_str().to_string()
+        } else if let Some(last_turn) =
+            session
+                .timeline
+                .iter()
+                .next_back()
+                .map(|entry| match &entry.event {
+                    AgentTimelineEventDto::ToolCallStarted(e) => e.turn_id.as_str(),
+                    AgentTimelineEventDto::ToolResult(e) => e.turn_id.as_str(),
+                    AgentTimelineEventDto::Message(e) => e.turn_id.as_str(),
+                    AgentTimelineEventDto::ChatCompleted(e) => e.turn_id.as_str(),
+                    AgentTimelineEventDto::ChatFailed(e) => e.turn_id.as_str(),
+                    AgentTimelineEventDto::AgentTurnDone(e) => e.turn_id.as_str(),
+                })
+        {
+            last_turn.to_string()
+        } else {
+            format!("session:{}", session.session_id.as_str())
+        }
+    }
+
+    fn session_task_fingerprint(session: &AgentSessionLiveDto) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        session.todos.len().hash(&mut h);
+        for todo in &session.todos {
+            todo.id.hash(&mut h);
+            todo.title.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn session_is_turn_running(session: &AgentSessionLiveDto) -> bool {
+        session.active_request_id.is_some()
+            || matches!(
+                session.state.as_ref().map(|st| st.state),
+                Some(AgentPhase::Thinking | AgentPhase::RunningTool)
+            )
+    }
+
+    /// Record baseline task state on startup/session-switch so existing checklists
+    /// do not spuriously pop open the Right Inspector.
+    pub fn seed_task_auto_open_state(&mut self) {
+        for session in &self.snapshot.sessions {
+            let sid = session.session_id.clone();
+            let count = session.todos.len();
+            let fp = Self::session_task_fingerprint(session);
+            self.last_seen_task_count.insert(sid.clone(), count);
+            self.last_seen_task_fingerprint.insert(sid.clone(), fp);
+            if count > 0 {
+                self.last_auto_opened_task_turn_key
+                    .insert(sid, Self::session_task_turn_key(session));
+            }
+        }
+    }
+
+    /// Auto-open the Right Inspector to `InspectorTab::Tasks` once per active turn
+    /// when a session's checklist transitions `0 -> >0` or a fresh checklist replaces
+    /// the previous turn's list. Never overrides subsequent manual close or tab switches
+    /// within the same turn.
+    pub fn sync_auto_open_task_list(&mut self) -> bool {
+        let Some(sid) = self.active_session_id.clone() else {
+            return false;
+        };
+        let Some(session) = self.snapshot.sessions.iter().find(|s| s.session_id == sid) else {
+            return false;
+        };
+        let count = session.todos.len();
+        let fp = Self::session_task_fingerprint(session);
+        let prev_count = self.last_seen_task_count.get(&sid).copied().unwrap_or(0);
+        let prev_fp = self.last_seen_task_fingerprint.get(&sid).copied();
+        let running = Self::session_is_turn_running(session);
+        let turn_key = Self::session_task_turn_key(session);
+
+        self.last_seen_task_count.insert(sid.clone(), count);
+        self.last_seen_task_fingerprint.insert(sid.clone(), fp);
+
+        if !self.auto_open_task_list || !running || count == 0 {
+            return false;
+        }
+        let already_opened = self
+            .last_auto_opened_task_turn_key
+            .get(&sid)
+            .map(String::as_str)
+            == Some(turn_key.as_str());
+        if already_opened {
+            return false;
+        }
+        let fresh_checklist = prev_count == 0 || prev_fp != Some(fp);
+        if !fresh_checklist {
+            return false;
+        }
+        self.last_auto_opened_task_turn_key.insert(sid, turn_key);
+        self.inspector_open = true;
+        self.agents_changes_open = true;
+        self.inspector_tab = InspectorTab::Tasks;
+        true
+    }
+
     /// Subagents belonging to the active session, in spawn order.
     pub fn session_subagents(&self) -> Vec<&SubagentCardState> {
         let Some(active) = self.active_session_id.as_ref() else {
@@ -6474,6 +6606,12 @@ impl RuntimeBridge {
 
     pub fn set_rich_composer_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.rich_composer_enabled = enabled;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn set_auto_open_task_list(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_open_task_list = enabled;
         self.save_gpui_preferences();
         cx.notify();
     }

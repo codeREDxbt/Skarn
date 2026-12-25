@@ -9,14 +9,18 @@
 //! - Inline Approval Cards visibly outside collapsed drawers (`Approve` / `Deny`)
 //! - First-run onboarding `StudioCallout` when zero providers are configured
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     actions, div, img, list, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity,
     FocusHandle, FollowMode, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton,
-    ObjectFit, Render, SharedString, Task, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, SharedString,
+    Task, Window,
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
@@ -26,9 +30,11 @@ use skarn_protocol::{
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{
+    clamp_to_char_boundary, extract_markdown_blocks_plain_text, point_distance_px,
     render_cached_markdown_blocks, render_single_cached_markdown_block, split_top_level_blocks,
     unclosed_code_fence_marker, MarkdownBlockCache, MarkdownRenderOptions, OpenFileChipCallback,
-    ResolveFileChipCallback, RunCodeCallback, ToggleWrapCallback,
+    ResolveFileChipCallback, RunCodeCallback, SelectableBlockGeometry, SelectableBlockRegistry,
+    SelectableText, SelectionContext, ToggleWrapCallback, SELECTION_DRAG_THRESHOLD_PX,
 };
 use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
@@ -38,20 +44,102 @@ use crate::runtime_bridge::{
     ToolWorkItem, TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM,
 };
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioButton,
-    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
+    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput, ThinkingOrbs,
 };
 
 actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
+actions!(transcript_view, [TranscriptCopy, TranscriptClearSelection]);
+
+/// One endpoint inside the virtualized transcript's selectable byte space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TranscriptSelectionPoint {
+    pub item_ix: usize,
+    pub byte_offset: usize,
+}
+
+/// Active anchor..head selection spanning one or more transcript items.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TranscriptSelection {
+    pub anchor: TranscriptSelectionPoint,
+    pub head: TranscriptSelectionPoint,
+}
+
+impl TranscriptSelection {
+    /// Return `(start, end)` ordered monotonically by `(item_ix, byte_offset)`.
+    pub fn normalized(self) -> (TranscriptSelectionPoint, TranscriptSelectionPoint) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Expand `byte_offset` to the surrounding word/identifier, whitespace, or punctuation run.
+pub fn word_bounds_around(text: &str, byte_offset: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let idx = clamp_to_char_boundary(text, byte_offset);
+    let target = text[idx..]
+        .chars()
+        .next()
+        .or_else(|| text[..idx].chars().next_back());
+    let Some(target_char) = target else {
+        return 0..0;
+    };
+    let match_word = is_word_char(target_char);
+    let match_ws = target_char.is_whitespace();
+    let in_class = |c: char| -> bool {
+        if match_word {
+            is_word_char(c)
+        } else if match_ws {
+            c.is_whitespace()
+        } else {
+            !is_word_char(c) && !c.is_whitespace()
+        }
+    };
+
+    let mut start = idx;
+    let mut end = idx;
+    for (bi, ch) in text[..idx].char_indices().rev() {
+        if in_class(ch) {
+            start = bi;
+        } else {
+            break;
+        }
+    }
+    for (bi, ch) in text[idx..].char_indices() {
+        if in_class(ch) {
+            end = idx + bi + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
 
 pub fn register_transcript_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("shift-enter", SearchPrev, Some("TranscriptSearch")),
         KeyBinding::new("enter", SearchNext, Some("TranscriptSearch")),
         KeyBinding::new("escape", SearchClose, Some("TranscriptSearch")),
+        KeyBinding::new("ctrl-c", TranscriptCopy, Some("Transcript")),
+        KeyBinding::new("cmd-c", TranscriptCopy, Some("Transcript")),
+        KeyBinding::new("escape", TranscriptClearSelection, Some("Transcript")),
     ]);
 }
 
@@ -155,6 +243,27 @@ pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usi
     hits
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum LiveThinkingMode {
+    /// Default while thinking streams before visible prose: compact 8-line tail well.
+    #[default]
+    CompactTail,
+    /// Expanded into full flat `TranscriptItem::AssistantReasoningStep` rows in the outer `ListState`.
+    ExpandedSteps,
+    /// Collapsed to the single `Working · Xs` header row.
+    Collapsed,
+}
+
+impl LiveThinkingMode {
+    const fn next(self) -> Self {
+        match self {
+            Self::CompactTail => Self::ExpandedSteps,
+            Self::ExpandedSteps => Self::Collapsed,
+            Self::Collapsed => Self::CompactTail,
+        }
+    }
+}
+
 pub struct TranscriptView {
     bridge: Entity<RuntimeBridge>,
     in_editor: bool,
@@ -173,6 +282,7 @@ pub struct TranscriptView {
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
+    live_thinking_modes: HashMap<String, LiveThinkingMode>,
     #[cfg(test)]
     splice_count: usize,
     #[cfg(test)]
@@ -190,6 +300,12 @@ pub struct TranscriptView {
     search_active: usize,
     search_input: Entity<StudioTextInput>,
     search_focus_handle: FocusHandle,
+    focus_handle: FocusHandle,
+    selection: Option<TranscriptSelection>,
+    is_dragging_selection: bool,
+    drag_origin: Option<Point<Pixels>>,
+    shared_is_dragging: Rc<Cell<bool>>,
+    selectable_registry: SelectableBlockRegistry,
     on_search_dismiss: Option<SearchDismissCallback>,
     context_menu: Option<Entity<StudioContextMenu>>,
     _copy_reset_task: Task<()>,
@@ -319,6 +435,7 @@ impl TranscriptView {
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
+            live_thinking_modes: HashMap::new(),
             #[cfg(test)]
             splice_count: 0,
             #[cfg(test)]
@@ -336,6 +453,12 @@ impl TranscriptView {
             search_active: 0,
             search_input,
             search_focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle(),
+            selection: None,
+            is_dragging_selection: false,
+            drag_origin: None,
+            shared_is_dragging: Rc::new(Cell::new(false)),
+            selectable_registry: SelectableBlockRegistry::new(),
             on_search_dismiss,
             context_menu: None,
             _copy_reset_task: Task::ready(()),
@@ -436,6 +559,478 @@ impl TranscriptView {
         self.close_search(window, cx);
     }
 
+    #[allow(dead_code)]
+    pub fn selection(&self) -> Option<TranscriptSelection> {
+        self.selection
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let had = self.selection.take().is_some();
+        self.is_dragging_selection = false;
+        self.drag_origin = None;
+        self.shared_is_dragging.set(false);
+        if had {
+            #[cfg(test)]
+            {
+                self.notify_count += 1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn selected_range_for_item(&self, item_ix: usize) -> Option<Range<usize>> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.normalized();
+        if item_ix < start.item_ix || item_ix > end.item_ix {
+            return None;
+        }
+        let range_start = if item_ix == start.item_ix {
+            start.byte_offset
+        } else {
+            0
+        };
+        let range_end = if item_ix == end.item_ix {
+            end.byte_offset
+        } else {
+            usize::MAX
+        };
+        (range_start < range_end).then_some(range_start..range_end)
+    }
+
+    fn make_selection_context(&self, item_ix: usize, t: StudioTheme) -> SelectionContext {
+        SelectionContext::new(
+            item_ix,
+            self.selected_range_for_item(item_ix),
+            t.editor_selection.into(),
+            self.selectable_registry.clone(),
+            self.shared_is_dragging.clone(),
+        )
+    }
+
+    fn item_text_for_extraction(&self, item_ix: usize) -> Option<String> {
+        let geos = self.selectable_registry.borrow();
+        let mut matched: Vec<&SelectableBlockGeometry> =
+            geos.iter().filter(|g| g.item_ix == item_ix).collect();
+        if !matched.is_empty() {
+            matched.sort_by_key(|g| g.base_offset);
+            let mut out = String::new();
+            for (idx, geo) in matched.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(geo.text.as_ref());
+            }
+            return (!out.is_empty()).then_some(out);
+        }
+        drop(geos);
+        self.extract_item_plain_text(item_ix)
+    }
+
+    fn extract_item_plain_text(&self, item_ix: usize) -> Option<String> {
+        let item = self.cached_items.get(item_ix)?;
+        match item {
+            TranscriptItem::UserMessage { text, .. } => {
+                (!text.trim().is_empty()).then(|| text.clone())
+            }
+            TranscriptItem::AssistantReasoningStep { text, .. } => Some(text.clone()),
+            TranscriptItem::AssistantBlock { raw_markdown, .. } => {
+                let blocks = crate::markdown::parse_markdown(raw_markdown);
+                let plain = extract_markdown_blocks_plain_text(&blocks);
+                (!plain.is_empty()).then_some(plain)
+            }
+            TranscriptItem::AssistantWork { work, .. } => {
+                if work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty() {
+                    let lines = Self::live_thinking_tail_lines(&work.thought);
+                    (!lines.is_empty()).then(|| lines.join("\n"))
+                } else if !work.steps.is_empty() {
+                    Some(work.steps.join("\n"))
+                } else {
+                    None
+                }
+            }
+            TranscriptItem::AssistantTurn { prose, .. } => {
+                let blocks = crate::markdown::parse_markdown(prose);
+                let plain = extract_markdown_blocks_plain_text(&blocks);
+                (!plain.is_empty()).then_some(plain)
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract the exact selected text across single or multiple transcript items.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.normalized();
+        if start.item_ix == end.item_ix {
+            let text = self.item_text_for_extraction(start.item_ix)?;
+            let s = clamp_to_char_boundary(&text, start.byte_offset);
+            let e = clamp_to_char_boundary(&text, end.byte_offset);
+            if s >= e {
+                return None;
+            }
+            let slice = text[s..e].replace('\u{00A0}', "");
+            return (!slice.is_empty()).then_some(slice);
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(first) = self.item_text_for_extraction(start.item_ix) {
+            let s = clamp_to_char_boundary(&first, start.byte_offset);
+            let tail = first[s..].replace('\u{00A0}', "");
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
+        }
+        for ix in (start.item_ix + 1)..end.item_ix {
+            if let Some(mid) = self.item_text_for_extraction(ix) {
+                let clean = mid.replace('\u{00A0}', "");
+                if !clean.is_empty() {
+                    parts.push(clean);
+                }
+            }
+        }
+        if let Some(last) = self.item_text_for_extraction(end.item_ix) {
+            let e = clamp_to_char_boundary(&last, end.byte_offset);
+            let head = last[..e].replace('\u{00A0}', "");
+            if !head.is_empty() {
+                parts.push(head);
+            }
+        }
+
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    fn resolve_index_in_geometry(geo: &SelectableBlockGeometry, pos: Point<Pixels>) -> usize {
+        let raw = match geo.layout.index_for_position(pos) {
+            Ok(ix) | Err(ix) => ix,
+        };
+        clamp_to_char_boundary(geo.text.as_ref(), raw)
+    }
+
+    fn hit_test_selectable(
+        &self,
+        pos: Point<Pixels>,
+    ) -> Option<(TranscriptSelectionPoint, usize, SharedString, usize)> {
+        let geos = self.selectable_registry.borrow();
+        let hit = geos.iter().find(|g| g.bounds.contains(&pos))?;
+        let local_ix = Self::resolve_index_in_geometry(hit, pos);
+        Some((
+            TranscriptSelectionPoint {
+                item_ix: hit.item_ix,
+                byte_offset: hit.base_offset + local_ix,
+            },
+            hit.base_offset,
+            hit.text.clone(),
+            local_ix,
+        ))
+    }
+
+    fn resolve_selection_point_for_drag(
+        &self,
+        pos: Point<Pixels>,
+    ) -> Option<TranscriptSelectionPoint> {
+        let geos = self.selectable_registry.borrow();
+        if geos.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<&SelectableBlockGeometry> = geos.iter().collect();
+        sorted.sort_by_key(|g| (g.item_ix, g.base_offset));
+
+        // 1. Direct hit inside a geometry's bounds.
+        if let Some(hit) = sorted.iter().find(|g| g.bounds.contains(&pos)) {
+            let local_ix = Self::resolve_index_in_geometry(hit, pos);
+            return Some(TranscriptSelectionPoint {
+                item_ix: hit.item_ix,
+                byte_offset: hit.base_offset + local_ix,
+            });
+        }
+
+        // 2. Vertically inside a band of one or more geometries (e.g., margins or table row).
+        let band: Vec<&&SelectableBlockGeometry> = sorted
+            .iter()
+            .filter(|g| pos.y >= g.bounds.top() && pos.y <= g.bounds.bottom())
+            .collect();
+        if !band.is_empty() {
+            let best = band
+                .into_iter()
+                .min_by(|a, b| {
+                    let da = if pos.x < a.bounds.left() {
+                        f32::from(a.bounds.left() - pos.x)
+                    } else {
+                        f32::from(pos.x - a.bounds.right())
+                    };
+                    let db = if pos.x < b.bounds.left() {
+                        f32::from(b.bounds.left() - pos.x)
+                    } else {
+                        f32::from(pos.x - b.bounds.right())
+                    };
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied()?;
+            let local_ix = if pos.x < best.bounds.left() {
+                0
+            } else if pos.x > best.bounds.right() {
+                best.text.len()
+            } else {
+                Self::resolve_index_in_geometry(best, pos)
+            };
+            return Some(TranscriptSelectionPoint {
+                item_ix: best.item_ix,
+                byte_offset: best.base_offset + local_ix,
+            });
+        }
+
+        // 3. Above the first visible geometry.
+        let first = sorted.first()?;
+        if pos.y < first.bounds.top() {
+            return Some(TranscriptSelectionPoint {
+                item_ix: first.item_ix,
+                byte_offset: first.base_offset,
+            });
+        }
+
+        // 4. Below the last visible geometry.
+        let last = sorted.last()?;
+        if pos.y > last.bounds.bottom() {
+            return Some(TranscriptSelectionPoint {
+                item_ix: last.item_ix,
+                byte_offset: last.base_offset + last.text.len(),
+            });
+        }
+
+        // 5. Inside a vertical gap between consecutive geometries: snap to closer boundary.
+        let prev = sorted.iter().rev().find(|g| g.bounds.bottom() < pos.y);
+        let next = sorted.iter().find(|g| g.bounds.top() > pos.y);
+        match (prev, next) {
+            (Some(p), Some(n)) => {
+                let d_prev = f32::from(pos.y - p.bounds.bottom());
+                let d_next = f32::from(n.bounds.top() - pos.y);
+                if d_prev <= d_next {
+                    Some(TranscriptSelectionPoint {
+                        item_ix: p.item_ix,
+                        byte_offset: p.base_offset + p.text.len(),
+                    })
+                } else {
+                    Some(TranscriptSelectionPoint {
+                        item_ix: n.item_ix,
+                        byte_offset: n.base_offset,
+                    })
+                }
+            }
+            (Some(p), None) => Some(TranscriptSelectionPoint {
+                item_ix: p.item_ix,
+                byte_offset: p.base_offset + p.text.len(),
+            }),
+            (None, Some(n)) => Some(TranscriptSelectionPoint {
+                item_ix: n.item_ix,
+                byte_offset: n.base_offset,
+            }),
+            (None, None) => None,
+        }
+    }
+
+    fn item_total_selectable_len(&self, item_ix: usize) -> usize {
+        let geos = self.selectable_registry.borrow();
+        if let Some(max_end) = geos
+            .iter()
+            .filter(|g| g.item_ix == item_ix)
+            .map(|g| g.base_offset + g.text.len())
+            .max()
+        {
+            return max_end;
+        }
+        drop(geos);
+        self.extract_item_plain_text(item_ix).map_or(0, |s| s.len())
+    }
+
+    fn on_transcript_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let Some((hit, base_offset, text, local_ix)) = self.hit_test_selectable(ev.position) else {
+            self.clear_selection(cx);
+            return;
+        };
+
+        if ev.click_count == 2 {
+            let range = word_bounds_around(text.as_ref(), local_ix);
+            let next = TranscriptSelection {
+                anchor: TranscriptSelectionPoint {
+                    item_ix: hit.item_ix,
+                    byte_offset: base_offset + range.start,
+                },
+                head: TranscriptSelectionPoint {
+                    item_ix: hit.item_ix,
+                    byte_offset: base_offset + range.end,
+                },
+            };
+            self.is_dragging_selection = false;
+            self.drag_origin = None;
+            self.shared_is_dragging.set(false);
+            if self.selection != Some(next) {
+                self.selection = Some(next);
+                #[cfg(test)]
+                {
+                    self.notify_count += 1;
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        if ev.click_count >= 3 {
+            let total_len = self.item_total_selectable_len(hit.item_ix);
+            let next = TranscriptSelection {
+                anchor: TranscriptSelectionPoint {
+                    item_ix: hit.item_ix,
+                    byte_offset: 0,
+                },
+                head: TranscriptSelectionPoint {
+                    item_ix: hit.item_ix,
+                    byte_offset: total_len,
+                },
+            };
+            self.is_dragging_selection = false;
+            self.drag_origin = None;
+            self.shared_is_dragging.set(false);
+            if self.selection != Some(next) {
+                self.selection = Some(next);
+                #[cfg(test)]
+                {
+                    self.notify_count += 1;
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        let had_visible_selection = self.selection.is_some_and(|s| !s.is_empty());
+        self.selection = Some(TranscriptSelection {
+            anchor: hit,
+            head: hit,
+        });
+        self.is_dragging_selection = true;
+        self.drag_origin = Some(ev.position);
+        self.shared_is_dragging.set(false);
+        if had_visible_selection {
+            #[cfg(test)]
+            {
+                self.notify_count += 1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_transcript_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_dragging_selection {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.is_dragging_selection = false;
+            self.drag_origin = None;
+            self.shared_is_dragging.set(false);
+            if self.selection.is_some_and(|s| s.is_empty()) {
+                self.selection = None;
+            }
+            return;
+        }
+        if let Some(origin) = self.drag_origin {
+            if point_distance_px(origin, ev.position) <= SELECTION_DRAG_THRESHOLD_PX
+                && !self.shared_is_dragging.get()
+            {
+                return;
+            }
+        }
+
+        self.shared_is_dragging.set(true);
+        if self.live_follow {
+            self.live_follow = false;
+            self.list_state.pause_following_tail();
+        }
+        let Some(new_head) = self.resolve_selection_point_for_drag(ev.position) else {
+            return;
+        };
+        if let Some(sel) = self.selection.as_mut() {
+            if sel.head != new_head {
+                sel.head = new_head;
+                #[cfg(test)]
+                {
+                    self.notify_count += 1;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_transcript_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_dragging_selection {
+            return;
+        }
+        let dragged = self
+            .drag_origin
+            .is_some_and(|orig| point_distance_px(orig, ev.position) > SELECTION_DRAG_THRESHOLD_PX)
+            || self.shared_is_dragging.get();
+        self.is_dragging_selection = false;
+        self.drag_origin = None;
+        self.shared_is_dragging.set(false);
+
+        if dragged {
+            if let Some(new_head) = self.resolve_selection_point_for_drag(ev.position) {
+                if let Some(sel) = self.selection.as_mut() {
+                    if sel.head != new_head {
+                        sel.head = new_head;
+                        #[cfg(test)]
+                        {
+                            self.notify_count += 1;
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+        } else if self.selection.is_some_and(|s| s.is_empty()) {
+            self.selection = None;
+        }
+    }
+
+    fn on_copy(&mut self, _: &TranscriptCopy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            self.copy_with_feedback("selection".to_string(), text, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_clear_selection(
+        &mut self,
+        _: &TranscriptClearSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.is_some_and(|s| !s.is_empty()) {
+            self.clear_selection(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn theme(&self, cx: &gpui::App) -> StudioTheme {
         self.bridge.read(cx).theme()
     }
@@ -516,13 +1111,22 @@ impl TranscriptView {
                     let is_expanded = self.expanded_turns.contains(&turn_id);
                     let show_flat_reasoning = match work.as_deref() {
                         Some(w) if !w.steps.is_empty() => {
-                            let is_live_thinking = w.is_streaming && !w.has_visible_prose;
-                            !is_live_thinking
-                                && (is_expanded
+                            let is_live_thinking = w.is_streaming
+                                && !w.has_visible_prose
+                                && !w.thought.trim().is_empty();
+                            if is_live_thinking {
+                                self.live_thinking_modes
+                                    .get(&turn_id)
+                                    .copied()
+                                    .unwrap_or_default()
+                                    == LiveThinkingMode::ExpandedSteps
+                            } else {
+                                is_expanded
                                     || matches!(
                                         mode,
                                         TranscriptViewMode::Thinking | TranscriptViewMode::Verbose
-                                    ))
+                                    )
+                            }
                         }
                         _ => false,
                     };
@@ -677,13 +1281,13 @@ impl TranscriptView {
         }
 
         let mut work_idx: Option<usize> = None;
+        let mut reasoning_indices: Vec<usize> = Vec::new();
         let mut block_indices: Vec<usize> = Vec::new();
         let mut footer_idx: Option<usize> = None;
-        let mut has_flat_reasoning = false;
         for (idx, item) in self.cached_items.iter().enumerate().skip(turn_start) {
             match item {
                 TranscriptItem::AssistantWork { .. } => work_idx = Some(idx),
-                TranscriptItem::AssistantReasoningStep { .. } => has_flat_reasoning = true,
+                TranscriptItem::AssistantReasoningStep { .. } => reasoning_indices.push(idx),
                 TranscriptItem::AssistantBlock { .. } => block_indices.push(idx),
                 TranscriptItem::AssistantFooter { .. } => footer_idx = Some(idx),
                 _ => return None,
@@ -764,17 +1368,23 @@ impl TranscriptView {
         if !thought.trim().is_empty() && work_idx.is_none() {
             return None;
         }
+        // Transition out of live thinking (`ExpandedSteps` / `Collapsed`) into visible prose
+        // needs a clean full rebuild once.
+        if has_visible_prose && !reasoning_indices.is_empty() {
+            return None;
+        }
         // Placeholder `Thinking…` footer transitioning to real prose needs a rebuild once.
         if footer_idx.is_some() && has_visible_prose && block_indices.is_empty() {
             return None;
         }
-        // If flat reasoning rows exist while streaming without prose (rare), rebuild cleanly.
-        if has_flat_reasoning && !has_visible_prose {
-            return None;
-        }
-
+        let live_mode = self
+            .live_thinking_modes
+            .get(&tail_turn_id)
+            .copied()
+            .unwrap_or_default();
         let mut any_visual_change = false;
         let mut work_secs_changed = false;
+        let mut updated_steps: Option<Vec<String>> = None;
 
         // 1. Surgically update `AssistantWork` (including `timeline_steps` so live thinking advances!).
         if let Some(wi) = work_idx {
@@ -788,6 +1398,7 @@ impl TranscriptView {
                     w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
                     w.timeline_steps = w.steps.iter().cloned().map(WorkStep::Reasoning).collect();
                     w.active_tool_label = Some("thinking".to_string());
+                    updated_steps = Some(w.steps.clone());
                     work_content_changed = true;
                 }
                 if w.has_visible_prose != has_visible_prose {
@@ -805,12 +1416,68 @@ impl TranscriptView {
                 }
                 w.is_streaming = true;
             }
-            if work_content_changed {
+            let in_collapsed_live = !has_visible_prose && live_mode == LiveThinkingMode::Collapsed;
+            let in_expanded_live =
+                !has_visible_prose && live_mode == LiveThinkingMode::ExpandedSteps;
+            if work_content_changed && !in_collapsed_live && !in_expanded_live {
                 self.splice_preserving_scroll(wi..wi + 1, 1);
                 any_visual_change = true;
             } else if work_secs_changed {
                 // Whole-second label tick only — repaint without calling `splice`.
                 any_visual_change = true;
+            }
+        }
+
+        // 1b. When live thinking is expanded as flat `AssistantReasoningStep` rows,
+        // splice/append only the changed tail reasoning step(s) in the outer `ListState`.
+        if !has_visible_prose && live_mode == LiveThinkingMode::ExpandedSteps {
+            if let Some(new_steps) = updated_steps {
+                let prev_len = reasoning_indices.len();
+                if new_steps.len() < prev_len {
+                    return None;
+                }
+                if prev_len > 0 {
+                    let last_idx = reasoning_indices[prev_len - 1];
+                    let last_step_text = &new_steps[prev_len - 1];
+                    let mut step_changed = false;
+                    if let Some(TranscriptItem::AssistantReasoningStep { text, .. }) =
+                        self.cached_items.get_mut(last_idx)
+                    {
+                        if text != last_step_text {
+                            *text = last_step_text.clone();
+                            step_changed = true;
+                        }
+                    }
+                    if step_changed {
+                        self.splice_preserving_scroll(last_idx..last_idx + 1, 1);
+                        any_visual_change = true;
+                    }
+                }
+                if new_steps.len() > prev_len {
+                    let insert_idx = reasoning_indices
+                        .last()
+                        .map(|i| i + 1)
+                        .or_else(|| work_idx.map(|i| i + 1))
+                        .unwrap_or(self.cached_items.len());
+                    let added = new_steps.len() - prev_len;
+                    let new_items: Vec<TranscriptItem> = new_steps[prev_len..]
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, step)| {
+                            let si = prev_len + offset;
+                            TranscriptItem::AssistantReasoningStep {
+                                id: format!("turn-{tail_turn_id}-reason-{si}"),
+                                turn_id: tail_turn_id.clone(),
+                                step_index: si,
+                                text: step.clone(),
+                            }
+                        })
+                        .collect();
+                    self.cached_items.splice(insert_idx..insert_idx, new_items);
+                    self.splice_preserving_scroll(insert_idx..insert_idx, added);
+                    self.last_item_count = self.cached_items.len();
+                    any_visual_change = true;
+                }
             }
         }
 
@@ -1073,7 +1740,27 @@ impl TranscriptView {
     }
 
     fn toggle_turn_expanded(&mut self, turn_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_turns.remove(&turn_id) {
+        let is_live_thinking = self.cached_items.iter().any(|it| {
+            matches!(
+                it,
+                TranscriptItem::AssistantWork {
+                    turn_id: tid,
+                    work,
+                    ..
+                } if tid == &turn_id
+                    && work.is_streaming
+                    && !work.has_visible_prose
+                    && !work.thought.trim().is_empty()
+            )
+        });
+        if is_live_thinking {
+            let current = self
+                .live_thinking_modes
+                .get(&turn_id)
+                .copied()
+                .unwrap_or_default();
+            self.live_thinking_modes.insert(turn_id, current.next());
+        } else if !self.expanded_turns.remove(&turn_id) {
             self.expanded_turns.insert(turn_id);
         }
         let (_, items) = self.rebuild_cached_items(cx);
@@ -1178,6 +1865,10 @@ impl TranscriptView {
         self.last_delta_seq = delta_seq;
 
         if session_changed {
+            self.selection = None;
+            self.is_dragging_selection = false;
+            self.drag_origin = None;
+            self.shared_is_dragging.set(false);
             self.list_state.reset(new_count);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.last_session_id = sid;
@@ -1193,6 +1884,10 @@ impl TranscriptView {
         }
 
         if force_rebuild {
+            self.selection = None;
+            self.is_dragging_selection = false;
+            self.drag_origin = None;
+            self.shared_is_dragging.set(false);
             let prev_offset = self.list_state.logical_scroll_top();
             self.list_state.reset(new_count);
             if self.live_follow {
@@ -1557,7 +2252,12 @@ impl TranscriptView {
     /// Render a non-scrolling live tail well while thinking tokens arrive before visible prose.
     /// Zero `overflow_y_scroll()` so GPUI never collapses the box to 0px inside `list()` and
     /// mousewheel events flow straight to the outer transcript list.
-    fn render_live_thinking_tail(&self, raw_thought: &str, t: StudioTheme) -> AnyElement {
+    fn render_live_thinking_tail(
+        &self,
+        raw_thought: &str,
+        selection: Option<&SelectionContext>,
+        t: StudioTheme,
+    ) -> AnyElement {
         let lines = Self::live_thinking_tail_lines(raw_thought);
         div()
             .id("live-thinking-tail-well")
@@ -1573,7 +2273,7 @@ impl TranscriptView {
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .children(lines.into_iter().map(|line| {
+            .children(lines.into_iter().enumerate().map(|(li, line)| {
                 div()
                     .w_full()
                     .flex()
@@ -1583,18 +2283,27 @@ impl TranscriptView {
                     .line_height(px(17.0))
                     .text_color(t.ink_secondary)
                     .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
-                    .child(div().flex_1().min_w_0().child(line))
+                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
+                        SharedString::from(format!("live-think-line-{li}")),
+                        line,
+                        FONT_UI,
+                        FontWeight::NORMAL,
+                        t.ink_secondary,
+                        selection,
+                    )))
             }))
             .into_any_element()
     }
 
     /// Render reasoning steps as flat, natural-height rows with ZERO nested `overflow_y_scroll()`.
+    #[allow(clippy::too_many_arguments)]
     fn render_reasoning_steps(
         &mut self,
         turn_id: &str,
         batch_ix: usize,
         steps: &[String],
         _is_streaming: bool,
+        selection: Option<&SelectionContext>,
         t: StudioTheme,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1613,7 +2322,7 @@ impl TranscriptView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .children(steps.iter().map(|step| {
+            .children(steps.iter().enumerate().map(|(si, step)| {
                 div()
                     .flex()
                     .items_start()
@@ -1622,7 +2331,14 @@ impl TranscriptView {
                     .line_height(px(17.0))
                     .text_color(t.ink_secondary)
                     .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
-                    .child(div().flex_1().min_w_0().child(step.clone()))
+                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
+                        SharedString::from(format!("think-step-{turn_id}-{batch_ix}-{si}")),
+                        step.clone(),
+                        FONT_UI,
+                        FontWeight::NORMAL,
+                        t.ink_secondary,
+                        selection,
+                    )))
             }))
             .into_any_element()
     }
@@ -1667,6 +2383,7 @@ impl TranscriptView {
         include_interim: bool,
         include_tools: bool,
         is_streaming: bool,
+        selection: Option<&SelectionContext>,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1685,6 +2402,7 @@ impl TranscriptView {
                         *b_ix,
                         batch,
                         is_streaming,
+                        selection,
                         t,
                         cx,
                     ));
@@ -1721,6 +2439,7 @@ impl TranscriptView {
         work: &TurnWorkSummaryData,
         mode: TranscriptViewMode,
         flatten_reasoning: bool,
+        selection: Option<&SelectionContext>,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1729,30 +2448,40 @@ impl TranscriptView {
         let is_live_thinking =
             work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty();
 
-        // Always render a visible, non-scrolling live tail well while thinking tokens stream
-        // before visible prose arrives (zero 0px collapse, zero nested scrollbars, zero wobble).
+        // Live thinking before visible prose cycles cleanly:
+        // CompactTail (8-line non-scrolling well) -> ExpandedSteps (flat rows in outer ListState)
+        // -> Collapsed (single header row) -> CompactTail.
         if is_live_thinking {
-            let show_header = true;
-            let live_tail = self.render_live_thinking_tail(&work.thought, t);
-            return div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .when(show_header, |el| {
-                    el.child(self.render_disclosure_drawer(
-                        &turn_id,
-                        &work.collapsed_label(),
-                        work,
-                        false,
-                        false,
-                        true,
-                        t,
-                        cx,
-                    ))
-                })
-                .child(live_tail)
-                .into_any_element();
+            let live_mode = self
+                .live_thinking_modes
+                .get(&turn_id)
+                .copied()
+                .unwrap_or_default();
+            let header = self.render_disclosure_drawer(
+                &turn_id,
+                &work.collapsed_label(),
+                work,
+                live_mode == LiveThinkingMode::ExpandedSteps,
+                false,
+                true,
+                selection,
+                t,
+                cx,
+            );
+            return match live_mode {
+                LiveThinkingMode::CompactTail => {
+                    let live_tail = self.render_live_thinking_tail(&work.thought, selection, t);
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(header)
+                        .child(live_tail)
+                        .into_any_element()
+                }
+                LiveThinkingMode::ExpandedSteps | LiveThinkingMode::Collapsed => header,
+            };
         }
 
         if mode == TranscriptViewMode::Verbose {
@@ -1763,6 +2492,7 @@ impl TranscriptView {
                 true,
                 true,
                 work.is_streaming,
+                selection,
                 t,
                 cx,
             );
@@ -1783,6 +2513,7 @@ impl TranscriptView {
                 true,
                 false,
                 work.is_streaming,
+                selection,
                 t,
                 cx,
             );
@@ -1814,6 +2545,7 @@ impl TranscriptView {
                         is_expanded,
                         false,
                         false,
+                        selection,
                         t,
                         cx,
                     ))
@@ -1851,6 +2583,7 @@ impl TranscriptView {
                     is_expanded,
                     !flatten_reasoning,
                     false,
+                    selection,
                     t,
                     cx,
                 ))
@@ -1864,6 +2597,7 @@ impl TranscriptView {
             is_expanded,
             !flatten_reasoning,
             false,
+            selection,
             t,
             cx,
         )
@@ -1878,10 +2612,12 @@ impl TranscriptView {
         is_expanded: bool,
         include_reasoning: bool,
         hide_body: bool,
+        selection: Option<&SelectionContext>,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let toggle_id = turn_id.to_string();
+        let selector_id = turn_id.to_string();
 
         div()
             .w_full()
@@ -1898,6 +2634,7 @@ impl TranscriptView {
             .child(
                 div()
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
+                    .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
                     .h(px(30.0))
                     .px(px(10.0))
                     .hover(|s| s.bg(t.faint))
@@ -1926,7 +2663,18 @@ impl TranscriptView {
                                 t.ink_muted,
                             ))
                             .when(work.is_streaming, |el| {
-                                el.child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
+                                el.child(ThinkingOrbs::render(
+                                    format!("work-orbs-{turn_id}"),
+                                    t.pyrite,
+                                ))
+                            })
+                            .when(!work.is_streaming, |el| {
+                                let (ic, color) = if work.unresolved_issues > 0 {
+                                    (StudioIcon::Warning, t.warn)
+                                } else {
+                                    (StudioIcon::Check, t.ok)
+                                };
+                                el.child(icon(ic, 12.0, color))
                             })
                             .child(
                                 div()
@@ -1968,6 +2716,7 @@ impl TranscriptView {
                     include_reasoning,
                     true,
                     work.is_streaming,
+                    selection,
                     t,
                     cx,
                 );
@@ -2602,14 +3351,16 @@ impl TranscriptView {
                                             cx.listener(
                                                 move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                                     cx.stop_propagation();
-                                                    let c_text = menu_copy_text.clone();
+                                                    let c_text = this
+                                                        .selected_text()
+                                                        .unwrap_or_else(|| menu_copy_text.clone());
                                                     let r_text = menu_reuse_text.clone();
                                                     let bridge = this.bridge.clone();
                                                     let entries = vec![
                                                         ContextMenuEntry::Action(
                                                             ContextMenuItem::new(
                                                                 "user-copy-msg",
-                                                                "Copy Message",
+                                                                "Copy",
                                                                 move |_, cx| {
                                                                     cx.write_to_clipboard(
                                                                         ClipboardItem::new_string(
@@ -2618,6 +3369,7 @@ impl TranscriptView {
                                                                     );
                                                                 },
                                                             )
+                                                            .with_shortcut("Ctrl+C")
                                                             .with_icon(StudioIcon::Copy),
                                                         ),
                                                         ContextMenuEntry::Action(
@@ -2646,7 +3398,14 @@ impl TranscriptView {
                                                 },
                                             ),
                                         )
-                                        .child(text.clone()),
+                                        .child(SelectableText::plain(
+                                            SharedString::from(format!("user-text-{id}")),
+                                            text.clone(),
+                                            FONT_UI,
+                                            FontWeight::NORMAL,
+                                            t.ink_bright,
+                                            Some(&self.make_selection_context(idx, t)),
+                                        )),
                                 )
                             })
                             .child(
@@ -2686,39 +3445,70 @@ impl TranscriptView {
                     .into_any_element()
             }
             TranscriptItem::AssistantWork { work, .. } => {
-                self.render_work_summary(work, mode, true, t, cx)
+                let sel_ctx = self.make_selection_context(idx, t);
+                self.render_work_summary(work, mode, true, Some(&sel_ctx), t, cx)
             }
             TranscriptItem::AssistantReasoningStep {
                 id,
                 step_index,
                 text,
                 ..
-            } => div()
-                .id(SharedString::from(format!("flat-reason-{id}")))
-                .w_full()
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded(px(RADIUS_1))
-                .bg(t.faint)
-                .border_l_2()
-                .border_color(t.pyrite.alpha(0.55))
-                .flex()
-                .items_start()
-                .gap(px(6.0))
-                .text_size(px(12.0))
-                .line_height(px(17.0))
-                .text_color(t.ink_secondary)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(FONT_MONO)
-                        .font_features(tabular_nums())
-                        .text_size(px(10.0))
-                        .text_color(t.ink_muted)
-                        .child(format!("{:02}", step_index + 1)),
-                )
-                .child(div().flex_1().min_w_0().child(text.clone()))
-                .into_any_element(),
+            } => {
+                let sel_ctx = self.make_selection_context(idx, t);
+                let step_copy_text = text.clone();
+                div()
+                    .id(SharedString::from(format!("flat-reason-{id}")))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(RADIUS_1))
+                    .bg(t.faint)
+                    .border_l_2()
+                    .border_color(t.pyrite.alpha(0.55))
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(t.ink_secondary)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let c_text = this
+                                .selected_text()
+                                .unwrap_or_else(|| step_copy_text.clone());
+                            let entries = vec![ContextMenuEntry::Action(
+                                ContextMenuItem::new("reason-copy", "Copy", move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        c_text.clone(),
+                                    ));
+                                })
+                                .with_shortcut("Ctrl+C")
+                                .with_icon(StudioIcon::Copy),
+                            )];
+                            this.show_context_menu(ev.position, entries, window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(10.0))
+                            .text_color(t.ink_muted)
+                            .child(format!("{:02}", step_index + 1)),
+                    )
+                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
+                        SharedString::from(format!("flat-reason-text-{id}")),
+                        text.clone(),
+                        FONT_UI,
+                        FontWeight::NORMAL,
+                        t.ink_secondary,
+                        Some(&sel_ctx),
+                    )))
+                    .into_any_element()
+            }
             TranscriptItem::AssistantBlock {
                 id,
                 turn_id,
@@ -2808,6 +3598,7 @@ impl TranscriptView {
                               win: &mut Window,
                               app: &mut gpui::App| {
                             let _ = weak_for_code_menu.update(app, |view, cx| {
+                                let c_sel = view.selected_text().unwrap_or_else(|| code.clone());
                                 let c_plain = code.clone();
                                 let fence_lang = lang.clone().unwrap_or_default();
                                 let fenced = format!("```{fence_lang}\n{code}\n```");
@@ -2815,6 +3606,19 @@ impl TranscriptView {
                                 let p_lang = lang.clone();
                                 let bridge = view.bridge.clone();
                                 let entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy-sel",
+                                            "Copy",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_sel.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_shortcut("Ctrl+C")
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
                                     ContextMenuEntry::Action(
                                         ContextMenuItem::new(
                                             "code-copy",
@@ -2870,6 +3674,7 @@ impl TranscriptView {
                 let cached_block =
                     self.md_cache
                         .parse_single_block(raw_markdown, *is_unclosed_fence, t);
+                let sel_ctx = self.make_selection_context(idx, t);
                 let opts = MarkdownRenderOptions {
                     copied_key: self.copied_key.as_deref(),
                     wrapped_keys: Some(&self.wrapped_code_blocks),
@@ -2879,7 +3684,9 @@ impl TranscriptView {
                     on_code_context_menu: Some(&on_code_menu),
                     resolve_file_path: Some(&resolve_file_path),
                     on_open_file: Some(&on_open_file),
+                    selection: Some(&sel_ctx),
                 };
+                let clicked_block_md = raw_markdown.clone();
                 let scope_id = format!("{id}-blk-{block_index}");
                 div()
                     .w_full()
@@ -2888,15 +3695,27 @@ impl TranscriptView {
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let full_md = this.collect_turn_prose(&block_turn_id);
-                            if full_md.is_empty() {
+                            if full_md.is_empty() && clicked_block_md.is_empty() {
                                 return;
                             }
+                            let c_copy = this
+                                .selected_text()
+                                .unwrap_or_else(|| clicked_block_md.clone());
                             let c_resp = full_md.clone();
                             let c_md = full_md.clone();
                             let c_prev = full_md.clone();
                             let has_artifact = full_md.contains("```") || full_md.len() > 240;
                             let bridge_prev = this.bridge.clone();
                             let mut entries = vec![
+                                ContextMenuEntry::Action(
+                                    ContextMenuItem::new("asst-copy", "Copy", move |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            c_copy.clone(),
+                                        ));
+                                    })
+                                    .with_shortcut("Ctrl+C")
+                                    .with_icon(StudioIcon::Copy),
+                                ),
                                 ContextMenuEntry::Action(
                                     ContextMenuItem::new(
                                         "asst-copy-response",
@@ -3040,7 +3859,7 @@ impl TranscriptView {
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(t.ink_muted)
-                                .child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
+                                .child(ThinkingOrbs::render(format!("footer-orbs-{id}"), t.pyrite))
                                 .child("Thinking…"),
                         )
                     })
@@ -3246,11 +4065,22 @@ impl TranscriptView {
                             MouseButton::Right,
                             cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                let c_copy =
+                                    this.selected_text().unwrap_or_else(|| menu_prose.clone());
                                 let c_resp = menu_prose.clone();
                                 let c_md = menu_md.clone();
                                 let c_prev = menu_preview.clone();
                                 let bridge_prev = this.bridge.clone();
                                 let mut entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new("asst-copy", "Copy", move |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                c_copy.clone(),
+                                            ));
+                                        })
+                                        .with_shortcut("Ctrl+C")
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
                                     ContextMenuEntry::Action(
                                         ContextMenuItem::new(
                                             "asst-copy-response",
@@ -3301,9 +4131,11 @@ impl TranscriptView {
                         )
                     })
                     .when_some(work.as_deref(), |el, w| {
-                        el.child(self.render_work_summary(w, mode, false, t, cx))
+                        let sel_ctx = self.make_selection_context(idx, t);
+                        el.child(self.render_work_summary(w, mode, false, Some(&sel_ctx), t, cx))
                     })
                     .when(!cached_blocks.is_empty(), |el| {
+                        let sel_ctx = self.make_selection_context(idx, t);
                         let opts = MarkdownRenderOptions {
                             copied_key: self.copied_key.as_deref(),
                             wrapped_keys: Some(&self.wrapped_code_blocks),
@@ -3313,6 +4145,7 @@ impl TranscriptView {
                             on_code_context_menu: Some(&on_code_menu),
                             resolve_file_path: Some(&resolve_file_path),
                             on_open_file: Some(&on_open_file),
+                            selection: Some(&sel_ctx),
                         };
                         el.child(render_cached_markdown_blocks(id, &cached_blocks, t, &opts))
                     })
@@ -3369,7 +4202,7 @@ impl TranscriptView {
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(t.ink_muted)
-                                .child(icon(StudioIcon::Spinner, 12.0, t.pyrite))
+                                .child(ThinkingOrbs::render(format!("turn-orbs-{id}"), t.pyrite))
                                 .child("Thinking…"),
                         )
                     })
@@ -3468,6 +4301,9 @@ impl TranscriptView {
             .on_action(cx.listener(Self::on_search_prev))
             .on_action(cx.listener(Self::on_search_next))
             .on_action(cx.listener(Self::on_search_close))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .absolute()
             .top(px(10.0))
             .right(px(16.0))
@@ -3649,8 +4485,21 @@ impl Render for TranscriptView {
         });
 
         let menu_el = self.context_menu.clone();
+        let show_copied_selection = self.copied_key.as_deref() == Some("selection");
+        self.selectable_registry.clear();
         div()
             .id("transcript-viewport-root")
+            .key_context("Transcript")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_clear_selection))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(Self::on_transcript_mouse_down),
+            )
+            .on_mouse_move(cx.listener(Self::on_transcript_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_transcript_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_transcript_mouse_up))
             .relative()
             .flex_1()
             .min_h_0()
@@ -3726,6 +4575,36 @@ impl Render for TranscriptView {
                     }),
             )
             .when_some(search_bar, |el, bar| el.child(bar))
+            .when(show_copied_selection, |el| {
+                let bottom_px = if show_jump_pill { 48.0 } else { 14.0 };
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(bottom_px))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("transcript-copied-selection-pill")
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(t.surface_floating)
+                                .border_1()
+                                .border_color(t.ok.alpha(0.55))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ok)
+                                .child(icon(StudioIcon::Check, 11.0, t.ok))
+                                .child("Copied selection"),
+                        ),
+                )
+            })
             .when(show_jump_pill, |el| {
                 el.child(
                     div()
@@ -5327,6 +6206,784 @@ Final paragraph start";
                     < 1.0,
                 "tail delta must not shake offset_in_item: before={offset_after_wheels:?}, after={after_delta:?}"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn live_thinking_header_cycles_compact_expanded_and_collapsed_without_zero_height(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_live_toggle").expect("sid");
+        let req = RequestId::new("req_live_toggle").expect("req");
+        let turn = TurnId::new("t_live_toggle").expect("turn");
+        let msg = MessageId::new("m_live_toggle").expect("msg");
+        let core_id = runtime.agents_snapshot().core_instance_id;
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Live thinking toggle".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_toggle").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Explain the layout".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    session_id: sid.clone(),
+                    request_id: req.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.into(),
+                }),
+            },
+        };
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+
+        let session_for_open = session.clone();
+        let sid_for_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![session_for_open];
+                            b.active_session_id = Some(sid_for_open);
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open live toggle window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // Stream initial `<think>` content (no visible prose yet).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        1,
+                        1,
+                        "<think>Step one analysis.\nStep two verification.",
+                    )],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // 1. Default mode: CompactTail with live-thinking-tail-well laid out > 24px.
+        let compact_well_h = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("compact live thinking well must render by default")
+            .size
+            .height;
+        assert!(compact_well_h > px(24.0));
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
+                    .count(),
+                0
+            );
+        });
+
+        // 2. Click header once -> ExpandedSteps (flat AssistantReasoningStep rows in outer ListState).
+        root.update(&mut vcx, |view, cx| {
+            view.toggle_turn_expanded("t_live_toggle".into(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well").is_none(),
+            "compact tail well must be replaced by flat reasoning rows when expanded"
+        );
+        let expanded_header_h = vcx
+            .debug_bounds("turn-work-trigger-t_live_toggle")
+            .expect("header must remain visible while expanded")
+            .size
+            .height;
+        assert!(expanded_header_h >= px(28.0));
+        root.read_with(&vcx, |view, _| {
+            let reason_count = view
+                .cached_items
+                .iter()
+                .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
+                .count();
+            assert_eq!(
+                reason_count, 2,
+                "expected 2 flat AssistantReasoningStep rows"
+            );
+        });
+
+        // Verify patch_streaming_tail appends a 3rd live reasoning step smoothly while expanded!
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ =
+                    b.apply_runtime_events(vec![make_delta(2, 2, "\nStep three synthesis.")], cx);
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        root.read_with(&vcx, |view, _| {
+            let reason_count = view
+                .cached_items
+                .iter()
+                .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
+                .count();
+            assert_eq!(
+                reason_count, 3,
+                "patch_streaming_tail must append live reasoning steps in ExpandedSteps mode"
+            );
+        });
+
+        // 3. Click header again -> Collapsed (single non-zero Working header row).
+        root.update(&mut vcx, |view, cx| {
+            view.toggle_turn_expanded("t_live_toggle".into(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        let collapsed_header_h = vcx
+            .debug_bounds("turn-work-trigger-t_live_toggle")
+            .expect("collapsed header must never collapse to 0px")
+            .size
+            .height;
+        assert!(
+            collapsed_header_h >= px(28.0),
+            "expected collapsed header height >= 28px, got {collapsed_header_h:?}"
+        );
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
+                    .count(),
+                0
+            );
+        });
+
+        // 4. Click header a 3rd time -> back to CompactTail.
+        root.update(&mut vcx, |view, cx| {
+            view.toggle_turn_expanded("t_live_toggle".into(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well")
+                .expect("compact live tail well must return on 3rd click")
+                .size
+                .height
+                > px(24.0)
+        );
+    }
+
+    #[gpui::test]
+    async fn cross_block_drag_selection_and_ctrl_c_copy_without_splice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_sel_drag").expect("sid");
+        let req = RequestId::new("req_sel_drag").expect("req");
+        let turn = TurnId::new("t_sel_drag").expect("turn");
+        let msg = MessageId::new("m_sel_drag").expect("msg");
+
+        let md =
+            "Alpha first block paragraph for dragging.\n\nBravo second block paragraph target.";
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Selection drag".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_u_sel").expect("mu"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Give two blocks".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: msg.clone(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: md.into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![AgentTimelineEntryDto {
+                sequence: 1,
+                event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                    request_id: req,
+                    session_id: sid.clone(),
+                    turn_id: turn,
+                    message_id: msg,
+                    sequence: 1,
+                    text: md.into(),
+                }),
+            }],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let sid_for_open = sid.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_transcript_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open selection drag window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Locate real pixel coordinates inside the two AssistantBlock geometries.
+        let (p_start, p_end, splices_before) = root.read_with(&vcx, |view, _| {
+            let geos = view.selectable_registry.snapshot();
+            let b1 = geos
+                .iter()
+                .find(|g| g.text.contains("Alpha"))
+                .expect("block 1 geometry");
+            let b2 = geos
+                .iter()
+                .find(|g| g.text.contains("Bravo"))
+                .expect("block 2 geometry");
+            let start = gpui::point(
+                b1.bounds.left() + px(12.0),
+                b1.bounds.top() + b1.bounds.size.height * 0.5,
+            );
+            let end = gpui::point(
+                b2.bounds.left() + b2.bounds.size.width * 0.55,
+                b2.bounds.top() + b2.bounds.size.height * 0.5,
+            );
+            (start, end, view.splice_count)
+        });
+
+        vcx.simulate_mouse_down(p_start, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_move(p_end, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(p_end, MouseButton::Left, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let (selected, splices_after) = root.read_with(&vcx, |view, _| {
+            let sel = view.selection().expect("selection must be active");
+            assert!(!sel.is_empty());
+            let (s, e) = sel.normalized();
+            assert!(
+                s.item_ix < e.item_ix,
+                "drag must span two AssistantBlock items: {s:?} -> {e:?}"
+            );
+            (
+                view.selected_text().expect("selected_text"),
+                view.splice_count,
+            )
+        });
+        assert_eq!(
+            splices_after, splices_before,
+            "dragging a selection must NEVER call list_state.splice"
+        );
+        assert!(
+            selected.contains("\n\n")
+                && selected.contains("first block")
+                && selected.contains("Bravo"),
+            "cross-block selection must span both blocks joined by \\n\\n, got: {selected:?}"
+        );
+
+        // Ctrl+C writes exact selected_text to clipboard with zero splice.
+        vcx.simulate_keystrokes("ctrl-c");
+        let copied = vcx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("clipboard text after Ctrl+C");
+        assert_eq!(copied, selected);
+        assert_eq!(
+            root.read_with(&vcx, |view, _| view.splice_count),
+            splices_before
+        );
+        assert_eq!(
+            root.read_with(&vcx, |view, _| view.copied_key.clone()),
+            Some("selection".to_string())
+        );
+
+        // Escape clears selection cleanly.
+        vcx.simulate_keystrokes("escape");
+        assert!(root.read_with(&vcx, |view, _| view.selection().is_none()));
+    }
+
+    #[gpui::test]
+    async fn file_chip_click_opens_preview_while_drag_selects_without_opening(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("notes.rs"), "fn demo() {}\n").expect("write notes.rs");
+        let ws_root = dir.path().to_string_lossy().to_string();
+
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_chip_drag").expect("sid");
+        let req = RequestId::new("req_chip_drag").expect("req");
+        let turn = TurnId::new("t_chip_drag").expect("turn");
+        let msg = MessageId::new("m_chip_drag").expect("msg");
+        let md = "Inspect `notes.rs` carefully before editing anything.";
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Chip click vs drag".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![MessageDto {
+                message_id: msg.clone(),
+                session_id: sid.clone(),
+                role: MessageRole::Assistant,
+                text: md.into(),
+                model_id: Some("test/model".into()),
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: vec![AgentTimelineEntryDto {
+                sequence: 1,
+                event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                    request_id: req,
+                    session_id: sid.clone(),
+                    turn_id: turn,
+                    message_id: msg,
+                    sequence: 1,
+                    text: md.into(),
+                }),
+            }],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: Some(ws_root.clone()),
+            project_name: Some("ws".into()),
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(420.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_transcript_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.bootstrap.workspace.root = Some(ws_root.clone());
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open chip test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Compute exact chip pixel center and paragraph drag target from TextLayout.
+        let (chip_center, drag_end) = root.read_with(&vcx, |view, _| {
+            let geos = view.selectable_registry.snapshot();
+            let para = geos
+                .iter()
+                .find(|g| g.text.contains("notes.rs"))
+                .expect("paragraph geometry");
+            let chip_start = para.text.find("notes.rs").expect("chip byte idx");
+            let chip_pos = para
+                .layout
+                .position_for_index(chip_start + 3)
+                .expect("chip pixel pos");
+            let center = gpui::point(
+                chip_pos.x,
+                para.bounds.top() + para.bounds.size.height * 0.5,
+            );
+            let end = gpui::point(
+                para.bounds.left() + para.bounds.size.width * 0.75,
+                para.bounds.top() + para.bounds.size.height * 0.5,
+            );
+            (center, end)
+        });
+
+        // 1. Drag starting ON the file chip -> selects text and does NOT open inspector preview.
+        vcx.simulate_mouse_down(chip_center, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_move(drag_end, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(drag_end, MouseButton::Left, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.file_preview.is_none()),
+            "dragging across a file chip must NOT open the file preview"
+        );
+        let dragged_text = root.read_with(&vcx, |view, _| {
+            view.selected_text().expect("drag should select text")
+        });
+        assert!(!dragged_text.is_empty());
+
+        // 2. Stationary click on the file chip -> opens file preview.
+        vcx.simulate_mouse_down(chip_center, MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(chip_center, MouseButton::Left, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| {
+                b.file_preview.as_ref().map(|p| p.rel_path.clone())
+            }),
+            Some("notes.rs".to_string()),
+            "stationary click on file chip must open Preview"
+        );
+    }
+
+    #[gpui::test]
+    async fn live_streaming_tail_delta_preserves_earlier_block_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_sel_stream").expect("sid");
+        let req = RequestId::new("req_sel_stream").expect("req");
+        let turn = TurnId::new("t_sel_stream").expect("turn");
+        let msg = MessageId::new("m_sel_stream").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Streaming selection persist".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_ss").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Stream two blocks".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open streaming selection window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        1,
+                        1,
+                        "Immutable prefix block text.\n\nTail streaming start",
+                    )],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Select "prefix block" inside the earlier AssistantBlock (item_ix = 1).
+        let (sel_before, text_before) = root.update(&mut vcx, |view, cx| {
+            let start = "Immutable ".len();
+            let end = start + "prefix block".len();
+            let sel = TranscriptSelection {
+                anchor: TranscriptSelectionPoint {
+                    item_ix: 1,
+                    byte_offset: start,
+                },
+                head: TranscriptSelectionPoint {
+                    item_ix: 1,
+                    byte_offset: end,
+                },
+            };
+            view.selection = Some(sel);
+            cx.notify();
+            (sel, view.selected_text().expect("selected prefix"))
+        });
+        assert_eq!(text_before, "prefix block");
+
+        // Append more streamed tokens to the tail block (item_ix = 2).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(2, 2, " with extra live tokens.\n\nThird block.")],
+                    cx,
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.selection(),
+                Some(sel_before),
+                "new tail TurnDelta must preserve earlier block selection intact"
+            );
+            assert_eq!(view.selected_text().as_deref(), Some("prefix block"));
         });
     }
 }

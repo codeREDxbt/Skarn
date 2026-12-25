@@ -4,9 +4,12 @@
 //! with a calm, matte, hairline-divided inspector panel spanning all 3 mineral
 //! themes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`).
 
+use std::time::Duration;
+
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, CursorStyle, Entity, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString, Window,
+    div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, Context, CursorStyle,
+    Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    SharedString, Window,
 };
 use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoStatusDto};
 
@@ -509,22 +512,29 @@ impl InspectorPaneView {
     }
 
     fn render_tasks_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
-        let (todos, plan_phase, plan_title, terminals) = self.bridge.read_with(cx, |b, _| {
-            let (todos, plan_phase, plan_title) = match b.active_session() {
-                Some(s) => (
-                    s.todos.clone(),
-                    s.plan_phase,
-                    s.plan.as_ref().and_then(|p| p.summary.clone()),
-                ),
-                None => (Vec::new(), PlanPhaseDto::default(), None),
-            };
-            let terminals: Vec<(String, String, Option<i32>)> = b
-                .terminals
-                .iter()
-                .map(|term| (term.terminal_id.clone(), term.title.clone(), term.exit_code))
-                .collect();
-            (todos, plan_phase, plan_title, terminals)
-        });
+        let (todos, plan_phase, plan_title, is_streaming, terminals) =
+            self.bridge.read_with(cx, |b, _| {
+                let (todos, plan_phase, plan_title) = match b.active_session() {
+                    Some(s) => (
+                        s.todos.clone(),
+                        s.plan_phase,
+                        s.plan.as_ref().and_then(|p| p.summary.clone()),
+                    ),
+                    None => (Vec::new(), PlanPhaseDto::default(), None),
+                };
+                let terminals: Vec<(String, String, Option<i32>)> = b
+                    .terminals
+                    .iter()
+                    .map(|term| (term.terminal_id.clone(), term.title.clone(), term.exit_code))
+                    .collect();
+                (
+                    todos,
+                    plan_phase,
+                    plan_title,
+                    b.is_active_turn_running(),
+                    terminals,
+                )
+            });
 
         let has_plan = matches!(plan_phase, PlanPhaseDto::Planning) || plan_title.is_some();
         if todos.is_empty() && !has_plan && terminals.is_empty() {
@@ -616,15 +626,172 @@ impl InspectorPaneView {
                                         .child(format!("{done_count}/{}", todos.len())),
                                 ),
                         )
-                        .children(todos.into_iter().map(|todo| {
+                        .children(todos.into_iter().enumerate().map(|(idx, todo)| {
+                            let todo_id = todo.id.clone();
+                            let is_active_running =
+                                todo.status == TodoStatusDto::InProgress && is_streaming;
+                            let is_interrupted =
+                                todo.status == TodoStatusDto::InProgress && !is_streaming;
+
+                            if is_active_running {
+                                let rail_id =
+                                    SharedString::from(format!("task-active-rail-{idx}-{todo_id}"));
+                                let dot_id =
+                                    SharedString::from(format!("task-active-dot-{idx}-{todo_id}"));
+                                let pulse_anim = || {
+                                    Animation::new(Duration::from_millis(1200))
+                                        .repeat_synced()
+                                        .with_easing(ease_in_out)
+                                };
+                                return div()
+                                    .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
+                                    .debug_selector(move || format!("task-row-active-{todo_id}"))
+                                    .relative()
+                                    .overflow_hidden()
+                                    .pl(px(10.0))
+                                    .pr(px(8.0))
+                                    .py(px(7.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_major)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .id(rail_id.clone())
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(2.0))
+                                            .bg(t.pyrite)
+                                            .with_animation(rail_id, pulse_anim(), |el, delta| {
+                                                let wave = 0.5
+                                                    - 0.5 * (delta * std::f32::consts::TAU).cos();
+                                                el.opacity(0.45 + 0.55 * wave)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .id(dot_id.clone())
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(t.pyrite)
+                                                    .with_animation(
+                                                        dot_id,
+                                                        pulse_anim(),
+                                                        |el, delta| {
+                                                            let wave = 0.5
+                                                                - 0.5
+                                                                    * (delta
+                                                                        * std::f32::consts::TAU)
+                                                                        .cos();
+                                                            let sz = 5.0 + 1.8 * wave;
+                                                            el.w(px(sz))
+                                                                .h(px(sz))
+                                                                .opacity(0.4 + 0.6 * wave)
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(t.ink_bright)
+                                            .child(todo.title),
+                                    )
+                                    .into_any_element();
+                            }
+
+                            if is_interrupted {
+                                return div()
+                                    .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
+                                    .debug_selector(move || {
+                                        format!("task-row-interrupted-{todo_id}")
+                                    })
+                                    .relative()
+                                    .overflow_hidden()
+                                    .pl(px(10.0))
+                                    .pr(px(8.0))
+                                    .py(px(7.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.faint)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(2.0))
+                                            .bg(t.warn.alpha(0.55)),
+                                    )
+                                    .child(
+                                        // Calm static pause bars — never appears still executing.
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(t.warn.alpha(0.85)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(t.warn.alpha(0.85)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(t.ink_secondary)
+                                            .child(todo.title),
+                                    )
+                                    .into_any_element();
+                            }
+
                             let (ic, col_color) = match todo.status {
                                 TodoStatusDto::Completed => (StudioIcon::Check, t.ok),
-                                TodoStatusDto::InProgress => (StudioIcon::Spinner, t.pyrite),
                                 TodoStatusDto::Pending => (StudioIcon::Minus, t.ink_muted),
                                 TodoStatusDto::Blocked => (StudioIcon::Warning, t.warn),
+                                TodoStatusDto::InProgress => unreachable!(),
                             };
                             div()
-                                .p(px(7.0))
+                                .id(SharedString::from(format!("task-row-{idx}-{todo_id}")))
+                                .pl(px(10.0))
+                                .pr(px(8.0))
+                                .py(px(7.0))
                                 .rounded(px(RADIUS_2))
                                 .bg(t.faint)
                                 .border_1()
@@ -632,12 +799,22 @@ impl InspectorPaneView {
                                 .flex()
                                 .items_start()
                                 .gap(px(7.0))
-                                .child(icon(ic, 11.5, col_color))
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .h(px(16.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(ic, 11.5, col_color)),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(11.5))
+                                        .line_height(px(16.0))
                                         .text_color(if todo.status == TodoStatusDto::Completed {
                                             t.ink_muted
                                         } else {
@@ -645,6 +822,7 @@ impl InspectorPaneView {
                                         })
                                         .child(todo.title),
                                 )
+                                .into_any_element()
                         })),
                 )
             })
@@ -905,5 +1083,268 @@ impl Render for InspectorPaneView {
                     ))
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size, Bounds, WindowBounds, WindowOptions};
+    use skarn_protocol::{
+        AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentStateDto, RequestId, SessionId,
+        TodoDto, TurnId,
+    };
+
+    fn make_session(
+        sid: &SessionId,
+        turn: &str,
+        running: bool,
+        todos: Vec<TodoDto>,
+    ) -> AgentSessionLiveDto {
+        let req = RequestId::new(format!("req_{turn}")).expect("req");
+        let turn_id = TurnId::new(turn).expect("turn");
+        AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Task test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: running.then_some(req.clone()),
+            active_turn_id: Some(turn_id.clone()),
+            state: running.then(|| AgentStateDto {
+                request_id: req,
+                session_id: sid.clone(),
+                turn_id,
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: Vec::new(),
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: PlanPhaseDto::default(),
+            plan: None,
+            todos,
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        }
+    }
+
+    fn make_todo(id: &str, title: &str, status: TodoStatusDto) -> TodoDto {
+        TodoDto {
+            id: id.into(),
+            title: title.into(),
+            status,
+            active_form: None,
+            updated_at: 1,
+        }
+    }
+
+    #[gpui::test]
+    async fn auto_open_tasks_once_per_turn_and_respects_manual_dismiss(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_auto_tasks").expect("sid");
+
+        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+        bridge.update(cx, |b, _| {
+            b.snapshot.sessions = vec![make_session(&sid, "t1", true, Vec::new())];
+            b.active_session_id = Some(sid.clone());
+            b.inspector_open = false;
+            b.inspector_tab = InspectorTab::Agents;
+            b.auto_open_task_list = true;
+            b.seed_task_auto_open_state();
+        });
+
+        // 1. 0 -> 3 tasks during an active turn auto-opens Right Inspector to Tasks.
+        bridge.update(cx, |b, _| {
+            b.snapshot.sessions = vec![make_session(
+                &sid,
+                "t1",
+                true,
+                vec![
+                    make_todo("1", "Inspect bridge", TodoStatusDto::InProgress),
+                    make_todo("2", "Update inspector", TodoStatusDto::Pending),
+                    make_todo("3", "Verify gates", TodoStatusDto::Pending),
+                ],
+            )];
+            assert!(b.sync_auto_open_task_list());
+            assert!(b.inspector_open);
+            assert_eq!(b.inspector_tab, InspectorTab::Tasks);
+        });
+
+        // 2. Manual close during same turn is NOT overridden on status ticks.
+        bridge.update(cx, |b, cx| {
+            b.close_inspector(cx);
+            assert!(!b.inspector_open);
+            b.snapshot.sessions = vec![make_session(
+                &sid,
+                "t1",
+                true,
+                vec![
+                    make_todo("1", "Inspect bridge", TodoStatusDto::Completed),
+                    make_todo("2", "Update inspector", TodoStatusDto::InProgress),
+                    make_todo("3", "Verify gates", TodoStatusDto::Pending),
+                ],
+            )];
+            assert!(!b.sync_auto_open_task_list());
+            assert!(!b.inspector_open);
+        });
+
+        // 3. Switching to Changes during same turn is NOT stolen back to Tasks.
+        bridge.update(cx, |b, cx| {
+            b.set_inspector_tab(InspectorTab::Changes, cx);
+            assert!(b.inspector_open);
+            assert_eq!(b.inspector_tab, InspectorTab::Changes);
+            b.snapshot.sessions = vec![make_session(
+                &sid,
+                "t1",
+                true,
+                vec![
+                    make_todo("1", "Inspect bridge", TodoStatusDto::Completed),
+                    make_todo("2", "Update inspector", TodoStatusDto::Completed),
+                    make_todo("3", "Verify gates", TodoStatusDto::InProgress),
+                ],
+            )];
+            assert!(!b.sync_auto_open_task_list());
+            assert_eq!(b.inspector_tab, InspectorTab::Changes);
+        });
+
+        // 4. Fresh checklist in a new turn opens Tasks again (unless toggle is disabled).
+        bridge.update(cx, |b, cx| {
+            b.close_inspector(cx);
+            b.snapshot.sessions = vec![make_session(
+                &sid,
+                "t2",
+                true,
+                vec![make_todo("4", "Follow-up audit", TodoStatusDto::InProgress)],
+            )];
+            assert!(b.sync_auto_open_task_list());
+            assert!(b.inspector_open);
+            assert_eq!(b.inspector_tab, InspectorTab::Tasks);
+
+            // Opting out prevents auto-opening on subsequent new turns.
+            b.set_auto_open_task_list(false, cx);
+            b.close_inspector(cx);
+            b.snapshot.sessions = vec![make_session(
+                &sid,
+                "t3",
+                true,
+                vec![make_todo(
+                    "5",
+                    "Skipped auto-open",
+                    TodoStatusDto::InProgress,
+                )],
+            )];
+            assert!(!b.sync_auto_open_task_list());
+            assert!(!b.inspector_open);
+        });
+    }
+
+    #[gpui::test]
+    async fn active_task_row_animates_only_while_turn_is_running(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_task_anim").expect("sid");
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(420.0), px(640.0)),
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+
+        let sid_for_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![make_session(
+                                &sid_for_open,
+                                "t_anim",
+                                true,
+                                vec![
+                                    make_todo("1", "Completed step", TodoStatusDto::Completed),
+                                    make_todo("2", "Running step", TodoStatusDto::InProgress),
+                                    make_todo("3", "Queued step", TodoStatusDto::Pending),
+                                ],
+                            )];
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.inspector_open = true;
+                            b.inspector_tab = InspectorTab::Tasks;
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open inspector window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("task-row-active-2").is_some(),
+            "in_progress task must render animated active card while streaming"
+        );
+        assert!(vcx.debug_bounds("task-row-interrupted-2").is_none());
+
+        // Turn stops / fails while task 2 is still `in_progress` -> calm interrupted state.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.snapshot.sessions = vec![make_session(
+                    &sid,
+                    "t_anim",
+                    false,
+                    vec![
+                        make_todo("1", "Completed step", TodoStatusDto::Completed),
+                        make_todo("2", "Running step", TodoStatusDto::InProgress),
+                        make_todo("3", "Queued step", TodoStatusDto::Pending),
+                    ],
+                )];
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("task-row-active-2").is_none(),
+            "aborted in_progress task must stop animating immediately"
+        );
+        assert!(
+            vcx.debug_bounds("task-row-interrupted-2").is_some(),
+            "aborted in_progress task must render muted interrupted state"
+        );
     }
 }

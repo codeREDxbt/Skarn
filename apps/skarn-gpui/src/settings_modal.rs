@@ -735,6 +735,7 @@ impl SettingsModalView {
             local_only,
             sound_cues_enabled,
             rich_composer_enabled,
+            auto_open_task_list,
         ) = self.bridge.read_with(cx, |b, _| {
             (
                 b.theme_variant,
@@ -743,6 +744,7 @@ impl SettingsModalView {
                 b.local_only,
                 b.sound_cues_enabled,
                 b.rich_composer_enabled,
+                b.auto_open_task_list,
             )
         });
 
@@ -864,6 +866,50 @@ impl SettingsModalView {
         let rich_composer_card = rich_composer_card.child(probe_card(
             self.bounds_capture.clone(),
             "appearance.rich_composer_card",
+        ));
+
+        let auto_open_tasks_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Check,
+            if auto_open_task_list {
+                t.pyrite
+            } else {
+                t.ink_muted
+            },
+            if auto_open_task_list {
+                t.pyrite
+            } else {
+                t.grid_minor
+            },
+            "Auto-open task list",
+            "Automatically reveal the right inspector Tasks tab when the agent creates a new checklist.",
+            StudioButton::new(
+                "settings-auto-open-tasks-toggle",
+                if auto_open_task_list {
+                    "Enabled"
+                } else {
+                    "Off"
+                },
+                t,
+                if auto_open_task_list {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bridge.update(cx, |b, cx| {
+                    b.set_auto_open_task_list(!auto_open_task_list, cx);
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let auto_open_tasks_card = auto_open_tasks_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "appearance.auto_open_tasks_card",
         ));
 
         div()
@@ -1203,6 +1249,8 @@ impl SettingsModalView {
             .child(sound_cues_card)
             // Live Markdown / code styling toggle for composer
             .child(rich_composer_card)
+            // Auto-open right inspector to Tasks when a checklist is created
+            .child(auto_open_tasks_card)
     }
 
     fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {

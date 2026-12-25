@@ -4,14 +4,18 @@
 //! Gracefully renders unclosed in-flight code fences while streaming so blocks
 //! remain visually stable without flickering.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Font, FontStyle, FontWeight, InteractiveText, SharedString,
-    StrikethroughStyle, StyledText, TextRun, UnderlineStyle,
+    div, prelude::*, px, AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
+    Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -1493,6 +1497,7 @@ pub fn compute_highlighted_code_runs(
 }
 
 /// Build a GPUI `StyledText` for highlighted code with `CommitMono`.
+#[allow(dead_code)]
 pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioTheme) -> StyledText {
     StyledText::new(code.to_string()).with_runs(compute_highlighted_code_runs(code, lang, theme))
 }
@@ -1578,6 +1583,7 @@ pub fn build_inline_spans_runs(
 }
 
 /// Build a GPUI `StyledText` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
+#[allow(dead_code)]
 pub fn render_inline_spans(
     spans: &[MdSpan],
     theme: StudioTheme,
@@ -1604,8 +1610,471 @@ pub type CodeBlockContextMenuCallback = Arc<
         + 'static,
 >;
 
+/// Maximum Euclidean pointer travel (in pixels) treated as a stationary click rather than a drag.
+pub const SELECTION_DRAG_THRESHOLD_PX: f32 = 3.0;
+
+/// Compute Euclidean pixel distance between two window-space points.
+pub fn point_distance_px(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let dx = f32::from(a.x) - f32::from(b.x);
+    let dy = f32::from(a.y) - f32::from(b.y);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Clamp `byte_offset` down to a valid UTF-8 character boundary within `s`.
+pub fn clamp_to_char_boundary(s: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Split `runs` at `selected_range.start` and `selected_range.end`, applying
+/// `background_color = Some(selection_bg)` strictly to the selected slice while
+/// preserving every run's font, weight, style, color, underline, strikethrough,
+/// and exact total byte length.
+pub fn apply_selection_highlight(
+    runs: &[TextRun],
+    text_len: usize,
+    selected_range: Option<Range<usize>>,
+    selection_bg: Hsla,
+) -> Vec<TextRun> {
+    let Some(range) = selected_range else {
+        return runs.to_vec();
+    };
+    let sel_start = range.start.min(text_len);
+    let sel_end = range.end.min(text_len);
+    if sel_start >= sel_end || text_len == 0 || runs.is_empty() {
+        return runs.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut cursor = 0usize;
+
+    for run in runs {
+        if run.len == 0 {
+            continue;
+        }
+        let run_start = cursor;
+        let run_end = cursor + run.len;
+        cursor = run_end;
+
+        let overlap_start = run_start.max(sel_start);
+        let overlap_end = run_end.min(sel_end);
+
+        if overlap_start >= overlap_end {
+            out.push(run.clone());
+            continue;
+        }
+
+        if run_start < overlap_start {
+            let mut before = run.clone();
+            before.len = overlap_start - run_start;
+            out.push(before);
+        }
+
+        let mut mid = run.clone();
+        mid.len = overlap_end - overlap_start;
+        mid.background_color = Some(selection_bg);
+        out.push(mid);
+
+        if overlap_end < run_end {
+            let mut after = run.clone();
+            after.len = run_end - overlap_end;
+            out.push(after);
+        }
+    }
+
+    out
+}
+
+/// Geometry and layout handle for one rendered selectable text segment.
+#[derive(Clone)]
+pub struct SelectableBlockGeometry {
+    pub item_ix: usize,
+    pub base_offset: usize,
+    pub text: SharedString,
+    pub bounds: Bounds<Pixels>,
+    pub layout: gpui::TextLayout,
+}
+
+/// Shared per-frame registry of visible selectable text layouts captured during `prepaint`.
+#[derive(Clone, Default)]
+pub struct SelectableBlockRegistry {
+    inner: Rc<RefCell<Vec<SelectableBlockGeometry>>>,
+}
+
+impl SelectableBlockRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.inner.borrow_mut().clear();
+    }
+
+    pub fn upsert(&self, geo: SelectableBlockGeometry) {
+        let mut list = self.inner.borrow_mut();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|g| g.item_ix == geo.item_ix && g.base_offset == geo.base_offset)
+        {
+            *existing = geo;
+        } else {
+            list.push(geo);
+        }
+    }
+
+    pub fn borrow(&self) -> std::cell::Ref<'_, Vec<SelectableBlockGeometry>> {
+        self.inner.borrow()
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Vec<SelectableBlockGeometry> {
+        self.inner.borrow().clone()
+    }
+}
+
+/// Per-item selection context threaded through Markdown and transcript text rendering.
+#[derive(Clone)]
+pub struct SelectionContext {
+    pub item_ix: usize,
+    pub selected_range: Option<Range<usize>>,
+    pub selection_bg: Hsla,
+    pub registry: SelectableBlockRegistry,
+    pub is_dragging: Rc<Cell<bool>>,
+    byte_cursor: Rc<Cell<usize>>,
+}
+
+impl SelectionContext {
+    pub fn new(
+        item_ix: usize,
+        selected_range: Option<Range<usize>>,
+        selection_bg: Hsla,
+        registry: SelectableBlockRegistry,
+        is_dragging: Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            item_ix,
+            selected_range,
+            selection_bg,
+            registry,
+            is_dragging,
+            byte_cursor: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Reserve a contiguous slice inside this item's virtual byte space.
+    /// Adjacent segments are separated by 1 byte (`\n`).
+    pub fn next_base_offset(&self, text_len: usize) -> usize {
+        let base = self.byte_cursor.get();
+        self.byte_cursor.set(base + text_len + 1);
+        base
+    }
+
+    /// Intersect this item's active selection range with a segment's `[base, base + len)` range.
+    pub fn local_range(&self, base_offset: usize, text_len: usize) -> Option<Range<usize>> {
+        let sel = self.selected_range.as_ref()?;
+        let seg_end = base_offset + text_len;
+        let start = sel.start.max(base_offset);
+        let end = sel.end.min(seg_end);
+        (start < end).then_some((start - base_offset)..(end - base_offset))
+    }
+}
+
+type PendingChipClick = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
+
+#[derive(Default)]
+struct SelectableClickState {
+    mouse_down: PendingChipClick,
+}
+
+/// Lightweight selectable wrapper around `StyledText` that:
+/// - Sets `CursorStyle::IBeam` over readable text (and `CursorStyle::PointingHand` over clickable file chips)
+/// - Captures `TextLayout` + window `Bounds<Pixels>` during `prepaint` for native hit-testing
+/// - Distinguishes stationary clicks (`<= 3px`) from drag selections (`> 3px`) on clickable file chips
+pub struct SelectableText {
+    element_id: ElementId,
+    raw_text: SharedString,
+    text: StyledText,
+    selection_meta: Option<(usize, usize, SelectableBlockRegistry)>,
+    is_dragging: Option<Rc<Cell<bool>>>,
+    clickable_ranges: Vec<Range<usize>>,
+    clickable_paths: Arc<Vec<String>>,
+    on_open_file: Option<OpenFileChipCallback>,
+}
+
+impl SelectableText {
+    /// Build a selectable text element from pre-computed `StyledText` runs and optional selection context.
+    pub fn styled(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        runs: Vec<TextRun>,
+        selection: Option<&SelectionContext>,
+    ) -> Self {
+        let raw_text: SharedString = text.into();
+        let (final_runs, selection_meta, is_dragging) = if let Some(ctx) = selection {
+            let base = ctx.next_base_offset(raw_text.len());
+            let local = ctx.local_range(base, raw_text.len());
+            let highlighted =
+                apply_selection_highlight(&runs, raw_text.len(), local, ctx.selection_bg);
+            (
+                highlighted,
+                Some((ctx.item_ix, base, ctx.registry.clone())),
+                Some(ctx.is_dragging.clone()),
+            )
+        } else {
+            (runs, None, None)
+        };
+        Self {
+            element_id: id.into(),
+            text: StyledText::new(raw_text.clone()).with_runs(final_runs),
+            raw_text,
+            selection_meta,
+            is_dragging,
+            clickable_ranges: Vec::new(),
+            clickable_paths: Arc::new(Vec::new()),
+            on_open_file: None,
+        }
+    }
+
+    /// Build a selectable plain-text element inheriting parent `text_size` / `line_height`.
+    pub fn plain(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        font_family: &'static str,
+        weight: FontWeight,
+        color: gpui::Rgba,
+        selection: Option<&SelectionContext>,
+    ) -> Self {
+        let raw_text: SharedString = text.into();
+        let runs = if raw_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![TextRun {
+                len: raw_text.len(),
+                font: Font {
+                    family: font_family.into(),
+                    weight,
+                    style: FontStyle::Normal,
+                    ..Default::default()
+                },
+                color: color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        Self::styled(id, raw_text, runs, selection)
+    }
+
+    /// Attach clickable file-chip ranges that preserve `PointingHand` hover cursor and only
+    /// fire on stationary single clicks (`<= 3px` travel).
+    pub fn with_clickable_ranges(
+        mut self,
+        ranges: Vec<Range<usize>>,
+        paths: Arc<Vec<String>>,
+        opener: OpenFileChipCallback,
+    ) -> Self {
+        self.clickable_ranges = ranges;
+        self.clickable_paths = paths;
+        self.on_open_file = Some(opener);
+        self
+    }
+}
+
+impl Element for SelectableText {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.element_id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text.request_layout(None, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Hitbox {
+        self.text
+            .prepaint(None, inspector_id, bounds, state, window, cx);
+        if let Some((item_ix, base_offset, ref registry)) = self.selection_meta {
+            registry.upsert(SelectableBlockGeometry {
+                item_ix,
+                base_offset,
+                text: self.raw_text.clone(),
+                bounds,
+                layout: self.text.layout().clone(),
+            });
+        }
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let text_layout = self.text.layout().clone();
+        let dragging_now = self.is_dragging.as_ref().is_some_and(|d| d.get());
+        let hovering_chip = !dragging_now
+            && !self.clickable_ranges.is_empty()
+            && text_layout
+                .index_for_position(window.mouse_position())
+                .is_ok_and(|ix| self.clickable_ranges.iter().any(|r| r.contains(&ix)));
+        window.set_cursor_style(
+            if hovering_chip {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            },
+            hitbox,
+        );
+
+        if !self.clickable_ranges.is_empty() {
+            if let (Some(opener), Some(gid)) = (self.on_open_file.take(), global_id) {
+                let clickable_ranges = std::mem::take(&mut self.clickable_ranges);
+                let paths = Arc::clone(&self.clickable_paths);
+                window.with_element_state::<SelectableClickState, _>(gid, |state, window| {
+                    let state = state.unwrap_or_default();
+                    let mouse_down = state.mouse_down.clone();
+
+                    let down_hitbox = hitbox.clone();
+                    let down_layout = text_layout.clone();
+                    let down_ranges = clickable_ranges.clone();
+                    let down_slot = mouse_down.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && down_hitbox.is_hovered(window)
+                        {
+                            let hit_chip = if event.click_count == 1 {
+                                down_layout
+                                    .index_for_position(event.position)
+                                    .ok()
+                                    .filter(|idx| down_ranges.iter().any(|r| r.contains(idx)))
+                            } else {
+                                None
+                            };
+                            if let Some(idx) = hit_chip {
+                                down_slot.set(Some((idx, event.position)));
+                            } else {
+                                down_slot.set(None);
+                            }
+                        }
+                    });
+
+                    let up_hitbox = hitbox.clone();
+                    let up_layout = text_layout.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                            if let Some((down_idx, down_pos)) = mouse_down.take() {
+                                if up_hitbox.is_hovered(window)
+                                    && point_distance_px(down_pos, event.position)
+                                        <= SELECTION_DRAG_THRESHOLD_PX
+                                {
+                                    if let Ok(up_idx) = up_layout.index_for_position(event.position)
+                                    {
+                                        for (range_ix, range) in clickable_ranges.iter().enumerate()
+                                        {
+                                            if range.contains(&down_idx) && range.contains(&up_idx)
+                                            {
+                                                if let Some(path) = paths.get(range_ix) {
+                                                    opener(path.clone(), window, cx);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    ((), state)
+                });
+            }
+        }
+
+        self.text
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+    }
+}
+
+/// Extract plain displayed text segments for parsed Markdown blocks, matching the exact
+/// segment order and `\n` separators used by `SelectableText` inside `render_block_slice`.
+pub fn extract_markdown_blocks_plain_text(blocks: &[MdBlock]) -> String {
+    let mut parts = Vec::new();
+    collect_markdown_block_segments(blocks, &mut parts);
+    parts.join("\n")
+}
+
+fn collect_spans_plain_text(spans: &[MdSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        out.push_str(&span.text);
+    }
+    out
+}
+
+fn collect_markdown_block_segments(blocks: &[MdBlock], out: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            MdBlock::Heading { spans, .. } | MdBlock::Paragraph(spans) => {
+                out.push(collect_spans_plain_text(spans));
+            }
+            MdBlock::BlockQuote(inner) => collect_markdown_block_segments(inner, out),
+            MdBlock::CodeBlock { code, .. } => {
+                out.push(code.clone());
+            }
+            MdBlock::List { items, .. } => {
+                for item in items {
+                    collect_markdown_block_segments(&item.blocks, out);
+                }
+            }
+            MdBlock::Table { headers, rows } => {
+                for cell in headers {
+                    out.push(collect_spans_plain_text(cell));
+                }
+                for row in rows {
+                    for cell in row {
+                        out.push(collect_spans_plain_text(cell));
+                    }
+                }
+            }
+            MdBlock::Rule => {}
+        }
+    }
+}
+
 /// Options bundle for upgraded Markdown rendering (memoized highlight reuse, wrap toggle,
-/// shell `Run`, workspace file chips, and context menus).
+/// shell `Run`, workspace file chips, context menus, and optional text selection).
 pub struct MarkdownRenderOptions<'a> {
     pub copied_key: Option<&'a str>,
     pub wrapped_keys: Option<&'a HashSet<String>>,
@@ -1615,6 +2084,7 @@ pub struct MarkdownRenderOptions<'a> {
     pub on_code_context_menu: Option<&'a CodeBlockContextMenuCallback>,
     pub resolve_file_path: Option<&'a ResolveFileChipCallback>,
     pub on_open_file: Option<&'a OpenFileChipCallback>,
+    pub selection: Option<&'a SelectionContext>,
 }
 
 /// Render parsed Markdown blocks into a vertical GPUI element tree.
@@ -1648,6 +2118,7 @@ pub fn render_markdown_blocks_with_menu(
         on_code_context_menu,
         resolve_file_path: None,
         on_open_file: None,
+        selection: None,
     };
     let mut code_counter = 0usize;
     let mut hl_cursor = 0usize;
@@ -1717,9 +2188,16 @@ fn render_inline_paragraph(
 ) -> AnyElement {
     let can_resolve = opts.resolve_file_path.is_some() && opts.on_open_file.is_some();
     if !can_resolve {
+        let (full, runs) = build_inline_spans_runs(spans, theme, base_weight, base_color);
         return div()
             .w_full()
-            .child(render_inline_spans(spans, theme, base_weight, base_color))
+            .min_w_0()
+            .child(SelectableText::styled(
+                SharedString::from(format!("{scope_id}-sel")),
+                full,
+                runs,
+                opts.selection,
+            ))
             .into_any_element();
     }
 
@@ -1839,7 +2317,12 @@ fn render_inline_paragraph(
         return div()
             .w_full()
             .min_w_0()
-            .child(StyledText::new(full).with_runs(runs))
+            .child(SelectableText::styled(
+                SharedString::from(format!("{scope_id}-sel")),
+                full,
+                runs,
+                opts.selection,
+            ))
             .into_any_element();
     }
 
@@ -1850,14 +2333,8 @@ fn render_inline_paragraph(
         .w_full()
         .min_w_0()
         .child(
-            InteractiveText::new(interactive_id, StyledText::new(full).with_runs(runs)).on_click(
-                clickable_ranges,
-                move |idx, window, cx| {
-                    if let Some(path) = paths.get(idx) {
-                        opener(path.clone(), window, cx);
-                    }
-                },
-            ),
+            SelectableText::styled(interactive_id, full, runs, opts.selection)
+                .with_clickable_ranges(clickable_ranges, paths, opener),
         )
         .into_any_element()
 }
@@ -1882,6 +2359,7 @@ fn render_block_slice(
                     3 => (14.5, 21.0, 6.0, 0.0, FontWeight::SEMIBOLD),
                     _ => (13.5, 20.0, 4.0, 0.0, FontWeight::SEMIBOLD),
                 };
+                let (full, runs) = build_inline_spans_runs(spans, theme, weight, theme.ink_bright);
                 container = container.child(
                     div()
                         .w_full()
@@ -1890,7 +2368,12 @@ fn render_block_slice(
                         .text_size(px(font_size))
                         .line_height(px(lh))
                         .text_color(theme.ink_bright)
-                        .child(render_inline_spans(spans, theme, weight, theme.ink_bright)),
+                        .child(SelectableText::styled(
+                            SharedString::from(format!("{scope_id}-h-{bi}")),
+                            full,
+                            runs,
+                            opts.selection,
+                        )),
                 );
             }
             MdBlock::Paragraph(spans) => {
@@ -1941,11 +2424,17 @@ fn render_block_slice(
             } => {
                 let block_key = format!("{scope_id}-code-{}", *code_counter);
                 *code_counter += 1;
-                let highlighted = prehighlighted
+                let code_runs = prehighlighted
                     .and_then(|arr| arr.get(*hl_cursor))
-                    .map(|runs| StyledText::new(code.clone()).with_runs(runs.clone()))
-                    .unwrap_or_else(|| render_highlighted_code(code, lang.as_deref(), theme));
+                    .cloned()
+                    .unwrap_or_else(|| compute_highlighted_code_runs(code, lang.as_deref(), theme));
                 *hl_cursor += 1;
+                let highlighted = SelectableText::styled(
+                    SharedString::from(format!("code-text-{block_key}")),
+                    code.clone(),
+                    code_runs,
+                    opts.selection,
+                );
 
                 let is_copied = opts.copied_key == Some(block_key.as_str());
                 let is_wrapped = opts
@@ -2243,7 +2732,13 @@ fn render_block_slice(
                         .border_color(theme.grid_major)
                         .flex()
                         .flex_row();
-                    for cell in headers {
+                    for (ci, cell) in headers.iter().enumerate() {
+                        let (full, runs) = build_inline_spans_runs(
+                            cell,
+                            theme,
+                            FontWeight::BOLD,
+                            theme.ink_bright,
+                        );
                         hdr_row = hdr_row.child(
                             div()
                                 .flex_1()
@@ -2252,11 +2747,11 @@ fn render_block_slice(
                                 .py(px(6.0))
                                 .text_size(px(12.0))
                                 .text_color(theme.ink_bright)
-                                .child(render_inline_spans(
-                                    cell,
-                                    theme,
-                                    FontWeight::BOLD,
-                                    theme.ink_bright,
+                                .child(SelectableText::styled(
+                                    SharedString::from(format!("{scope_id}-th-{bi}-{ci}")),
+                                    full,
+                                    runs,
+                                    opts.selection,
                                 )),
                         );
                     }
@@ -2275,7 +2770,7 @@ fn render_block_slice(
                         .when(!is_last, |d| d.border_b_1().border_color(theme.grid_minor))
                         .flex()
                         .flex_row();
-                    for cell in row {
+                    for (ci, cell) in row.iter().enumerate() {
                         r = r.child(
                             div()
                                 .flex_1()
@@ -2285,7 +2780,7 @@ fn render_block_slice(
                                 .text_size(px(12.0))
                                 .text_color(theme.ink_primary)
                                 .child(render_inline_paragraph(
-                                    &format!("{scope_id}-td-{bi}-{ri}"),
+                                    &format!("{scope_id}-td-{bi}-{ri}-{ci}"),
                                     cell,
                                     theme,
                                     FontWeight::NORMAL,
@@ -2543,6 +3038,7 @@ Hello **bold** *italic* ~~old~~ `code`!
                                     on_code_context_menu: None,
                                     resolve_file_path: Some(&self.resolve_cb),
                                     on_open_file: Some(&self.open_cb),
+                                    selection: None,
                                 };
                                 let mut hl = 0usize;
                                 let mut cc = 0usize;
@@ -2593,6 +3089,105 @@ Hello **bold** *italic* ~~old~~ `code`!
             f32::from(measured.size.width) <= 760.5,
             "inline file chip paragraph overflowed 760px: {:?}",
             measured
+        );
+    }
+
+    #[test]
+    fn apply_selection_highlight_splits_mixed_runs_and_utf8_cleanly() {
+        let theme = StudioTheme::basalt_dark();
+        let spans = vec![
+            MdSpan {
+                text: "Hello ".into(),
+                ..Default::default()
+            },
+            MdSpan {
+                text: "böld".into(),
+                bold: true,
+                ..Default::default()
+            },
+            MdSpan {
+                text: " ".into(),
+                ..Default::default()
+            },
+            MdSpan {
+                text: "fn_x".into(),
+                code: true,
+                ..Default::default()
+            },
+            MdSpan {
+                text: " ✓ end".into(),
+                ..Default::default()
+            },
+        ];
+        let (full, runs) =
+            build_inline_spans_runs(&spans, theme, FontWeight::NORMAL, theme.ink_primary);
+        let sel_bg: Hsla = theme.editor_selection.into();
+
+        // Select starting mid-bold ("ld") through mid-code ("\u{00A0}fn")
+        let start = full.find("ld").expect("ld");
+        let end = full.find("fn").expect("fn") + 2;
+        assert!(full.is_char_boundary(start) && full.is_char_boundary(end));
+
+        let out = apply_selection_highlight(&runs, full.len(), Some(start..end), sel_bg);
+        let total_len: usize = out.iter().map(|r| r.len).sum();
+        assert_eq!(total_len, full.len(), "total byte length must remain exact");
+
+        let mut cursor = 0usize;
+        let mut selected_bytes = String::new();
+        let mut saw_bold_selected = false;
+        let mut saw_mono_selected = false;
+        let mut saw_unselected_utf8_tail = false;
+
+        for run in &out {
+            let r_start = cursor;
+            let r_end = cursor + run.len;
+            cursor = r_end;
+            let is_sel = run.background_color == Some(sel_bg);
+            if r_end <= start || r_start >= end {
+                assert!(
+                    !is_sel,
+                    "run {r_start}..{r_end} outside {start}..{end} must NOT receive selection_bg"
+                );
+                if full[r_start..r_end].contains('✓') {
+                    saw_unselected_utf8_tail = true;
+                    assert_eq!(run.color, theme.ink_primary.into());
+                }
+            } else {
+                assert!(
+                    is_sel,
+                    "run {r_start}..{r_end} inside {start}..{end} MUST receive selection_bg"
+                );
+                selected_bytes.push_str(&full[r_start..r_end]);
+                if run.font.weight == FontWeight::BOLD {
+                    saw_bold_selected = true;
+                    assert_eq!(run.color, theme.ink_primary.into());
+                }
+                if run.font.family.as_ref() == FONT_MONO {
+                    saw_mono_selected = true;
+                    assert_eq!(run.color, theme.ink_bright.into());
+                }
+            }
+        }
+
+        assert_eq!(selected_bytes, &full[start..end]);
+        assert!(saw_bold_selected, "bold run weight must be preserved");
+        assert!(
+            saw_mono_selected,
+            "inline code mono family must be preserved"
+        );
+        assert!(
+            saw_unselected_utf8_tail,
+            "multi-byte UTF-8 tail must stay unselected"
+        );
+
+        // None / empty selection leaves runs untouched.
+        assert_eq!(
+            apply_selection_highlight(&runs, full.len(), None, sel_bg),
+            runs
+        );
+        assert_eq!(
+            apply_selection_highlight(&runs, full.len(), Some(3..3), sel_bg),
+            runs
         );
     }
 }

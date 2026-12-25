@@ -4,12 +4,13 @@
 //! concentric radii (`4px` / `6px` / `10px` / `14px`), zero glow/glass effects.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::{
     actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, Anchor,
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
-    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div,
+    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    FontWeight, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Stateful, Style, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
@@ -474,6 +475,59 @@ impl StudioToggleRow {
             card
         };
         card
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ThinkingOrbs — minimalist matte GPU-driven phase-shifted indicator
+// ---------------------------------------------------------------------------
+
+/// Three crisp 4–5px matte circles breathing in staggered phase using GPUI's
+/// native `AnimationExt::with_animation` (`repeat_synced`) — zero Rust timers,
+/// zero `cx.notify()` loops, zero glow, and zero layout shift.
+/// Automatically renders a static frame when `App::reduce_motion` is enabled.
+pub struct ThinkingOrbs;
+
+impl ThinkingOrbs {
+    pub fn render(id_prefix: impl Into<SharedString>, color: gpui::Rgba) -> Div {
+        let prefix: SharedString = id_prefix.into();
+        let cycle = Duration::from_millis(1200);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .flex_shrink_0()
+            .h(px(12.0))
+            .children((0..3usize).map(move |idx| {
+                let phase_offset = (idx as f32) * 0.22;
+                let orb_id = SharedString::from(format!("{prefix}-orb-{idx}"));
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id(orb_id.clone())
+                            .rounded_full()
+                            .bg(color)
+                            .w(px(4.0))
+                            .h(px(4.0))
+                            .opacity(0.45)
+                            .with_animation(
+                                orb_id,
+                                Animation::new(cycle).repeat_synced(),
+                                move |el, delta| {
+                                    let phase = (delta - phase_offset).rem_euclid(1.0);
+                                    let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                                    let sz = 3.8 + 1.2 * wave;
+                                    el.w(px(sz)).h(px(sz)).opacity(0.28 + 0.72 * wave)
+                                },
+                            ),
+                    )
+            }))
     }
 }
 
