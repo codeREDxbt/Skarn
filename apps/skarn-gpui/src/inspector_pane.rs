@@ -1817,6 +1817,36 @@ mod tests {
             let _ = window.draw(cx);
         });
 
+        // Pre-seed a deterministic session before clicking `Terminal` so GPUI's single-thread
+        // `TestScheduler` never spawns an OS ConPTY reader thread (live ConPTY spawn/echo is
+        // exercised in `skarn_runtime::terminal::tests`).
+        let term_id = "test-term-1".to_string();
+        let tid_out = term_id.clone();
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::Protocol {
+                        envelope: skarn_protocol::EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            sequence: 1,
+                            session_id: None,
+                            request_id: None,
+                            payload: skarn_protocol::FrontendEvent::TerminalCreated(
+                                skarn_protocol::TerminalCreatedDto {
+                                    terminal_id: term_id.clone(),
+                                    shell: "pwsh".into(),
+                                    cwd: ws_str.clone(),
+                                },
+                            ),
+                        },
+                    }],
+                    cx,
+                );
+            });
+        });
+
         // Terminal tab button renders in Right Inspector tab bar (`inspector-tab-terminal`).
         let term_tab = vcx
             .debug_bounds("inspector-tab-terminal")
@@ -1849,46 +1879,25 @@ mod tests {
         }));
 
         // Verify simulated Terminal output + DSR query auto-reply roundtrip through RuntimeBridge.
-        let term_id = "test-term-1".to_string();
-        let tid_out = term_id.clone();
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 let _ = b.apply_runtime_events(
-                    vec![
-                        skarn_runtime::RuntimeEvent::Protocol {
-                            envelope: skarn_protocol::EventEnvelope {
-                                protocol_version: skarn_protocol::PROTOCOL_VERSION,
-                                core_instance_id: core_id.clone(),
-                                workspace_id: None,
-                                sequence: 1,
-                                session_id: None,
-                                request_id: None,
-                                payload: skarn_protocol::FrontendEvent::TerminalCreated(
-                                    skarn_protocol::TerminalCreatedDto {
-                                        terminal_id: term_id.clone(),
-                                        shell: "pwsh".into(),
-                                        cwd: ws_str.clone(),
-                                    },
-                                ),
-                            },
+                    vec![skarn_runtime::RuntimeEvent::Protocol {
+                        envelope: skarn_protocol::EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            sequence: 2,
+                            session_id: None,
+                            request_id: None,
+                            payload: skarn_protocol::FrontendEvent::TerminalOutput(
+                                skarn_protocol::TerminalOutputDto {
+                                    terminal_id: tid_out,
+                                    data: "skarn-ok\x1b[6n".into(),
+                                },
+                            ),
                         },
-                        skarn_runtime::RuntimeEvent::Protocol {
-                            envelope: skarn_protocol::EventEnvelope {
-                                protocol_version: skarn_protocol::PROTOCOL_VERSION,
-                                core_instance_id: core_id.clone(),
-                                workspace_id: None,
-                                sequence: 2,
-                                session_id: None,
-                                request_id: None,
-                                payload: skarn_protocol::FrontendEvent::TerminalOutput(
-                                    skarn_protocol::TerminalOutputDto {
-                                        terminal_id: tid_out,
-                                        data: "skarn-ok\x1b[6n".into(),
-                                    },
-                                ),
-                            },
-                        },
-                    ],
+                    }],
                     cx,
                 );
             });
