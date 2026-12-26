@@ -126,30 +126,46 @@ fn reveal_failed(cause: std::io::Error) -> ProtocolErrorDto {
 pub fn default_reveal_in_file_explorer(path: &std::path::Path) -> Result<(), ProtocolErrorDto> {
     #[cfg(target_os = "windows")]
     {
-        let mut command = std::process::Command::new("explorer.exe");
+        let mut command = skarn_core::hidden_std_command("explorer.exe");
         if path.is_dir() {
             command.arg(path);
         } else {
             command.arg(format!("/select,{}", path.display()));
         }
-        command.spawn().map(|_| ()).map_err(reveal_failed)?;
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(reveal_failed)?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
             .arg("-R")
             .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map(|_| ())
             .map_err(reveal_failed)?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path)
+        };
         std::process::Command::new("xdg-open")
-            .arg(target.unwrap_or(path))
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map(|_| ())
             .map_err(reveal_failed)?;

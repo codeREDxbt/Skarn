@@ -9,7 +9,10 @@
 #      nextest, doctests, and cargo-deny across all pure-Rust workspace crates.
 #   4. `rust-gpui-windows` (windows-latest) runs clippy + nextest for
 #      `skarn-gpui` concurrently on Windows.
-#   5. `ci-gate` aggregates all results into a single branch-protection check.
+#   5. `rust-gpui-linux` (ubuntu-latest) validates full-workspace clippy,
+#      `skarn-runtime` (including Unix PTY round-trip tests), and all headless
+#      `skarn-gpui` tests on Linux.
+#   6. `ci-gate` aggregates all results into a single branch-protection check.
 
 name: CI
 
@@ -255,10 +258,81 @@ jobs:
         if: always() && steps.sccache.outcome == 'success'
         run: sccache --show-stats
 
+  rust-gpui-linux:
+    name: Rust GPUI (Linux)
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust_core == 'true' ||
+      needs.changes.outputs.rust_gpui == 'true' ||
+      needs.changes.outputs.workflows == 'true' ||
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Linux system libraries (GPUI Wayland/X11 + keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Set up sccache
+        id: sccache
+        timeout-minutes: 3
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-gpui-linux
+          cache-on-failure: true
+
+      - name: Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (skarn-runtime, includes Unix PTY round-trip)
+        run: cargo test -p skarn-runtime --locked
+
+      - name: Test (skarn-gpui headless suite)
+        run: cargo test -p skarn-gpui --locked
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, repo-gates, rust-core-linux, rust-gpui-windows]
+    needs: [changes, repo-gates, rust-core-linux, rust-gpui-windows, rust-gpui-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -268,18 +342,21 @@ jobs:
           RES_CHANGES: ${{ needs.changes.result }}
           RES_GATES: ${{ needs.repo-gates.result }}
           RES_RUST_CORE: ${{ needs.rust-core-linux.result }}
-          RES_RUST_GPUI: ${{ needs.rust-gpui-windows.result }}
+          RES_RUST_GPUI_WIN: ${{ needs.rust-gpui-windows.result }}
+          RES_RUST_GPUI_LINUX: ${{ needs.rust-gpui-linux.result }}
         run: |
           echo "changes:           $RES_CHANGES"
           echo "repo-gates:        $RES_GATES"
           echo "rust-core-linux:   $RES_RUST_CORE"
-          echo "rust-gpui-windows: $RES_RUST_GPUI"
+          echo "rust-gpui-windows: $RES_RUST_GPUI_WIN"
+          echo "rust-gpui-linux:   $RES_RUST_GPUI_LINUX"
 
           for pair in \
             "changes:$RES_CHANGES" \
             "repo-gates:$RES_GATES" \
             "rust-core-linux:$RES_RUST_CORE" \
-            "rust-gpui-windows:$RES_RUST_GPUI"; do
+            "rust-gpui-windows:$RES_RUST_GPUI_WIN" \
+            "rust-gpui-linux:$RES_RUST_GPUI_LINUX"; do
             name="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" && "$result" != "skipped" ]]; then

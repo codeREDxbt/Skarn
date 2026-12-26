@@ -874,7 +874,23 @@ fn normalize_project_key(raw: &str) -> String {
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_owned()
+        if trimmed.is_empty() && raw.trim().starts_with('/') {
+            return "/".to_owned();
+        }
+        let mut out = String::with_capacity(trimmed.len());
+        let mut prev_slash = false;
+        for ch in trimmed.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    out.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        out
     }
 }
 
@@ -1233,6 +1249,7 @@ pub fn migrate_legacy_settings_dir(old_dir: &Path, new_dir: &Path) -> Result<boo
 /// Pure resolution of the settings directory, parameterized for tests (env
 /// vars are process-global and tests run in parallel threads, so the pure
 /// form takes both inputs explicitly).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn settings_dir_from(
     override_dir: Option<String>,
     appdata: Option<String>,
@@ -1252,25 +1269,92 @@ fn settings_dir_from(
         })
 }
 
-/// Returns `%APPDATA%\selora-ide` only when no env override is active (safe for production fallback). // skarn-v1-migration-compat
+/// Pure XDG config directory resolver for non-Windows hosts (parameterized for tests).
+#[cfg_attr(windows, allow(dead_code))]
+fn settings_dir_from_xdg(
+    override_dir: Option<String>,
+    xdg_config_home: Option<String>,
+    home: Option<String>,
+) -> Result<PathBuf, SkarnError> {
+    if let Some(dir) = override_dir {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.trim().is_empty()) {
+        return Ok(Path::new(xdg.trim()).join(CONFIG_DIR));
+    }
+    if let Some(home) = home.filter(|v| !v.trim().is_empty()) {
+        return Ok(Path::new(home.trim()).join(".config").join(CONFIG_DIR));
+    }
+    Err(SkarnError::Config(format!(
+        "neither XDG_CONFIG_HOME nor HOME is set; cannot locate the {CONFIG_DIR} settings directory"
+    )))
+}
+
+/// Returns `%APPDATA%\selora-ide` (Windows) or `$XDG_CONFIG_HOME/selora-ide` / // skarn-v1-migration-compat
+/// `$HOME/.config/selora-ide` (non-Windows) only when no env override is active. // skarn-v1-migration-compat
 pub fn legacy_settings_dir_if_active() -> Option<PathBuf> {
     if env_var_with_legacy_fallback(SETTINGS_DIR_ENV, LEGACY_SETTINGS_DIR_ENV).is_some() {
         return None;
     }
-    std::env::var("APPDATA")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|base| Path::new(&base).join(LEGACY_CONFIG_DIR))
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|base| Path::new(&base).join(LEGACY_CONFIG_DIR))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(Path::new(trimmed).join(LEGACY_CONFIG_DIR));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| {
+                Path::new(home.trim())
+                    .join(".config")
+                    .join(LEGACY_CONFIG_DIR)
+            })
+    }
 }
 
 fn settings_dir() -> Result<PathBuf, SkarnError> {
     static MIGRATED_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let override_dir = env_var_with_legacy_fallback(SETTINGS_DIR_ENV, LEGACY_SETTINGS_DIR_ENV);
-    let appdata = std::env::var("APPDATA").ok();
-    let dir = settings_dir_from(override_dir.clone(), appdata.clone())?;
+    #[cfg(windows)]
+    let (dir, old_dir) = {
+        let appdata = std::env::var("APPDATA").ok();
+        let dir = settings_dir_from(override_dir.clone(), appdata.clone())?;
+        let old = appdata
+            .filter(|v| !v.trim().is_empty())
+            .map(|base| Path::new(&base).join(LEGACY_CONFIG_DIR));
+        (dir, old)
+    };
+    #[cfg(not(windows))]
+    let (dir, old_dir) = {
+        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        let dir = settings_dir_from_xdg(override_dir.clone(), xdg.clone(), home.clone())?;
+        let old = xdg
+            .filter(|v| !v.trim().is_empty())
+            .map(|base| Path::new(base.trim()).join(LEGACY_CONFIG_DIR))
+            .or_else(|| {
+                home.filter(|v| !v.trim().is_empty()).map(|base| {
+                    Path::new(base.trim())
+                        .join(".config")
+                        .join(LEGACY_CONFIG_DIR)
+                })
+            });
+        (dir, old)
+    };
     if override_dir.is_none() {
-        if let Some(base) = appdata.filter(|v| !v.trim().is_empty()) {
-            let old_dir = Path::new(&base).join(LEGACY_CONFIG_DIR);
+        if let Some(old_dir) = old_dir {
             MIGRATED_ONCE.get_or_init(|| {
                 if let Err(err) = migrate_legacy_settings_dir(&old_dir, &dir) {
                     eprintln!("[skarn-settings] legacy settings migration failed: {err}");
@@ -1927,6 +2011,35 @@ pub(crate) mod tests {
             settings_dir_from(Some(r"C:\tmp\sandbox".into()), Some(r"C:\Users\x".into()))
                 .expect("override resolves");
         assert_eq!(overridden, PathBuf::from(r"C:\tmp\sandbox"));
+    }
+
+    #[test]
+    fn xdg_config_dir_resolution_precedence_and_errors_cleanly() {
+        let err = settings_dir_from_xdg(None, None, None).expect_err("missing env must error");
+        assert!(matches!(err, SkarnError::Config(ref m) if m.contains("XDG_CONFIG_HOME")));
+
+        let from_home = settings_dir_from_xdg(None, Some("   ".into()), Some("/home/dev".into()))
+            .expect("falls back to HOME/.config");
+        assert_eq!(
+            from_home,
+            Path::new("/home/dev").join(".config").join(CONFIG_DIR)
+        );
+
+        let from_xdg = settings_dir_from_xdg(
+            None,
+            Some("/tmp/xdg-config".into()),
+            Some("/home/dev".into()),
+        )
+        .expect("XDG_CONFIG_HOME wins over HOME");
+        assert_eq!(from_xdg, Path::new("/tmp/xdg-config").join(CONFIG_DIR));
+
+        let from_override = settings_dir_from_xdg(
+            Some("/tmp/override".into()),
+            Some("/tmp/xdg-config".into()),
+            Some("/home/dev".into()),
+        )
+        .expect("override wins over XDG");
+        assert_eq!(from_override, PathBuf::from("/tmp/override"));
     }
 
     #[test]

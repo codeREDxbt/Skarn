@@ -1,6 +1,6 @@
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+#![cfg_attr(not(any(windows, unix)), allow(dead_code, unused_imports))]
 
-//! The embedded terminal backend: real Windows ConPTY sessions.
+//! The embedded terminal backend: Windows ConPTY and Unix PTY sessions.
 //!
 //! One [`TerminalManager`] owns at most [`MAX_TERMINAL_SESSIONS`] live shells.
 //! `TerminalCreate` opens a pseudo console through `portable-pty` (the ConPTY
@@ -113,8 +113,19 @@ pub(crate) const ENV_ALLOWLIST: &[&str] = &[
     "ProgramFiles(x86)",
     "ProgramW6432",
     "PSModulePath",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "LC_CTYPE",
     "LANG",
     "LC_ALL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
 ];
 
 /// Credential-shaped names are never copied, even if a future allowlist entry
@@ -194,10 +205,50 @@ fn resolve_shell() -> (String, std::path::PathBuf) {
             std::path::PathBuf::from("powershell.exe"),
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let shell_env = std::env::var("SHELL").ok();
+        resolve_unix_shell_from(shell_env.as_deref())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         ("sh".into(), std::path::PathBuf::from("sh"))
     }
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn resolve_unix_shell_from(shell_env: Option<&str>) -> (String, std::path::PathBuf) {
+    if let Some(raw) = shell_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = std::path::PathBuf::from(raw);
+        if candidate.is_absolute() && is_executable_file(&candidate) {
+            let label = candidate
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sh")
+                .to_string();
+            return (label, candidate);
+        }
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        let candidate = std::path::PathBuf::from(fallback);
+        if is_executable_file(&candidate) {
+            let label = candidate
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sh")
+                .to_string();
+            return (label, candidate);
+        }
+    }
+    ("sh".into(), std::path::PathBuf::from("/bin/sh"))
 }
 
 #[cfg(windows)]
@@ -884,11 +935,454 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+        thread,
+    };
+
+    struct Session {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        writer: Mutex<Box<dyn Write + Send>>,
+        killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+        /// Session/process-group leader pid (`setsid()` is called by `portable-pty`).
+        pgid: Option<u32>,
+        stop: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if !self.exited.load(Ordering::SeqCst) {
+                self.stop.store(true, Ordering::SeqCst);
+                signal_process_group(self.pgid, libc::SIGKILL);
+                let _ = self
+                    .killer
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .kill();
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TerminalManager {
+        sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+        max_sessions: usize,
+    }
+
+    impl Default for TerminalManager {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl TerminalManager {
+        pub(crate) fn new() -> Self {
+            Self::with_limit(MAX_TERMINAL_SESSIONS)
+        }
+
+        pub(crate) fn with_limit(max_sessions: usize) -> Self {
+            Self {
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                max_sessions: max_sessions.max(1),
+            }
+        }
+
+        pub(crate) fn create(
+            &self,
+            emit: &Emit,
+            root: &Path,
+            cols: u16,
+            rows: u16,
+        ) -> Result<TerminalCreatedDto, ProtocolErrorDto> {
+            validate_size(cols, rows)?;
+            let cwd = workspace_cwd(root)?;
+            {
+                let sessions = self.lock_sessions();
+                if sessions.len() >= self.max_sessions {
+                    return Err(limit_reached(self.max_sessions));
+                }
+            }
+
+            let (shell, program) = resolve_shell();
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|error| spawn_failed(&error.to_string()))?;
+
+            let mut command = CommandBuilder::new(program.as_os_str());
+            command.cwd(&cwd);
+            command.env_clear();
+            for (name, value) in allowed_environment() {
+                command.env(name, value);
+            }
+
+            let mut child = pair
+                .slave
+                .spawn_command(command)
+                .map_err(|error| spawn_failed(&error.to_string()))?;
+            drop(pair.slave);
+
+            let pgid = child.process_id();
+            let reader = match pair.master.try_clone_reader() {
+                Ok(reader) => reader,
+                Err(error) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(spawn_failed(&error.to_string()));
+                }
+            };
+            let writer = match pair.master.take_writer() {
+                Ok(writer) => writer,
+                Err(error) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(spawn_failed(&error.to_string()));
+                }
+            };
+            let killer = child.clone_killer();
+
+            let terminal_id = uuid::Uuid::new_v4().to_string();
+            let created = TerminalCreatedDto {
+                terminal_id: terminal_id.clone(),
+                shell,
+                cwd: cwd.to_string_lossy().to_string(),
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let exited = Arc::new(AtomicBool::new(false));
+            let pending = Arc::new(Mutex::new(OutputBatcher::new(Instant::now())));
+            let session = Arc::new(Session {
+                master: Mutex::new(pair.master),
+                writer: Mutex::new(writer),
+                killer: Mutex::new(killer),
+                pgid,
+                stop: Arc::clone(&stop),
+                exited: Arc::clone(&exited),
+            });
+
+            {
+                let mut sessions = self.lock_sessions();
+                if sessions.len() >= self.max_sessions {
+                    drop(sessions);
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(limit_reached(self.max_sessions));
+                }
+                sessions.insert(terminal_id.clone(), Arc::clone(&session));
+            }
+
+            emit(FrontendEvent::TerminalCreated(created.clone()));
+
+            let reader_emit = Arc::clone(emit);
+            let flusher_emit = Arc::clone(emit);
+            let waiter_emit = Arc::clone(emit);
+            let reader_pending = Arc::clone(&pending);
+            let flusher_pending = Arc::clone(&pending);
+            let waiter_pending = Arc::clone(&pending);
+            let reader_stop = Arc::clone(&stop);
+            let flusher_stop = Arc::clone(&stop);
+            let waiter_stop = Arc::clone(&stop);
+            let waiter_exited = Arc::clone(&exited);
+            let waiter_id = terminal_id.clone();
+            let reader_id = terminal_id.clone();
+            let flusher_id = terminal_id.clone();
+            let sessions = Arc::clone(&self.sessions);
+
+            let reader_done = Arc::new(AtomicBool::new(false));
+            let reader_done_thread = Arc::clone(&reader_done);
+
+            thread::spawn(move || {
+                read_output(
+                    reader,
+                    reader_id,
+                    reader_emit,
+                    reader_pending,
+                    reader_stop,
+                    reader_done_thread,
+                );
+            });
+
+            thread::spawn(move || loop {
+                thread::sleep(OUTPUT_FLUSH_INTERVAL);
+                flush_pending(&flusher_pending, &flusher_emit, &flusher_id);
+                if flusher_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+            });
+
+            thread::spawn(move || {
+                let code = match child.wait() {
+                    Ok(status) => status.exit_code() as i32,
+                    Err(_) => -1,
+                };
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline && !reader_done.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                waiter_stop.store(true, Ordering::SeqCst);
+                flush_pending(&waiter_pending, &waiter_emit, &waiter_id);
+                waiter_emit(FrontendEvent::TerminalExited(TerminalExitedDto {
+                    terminal_id: waiter_id.clone(),
+                    code,
+                }));
+                sessions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&waiter_id);
+                waiter_exited.store(true, Ordering::SeqCst);
+            });
+
+            Ok(created)
+        }
+
+        pub(crate) fn input(&self, terminal_id: &str, data: &str) -> Result<(), ProtocolErrorDto> {
+            if data.len() > MAX_INPUT_BYTES {
+                return Err(ProtocolErrorDto {
+                    code: "terminal_input_too_large".into(),
+                    message: format!("Terminal input is limited to {MAX_INPUT_BYTES} bytes."),
+                    retryable: false,
+                    ..Default::default()
+                });
+            }
+            let session = self.session(terminal_id)?;
+            let mut writer = session
+                .writer
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            writer.write_all(data.as_bytes()).map_err(io_error)?;
+            writer.flush().map_err(io_error)
+        }
+
+        pub(crate) fn resize(
+            &self,
+            terminal_id: &str,
+            cols: u16,
+            rows: u16,
+        ) -> Result<(), ProtocolErrorDto> {
+            validate_size(cols, rows)?;
+            let session = self.session(terminal_id)?;
+            let master = session
+                .master
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(pty_error)
+        }
+
+        pub(crate) fn close(&self, terminal_id: &str) -> Result<(), ProtocolErrorDto> {
+            let session = {
+                let mut sessions = self.lock_sessions();
+                sessions.remove(terminal_id)
+            }
+            .ok_or_else(|| not_found(terminal_id))?;
+            kill_session(&session);
+            wait_for_exit(&session, CLOSE_EXIT_TIMEOUT);
+            Ok(())
+        }
+
+        pub(crate) fn close_all(&self) -> usize {
+            let drained: Vec<Arc<Session>> = {
+                let mut sessions = self.lock_sessions();
+                sessions.drain().map(|(_, session)| session).collect()
+            };
+            let count = drained.len();
+            for session in &drained {
+                session.stop.store(true, Ordering::SeqCst);
+                signal_process_group(session.pgid, libc::SIGTERM);
+            }
+            let grace = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < grace
+                && drained
+                    .iter()
+                    .any(|session| !session.exited.load(Ordering::SeqCst))
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            for session in &drained {
+                if !session.exited.load(Ordering::SeqCst) {
+                    signal_process_group(session.pgid, libc::SIGKILL);
+                    let _ = session
+                        .killer
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .kill();
+                }
+            }
+            let deadline = Instant::now() + CLOSE_EXIT_TIMEOUT;
+            while Instant::now() < deadline
+                && drained
+                    .iter()
+                    .any(|session| !session.exited.load(Ordering::SeqCst))
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            count
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn len(&self) -> usize {
+            self.lock_sessions().len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn size(&self, terminal_id: &str) -> Option<(u16, u16)> {
+            let session = self.session(terminal_id).ok()?;
+            let master = session
+                .master
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            master.get_size().ok().map(|size| (size.cols, size.rows))
+        }
+
+        fn session(&self, terminal_id: &str) -> Result<Arc<Session>, ProtocolErrorDto> {
+            self.lock_sessions()
+                .get(terminal_id)
+                .cloned()
+                .ok_or_else(|| not_found(terminal_id))
+        }
+
+        fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+    }
+
+    fn signal_process_group(pgid: Option<u32>, signal: libc::c_int) {
+        if let Some(pid) = pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+        {
+            // SAFETY: `portable-pty` invokes `setsid()` in the child before exec,
+            // making `pid` the unique process-group leader for this terminal.
+            unsafe {
+                let _ = libc::kill(-pid, signal);
+            }
+        }
+    }
+
+    fn spawn_failed(message: &str) -> ProtocolErrorDto {
+        ProtocolErrorDto {
+            code: "terminal_spawn_failed".into(),
+            message: format!("Could not start a terminal: {message}"),
+            retryable: true,
+            ..Default::default()
+        }
+    }
+
+    fn io_error(error: std::io::Error) -> ProtocolErrorDto {
+        ProtocolErrorDto {
+            code: "terminal_io".into(),
+            message: format!("Terminal input/output failed: {error}"),
+            retryable: true,
+            ..Default::default()
+        }
+    }
+
+    fn pty_error(error: impl std::fmt::Display) -> ProtocolErrorDto {
+        ProtocolErrorDto {
+            code: "terminal_io".into(),
+            message: format!("Terminal input/output failed: {error}"),
+            retryable: true,
+            ..Default::default()
+        }
+    }
+
+    fn kill_session(session: &Session) {
+        session.stop.store(true, Ordering::SeqCst);
+        signal_process_group(session.pgid, libc::SIGTERM);
+        let grace = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < grace && !session.exited.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !session.exited.load(Ordering::SeqCst) {
+            signal_process_group(session.pgid, libc::SIGKILL);
+            let _ = session
+                .killer
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .kill();
+        }
+    }
+
+    fn wait_for_exit(session: &Session, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline && !session.exited.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn emit_chunks(emit: &Emit, terminal_id: &str, chunks: Vec<String>) {
+        for chunk in chunks {
+            emit(FrontendEvent::TerminalOutput(TerminalOutputDto {
+                terminal_id: terminal_id.to_string(),
+                data: chunk,
+            }));
+        }
+    }
+
+    fn flush_pending(pending: &Mutex<OutputBatcher>, emit: &Emit, terminal_id: &str) {
+        let mut batcher = pending.lock().unwrap_or_else(|poison| poison.into_inner());
+        let chunks = batcher.flush(Instant::now());
+        emit_chunks(emit, terminal_id, chunks);
+    }
+
+    fn read_output(
+        mut reader: Box<dyn Read + Send>,
+        terminal_id: String,
+        emit: Emit,
+        pending: Arc<Mutex<OutputBatcher>>,
+        stop: Arc<AtomicBool>,
+        reader_done: Arc<AtomicBool>,
+    ) {
+        let mut buffer = [0u8; 8192];
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let chunks = {
+                        let mut batcher =
+                            pending.lock().unwrap_or_else(|poison| poison.into_inner());
+                        batcher.push(&buffer[..read], Instant::now())
+                    };
+                    emit_chunks(&emit, &terminal_id, chunks);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        flush_pending(&pending, &emit, &terminal_id);
+        reader_done.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 mod platform {
     use super::*;
 
-    /// Placeholder on non-Windows hosts: no ConPTY, so no session may start.
+    /// Placeholder on targets without ConPTY or Unix PTY support.
     #[derive(Clone, Default)]
     pub(crate) struct TerminalManager;
 
@@ -944,7 +1438,7 @@ mod platform {
     fn unsupported() -> ProtocolErrorDto {
         ProtocolErrorDto {
             code: "terminal_unsupported".into(),
-            message: "The embedded terminal requires Windows ConPTY.".into(),
+            message: "The embedded terminal is not supported on this platform.".into(),
             retryable: false,
             ..Default::default()
         }
@@ -1062,6 +1556,46 @@ mod tests {
         let created = manager.create(emit, root, 80, 24).expect("terminal starts");
         answer_cursor_queries(manager, events, &created.terminal_id);
         created
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_resolution_falls_back_when_env_invalid() {
+        let (label, path) = resolve_unix_shell_from(Some("/nonexistent/skarn-shell"));
+        assert!(label == "bash" || label == "sh");
+        assert!(path == Path::new("/bin/bash") || path == Path::new("/bin/sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_echo_round_trip_reaches_the_frontend() {
+        let workspace = workspace();
+        let (emit, events) = collector();
+        let manager = TerminalManager::new();
+        let created = create(&manager, &emit, workspace.path(), &events);
+        assert!(!created.shell.is_empty());
+        assert_eq!(
+            PathBuf::from(&created.cwd),
+            std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+        );
+        manager
+            .input(&created.terminal_id, "echo skarn-unix-echo-ok\n")
+            .expect("input accepted");
+        let text = wait_for_output_count(&events, "skarn-unix-echo-ok", 2, Duration::from_secs(15));
+        assert!(text.matches("skarn-unix-echo-ok").count() >= 2, "{text}");
+
+        manager
+            .resize(&created.terminal_id, 120, 40)
+            .expect("resize accepted");
+        assert_eq!(manager.size(&created.terminal_id), Some((120, 40)));
+
+        manager
+            .input(&created.terminal_id, "exit 0\n")
+            .expect("exit accepted");
+        let exited = wait_for_exit(&events, Duration::from_secs(15)).expect("exit event");
+        assert_eq!(exited.terminal_id, created.terminal_id);
+        assert_eq!(exited.code, 0);
+        assert_eq!(manager.len(), 0, "the waiter removed the session");
     }
 
     /// PowerShell asks the terminal for the cursor position (`ESC[6n`) while

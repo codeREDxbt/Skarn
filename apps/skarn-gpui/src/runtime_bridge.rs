@@ -1343,6 +1343,23 @@ pub struct ProjectGroupView {
     pub latest_updated_at: u64,
 }
 
+fn collapse_redundant_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
 fn normalize_project_path(path: Option<&str>) -> Option<String> {
     let trimmed = path?.trim();
     if trimmed.is_empty() {
@@ -1350,6 +1367,16 @@ fn normalize_project_path(path: Option<&str>) -> Option<String> {
     }
     let clean = skarn_fs::strip_verbatim_prefix(trimmed);
     let normalized = clean.replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = {
+        if let Some(rest) = normalized.strip_prefix("//") {
+            format!("//{}", collapse_redundant_slashes(rest))
+        } else {
+            collapse_redundant_slashes(&normalized)
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = collapse_redundant_slashes(&normalized);
     let stripped = normalized.trim_end_matches('/');
     if stripped.is_empty() {
         Some(normalized)
@@ -1360,7 +1387,16 @@ fn normalize_project_path(path: Option<&str>) -> Option<String> {
 
 fn project_key(path: Option<&str>) -> String {
     normalize_project_path(path)
-        .map(|p| p.to_ascii_lowercase())
+        .map(|p| {
+            #[cfg(windows)]
+            {
+                p.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                p
+            }
+        })
         .unwrap_or_else(|| "__no_project__".to_string())
 }
 
@@ -7225,7 +7261,17 @@ impl RuntimeBridge {
         if cp.undone || !cp.conflicts.is_empty() || cp.files.is_empty() {
             return false;
         }
-        let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
+        let norm = |p: &str| {
+            let replaced = p.replace('\\', "/");
+            #[cfg(windows)]
+            {
+                replaced.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                replaced
+            }
+        };
         let touched: HashSet<String> = cp.files.iter().map(|f| norm(&f.path)).collect();
         // Invalidate if any later non-undone checkpoint in the same session edited the same file.
         for (other_idx, other) in self.turn_checkpoints.iter().enumerate() {
@@ -9204,5 +9250,31 @@ mod tests {
             !work.collapsed_label().contains("thinking ..."),
             "header must not remain stuck on thinking ... while prose streams"
         );
+    }
+
+    #[test]
+    fn project_key_respects_os_case_sensitivity() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                project_key(Some(r"\\?\E:\Projects\Skarn\")),
+                project_key(Some("e:/projects/skarn"))
+            );
+            assert_eq!(
+                project_key(Some(r"E:\Projects\\Skarn///")),
+                "e:/projects/skarn"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_ne!(
+                project_key(Some("/home/dev/Skarn")),
+                project_key(Some("/home/dev/skarn"))
+            );
+            assert_eq!(project_key(Some("/home/dev//Skarn/")), "/home/dev/Skarn");
+            assert_eq!(project_key(Some("/")), "/");
+        }
+        assert_eq!(project_key(None), "__no_project__");
+        assert_eq!(project_key(Some("   ")), "__no_project__");
     }
 }

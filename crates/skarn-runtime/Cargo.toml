@@ -24,9 +24,12 @@ skarn-fs.workspace = true
 skarn-git.workspace = true
 skarn-lsp.workspace = true
 skarn-workflow.workspace = true
+portable-pty.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-portable-pty.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
