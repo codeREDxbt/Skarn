@@ -39,8 +39,8 @@ use crate::image_preview_window::open_image_preview_window;
 use crate::inspector_pane::render_todo_row;
 use crate::markdown::{syntax_color, tokenize_code_line};
 use crate::runtime_bridge::{
-    format_compact_tokens, visible_reasoning_levels, ComposerWorkMode, ContextTone, InspectorTab,
-    RuntimeBridge,
+    format_compact_tokens, visible_reasoning_levels, ComposerRecoveryState, ComposerWorkMode,
+    ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
@@ -49,7 +49,7 @@ use crate::theme::{
 use crate::toasts::ToastTone;
 use crate::ui::{
     context_menu::reveal_in_file_explorer, icon, CalloutTone, ContextMenuEntry, ContextMenuItem,
-    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
+    StudioCallout, StudioContextMenu, StudioIcon, StudioPopover, StudioTextInput,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -1124,6 +1124,7 @@ pub struct ComposerView {
     workspace_launch_menu_open: bool,
     ws_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    context_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     task_popover_scroll: ScrollHandle,
     mention_range: Option<Range<usize>>,
     mention_query: String,
@@ -1231,6 +1232,7 @@ impl ComposerView {
             workspace_launch_menu_open: false,
             ws_pill_bounds: Rc::new(Cell::new(None)),
             tasks_pill_bounds: Rc::new(Cell::new(None)),
+            context_pill_bounds: Rc::new(Cell::new(None)),
             task_popover_scroll: ScrollHandle::new(),
             mention_range: None,
             mention_query: String::new(),
@@ -5247,6 +5249,7 @@ impl ComposerView {
                                 .child(
                                     div()
                                         .id("composer-model-popover")
+                                        .debug_selector(|| "composer-model-popover".to_string())
                                         .w(px(340.0))
                                         .max_h(px(340.0))
                                         .rounded(px(RADIUS_MD))
@@ -5584,6 +5587,235 @@ impl ComposerView {
         )
     }
 
+    fn render_recovery_bar(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self
+            .bridge
+            .read_with(cx, |b, _| b.active_recovery_state())?;
+        let action_btn =
+            |id: &'static str, label: &'static str, is_primary: bool, t: StudioTheme| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(RADIUS_SM))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(if is_primary { t.pyrite } else { t.grid_major })
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(if is_primary {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_primary {
+                        t.pyrite
+                    } else {
+                        t.ink_secondary
+                    })
+                    .child(label)
+            };
+
+        let (lead_icon, icon_color, message, actions_el) = match state {
+            ComposerRecoveryState::FolderMissing { session_id, .. } => {
+                let archive_sid = session_id;
+                let acts = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        action_btn("composer-recovery-choose-folder", "Choose folder", true, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                            })),
+                    )
+                    .child(
+                        action_btn("composer-recovery-archive-session", "Archive", false, t)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let sid = archive_sid.clone();
+                                this.bridge.update(cx, |b, cx| b.delete_session(sid, cx));
+                            })),
+                    )
+                    .into_any_element();
+                (
+                    StudioIcon::Folder,
+                    t.pyrite,
+                    "Workspace folder not found".to_string(),
+                    acts,
+                )
+            }
+            ComposerRecoveryState::WorkspaceUntrusted { reason, .. } => {
+                let msg = if reason.trim().is_empty() {
+                    "Trust this workspace to allow file edits and commands".to_string()
+                } else {
+                    reason
+                };
+                let acts = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        action_btn(
+                            "composer-recovery-trust-workspace",
+                            "Trust workspace",
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.trust_active_workspace(cx));
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            "composer-recovery-workspace-settings",
+                            "Workspace settings",
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .update(cx, |b, cx| b.open_settings(SettingsTab::Workspace, cx));
+                        })),
+                    )
+                    .into_any_element();
+                (StudioIcon::Shield, t.pyrite, msg, acts)
+            }
+            ComposerRecoveryState::BranchDrifted {
+                expected, current, ..
+            } => {
+                let msg = format!("Branch changed from {expected} to {current}");
+                let acts = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        action_btn(
+                            "composer-recovery-restore-branch",
+                            "Restore branch",
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                let _ = b.restore_expected_branch(cx);
+                            });
+                        })),
+                    )
+                    .child(
+                        action_btn("composer-recovery-keep-branch", "Keep current", false, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    let _ = b.keep_current_branch(cx);
+                                });
+                            })),
+                    )
+                    .into_any_element();
+                (StudioIcon::GitBranch, t.pyrite, msg, acts)
+            }
+            ComposerRecoveryState::TurnFailed { message, .. } => {
+                let acts = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        action_btn("composer-recovery-retry", "Retry", true, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.retry_last_failed_turn(cx));
+                            }),
+                        ),
+                    )
+                    .child(
+                        action_btn("composer-recovery-switch-model", "Switch model", false, t)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.model_search_query.clear();
+                                this.model_search_input.update(cx, |inp, cx| {
+                                    inp.set_value("", cx);
+                                    inp.focus(window, cx);
+                                });
+                                this.active_popover = Some(ActivePopover::Model);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("composer-recovery-dismiss")
+                            .debug_selector(|| "composer-recovery-dismiss".to_string())
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(RADIUS_1))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.dismiss_recovery_bar(cx));
+                            }))
+                            .child(icon(StudioIcon::Close, 10.5, t.ink_muted)),
+                    )
+                    .into_any_element();
+                (StudioIcon::Warning, t.err, message, acts)
+            }
+        };
+
+        Some(
+            div()
+                .id("composer-recovery-bar")
+                .debug_selector(|| "composer-recovery-bar".to_string())
+                .w_full()
+                .min_w_0()
+                .min_h(px(30.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(RADIUS_SM))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.grid_major)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .child(icon(lead_icon, 12.0, icon_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(t.ink_primary)
+                                .child(message),
+                        ),
+                )
+                .child(actions_el)
+                .into_any_element(),
+        )
+    }
+
     fn render_context_indicator(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(cx);
         let open = self.active_popover == Some(ActivePopover::Context);
@@ -5600,8 +5832,12 @@ impl ComposerView {
             ContextTone::Warn => t.warn,
             ContextTone::Danger => t.err,
         };
-        let fill_pct =
-            ((metrics.used_tokens as f32) / (metrics.context_window.max(1) as f32)).clamp(0.0, 1.0);
+        let window_denom = metrics.context_window.max(1) as f32;
+        let fill_pct = if metrics.context_window > 0 {
+            ((metrics.used_tokens as f32) / window_denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let can_compact = metrics.can_compact;
 
         let indicator_color = if metrics.tone == ContextTone::Neutral {
@@ -5609,6 +5845,88 @@ impl ComposerView {
         } else {
             tone_color
         };
+
+        let header_readout = if metrics.used_tokens == 0 && metrics.context_window == 0 {
+            "No tokens used yet".to_string()
+        } else {
+            metrics.header_summary.clone()
+        };
+
+        let has_overhead = metrics.system_and_rules_tokens > 0 || metrics.tools_tokens > 0;
+        let bar_total_w = 278.0_f32;
+        let seg_sys_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (bar_total_w * (metrics.system_and_rules_tokens as f32 / window_denom)).max(
+                if metrics.system_and_rules_tokens > 0 {
+                    2.0
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            0.0
+        };
+        let seg_tools_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (bar_total_w * (metrics.tools_tokens as f32 / window_denom))
+                .max(if metrics.tools_tokens > 0 { 2.0 } else { 0.0 })
+        } else {
+            0.0
+        };
+        let seg_msgs_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (bar_total_w * (metrics.messages_tokens as f32 / window_denom)).max(
+                if metrics.messages_tokens > 0 {
+                    2.0
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            0.0
+        };
+        let seg_att_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (bar_total_w * (metrics.attachments_tokens as f32 / window_denom)).max(
+                if metrics.attachments_tokens > 0 {
+                    2.0
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            0.0
+        };
+
+        let sys_rules_label = if metrics.system_and_rules_tokens > 0 || has_overhead {
+            "System & rules (~est.)"
+        } else {
+            "System & rules"
+        };
+        let sys_rules_val = if metrics.system_and_rules_tokens > 0 {
+            format_compact_tokens(metrics.system_and_rules_tokens)
+        } else {
+            "—".to_string()
+        };
+        let tools_label = if metrics.tools_tokens > 0 || has_overhead {
+            "Tools & MCP (~est.)"
+        } else {
+            "Tools & MCP"
+        };
+        let tools_val = if metrics.tools_tokens > 0 {
+            format_compact_tokens(metrics.tools_tokens)
+        } else {
+            "—".to_string()
+        };
+        let conversation_label = if metrics.is_estimated && metrics.messages_tokens > 0 {
+            "Conversation (~est.)"
+        } else {
+            "Conversation"
+        };
+        let remaining_val = if metrics.context_window > 0 {
+            format_compact_tokens(metrics.free_space_tokens)
+        } else {
+            "—".to_string()
+        };
+
+        let context_pill_sink = self.context_pill_bounds.clone();
+        let context_pill_out_check = self.context_pill_bounds.clone();
 
         #[cfg(test)]
         let bounds_sink = self.last_footer_bounds.clone();
@@ -5621,6 +5939,7 @@ impl ComposerView {
             .child(
                 div()
                     .id("composer-context-trigger")
+                    .debug_selector(|| "composer-context-trigger".to_string())
                     .relative()
                     .h(px(26.0))
                     .px(px(if self.compact { 5.0 } else { 7.0 }))
@@ -5634,35 +5953,31 @@ impl ComposerView {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(5.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.active_popover = if this.active_popover == Some(ActivePopover::Context)
                         {
                             None
                         } else {
+                            window.focus(&this.focus_handle, cx);
                             Some(ActivePopover::Context)
                         };
                         cx.notify();
                     }))
-                    .when(cfg!(test), |el| {
-                        #[cfg(test)]
-                        {
-                            el.child(
-                                gpui::canvas(
-                                    move |b, _, _| {
-                                        bounds_sink.borrow_mut().context = Some(b);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0()
-                                .size_full(),
-                            )
-                        }
-                        #[cfg(not(test))]
-                        {
-                            el
-                        }
-                    })
+                    .child(
+                        gpui::canvas(
+                            move |b, _, _| {
+                                context_pill_sink.set(Some(b));
+                                #[cfg(test)]
+                                {
+                                    bounds_sink.borrow_mut().context = Some(b);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     // Compact 12px mineral ring gauge (exact radius to avoid subpixel pill sliver)
                     .child(
                         div()
@@ -5710,227 +6025,223 @@ impl ComposerView {
                     ),
             )
             .when(open, |el| {
-                el.child(
-                    div().absolute().top_0().right_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomRight)
-                                .offset(point(px(0.0), px(-6.0)))
-                                .snap_to_window_with_margin(px(8.0))
-                                .child(
+                let body = div()
+                    .id("composer-context-popover-body")
+                    .debug_selector(|| "composer-context-popover".to_string())
+                    .w_full()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if context_pill_out_check
+                            .get()
+                            .is_some_and(|b| b.contains(&ev.position))
+                        {
+                            return;
+                        }
+                        this.active_popover = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_bright)
+                                            .child("Context budget"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(FONT_MONO)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(11.0))
+                                            .text_color(if metrics.used_tokens == 0 {
+                                                t.ink_muted
+                                            } else {
+                                                tone_color
+                                            })
+                                            .child(header_readout),
+                                    ),
+                            )
+                            .when_some(model_label, |hdr, label| {
+                                hdr.child(
                                     div()
-                                        .id("composer-context-popover")
-                                        .w(px(296.0))
-                                        .p(px(12.0))
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(t.surface_floating)
-                                        .border_1()
-                                        .border_color(t.grid_major)
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink_muted)
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    // Thin matte segmented proportional usage bar
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(t.well)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .overflow_hidden()
+                            .flex()
+                            .when(seg_sys_w > 0.0, |bar| {
+                                bar.child(div().h_full().w(px(seg_sys_w)).bg(t.info))
+                            })
+                            .when(seg_tools_w > 0.0, |bar| {
+                                bar.child(div().h_full().w(px(seg_tools_w)).bg(t.ink_secondary))
+                            })
+                            .when(seg_msgs_w > 0.0, |bar| {
+                                bar.child(div().h_full().w(px(seg_msgs_w)).bg(indicator_color))
+                            })
+                            .when(seg_att_w > 0.0, |bar| {
+                                bar.child(div().h_full().w(px(seg_att_w)).bg(t.ok))
+                            }),
+                    )
+                    // Honest tabular breakdown rows
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(self.breakdown_row(sys_rules_label, sys_rules_val, t.info, cx))
+                            .child(self.breakdown_row(tools_label, tools_val, t.ink_secondary, cx))
+                            .child(self.breakdown_row(
+                                conversation_label,
+                                format_compact_tokens(metrics.messages_tokens),
+                                indicator_color,
+                                cx,
+                            ))
+                            .when(metrics.attachments_tokens > 0, |rows| {
+                                let att_label = if metrics.is_estimated {
+                                    "Attachments (~est.)"
+                                } else {
+                                    "Attachments"
+                                };
+                                rows.child(self.breakdown_row(
+                                    att_label,
+                                    format_compact_tokens(metrics.attachments_tokens),
+                                    t.ok,
+                                    cx,
+                                ))
+                            })
+                            .child(self.breakdown_row(
+                                "Remaining",
+                                remaining_val,
+                                t.grid_intersect,
+                                cx,
+                            ))
+                            .when(metrics.subagent_count > 0, |rows| {
+                                rows.child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .pt(px(6.0))
+                                        .border_t_1()
+                                        .border_color(t.grid_minor)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(10.0))
-                                        .occlude()
-                                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            this.active_popover = None;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(t.ink_bright)
-                                                                .child("Context Window"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family(FONT_MONO)
-                                                                .font_features(tabular_nums())
-                                                                .text_size(px(11.5))
-                                                                .text_color(tone_color)
-                                                                .child(
-                                                                    metrics.header_summary.clone(),
-                                                                ),
-                                                        ),
-                                                )
-                                                .when_some(model_label, |hdr, label| {
-                                                    hdr.child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(11.0))
-                                                            .text_color(t.ink_muted)
-                                                            .child(label),
-                                                    )
-                                                }),
-                                        )
-                                        // Segmented usage bar
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .h(px(6.0))
-                                                .rounded(px(RADIUS_PILL))
-                                                .bg(t.well)
-                                                .border_1()
-                                                .border_color(t.grid_minor)
-                                                .overflow_hidden()
-                                                .flex()
-                                                .child(div().h_full().w(px(270.0 * fill_pct)).bg(
-                                                    if metrics.tone == ContextTone::Neutral {
-                                                        t.pyrite
-                                                    } else {
-                                                        tone_color
-                                                    },
-                                                )),
-                                        )
-                                        // Breakdown rows
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
-                                                .child(self.breakdown_row(
-                                                    "System & tools",
-                                                    format_compact_tokens(metrics.system_tokens),
-                                                    t.info,
-                                                    cx,
-                                                ))
-                                                .child(self.breakdown_row(
-                                                    "Messages",
-                                                    format_compact_tokens(metrics.messages_tokens),
-                                                    t.pyrite,
-                                                    cx,
-                                                ))
-                                                .child(self.breakdown_row(
-                                                    "Attachments",
-                                                    format_compact_tokens(
-                                                        metrics.attachments_tokens,
-                                                    ),
-                                                    t.ok,
-                                                    cx,
-                                                ))
-                                                .child(self.breakdown_row(
-                                                    "Auto-compact buffer",
-                                                    format_compact_tokens(
-                                                        metrics.auto_compact_buffer_tokens,
-                                                    ),
-                                                    t.warn,
-                                                    cx,
-                                                ))
-                                                .child(self.breakdown_row(
-                                                    "Free space",
-                                                    format_compact_tokens(
-                                                        metrics.free_space_tokens,
-                                                    ),
-                                                    t.grid_intersect,
-                                                    cx,
-                                                ))
-                                                .when(metrics.subagent_count > 0, |rows| {
-                                                    rows.child(
-                                                    div()
-                                                        .mt(px(4.0))
-                                                        .pt(px(6.0))
-                                                        .border_t_1()
-                                                        .border_color(t.grid_minor)
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(4.0))
-                                                        .child(self.breakdown_row(
-                                                            "Main thread",
-                                                            format_compact_tokens(
-                                                                metrics.main_thread_tokens,
-                                                            ),
-                                                            indicator_color,
-                                                            cx,
-                                                        ))
-                                                        .child(self.breakdown_row(
-                                                            &format!(
-                                                                "Subagents ({}) offloaded",
-                                                                metrics.subagent_count
-                                                            ),
-                                                            format_compact_tokens(
-                                                                metrics.subagent_offloaded_tokens,
-                                                            ),
-                                                            t.info,
-                                                            cx,
-                                                        )),
-                                                )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .pt(px(6.0))
-                                                .border_t_1()
-                                                .border_color(t.grid_minor)
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .font_features(tabular_nums())
-                                                        .text_size(px(11.0))
-                                                        .text_color(t.ink_muted)
-                                                        .child(format!(
-                                                            "Auto-compacts at {}%",
-                                                            metrics.threshold_pct
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("context-compact-btn")
-                                                        .h(px(26.0))
-                                                        .px(px(10.0))
-                                                        .rounded(px(RADIUS_SM))
-                                                        .bg(if can_compact {
-                                                            t.surface_3
-                                                        } else {
-                                                            t.surface
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if can_compact {
-                                                            t.grid_major
-                                                        } else {
-                                                            t.grid_minor
-                                                        })
-                                                        .when(can_compact, |btn| {
-                                                            btn.hover(|s| s.bg(t.surface_hover))
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.bridge.update(cx, |b, cx| {
-                                                                    b.compact_active_context(cx);
-                                                                });
-                                                                    this.active_popover = None;
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(if can_compact {
-                                                            t.ink_bright
-                                                        } else {
-                                                            t.ink_disabled
-                                                        })
-                                                        .child("Compact context"),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .priority(10),
+                                        .gap(px(4.0))
+                                        .child(self.breakdown_row(
+                                            "Main thread",
+                                            format_compact_tokens(metrics.main_thread_tokens),
+                                            indicator_color,
+                                            cx,
+                                        ))
+                                        .child(self.breakdown_row(
+                                            &format!(
+                                                "Subagents ({}) offloaded",
+                                                metrics.subagent_count
+                                            ),
+                                            format_compact_tokens(
+                                                metrics.subagent_offloaded_tokens,
+                                            ),
+                                            t.info,
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_features(tabular_nums())
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_muted)
+                                    .child(if metrics.context_window > 0 {
+                                        format!("Auto-compacts at {}%", metrics.threshold_pct)
+                                    } else {
+                                        "Context ceiling unknown".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("context-compact-btn")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if can_compact { t.surface_3 } else { t.surface })
+                                    .border_1()
+                                    .border_color(if can_compact {
+                                        t.grid_major
+                                    } else {
+                                        t.grid_minor
+                                    })
+                                    .when(can_compact, |btn| {
+                                        btn.hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.compact_active_context(cx);
+                                                });
+                                                this.active_popover = None;
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if can_compact {
+                                        t.ink_bright
+                                    } else {
+                                        t.ink_disabled
+                                    })
+                                    .child("Compact context"),
+                            ),
+                    )
+                    .into_any_element();
+
+                el.child(div().absolute().top_0().right_0().mt(px(-6.0)).child(
+                    StudioPopover::render(
+                        "composer-context-popover",
+                        t,
+                        Anchor::BottomRight,
+                        304.0,
+                        body,
                     ),
-                )
+                ))
             })
     }
 
@@ -5981,6 +6292,7 @@ impl Render for ComposerView {
                 )
             });
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
+        let recovery_bar = self.render_recovery_bar(t, cx);
         let has_images = !self.pending_images.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
         let vision_blocked = has_images && !vision_supported;
@@ -6260,6 +6572,7 @@ impl Render for ComposerView {
                                 )),
                         )
                     })
+                    .when_some(recovery_bar, |card, bar| card.child(bar))
                     // Multi-line input trough (auto-grow 44px..=180px, wheel-scrollable, clipped)
                     .child(
                         div()
@@ -7827,5 +8140,351 @@ mod tests {
             f32::from(attach.right()) <= f32::from(send.left()) + 0.5,
             "attach {attach:?} overlapped send {send:?}"
         );
+    }
+
+    fn init_branched_git_repo(dir: &std::path::Path) {
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main").expect("initial_head");
+        let raw = git2::Repository::init_opts(dir, &init_opts).expect("git init");
+        let mut cfg = raw.config().expect("cfg");
+        cfg.set_str("user.name", "Skarn Test").expect("name");
+        cfg.set_str("user.email", "test@example.com")
+            .expect("email");
+        std::fs::write(dir.join("README.md"), "hello\n").expect("write");
+        let repo = skarn_git::GitRepo::open(dir).expect("open");
+        repo.stage(&dir.join("README.md")).expect("stage");
+        repo.commit("init").expect("commit");
+        repo.create_branch("feature-x", None)
+            .expect("create feature-x");
+        repo.switch_branch("feature-x").expect("switch feature-x");
+    }
+
+    #[gpui::test]
+    async fn composer_recovery_bar_precedence_and_untrusted_workspace_action(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_branched_git_repo(ws.path());
+
+        let (_window, mut vcx, _root, bridge) =
+            open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
+
+        // Create a real durable session inside runtime, set expected branch to "main" while HEAD is "feature-x".
+        let sid = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.new_session(cx);
+                let sid = b.active_session_id.clone().expect("active session");
+                let _ = b
+                    .runtime()
+                    .dispatch_result(skarn_protocol::RequestEnvelope {
+                        protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                        workspace_id: Some(b.bootstrap.workspace.id.clone()),
+                        core_instance_id: Some(b.runtime().core_instance_id()),
+                        request_id: skarn_protocol::RequestId::new("req_set_exp").expect("req"),
+                        session_id: Some(sid.clone()),
+                        payload: skarn_protocol::FrontendCommand::SetSessionExpectedBranch {
+                            session_id: sid.clone(),
+                            branch_name: Some("main".to_string()),
+                        },
+                    });
+                b.resync_from_runtime();
+                b.reload_git_repo_entries();
+                // Trigger workspace_untrusted by attempting a mutating permission mode on an untrusted repo.
+                assert!(!b.is_active_workspace_trusted());
+                assert!(!b.set_permission_mode(AgentModeDto::AutoEdit, cx));
+                sid
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // WorkspaceUntrusted must outrank BranchDrifted.
+        assert!(matches!(
+            bridge.read_with(&vcx, |b, _| b.active_recovery_state()),
+            Some(crate::runtime_bridge::ComposerRecoveryState::WorkspaceUntrusted { .. })
+        ));
+        assert!(vcx.debug_bounds("composer-recovery-bar").is_some());
+        let trust_btn = vcx
+            .debug_bounds("composer-recovery-trust-workspace")
+            .expect("trust workspace button");
+        assert!(
+            vcx.debug_bounds("composer-recovery-workspace-settings")
+                .is_some(),
+            "workspace settings action must render"
+        );
+        assert!(
+            vcx.debug_bounds("composer-recovery-restore-branch")
+                .is_none(),
+            "branch drift must be hidden while higher-priority trust bar is active"
+        );
+
+        // Clicking [Trust workspace] trusts immediately and lets BranchDrifted surface.
+        vcx.simulate_click(trust_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.is_active_workspace_trusted()));
+        assert!(matches!(
+            bridge.read_with(&vcx, |b, _| b.active_recovery_state()),
+            Some(crate::runtime_bridge::ComposerRecoveryState::BranchDrifted {
+                ref expected,
+                ref current,
+                ..
+            }) if expected == "main" && current == "feature-x"
+        ));
+        let restore_btn = vcx
+            .debug_bounds("composer-recovery-restore-branch")
+            .expect("restore branch button");
+        let keep_btn = vcx
+            .debug_bounds("composer-recovery-keep-branch")
+            .expect("keep current button");
+        assert_bounds_inside_window(restore_btn, 960.0, 640.0, "restore branch btn");
+        assert_bounds_inside_window(keep_btn, 960.0, 640.0, "keep current btn");
+
+        // Clicking [Restore branch] switches HEAD safely back to `main` and clears bar.
+        vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let repo = skarn_git::GitRepo::open(ws.path()).expect("open repo");
+        assert_eq!(repo.current_branch().as_deref(), Some("main"));
+        assert!(bridge.read_with(&vcx, |b, _| b.active_recovery_state().is_none()));
+        assert!(vcx.debug_bounds("composer-recovery-bar").is_none());
+
+        // Now switch HEAD to `feature-x` again and click [Keep current].
+        repo.switch_branch("feature-x").expect("switch feature-x");
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.refresh_git(cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let keep_btn_2 = vcx
+            .debug_bounds("composer-recovery-keep-branch")
+            .expect("keep branch btn after drift");
+        vcx.simulate_click(keep_btn_2.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.session_id == sid)
+                .and_then(|s| s.branch_name.clone())),
+            Some("feature-x".to_string())
+        );
+        assert!(vcx.debug_bounds("composer-recovery-bar").is_none());
+    }
+
+    #[gpui::test]
+    async fn composer_recovery_bar_handles_missing_folder_and_provider_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let missing_dir = ws.path().join("does-not-exist-folder");
+        let missing_str = missing_dir.to_string_lossy().to_string();
+
+        for (w, h) in [(380.0, 560.0), (960.0, 640.0)] {
+            let (_window, mut vcx, root, bridge) =
+                open_hud_test_window(cx, ws.path(), w, h, Vec::new()).await;
+
+            // FolderMissing wins over TurnFailed and fits inside both 380px and 960px.
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    let sid = skarn_protocol::SessionId::new("sess_missing").expect("sid");
+                    let mut sess = make_hud_test_session(&sid, Vec::new());
+                    sess.project_path = Some(missing_str.clone());
+                    sess.last_error = Some(skarn_protocol::ProtocolErrorDto {
+                        code: "rate_limit".into(),
+                        message: "Rate limit reached on active model".into(),
+                        retryable: true,
+                        ..Default::default()
+                    });
+                    b.snapshot.sessions = vec![sess];
+                    b.active_session_id = Some(sid);
+                    cx.notify();
+                });
+            });
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+
+            let bar = vcx
+                .debug_bounds("composer-recovery-bar")
+                .expect("missing folder recovery bar");
+            let choose = vcx
+                .debug_bounds("composer-recovery-choose-folder")
+                .expect("choose folder button");
+            let archive = vcx
+                .debug_bounds("composer-recovery-archive-session")
+                .expect("archive button");
+            assert_bounds_inside_window(bar, w, h, "FolderMissing bar");
+            assert_bounds_inside_window(choose, w, h, "Choose folder button");
+            assert_bounds_inside_window(archive, w, h, "Archive button");
+
+            // Switch to TurnFailed on existing folder.
+            let valid_root = ws.path().to_string_lossy().to_string();
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    let sid = skarn_protocol::SessionId::new("sess_err").expect("sid");
+                    let mut sess = make_hud_test_session(&sid, Vec::new());
+                    sess.project_path = Some(valid_root.clone());
+                    sess.last_error = Some(skarn_protocol::ProtocolErrorDto {
+                        code: "rate_limit".into(),
+                        message: "Rate limit reached on active model".into(),
+                        retryable: true,
+                        ..Default::default()
+                    });
+                    b.snapshot.sessions = vec![sess];
+                    b.active_session_id = Some(sid);
+                    cx.notify();
+                });
+            });
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+
+            let err_bar = vcx
+                .debug_bounds("composer-recovery-bar")
+                .expect("provider error recovery bar");
+            let retry_btn = vcx
+                .debug_bounds("composer-recovery-retry")
+                .expect("retry button");
+            let switch_btn = vcx
+                .debug_bounds("composer-recovery-switch-model")
+                .expect("switch model button");
+            assert_bounds_inside_window(err_bar, w, h, "TurnFailed bar");
+            assert_bounds_inside_window(retry_btn, w, h, "Retry button");
+            assert_bounds_inside_window(switch_btn, w, h, "Switch model button");
+
+            // [Switch model] opens composer-model-popover.
+            vcx.simulate_click(switch_btn.center(), gpui::Modifiers::none());
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                root.read_with(&vcx, |v, _| v.active_popover),
+                Some(ActivePopover::Model)
+            );
+            assert!(vcx.debug_bounds("composer-model-popover").is_some());
+        }
+    }
+
+    #[gpui::test]
+    async fn composer_context_popover_opens_occluded_with_honest_breakdown(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
+
+        // Verify honest idle and active context metrics (never `0 / 0k` or `0% · 0`).
+        let idle_usage = skarn_protocol::ContextWindowUsageDto {
+            used_tokens: 0,
+            context_window: 128_000,
+            compaction_threshold_ratio: 0.85,
+            system_and_tools_tokens: 2_250,
+            system_and_rules_tokens: 450,
+            tools_tokens: 1_800,
+            messages_tokens: 0,
+            attachments_tokens: 0,
+            is_estimated: true,
+        };
+        let idle_metrics =
+            crate::runtime_bridge::compute_context_metrics(Some(&idle_usage), Some(128_000), false);
+        assert_eq!(
+            idle_metrics.header_summary,
+            "No tokens used yet · 128k window"
+        );
+        assert!(!idle_metrics.header_summary.contains("0 / 0k"));
+        assert!(!idle_metrics.header_summary.contains("0%"));
+        assert_eq!(idle_metrics.system_and_rules_tokens, 450);
+        assert_eq!(idle_metrics.tools_tokens, 1_800);
+
+        let mut sess = make_hud_test_session(
+            &skarn_protocol::SessionId::new("sess_ctx").expect("sid"),
+            Vec::new(),
+        );
+        sess.context_usage = Some(idle_usage);
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(sess.session_id.clone());
+                b.snapshot.sessions = vec![sess];
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let trigger = vcx
+            .debug_bounds("composer-context-trigger")
+            .expect("context trigger bounds");
+        vcx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Context)
+        );
+        let popover = vcx
+            .debug_bounds("composer-context-popover")
+            .expect("context popover bounds");
+        assert_bounds_inside_window(popover, 960.0, 640.0, "context popover");
+
+        // Escape closes popover cleanly.
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+
+        // Re-open, then click outside -> closes cleanly.
+        vcx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.active_popover),
+            Some(ActivePopover::Context)
+        );
+        vcx.simulate_click(point(px(12.0), px(12.0)), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+
+        // Verify popover uses StudioPopover / occlude / scroll stop_propagation.
+        let src = include_str!("composer.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or("");
+        assert!(src.contains("StudioPopover::render("));
+        assert!(src.contains("\"composer-context-popover\""));
+        assert!(src.contains(".occlude()"));
+        assert!(src.contains(".on_scroll(|_, _, cx| cx.stop_propagation())"));
     }
 }

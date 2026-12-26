@@ -1007,6 +1007,11 @@ pub enum FrontendCommand {
         session_id: SessionId,
         pinned: bool,
     },
+    SetSessionExpectedBranch {
+        session_id: SessionId,
+        #[serde(default)]
+        branch_name: Option<String>,
+    },
     ToggleSessionTask {
         session_id: SessionId,
         task_id: String,
@@ -1158,6 +1163,10 @@ pub struct ContextWindowUsageDto {
     #[serde(default)]
     pub system_and_tools_tokens: u64,
     #[serde(default)]
+    pub system_and_rules_tokens: u64,
+    #[serde(default)]
+    pub tools_tokens: u64,
+    #[serde(default)]
     pub messages_tokens: u64,
     #[serde(default)]
     pub attachments_tokens: u64,
@@ -1172,6 +1181,8 @@ impl Default for ContextWindowUsageDto {
             context_window: 0,
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             system_and_tools_tokens: 0,
+            system_and_rules_tokens: 0,
+            tools_tokens: 0,
             messages_tokens: 0,
             attachments_tokens: 0,
             is_estimated: true,
@@ -6249,6 +6260,8 @@ mod tests {
             context_window: 200_000,
             compaction_threshold_ratio: 0.85,
             system_and_tools_tokens: 4_200,
+            system_and_rules_tokens: 1_200,
+            tools_tokens: 3_000,
             messages_tokens: 61_000,
             attachments_tokens: 3_200,
             is_estimated: false,

@@ -52,11 +52,32 @@ fn status_color(letter: char, t: StudioTheme) -> gpui::Rgba {
     }
 }
 
+struct GitPaneTooltip {
+    text: &'static str,
+    t: StudioTheme,
+}
+
+impl Render for GitPaneTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(RADIUS_2))
+            .bg(self.t.elevated)
+            .border_1()
+            .border_color(self.t.grid_major)
+            .text_size(px(10.5))
+            .text_color(self.t.ink_primary)
+            .child(self.text)
+    }
+}
+
 /// Interactive Git Changes pane reusable across `EditorWindow` and `AgentsWindow`.
 pub struct GitPaneView {
     bridge: Entity<RuntimeBridge>,
     commit_input: Entity<StudioTextInput>,
     commit_msg: String,
+    commit_bar_expanded: bool,
     confirm_discard_path: Option<String>,
     open_in_agents_drawer: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
@@ -70,8 +91,13 @@ impl GitPaneView {
     ) -> Self {
         let t = bridge.read(cx).theme();
         let this_weak = cx.entity().downgrade();
+        let placeholder = if open_in_agents_drawer {
+            "Commit message…"
+        } else {
+            "Commit message..."
+        };
         let commit_input = cx.new(|cx| {
-            StudioTextInput::new("git-commit-input", "Commit message...", t, cx)
+            StudioTextInput::new("git-commit-input", placeholder, t, cx)
                 .with_compact(true)
                 .on_change({
                     let weak = this_weak.clone();
@@ -103,6 +129,7 @@ impl GitPaneView {
             bridge,
             commit_input,
             commit_msg: String::new(),
+            commit_bar_expanded: true,
             confirm_discard_path: None,
             open_in_agents_drawer,
             context_menu: None,
@@ -215,17 +242,29 @@ impl GitPaneView {
     }
 
     fn try_commit(&mut self, cx: &mut Context<Self>) {
-        let has_staged = self
-            .bridge
-            .read(cx)
-            .git_entries
-            .iter()
-            .any(|e| e.is_staged());
-        if !has_staged || self.commit_msg.trim().is_empty() {
+        if self.commit_msg.trim().is_empty() {
+            return;
+        }
+        let in_flight = self.bridge.read(cx).git_op_in_flight;
+        if in_flight {
             return;
         }
         let msg = self.commit_msg.clone();
-        let ok = self.bridge.update(cx, |b, cx| b.git_commit(&msg, cx));
+        let ok = if self.open_in_agents_drawer {
+            self.bridge
+                .update(cx, |b, cx| b.commit_workspace_changes(&msg, cx))
+        } else {
+            let has_staged = self
+                .bridge
+                .read(cx)
+                .git_entries
+                .iter()
+                .any(|e| e.is_staged());
+            if !has_staged {
+                return;
+            }
+            self.bridge.update(cx, |b, cx| b.git_commit(&msg, cx))
+        };
         if ok {
             self.commit_msg.clear();
             self.commit_input
@@ -289,10 +328,13 @@ impl GitPaneView {
                     let staged_flag = kind == GitSectionKind::Staged;
                     let is_confirming = confirm_path.as_deref() == Some(rel.as_str());
                     let rel_open = rel.clone();
+                    let rel_editor = rel.clone();
+                    let rel_editor_dbg = rel.clone();
                     let rel_menu = rel.clone();
                     let rel_act = rel.clone();
                     let rel_discard = rel.clone();
                     let rel_confirm = rel.clone();
+                    let show_open_in_editor = in_drawer && letter != 'D';
 
                     let row_el = div()
                         .id(SharedString::from(format!("git-row-{title}-{idx}")))
@@ -344,6 +386,41 @@ impl GitPaneView {
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
+                                .when(show_open_in_editor, |acts| {
+                                    acts.child(
+                                        StudioButton::icon_only(
+                                            SharedString::from(format!(
+                                                "git-open-editor-{title}-{idx}"
+                                            )),
+                                            t,
+                                            StudioIcon::PopOut,
+                                            20.0,
+                                            t.ink_muted,
+                                            t.surface_active,
+                                        )
+                                        .debug_selector(move || {
+                                            format!("inspector-change-open-editor-{rel_editor_dbg}")
+                                        })
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| GitPaneTooltip {
+                                                text: "Open in Editor",
+                                                t,
+                                            })
+                                            .into()
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let bridge = this.bridge.clone();
+                                                let path = rel_editor.clone();
+                                                bridge.update(cx, |b, cx| {
+                                                    b.record_editor_handoff(&path, cx);
+                                                });
+                                                crate::open_or_focus_editor_window(bridge, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .when(!staged_flag, |acts| {
                                     acts.child(
                                         StudioButton::icon_only(
@@ -496,7 +573,7 @@ enum GitSectionKind {
 
 impl Render for GitPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, is_scratch, is_repo, branch, grouped, feedback) =
+        let (t, is_scratch, is_repo, branch, grouped, feedback, git_op_in_flight, total_changes) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.theme(),
@@ -505,14 +582,21 @@ impl Render for GitPaneView {
                     b.git_branch.clone(),
                     group_git_entries(&b.git_entries),
                     b.git_feedback.clone(),
+                    b.git_op_in_flight,
+                    b.git_entries.len(),
                 )
             });
 
         let staged_count = grouped.staged.len();
-        let can_commit = staged_count > 0 && !self.commit_msg.trim().is_empty();
+        let can_commit =
+            staged_count > 0 && !self.commit_msg.trim().is_empty() && !git_op_in_flight;
+        let can_inspector_commit = !self.commit_msg.trim().is_empty() && !git_op_in_flight;
         let is_clean = grouped.staged.is_empty()
             && grouped.worktree.is_empty()
             && grouped.untracked.is_empty();
+        let show_top_commit_box = is_repo && !self.open_in_agents_drawer;
+        let show_inspector_commit_bar = self.open_in_agents_drawer && is_repo && !is_clean;
+        let commit_expanded = self.commit_bar_expanded;
 
         div()
             .id("git-pane")
@@ -567,7 +651,7 @@ impl Render for GitPaneView {
                         })),
                     ),
             )
-            .when(is_repo, |col| {
+            .when(show_top_commit_box, |col| {
                 col.child(
                     div()
                         .p(px(8.0))
@@ -716,6 +800,125 @@ impl Render for GitPaneView {
                     .when_some(untracked_sec, |c, s| c.child(s))
                     .when_some(self.context_menu.clone(), |c, menu| c.child(menu))
                     .into_any_element()
+            })
+            .when(show_inspector_commit_bar, |col| {
+                let scope_label = if staged_count > 0 {
+                    format!("{staged_count} staged")
+                } else if total_changes == 1 {
+                    "1 file · stages all".to_string()
+                } else {
+                    format!("{total_changes} files · stages all")
+                };
+                col.child(
+                    div()
+                        .id("inspector-changes-commit-bar")
+                        .debug_selector(|| "inspector-changes-commit-bar".to_string())
+                        .w_full()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(t.grid_minor)
+                        .bg(t.surface)
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("inspector-changes-commit-toggle")
+                                .h(px(20.0))
+                                .rounded(px(RADIUS_1))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_bar_expanded = !this.commit_bar_expanded;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .min_w_0()
+                                        .child(icon(
+                                            if commit_expanded {
+                                                StudioIcon::ChevronDown
+                                            } else {
+                                                StudioIcon::ChevronRight
+                                            },
+                                            10.5,
+                                            t.ink_muted,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.ink_primary)
+                                                .child("Commit changes"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(10.0))
+                                        .text_color(t.ink_muted)
+                                        .child(scope_label),
+                                ),
+                        )
+                        .when(commit_expanded, |bar| {
+                            bar.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .debug_selector(|| {
+                                                "inspector-changes-commit-input".to_string()
+                                            })
+                                            .child(self.commit_input.clone()),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            "inspector-changes-commit-btn",
+                                            if git_op_in_flight {
+                                                "Committing…"
+                                            } else {
+                                                "Commit"
+                                            },
+                                            t,
+                                            ButtonVariant::Hairline,
+                                            None,
+                                            !can_inspector_commit,
+                                        )
+                                        .debug_selector(|| {
+                                            "inspector-changes-commit-btn".to_string()
+                                        })
+                                        .when(can_inspector_commit, |btn| {
+                                            btn.border_color(t.pyrite).text_color(t.pyrite)
+                                        })
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .flex_shrink_0()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.try_commit(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
+                )
             })
     }
 }

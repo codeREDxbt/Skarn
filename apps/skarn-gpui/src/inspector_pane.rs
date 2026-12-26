@@ -1450,4 +1450,154 @@ mod tests {
             "aborted in_progress task must render muted interrupted state"
         );
     }
+
+    #[gpui::test]
+    async fn inspector_changes_commit_bar_and_open_in_editor_wiring(cx: &mut gpui::TestAppContext) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main").expect("initial_head");
+        let raw = git2::Repository::init_opts(ws.path(), &init_opts).expect("git init");
+        let mut cfg = raw.config().expect("cfg");
+        cfg.set_str("user.name", "Skarn Test").expect("name");
+        cfg.set_str("user.email", "test@example.com")
+            .expect("email");
+        std::fs::write(ws.path().join("README.md"), "initial\n").expect("write");
+        let repo = skarn_git::GitRepo::open(ws.path()).expect("open");
+        repo.stage(&ws.path().join("README.md")).expect("stage");
+        repo.commit("init").expect("commit");
+
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let ws_str = ws.path().to_string_lossy().to_string();
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(380.0), px(640.0)),
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.open_folder_at(ws_str.clone(), cx);
+                            b.inspector_open = true;
+                            b.inspector_tab = InspectorTab::Changes;
+                            b.reload_git_repo_entries();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open inspector window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Clean repository -> commit bar must stay hidden.
+        assert!(
+            vcx.debug_bounds("inspector-changes-commit-bar").is_none(),
+            "commit bar must be hidden when working tree is clean"
+        );
+
+        // Dirty repository -> commit bar and per-file Open in Editor button appear.
+        std::fs::write(ws.path().join("README.md"), "updated content\n").expect("modify");
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.refresh_git(cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("inspector-changes-commit-bar").is_some(),
+            "commit bar must appear when changes exist"
+        );
+
+        // Clicking [Commit] with an empty message must NOT commit.
+        let commit_btn = vcx
+            .debug_bounds("inspector-changes-commit-btn")
+            .expect("commit btn bounds");
+        vcx.simulate_click(commit_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(repo.log(10, None).expect("log").len(), 1);
+
+        // Per-file Open in Editor button routes cleanly to Editor window handoff.
+        let open_btn = vcx
+            .debug_bounds("inspector-change-open-editor-README.md")
+            .expect("open in editor btn bounds");
+        vcx.simulate_click(open_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        let (handoff_path, active_tab) = bridge.read_with(&vcx, |b, _| {
+            (b.last_editor_handoff_path.clone(), b.active_tab.clone())
+        });
+        assert_eq!(handoff_path.as_deref(), Some("README.md"));
+        assert!(matches!(
+            active_tab,
+            Some(crate::runtime_bridge::EditorTabKind::File(_))
+        ));
+
+        // Trust workspace, enter commit message, and commit via inspector footer strip.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.trust_active_workspace(cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let input_bounds = vcx
+            .debug_bounds("inspector-changes-commit-input")
+            .expect("commit input bounds");
+        vcx.simulate_click(input_bounds.center(), gpui::Modifiers::none());
+        vcx.simulate_keystrokes("update space readme");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let commit_btn_ready = vcx
+            .debug_bounds("inspector-changes-commit-btn")
+            .expect("commit btn ready");
+        vcx.simulate_click(commit_btn_ready.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let commits = repo.log(10, None).expect("log after commit");
+        assert_eq!(commits.len(), 2, "expected commit to be created");
+        assert_eq!(commits[0].summary, "update readme");
+        assert!(bridge.read_with(&vcx, |b, _| b.git_entries.is_empty()));
+        assert!(
+            vcx.debug_bounds("inspector-changes-commit-bar").is_none(),
+            "commit bar must hide again once repo is clean"
+        );
+        let feedback = bridge.read_with(&vcx, |b, _| b.git_feedback.clone());
+        assert_eq!(
+            feedback,
+            Some(Ok(format!("Committed {}", commits[0].short_id)))
+        );
+    }
 }
