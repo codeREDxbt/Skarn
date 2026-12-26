@@ -30,6 +30,9 @@ vt100 = "0.18"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 wry = "0.58"
 raw-window-handle = "0.6"

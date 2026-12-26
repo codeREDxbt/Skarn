@@ -208,11 +208,32 @@ pub fn evaluate_release_info(current: &str, info: ReleaseInfo) -> UpdateCheckRes
     }
 }
 
-/// Per-user staging directory for downloaded installers (`%LOCALAPPDATA%\Skarn\updates`).
+/// Per-user staging directory for downloaded installers:
+/// `%LOCALAPPDATA%\Skarn\updates` on Windows, or
+/// `$XDG_CACHE_HOME/skarn/updates` / `$HOME/.cache/skarn/updates` elsewhere.
 pub fn update_dir() -> PathBuf {
-    match std::env::var_os("LOCALAPPDATA") {
-        Some(root) => PathBuf::from(root).join("Skarn").join("updates"),
-        None => std::env::temp_dir().join("skarn-updates"),
+    #[cfg(windows)]
+    {
+        match std::env::var_os("LOCALAPPDATA") {
+            Some(root) => PathBuf::from(root).join("Skarn").join("updates"),
+            None => std::env::temp_dir().join("skarn-updates"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("skarn").join("updates");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("skarn")
+                .join("updates");
+        }
+        std::env::temp_dir().join("skarn-updates")
     }
 }
 
@@ -360,6 +381,7 @@ pub fn verify_authenticode(_: &Path) -> Result<(), UpdateError> {
 }
 
 /// Spawn the verified Inno Setup installer silently and reopen Skarn after completion.
+#[cfg(windows)]
 pub fn launch_installer(setup: &Path) -> Result<(), UpdateError> {
     let exe = std::env::current_exe()
         .map_err(|e| UpdateError::Failed(format!("Cannot resolve the running app: {e}")))?;
@@ -381,6 +403,14 @@ pub fn launch_installer(setup: &Path) -> Result<(), UpdateError> {
         UpdateError::Failed(format!("Could not start the downloaded installer: {e}"))
     })?;
     Ok(())
+}
+
+/// Non-Windows stub: automatic Inno Setup installer updates are Windows-only.
+#[cfg(not(windows))]
+pub fn launch_installer(_: &Path) -> Result<(), UpdateError> {
+    Err(UpdateError::Failed(
+        "Automatic installer updates are supported on Windows only.".into(),
+    ))
 }
 
 #[cfg(test)]

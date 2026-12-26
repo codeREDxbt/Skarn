@@ -31,16 +31,50 @@ actions!(
     [MenuUp, MenuDown, MenuConfirm, MenuDismiss]
 );
 
+/// Spawn the platform opener with detached stdio and zero shell interpolation.
+fn spawn_detached_open(target: &std::ffi::OsStr) {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = skarn_core::hidden_std_command("explorer.exe");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    #[cfg(any(target_os = "windows", unix))]
+    {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    let _ = target;
+}
+
 /// Reveal a workspace file or directory in the OS file explorer without shell interpolation.
 pub fn reveal_in_file_explorer(abs_path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("explorer.exe");
+        let mut cmd = skarn_core::hidden_std_command("explorer.exe");
         if abs_path.is_dir() {
             cmd.arg(abs_path);
         } else {
             cmd.arg(format!("/select,{}", abs_path.display()));
         }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         let _ = cmd.spawn();
     }
     #[cfg(target_os = "macos")]
@@ -48,12 +82,22 @@ pub fn reveal_in_file_explorer(abs_path: &std::path::Path) {
         let _ = std::process::Command::new("open")
             .arg("-R")
             .arg(abs_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = abs_path.parent().unwrap_or(abs_path);
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        let target = if abs_path.is_dir() {
+            abs_path
+        } else {
+            abs_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(abs_path)
+        };
+        spawn_detached_open(target.as_os_str());
     }
 }
 
@@ -62,20 +106,17 @@ pub fn open_file_externally(abs_path: &std::path::Path) {
     if !abs_path.exists() {
         return;
     }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(abs_path)
-            .spawn();
+    spawn_detached_open(abs_path.as_os_str());
+}
+
+/// Open an http/https URL in the user's default browser without shell interpolation.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn open_url_externally(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(abs_path).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(abs_path).spawn();
-    }
+    spawn_detached_open(std::ffi::OsStr::new(trimmed));
 }
 
 /// Register keyboard navigation bindings for `StudioContextMenu`.

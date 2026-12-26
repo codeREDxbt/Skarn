@@ -17,15 +17,34 @@ use gpui::{canvas, div, prelude::*, px, Context, Entity, Render, SharedString, W
 use url::Url;
 
 use crate::runtime_bridge::RuntimeBridge;
+#[cfg(not(windows))]
+use crate::theme::RADIUS_MD;
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+#[cfg(windows)]
+use crate::ui::StudioEmptyState;
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
-    StudioTextInput,
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioTextInput,
 };
 
 pub const DEFAULT_PREVIEW_URL: &str = "http://localhost:5173";
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const LIVE_BROWSER_EMPTY_TITLE: &str = "Enter a local URL or start a dev server";
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const LIVE_BROWSER_EMPTY_DESC: &str = "Preview stays on localhost and 127.0.0.1 only.";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_EXTERNAL_TITLE: &str = "Open preview in your browser";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_EXTERNAL_READY_TITLE: &str = "Local preview ready";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_EXTERNAL_EMPTY_DESC: &str =
+    "Enter a localhost or 127.0.0.1 URL to open it in your default browser.";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_EXTERNAL_READY_DESC: &str =
+    "Skarn opens local previews in your default browser on this system. Previews stay restricted to localhost and 127.0.0.1.";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_OPEN_EXTERNAL_LABEL: &str = "Open in default browser";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LIVE_BROWSER_COPY_URL_LABEL: &str = "Copy URL";
 
 /// Viewport width preset for responsive testing inside Live Browser.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,6 +75,7 @@ impl BrowserViewport {
     }
 
     /// Constrained preview width in logical pixels (`None` fills available container).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub const fn max_width_px(self) -> Option<f32> {
         match self {
             Self::Desktop => None,
@@ -65,6 +85,7 @@ impl BrowserViewport {
     }
 
     /// Compute the effective child preview rectangle inside a host slot.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn compute_rect(self, slot_w: f32, slot_h: f32) -> (f32, f32, f32, f32) {
         let clamped_h = slot_h.max(60.0);
         match self.max_width_px() {
@@ -665,28 +686,169 @@ impl Render for LiveBrowserView {
                         )),
                 )
             })
-            // Child WebView2 hosting surface
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .bg(t.well)
-                    .overflow_hidden()
-                    .child(slot_probe)
-                    .child(StudioEmptyState::render(
-                        t,
-                        StudioIcon::Globe,
-                        if self.host.is_some() {
-                            "Live Browser active"
-                        } else {
-                            LIVE_BROWSER_EMPTY_TITLE
-                        },
-                        LIVE_BROWSER_EMPTY_DESC,
-                        None,
-                    )),
-            )
+            // Preview hosting surface (embedded on Windows, calm external browser card elsewhere)
+            .child({
+                #[cfg(windows)]
+                {
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(t.well)
+                        .overflow_hidden()
+                        .child(slot_probe)
+                        .child(StudioEmptyState::render(
+                            t,
+                            StudioIcon::Globe,
+                            if self.host.is_some() {
+                                "Live Browser active"
+                            } else {
+                                LIVE_BROWSER_EMPTY_TITLE
+                            },
+                            LIVE_BROWSER_EMPTY_DESC,
+                            None,
+                        ))
+                }
+                #[cfg(not(windows))]
+                {
+                    let valid_target = (self.has_navigated && self.blocked_reason.is_none())
+                        .then(|| validate_preview_url(&self.current_url).ok())
+                        .flatten()
+                        .map(|v| v.normalized);
+                    let open_target = valid_target.clone();
+                    let copy_target = valid_target.clone();
+                    let has_valid = valid_target.is_some();
+                    let _ = slot_probe;
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(t.well)
+                        .p(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(460.0))
+                                .p(px(20.0))
+                                .rounded(px(RADIUS_MD))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.grid_major)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(t.well)
+                                        .border_1()
+                                        .border_color(t.grid_minor)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(StudioIcon::Globe, 18.0, t.ink_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .text_color(t.ink_bright)
+                                        .child(if has_valid {
+                                            LIVE_BROWSER_EXTERNAL_READY_TITLE
+                                        } else {
+                                            LIVE_BROWSER_EXTERNAL_TITLE
+                                        }),
+                                )
+                                .when_some(valid_target, |card, url| {
+                                    card.child(
+                                        div()
+                                            .max_w_full()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(t.well)
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.5))
+                                            .text_color(t.pyrite)
+                                            .truncate()
+                                            .child(url),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.ink_secondary)
+                                        .text_center()
+                                        .child(if has_valid {
+                                            LIVE_BROWSER_EXTERNAL_READY_DESC
+                                        } else {
+                                            LIVE_BROWSER_EXTERNAL_EMPTY_DESC
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(
+                                            StudioButton::new(
+                                                "browser-open-external-btn",
+                                                LIVE_BROWSER_OPEN_EXTERNAL_LABEL,
+                                                t,
+                                                ButtonVariant::Accent,
+                                                Some(StudioIcon::Globe),
+                                                !has_valid,
+                                            )
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .text_size(px(12.0))
+                                            .when(has_valid, |btn| {
+                                                btn.on_click(move |_, _, _| {
+                                                    if let Some(url) = open_target.as_deref() {
+                                                        crate::ui::context_menu::open_url_externally(url);
+                                                    }
+                                                })
+                                            }),
+                                        )
+                                        .child(
+                                            StudioButton::new(
+                                                "browser-copy-url-btn",
+                                                LIVE_BROWSER_COPY_URL_LABEL,
+                                                t,
+                                                ButtonVariant::Hairline,
+                                                Some(StudioIcon::Copy),
+                                                !has_valid,
+                                            )
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .text_size(px(12.0))
+                                            .when(has_valid, |btn| {
+                                                btn.on_click(move |_, _, cx| {
+                                                    if let Some(url) = copy_target.as_deref() {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                url.to_string(),
+                                                            ),
+                                                        );
+                                                    }
+                                                })
+                                            }),
+                                        ),
+                                ),
+                        )
+                }
+            })
     }
 }
 
@@ -795,6 +957,33 @@ mod tests {
             });
         });
         assert!(view.read_with(&vcx, |v, _| v.blocked_reason().is_none()));
+    }
+
+    #[test]
+    fn live_browser_non_windows_fallback_validates_localhost_without_jargon() {
+        let forbidden = ["webview2", "gpui", "not implemented", "wry"];
+        for copy in [
+            LIVE_BROWSER_EXTERNAL_TITLE,
+            LIVE_BROWSER_EXTERNAL_READY_TITLE,
+            LIVE_BROWSER_EXTERNAL_EMPTY_DESC,
+            LIVE_BROWSER_EXTERNAL_READY_DESC,
+            LIVE_BROWSER_OPEN_EXTERNAL_LABEL,
+            LIVE_BROWSER_COPY_URL_LABEL,
+        ] {
+            let lower = copy.to_ascii_lowercase();
+            for term in forbidden {
+                assert!(
+                    !lower.contains(term),
+                    "fallback copy must not expose internal jargon {term:?}: {copy:?}"
+                );
+            }
+        }
+        assert!(validate_preview_url("http://localhost:5173").is_ok());
+        assert!(validate_preview_url("http://127.0.0.1:8080/app").is_ok());
+        assert!(validate_preview_url("http://[::1]:3000").is_ok());
+        assert!(validate_preview_url("https://example.com").is_err());
+        assert!(validate_preview_url("file:///etc/passwd").is_err());
+        assert!(validate_preview_url("javascript:alert(1)").is_err());
     }
 
     #[cfg(windows)]
