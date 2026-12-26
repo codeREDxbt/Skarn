@@ -6175,7 +6175,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "skarn-ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -6195,7 +6195,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ropey",
  "thiserror 2.0.21",
@@ -6204,7 +6204,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-decision"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ed25519-dalek",
@@ -6220,7 +6220,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-fs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ignore",
  "nucleo-matcher",
@@ -6229,7 +6229,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-git"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "git2",
  "tempfile",
@@ -6238,7 +6238,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-gpui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
@@ -6272,7 +6272,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-lsp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "lsp-types",
  "serde",
@@ -6284,7 +6284,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "git2",
  "portable-pty",
@@ -6318,7 +6318,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-settings"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "keyring",
  "serde",
@@ -6331,7 +6331,7 @@ dependencies = [
 
 [[package]]
 name = "skarn-workflow"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "boa_engine",
  "serde",

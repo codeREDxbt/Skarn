@@ -5,14 +5,43 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-26
+
+Native GPUI workstation polish release covering PRs #6, #7, and #8
+(`Skarn.exe` / `Skarn-Setup-0.1.2.exe`). Auto-update checks remain disabled
+(`UPDATES_ENABLED = false`) pending release signing configuration.
+
+### Added
+
+- **Resizable Docked Right Inspector (`1b72b00`, #7)**: Added drag-to-resize on
+  the docked Right Inspector (`6px` resize rail, `300px` min, sidebar-aware
+  `360px` composer floor, double-click reset to `380px`, mouse-up-only width
+  persistence, zero transcript rebuilds during drags).
+- **One-Click Expand / Restore Pane Toggle (`1b72b00`, #7)**: Added an Expand /
+  Restore toggle (`StudioIcon::Maximize2` / `Minimize2`) widening the inspector
+  up to `68%` of viewport while protecting the `360px` composer floor.
+- **Horizontally Scrollable GFM Markdown Tables (`1b72b00`, #7)**: Added
+  horizontally scrollable GFM Markdown tables (`96px`/`140px`/`220px`
+  content-aware column floors with `.restrict_scroll_to_axis()`), eliminating
+  mid-word cell shattering in narrow inspector previews.
+
 ### Fixed
 
-- **Partial-Turn Tool History & Stable Live Thinking Streaming**: Persisted
-  completed `(assistant tool_calls, tool_results)` pairs (with strict orphan
-  sanitization) into session history across iteration caps, stops, and mid-turn
-  errors so `continue` retains prior tool outputs; kept `live-thinking-tail-well`
-  mounted without flashing pre-tool narration as temporary white body prose
-  across tool-step boundaries.
+- **Partial-Turn Tool History Preservation (`12bcd08`, #6)**: Preserved
+  completed `(assistant tool_calls, tool_results)` pairs on
+  partial/capped/cancelled turns via `sanitize_tool_call_pairs` and
+  boundary-aware `conversation_tail_slice`, eliminating turn-cap amnesia on
+  `continue` while keeping provider wire history orphan-free.
+- **Stable Live Thinking Tail Across Tool Boundaries (`12bcd08`, #6)**:
+  Stabilized `live-thinking-tail-well` across tool-step boundaries by routing
+  short pre-tool transitional narration into `interim_narrations` / live tail
+  entries, eliminating transient white-prose flashes and ~70px vertical bounce.
+
+### Documentation
+
+- **GPUI Workstation Spec Alignment (`3b3d29e`, #8)**: Aligned
+  `docs/SKARN_REDESIGN_SPEC.md` and `docs/SKARN_FRONTEND_EVAL_SPEC.md` to the
+  pure-Rust `gpui 0.3.0` workstation and 118-test headless evaluation harness.
 
 ## [0.1.1] - 2026-12-25
 
