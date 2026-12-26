@@ -75,6 +75,7 @@ impl BrowserViewport {
     }
 
     /// Constrained preview width in logical pixels (`None` fills available container).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub const fn max_width_px(self) -> Option<f32> {
         match self {
             Self::Desktop => None,
@@ -84,6 +85,7 @@ impl BrowserViewport {
     }
 
     /// Compute the effective child preview rectangle inside a host slot.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn compute_rect(self, slot_w: f32, slot_h: f32) -> (f32, f32, f32, f32) {
         let clamped_h = slot_h.max(60.0);
         match self.max_width_px() {

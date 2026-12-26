@@ -1386,18 +1386,17 @@ fn normalize_project_path(path: Option<&str>) -> Option<String> {
 }
 
 fn project_key(path: Option<&str>) -> String {
-    normalize_project_path(path)
-        .map(|p| {
-            #[cfg(windows)]
-            {
-                p.to_ascii_lowercase()
-            }
-            #[cfg(not(windows))]
-            {
-                p
-            }
-        })
-        .unwrap_or_else(|| "__no_project__".to_string())
+    let Some(normalized) = normalize_project_path(path) else {
+        return "__no_project__".to_string();
+    };
+    #[cfg(windows)]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
 }
 
 fn project_label(path: Option<&str>, explicit_name: Option<&str>) -> String {
