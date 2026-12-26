@@ -32,8 +32,9 @@ use std::sync::Arc;
 
 use gpui::{
     actions, div, img, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClipboardItem, Context,
-    Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Global, KeyBinding, ObjectFit,
-    Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
 use skarn_runtime::{AppSurface, SkarnRuntime};
@@ -791,6 +792,7 @@ impl Render for AgentsWindow {
             t,
             sidebar_open,
             inspector_open,
+            inspector_resizing,
             drawer_open,
             settings_open,
             command_palette_open,
@@ -802,6 +804,7 @@ impl Render for AgentsWindow {
                 b.theme(),
                 b.sidebar_open,
                 b.inspector_open,
+                b.inspector_resizing,
                 b.agents_bottom_drawer_open,
                 b.settings_open,
                 b.command_palette_open,
@@ -850,6 +853,23 @@ impl Render for AgentsWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(inspector_resizing, |el| {
+                el.cursor(CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let cur_x = f32::from(ev.position.x);
+                    this.bridge
+                        .update(cx, |b, cx| b.update_inspector_resize(cur_x, vp_w, cx));
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.bridge.update(cx, |b, cx| b.end_inspector_resize(cx));
+                }),
+            )
             .child(self.titlebar.clone())
             .when_some(
                 self.bridge.read(cx).should_show_trust_banner().then(|| {
@@ -962,6 +982,7 @@ impl Render for AgentsWindow {
                     .child(
                         div()
                             .id("agents-chat-drop-surface")
+                            .debug_selector(|| "agents-chat-drop-surface".to_string())
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -2662,6 +2683,345 @@ mod tests {
             transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
             before_files_tx,
             "scrolling Left Sidebar must NEVER move transcript"
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_expand_toggle_widens_and_restores_without_crushing_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, mut vcx, bridge, _root, _transcript, _composer, _settings) =
+            open_scroll_test_window(cx, Vec::new()).await;
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.sidebar_open = false;
+                b.inspector_open = true;
+                b.inspector_width_px = 410.0;
+                b.set_inspector_tab(runtime_bridge::InspectorTab::Tasks, cx);
+                cx.notify();
+            });
+        });
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let initial_inspector = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("agents-right-inspector bounds");
+        let initial_chat = vcx
+            .debug_bounds("agents-chat-drop-surface")
+            .expect("agents-chat-drop-surface bounds");
+        assert!(
+            (f32::from(initial_inspector.size.width) - 410.0).abs() <= 1.0,
+            "expected initial inspector width 410px, got {:?}",
+            initial_inspector.size.width
+        );
+        assert!(f32::from(initial_chat.size.width) >= 360.0);
+
+        // Click Expand in inspector tab bar.
+        let expand_btn = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("inspector-expand-btn bounds");
+        vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let expanded_inspector = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("expanded inspector bounds");
+        let expanded_chat = vcx
+            .debug_bounds("agents-chat-drop-surface")
+            .expect("expanded chat bounds");
+        let expected_expanded = runtime_bridge::expanded_inspector_width(1280.0, false);
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.inspector_expanded),
+            "inspector_expanded must be true after clicking Expand"
+        );
+        assert!(
+            (bridge.read_with(&vcx, |b, _| b.inspector_width_px) - 410.0).abs() <= 0.1,
+            "Expand must NOT overwrite user's saved normal inspector_width_px"
+        );
+        assert!(
+            (f32::from(expanded_inspector.size.width) - expected_expanded).abs() <= 1.5,
+            "expected expanded inspector width {expected_expanded}, got {:?}",
+            expanded_inspector.size.width
+        );
+        assert!(
+            f32::from(expanded_inspector.size.width) > 410.0 + 200.0,
+            "expected expanded inspector to widen substantially"
+        );
+        assert!(
+            f32::from(expanded_chat.size.width) >= 360.0,
+            "composer/chat surface must stay >= 360px when expanded, got {:?}",
+            expanded_chat.size.width
+        );
+
+        // Click Restore to return to exact previous normal width.
+        let restore_btn = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("restore btn bounds");
+        vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let restored_inspector = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("restored inspector bounds");
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.inspector_expanded),
+            "inspector_expanded must be false after clicking Restore"
+        );
+        assert!(
+            (f32::from(restored_inspector.size.width) - 410.0).abs() <= 1.0,
+            "expected restored inspector width 410px, got {:?}",
+            restored_inspector.size.width
+        );
+
+        // With Left Sidebar open on 1280px window, Expand still keeps composer >= 360px.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.sidebar_open = true;
+                cx.notify();
+            });
+        });
+        draw_frame(&mut vcx);
+        let expand_btn_sb = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("expand btn with sidebar");
+        vcx.simulate_click(expand_btn_sb.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let sb_expanded_chat = vcx
+            .debug_bounds("agents-chat-drop-surface")
+            .expect("chat bounds with sidebar + expanded inspector");
+        let sb_expanded_insp = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("inspector bounds with sidebar + expanded inspector");
+        assert!(
+            f32::from(sb_expanded_chat.size.width) >= 359.5,
+            "composer/chat surface must stay >= 360px even with sidebar open, got {:?}",
+            sb_expanded_chat.size.width
+        );
+        assert!(
+            (f32::from(sb_expanded_insp.size.width) - 660.0).abs() <= 1.5,
+            "expected sidebar-aware expanded width 660px (1280-260-360), got {:?}",
+            sb_expanded_insp.size.width
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_resize_drag_clamps_bounds_and_double_click_resets(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (dir, mut vcx, bridge, _root, transcript, _composer, _settings) =
+            open_scroll_test_window(cx, Vec::new()).await;
+        let prefs_path = dir.path().join("gpui-preferences.json");
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.sidebar_open = false;
+                b.inspector_open = true;
+                b.set_inspector_tab(runtime_bridge::InspectorTab::Tasks, cx);
+                cx.notify();
+            });
+        });
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        let (before_splices, before_notifies) =
+            transcript.read_with(&vcx, |t, _| (t.splice_count, t.notify_count));
+        let handle = vcx
+            .debug_bounds("inspector-resize-handle")
+            .expect("inspector-resize-handle bounds");
+        assert!(
+            (f32::from(handle.size.width) - 6.0).abs() <= 0.5,
+            "expected 6px resize rail hit target, got {:?}",
+            handle.size.width
+        );
+        let start = handle.center();
+
+        // 1. Drag far LEFT -> clamps to max(480.0, 1280.0 - 360.0) = 920.0.
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: start,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(px(20.0), start.y),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::none(),
+        });
+        draw_frame(&mut vcx);
+        // Should NOT have persisted yet before mouse-up.
+        assert!(
+            !prefs_path.exists(),
+            "inspector width must persist on mouse-up, not during mouse-move"
+        );
+        let max_insp = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("clamped max inspector");
+        assert!(
+            (f32::from(max_insp.size.width) - 920.0).abs() <= 1.5,
+            "expected max clamp 920px, got {:?}",
+            max_insp.size.width
+        );
+
+        // Release mouse -> persists 920.0.
+        vcx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::point(px(20.0), start.y),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        draw_frame(&mut vcx);
+        let saved_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prefs_path).expect("prefs saved"))
+                .expect("valid prefs json");
+        assert!(
+            (saved_json["inspectorWidthPx"].as_f64().unwrap() - 920.0).abs() <= 1.5,
+            "expected persisted width 920px, got {:?}",
+            saved_json["inspectorWidthPx"]
+        );
+
+        // 2. Drag far RIGHT -> clamps to min 300.0.
+        let handle2 = vcx
+            .debug_bounds("inspector-resize-handle")
+            .expect("handle bounds after widen");
+        let start2 = handle2.center();
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: start2,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(px(1260.0), start2.y),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::none(),
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::point(px(1260.0), start2.y),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        draw_frame(&mut vcx);
+        let min_insp = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("clamped min inspector");
+        assert!(
+            (f32::from(min_insp.size.width) - 300.0).abs() <= 1.0,
+            "expected min clamp 300px, got {:?}",
+            min_insp.size.width
+        );
+
+        // 3. Drag while expanded exits expanded mode seamlessly and adopts dragged width.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_inspector_expanded(cx));
+        });
+        draw_frame(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.inspector_expanded));
+        let handle3 = vcx
+            .debug_bounds("inspector-resize-handle")
+            .expect("handle bounds while expanded");
+        let start3 = handle3.center();
+        let target_x = start3.x + px(150.0);
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: start3,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseMoveEvent {
+            position: gpui::point(target_x, start3.y),
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: gpui::Modifiers::none(),
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::point(target_x, start3.y),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        draw_frame(&mut vcx);
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.inspector_expanded),
+            "dragging while expanded must exit inspector_expanded"
+        );
+        let dragged_w = bridge.read_with(&vcx, |b, _| b.inspector_width_px);
+        let expected_dragged = runtime_bridge::expanded_inspector_width(1280.0, false) - 150.0;
+        assert!(
+            (dragged_w - expected_dragged).abs() <= 2.0,
+            "expected dragged width {expected_dragged}, got {dragged_w}"
+        );
+
+        // Transcript remains pinned in FollowMode::Tail with zero rebuilds/splices during resize drags.
+        let after_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        let (after_splices, after_notifies) =
+            transcript.read_with(&vcx, |t, _| (t.splice_count, t.notify_count));
+        assert_eq!(
+            after_tx.1, 0.0,
+            "transcript must remain pinned to bottom edge after resize"
+        );
+        assert_eq!(
+            after_tx.2, before_tx.2,
+            "inspector resize must preserve live_follow"
+        );
+        assert_eq!(
+            after_tx.3, before_tx.3,
+            "inspector resize must preserve FollowMode::Tail"
+        );
+        assert_eq!(
+            after_splices, before_splices,
+            "inspector resize must NOT trigger transcript item splices"
+        );
+        assert_eq!(
+            after_notifies, before_notifies,
+            "inspector resize must NOT trigger transcript observer notifies"
+        );
+
+        // 4. Double-clicking resize rail resets to default width (380.0) and persists.
+        let handle4 = vcx
+            .debug_bounds("inspector-resize-handle")
+            .expect("handle bounds before double-click");
+        let dpt = handle4.center();
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: dpt,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: dpt,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 2,
+        });
+        draw_frame(&mut vcx);
+        let reset_insp = vcx
+            .debug_bounds("agents-right-inspector")
+            .expect("reset inspector bounds");
+        assert!(
+            (f32::from(reset_insp.size.width) - runtime_bridge::INSPECTOR_DEFAULT_WIDTH_PX).abs()
+                <= 1.0,
+            "double-click must reset inspector width to default 380px, got {:?}",
+            reset_insp.size.width
+        );
+        let reset_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prefs_path).expect("prefs after reset"))
+                .expect("valid reset json");
+        assert!(
+            (reset_json["inspectorWidthPx"].as_f64().unwrap()
+                - runtime_bridge::INSPECTOR_DEFAULT_WIDTH_PX as f64)
+                .abs()
+                <= 1.0
         );
     }
 }

@@ -222,14 +222,31 @@ pub(crate) fn render_todo_row(
         .into_any_element()
 }
 
+struct PaneTooltip {
+    text: &'static str,
+    t: StudioTheme,
+}
+
+impl Render for PaneTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(RADIUS_2))
+            .bg(self.t.elevated)
+            .border_1()
+            .border_color(self.t.grid_major)
+            .text_size(px(10.5))
+            .text_color(self.t.ink_primary)
+            .child(self.text)
+    }
+}
+
 pub struct InspectorPaneView {
     bridge: Entity<RuntimeBridge>,
     git_pane: Entity<GitPaneView>,
     explorer_pane: Entity<ExplorerPaneView>,
     file_preview_pane: Entity<FilePreviewPaneView>,
-    resizing: bool,
-    drag_start_x: f32,
-    drag_start_width: f32,
     last_observer_key: u64,
 }
 
@@ -256,16 +273,15 @@ impl InspectorPaneView {
             git_pane,
             explorer_pane,
             file_preview_pane,
-            resizing: false,
-            drag_start_x: 0.0,
-            drag_start_width: 380.0,
             last_observer_key: initial_observer_key,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tab_bar(
         &self,
         active_tab: InspectorTab,
+        is_expanded: bool,
         running_subagents: usize,
         changed_count: usize,
         todos_open_count: usize,
@@ -366,17 +382,61 @@ impl InspectorPaneView {
                     .child(files_btn),
             )
             .child(
-                StudioButton::icon_only(
-                    "inspector-close-btn",
-                    t,
-                    StudioIcon::Close,
-                    22.0,
-                    t.ink_muted,
-                    t.surface_hover,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.bridge.update(cx, |b, cx| b.close_inspector(cx));
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child({
+                        let expand_tooltip = if is_expanded {
+                            "Restore pane"
+                        } else {
+                            "Expand pane"
+                        };
+                        let expand_icon = if is_expanded {
+                            StudioIcon::Minimize2
+                        } else {
+                            StudioIcon::Maximize2
+                        };
+                        StudioButton::icon_only(
+                            "inspector-expand-btn",
+                            t,
+                            expand_icon,
+                            22.0,
+                            if is_expanded {
+                                t.ink_bright
+                            } else {
+                                t.ink_muted
+                            },
+                            t.surface_hover,
+                        )
+                        .debug_selector(|| "inspector-expand-btn".to_string())
+                        .when(is_expanded, |b| b.bg(t.surface_hover))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| PaneTooltip {
+                                text: expand_tooltip,
+                                t,
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .update(cx, |b, cx| b.toggle_inspector_expanded(cx));
+                        }))
+                    })
+                    .child(
+                        StudioButton::icon_only(
+                            "inspector-close-btn",
+                            t,
+                            StudioIcon::Close,
+                            22.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.close_inspector(cx));
+                        })),
+                    ),
             )
             .into_any_element()
     }
@@ -980,11 +1040,14 @@ impl InspectorPaneView {
 }
 
 impl Render for InspectorPaneView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_w = f32::from(window.viewport_size().width);
         let (
             t,
             active_tab,
             width_px,
+            is_expanded,
+            resizing,
             running_subagents,
             changed_count,
             todos_open_count,
@@ -1005,7 +1068,9 @@ impl Render for InspectorPaneView {
             (
                 b.theme(),
                 b.inspector_tab,
-                b.inspector_width_px,
+                b.effective_inspector_width(viewport_w),
+                b.inspector_expanded,
+                b.inspector_resizing,
                 running,
                 b.git_entries.len(),
                 todos_open,
@@ -1021,52 +1086,68 @@ impl Render for InspectorPaneView {
             InspectorTab::Files => self.render_files_tab(t, cx),
         };
 
+        let resize_group = SharedString::from("inspector-resize-rail-group");
+        let rail_color = if resizing { t.pyrite } else { t.grid_major };
+        let rail_hover_color = t.pyrite;
+
         div()
             .id("agents-right-inspector")
+            .debug_selector(|| "agents-right-inspector".to_string())
             .w(px(width_px))
             .h_full()
             .flex_shrink_0()
             .bg(t.surface)
-            .border_l_1()
-            .border_color(t.grid_major)
             .flex()
             .flex_row()
             .overflow_hidden()
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.resizing && ev.pressed_button == Some(MouseButton::Left) {
-                    let dx = f32::from(ev.position.x) - this.drag_start_x;
-                    let next_w = this.drag_start_width - dx;
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let cur_x = f32::from(ev.position.x);
                     this.bridge
-                        .update(cx, |b, cx| b.set_inspector_width(next_w, cx));
+                        .update(cx, |b, cx| b.update_inspector_resize(cur_x, vp_w, cx));
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing {
-                        this.resizing = false;
-                        cx.notify();
-                    }
+                    this.bridge.update(cx, |b, cx| b.end_inspector_resize(cx));
                 }),
             )
-            // Left resize handle
+            // Interactive 6px left resize rail with 1px matte hairline lighting up to pyrite
             .child(
                 div()
                     .id("inspector-resize-handle")
-                    .w(px(4.0))
+                    .debug_selector(|| "inspector-resize-handle".to_string())
+                    .group(resize_group.clone())
+                    .w(px(6.0))
                     .h_full()
                     .flex_shrink_0()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(t.pyrite.alpha(0.35)))
+                    .flex()
+                    .items_stretch()
+                    .justify_start()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.resizing = true;
-                            this.drag_start_x = f32::from(ev.position.x);
-                            this.drag_start_width = width_px;
-                            cx.notify();
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.bridge.update(cx, |b, cx| b.reset_inspector_width(cx));
+                            } else {
+                                let start_x = f32::from(ev.position.x);
+                                this.bridge.update(cx, |b, cx| {
+                                    b.begin_inspector_resize(start_x, width_px, cx)
+                                });
+                            }
                         }),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(rail_color)
+                            .group_hover(resize_group, move |s| s.bg(rail_hover_color)),
                     ),
             )
             // Inspector content column
@@ -1080,6 +1161,7 @@ impl Render for InspectorPaneView {
                     .overflow_hidden()
                     .child(self.render_tab_bar(
                         active_tab,
+                        is_expanded,
                         running_subagents,
                         changed_count,
                         todos_open_count,

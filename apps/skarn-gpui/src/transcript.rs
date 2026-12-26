@@ -285,11 +285,11 @@ pub struct TranscriptView {
     expanded_turns: HashSet<String>,
     live_thinking_modes: HashMap<String, LiveThinkingMode>,
     #[cfg(test)]
-    splice_count: usize,
+    pub(crate) splice_count: usize,
     #[cfg(test)]
     spliced_ranges: Vec<(std::ops::Range<usize>, usize)>,
     #[cfg(test)]
-    notify_count: usize,
+    pub(crate) notify_count: usize,
     #[cfg(test)]
     render_count: usize,
     image_cache: HashMap<String, PreviewImageData>,

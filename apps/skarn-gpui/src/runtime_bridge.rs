@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::sound::{play_cue, SoundCue};
 use crate::theme::{
     StudioTheme, ThemeVariant, EDITOR_AGENT_DOCK_WIDTH_PX, EDITOR_SIDEBAR_WIDTH_PX,
+    SIDEBAR_WIDTH_PX,
 };
 use crate::toasts::{ToastQueue, ToastTone};
 use crate::updates::{
@@ -365,7 +366,45 @@ pub struct FilePreviewState {
 pub const INSPECTOR_DEFAULT_WIDTH_PX: f32 = 380.0;
 pub const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
 pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
+pub const INSPECTOR_MAX_WIDTH_FLOOR_PX: f32 = 480.0;
+pub const COMPOSER_MIN_WIDTH_PX: f32 = 360.0;
+pub const INSPECTOR_EXPANDED_RATIO: f32 = 0.68;
+pub const INSPECTOR_EXPANDED_MIN_PX: f32 = 680.0;
+pub const INSPECTOR_PERSIST_MAX_WIDTH_PX: f32 = 2400.0;
 pub const INSPECTOR_AUTO_SURFACE_MIN_VIEWPORT_PX: f32 = 1280.0;
+
+/// Dynamic upper bound for the Right Inspector given the current window viewport width
+/// and whether the left sidebar is open, keeping the transcript/composer at least `360px`.
+pub fn inspector_max_width_for_viewport(window_width_px: f32, sidebar_open: bool) -> f32 {
+    if window_width_px <= 0.0 || !window_width_px.is_finite() {
+        return INSPECTOR_MAX_WIDTH_PX;
+    }
+    let sidebar_w = if sidebar_open { SIDEBAR_WIDTH_PX } else { 0.0 };
+    if sidebar_open {
+        (window_width_px - sidebar_w - COMPOSER_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX)
+    } else {
+        (window_width_px - COMPOSER_MIN_WIDTH_PX).max(INSPECTOR_MAX_WIDTH_FLOOR_PX)
+    }
+}
+
+/// Clamp a requested inspector width to `[300.0, max_for_viewport]`.
+pub fn clamp_inspector_width(width_px: f32, window_width_px: f32, sidebar_open: bool) -> f32 {
+    if !width_px.is_finite() {
+        return INSPECTOR_DEFAULT_WIDTH_PX;
+    }
+    let max_w = inspector_max_width_for_viewport(window_width_px, sidebar_open);
+    width_px.clamp(INSPECTOR_MIN_WIDTH_PX, max_w)
+}
+
+/// Target inspector width when expanded: `min(available, max(680.0, window_width * 0.68))`
+/// while preserving at least `360px` for the transcript/composer.
+pub fn expanded_inspector_width(window_width_px: f32, sidebar_open: bool) -> f32 {
+    let sidebar_w = if sidebar_open { SIDEBAR_WIDTH_PX } else { 0.0 };
+    let available =
+        (window_width_px - sidebar_w - COMPOSER_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX);
+    let target = (window_width_px * INSPECTOR_EXPANDED_RATIO).max(INSPECTOR_EXPANDED_MIN_PX);
+    target.min(available).max(INSPECTOR_MIN_WIDTH_PX)
+}
 pub const MAX_SUBAGENT_LOG_ENTRIES: usize = 120;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -870,8 +909,12 @@ fn default_true() -> bool {
 /// Coalescing window for high-frequency token streaming deltas (20 Hz smooth bursts).
 pub const STREAM_COALESCE_MS: u64 = 50;
 
+fn default_inspector_width_px() -> f32 {
+    INSPECTOR_DEFAULT_WIDTH_PX
+}
+
 /// Persisted GPUI-local UI preferences stored atomically next to `settings.json`.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 struct GpuiPreferences {
     default_view_mode: String,
@@ -882,6 +925,8 @@ struct GpuiPreferences {
     rich_composer: bool,
     #[serde(default = "default_true")]
     auto_open_task_list: bool,
+    #[serde(default = "default_inspector_width_px")]
+    inspector_width_px: f32,
     check_updates_on_startup: bool,
     recent_workspaces: Vec<String>,
     last_workspace: Option<PathBuf>,
@@ -896,6 +941,7 @@ impl Default for GpuiPreferences {
             sound_cues_enabled: true,
             rich_composer: true,
             auto_open_task_list: true,
+            inspector_width_px: INSPECTOR_DEFAULT_WIDTH_PX,
             check_updates_on_startup: true,
             recent_workspaces: Vec::new(),
             last_workspace: None,
@@ -2810,6 +2856,10 @@ pub struct RuntimeBridge {
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
     pub inspector_width_px: f32,
+    pub inspector_expanded: bool,
+    pub inspector_resizing: bool,
+    pub inspector_drag_start_x: f32,
+    pub inspector_drag_start_width: f32,
     pub inspector_pinned_closed_sessions: HashSet<SessionId>,
     pub auto_surface_inspector_pending: bool,
     pub last_auto_opened_task_turn_key: HashMap<SessionId, String>,
@@ -3197,7 +3247,19 @@ impl RuntimeBridge {
             agents_changes_open: false,
             inspector_open: false,
             inspector_tab: InspectorTab::Agents,
-            inspector_width_px: INSPECTOR_DEFAULT_WIDTH_PX,
+            inspector_width_px: if loaded_prefs.inspector_width_px.is_finite()
+                && loaded_prefs.inspector_width_px > 0.0
+            {
+                loaded_prefs
+                    .inspector_width_px
+                    .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_PERSIST_MAX_WIDTH_PX)
+            } else {
+                INSPECTOR_DEFAULT_WIDTH_PX
+            },
+            inspector_expanded: false,
+            inspector_resizing: false,
+            inspector_drag_start_x: 0.0,
+            inspector_drag_start_width: INSPECTOR_DEFAULT_WIDTH_PX,
             inspector_pinned_closed_sessions: HashSet::new(),
             auto_surface_inspector_pending: false,
             last_auto_opened_task_turn_key,
@@ -4192,6 +4254,8 @@ impl RuntimeBridge {
         self.inspector_open.hash(&mut h);
         (self.inspector_tab as u8).hash(&mut h);
         self.inspector_width_px.to_bits().hash(&mut h);
+        self.inspector_expanded.hash(&mut h);
+        self.inspector_resizing.hash(&mut h);
         self.active_session_id
             .as_ref()
             .map(SessionId::as_str)
@@ -4327,6 +4391,8 @@ impl RuntimeBridge {
         self.sidebar_open.hash(&mut h);
         self.inspector_open.hash(&mut h);
         self.inspector_width_px.to_bits().hash(&mut h);
+        self.inspector_expanded.hash(&mut h);
+        self.inspector_resizing.hash(&mut h);
         self.bottom_dock_open.hash(&mut h);
         self.agents_bottom_drawer_open.hash(&mut h);
         self.pending_terminal_focus.hash(&mut h);
@@ -4599,6 +4665,7 @@ impl RuntimeBridge {
                 sound_cues_enabled: self.sound_cues_enabled,
                 rich_composer: self.rich_composer_enabled,
                 auto_open_task_list: self.auto_open_task_list,
+                inspector_width_px: self.inspector_width_px,
                 check_updates_on_startup: self.check_updates_on_startup,
                 recent_workspaces: self
                     .recent_workspaces
@@ -6420,9 +6487,72 @@ impl RuntimeBridge {
         cx.notify();
     }
 
+    pub fn effective_inspector_width(&self, window_width_px: f32) -> f32 {
+        if self.inspector_expanded {
+            expanded_inspector_width(window_width_px, self.sidebar_open)
+        } else {
+            clamp_inspector_width(self.inspector_width_px, window_width_px, self.sidebar_open)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn set_inspector_width(&mut self, width_px: f32, cx: &mut Context<Self>) {
+        self.inspector_expanded = false;
         self.inspector_width_px = width_px.clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX);
         cx.notify();
+    }
+
+    pub fn toggle_inspector_expanded(&mut self, cx: &mut Context<Self>) {
+        self.inspector_expanded = !self.inspector_expanded;
+        cx.notify();
+    }
+
+    pub fn reset_inspector_width(&mut self, cx: &mut Context<Self>) {
+        self.inspector_expanded = false;
+        self.inspector_resizing = false;
+        self.inspector_width_px = INSPECTOR_DEFAULT_WIDTH_PX;
+        self.save_gpui_preferences();
+        cx.notify();
+    }
+
+    pub fn begin_inspector_resize(
+        &mut self,
+        start_x: f32,
+        current_rendered_width_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspector_resizing = true;
+        self.inspector_drag_start_x = start_x;
+        self.inspector_drag_start_width = current_rendered_width_px;
+        cx.notify();
+    }
+
+    pub fn update_inspector_resize(
+        &mut self,
+        current_x: f32,
+        window_width_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.inspector_resizing {
+            return;
+        }
+        let dx = current_x - self.inspector_drag_start_x;
+        let next_w = self.inspector_drag_start_width - dx;
+        let was_expanded = self.inspector_expanded;
+        self.inspector_expanded = false;
+        let clamped = clamp_inspector_width(next_w, window_width_px, self.sidebar_open);
+        if was_expanded || (self.inspector_width_px - clamped).abs() > 0.01 {
+            self.inspector_width_px = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn end_inspector_resize(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_resizing {
+            self.inspector_resizing = false;
+            self.save_gpui_preferences();
+            cx.notify();
+        }
     }
 
     pub fn focus_subagent(&mut self, id: &str, cx: &mut Context<Self>) {
