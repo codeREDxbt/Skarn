@@ -426,21 +426,27 @@ impl TranscriptView {
         let last_scroll_was_down = std::rc::Rc::new(std::cell::Cell::new(false));
         let scroll_was_down_for_handler = last_scroll_was_down.clone();
         let weak_self = cx.entity().downgrade();
-        list_state.set_scroll_handler(move |ev, _window, cx| {
+        list_state.set_scroll_handler(move |ev, window, cx| {
             // Re-engage Tail follow only when an explicit downward scroll
             // reaches the exact bottom (`!ev.is_scrolled`).
+            // Defer out of `scroll_handler` because `gpui-0.3.0/src/elements/list.rs`
+            // invokes it while still holding `RefCell::borrow_mut()` on `ListState.0`;
+            // calling `set_follow_mode` synchronously panics with `RefCell already borrowed`.
             if !ev.is_scrolled && scroll_was_down_for_handler.get() {
                 scroll_was_down_for_handler.set(false);
-                let _ = weak_self.update(cx, |this, cx| {
-                    if !this.live_follow {
-                        this.live_follow = true;
-                        this.list_state.set_follow_mode(FollowMode::Tail);
-                        #[cfg(test)]
-                        {
-                            this.notify_count += 1;
+                let weak_deferred = weak_self.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak_deferred.update(cx, |this, cx| {
+                        if !this.live_follow && this.distance_from_bottom() <= 24.0 {
+                            this.live_follow = true;
+                            this.list_state.set_follow_mode(FollowMode::Tail);
+                            #[cfg(test)]
+                            {
+                                this.notify_count += 1;
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
+                    });
                 });
             }
         });
@@ -7719,6 +7725,144 @@ Final paragraph start";
         assert!(
             live_follow_2 && is_tail_2 && dist_after_delta <= 2.0,
             "subsequent delta must stay pinned at bottom (follow={live_follow_2}, tail={is_tail_2}, dist={dist_after_delta})"
+        );
+    }
+
+    #[gpui::test]
+    async fn scrolling_back_to_bottom_reengages_tail_without_refcell_panic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_scroll_reengage").expect("sid");
+        let mut messages = Vec::new();
+        for i in 0..12 {
+            messages.push(MessageDto {
+                message_id: MessageId::new(format!("m_u_sr_{i}")).expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: format!("Question {i}: check scroll re-engagement."),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            });
+            messages.push(MessageDto {
+                message_id: MessageId::new(format!("m_a_sr_{i}")).expect("ma"),
+                session_id: sid.clone(),
+                role: MessageRole::Assistant,
+                text: format!(
+                    "Answer {i}: long paragraph ensuring the transcript overflows the viewport by multiple screens.\n\nFollow-up detail {i}."
+                ),
+                model_id: Some("test/model".into()),
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            });
+        }
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Scroll re-engage".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages,
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: true,
+        };
+        let sid_for_open = sid.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(860.0), px(420.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![session];
+                            b.snapshot.selected_session_id = Some(sid_for_open.clone());
+                            b.active_session_id = Some(sid_for_open.clone());
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // 1. Scroll up to detach from tail (`FollowMode::Normal`).
+        vcx.simulate_event(gpui::ScrollEvent {
+            source: gpui::ScrollSource::default(),
+            position: gpui::point(px(430.0), px(200.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(180.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !root.read_with(&vcx, |view, _| view.live_follow),
+            "scrolling up must detach from tail"
+        );
+
+        // 2. Scroll down past the bottom so `list.rs` fires `scroll_handler` with `!ev.is_scrolled`
+        //    while holding `ListState.0.borrow_mut()`. Must NOT panic with `RefCell already borrowed`.
+        vcx.simulate_event(gpui::ScrollEvent {
+            source: gpui::ScrollSource::default(),
+            position: gpui::point(px(430.0), px(200.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (_, dist, live_follow, is_tail) =
+            root.read_with(&vcx, |view, _| view.scroll_state_snapshot());
+        assert!(
+            live_follow && is_tail && dist <= 2.0,
+            "scrolling back to bottom must safely re-engage Tail follow (follow={live_follow}, tail={is_tail}, dist={dist})"
         );
     }
 
