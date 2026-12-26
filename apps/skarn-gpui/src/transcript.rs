@@ -248,7 +248,9 @@ enum LiveThinkingMode {
     /// Default while thinking streams before visible prose: compact 8-line tail well.
     #[default]
     CompactTail,
-    /// Expanded into full flat `TranscriptItem::AssistantReasoningStep` rows in the outer `ListState`.
+    /// Expanded into a single height-bounded (`max_h(320px)`) matte card with a sticky
+    /// non-scrolling header and an internal scrollable prose well (zero outer `ListState`
+    /// row explosion or fake line numbers).
     ExpandedSteps,
     /// Collapsed to the single `Working · Xs` header row.
     Collapsed,
@@ -286,6 +288,8 @@ pub struct TranscriptView {
     expanded_tool_groups: HashSet<String>,
     confirming_undo_turn: Option<String>,
     live_thinking_modes: HashMap<String, LiveThinkingMode>,
+    expanded_thinking_scroll: gpui::ScrollHandle,
+    expanded_thinking_follow_tail: bool,
     #[cfg(test)]
     pub(crate) splice_count: usize,
     #[cfg(test)]
@@ -463,6 +467,8 @@ impl TranscriptView {
             expanded_tool_groups: HashSet::new(),
             confirming_undo_turn: None,
             live_thinking_modes: HashMap::new(),
+            expanded_thinking_scroll: gpui::ScrollHandle::new(),
+            expanded_thinking_follow_tail: true,
             #[cfg(test)]
             splice_count: 0,
             #[cfg(test)]
@@ -1146,11 +1152,9 @@ impl TranscriptView {
                                 && !w.has_visible_prose
                                 && !w.thought.trim().is_empty();
                             if is_live_thinking {
-                                self.live_thinking_modes
-                                    .get(&turn_id)
-                                    .copied()
-                                    .unwrap_or_default()
-                                    == LiveThinkingMode::ExpandedSteps
+                                // Live thinking stays inside a single bounded card in `AssistantWork`
+                                // (never exploded into hundreds of outer `ListState` rows).
+                                false
                             } else {
                                 is_expanded
                                     || matches!(
@@ -1423,7 +1427,6 @@ impl TranscriptView {
             .unwrap_or_default();
         let mut any_visual_change = false;
         let mut work_secs_changed = false;
-        let mut updated_steps: Option<Vec<String>> = None;
 
         // 1. Surgically update `AssistantWork` (including `timeline_steps` so live thinking advances!).
         if let Some(wi) = work_idx {
@@ -1459,9 +1462,6 @@ impl TranscriptView {
                     }
                     w.timeline_steps = next_timeline;
                     w.active_tool_label = Some("thinking".to_string());
-                    if thought_changed {
-                        updated_steps = Some(w.steps.clone());
-                    }
                     work_content_changed = true;
                 }
                 if w.has_visible_prose != has_visible_prose {
@@ -1480,67 +1480,14 @@ impl TranscriptView {
                 w.is_streaming = true;
             }
             let in_collapsed_live = !has_visible_prose && live_mode == LiveThinkingMode::Collapsed;
-            let in_expanded_live =
-                !has_visible_prose && live_mode == LiveThinkingMode::ExpandedSteps;
-            if work_content_changed && !in_collapsed_live && !in_expanded_live {
+            if work_content_changed && !in_collapsed_live {
+                // Single bounded `AssistantWork` card updates in place with zero outer
+                // `ListState` row-count mutation, preventing scroll teleporting.
                 self.splice_preserving_scroll(wi..wi + 1, 1);
                 any_visual_change = true;
             } else if work_secs_changed {
                 // Whole-second label tick only — repaint without calling `splice`.
                 any_visual_change = true;
-            }
-        }
-
-        // 1b. When live thinking is expanded as flat `AssistantReasoningStep` rows,
-        // splice/append only the changed tail reasoning step(s) in the outer `ListState`.
-        if !has_visible_prose && live_mode == LiveThinkingMode::ExpandedSteps {
-            if let Some(new_steps) = updated_steps {
-                let prev_len = reasoning_indices.len();
-                if new_steps.len() < prev_len {
-                    return None;
-                }
-                if prev_len > 0 {
-                    let last_idx = reasoning_indices[prev_len - 1];
-                    let last_step_text = &new_steps[prev_len - 1];
-                    let mut step_changed = false;
-                    if let Some(TranscriptItem::AssistantReasoningStep { text, .. }) =
-                        self.cached_items.get_mut(last_idx)
-                    {
-                        if text != last_step_text {
-                            *text = last_step_text.clone();
-                            step_changed = true;
-                        }
-                    }
-                    if step_changed {
-                        self.splice_preserving_scroll(last_idx..last_idx + 1, 1);
-                        any_visual_change = true;
-                    }
-                }
-                if new_steps.len() > prev_len {
-                    let insert_idx = reasoning_indices
-                        .last()
-                        .map(|i| i + 1)
-                        .or_else(|| work_idx.map(|i| i + 1))
-                        .unwrap_or(self.cached_items.len());
-                    let added = new_steps.len() - prev_len;
-                    let new_items: Vec<TranscriptItem> = new_steps[prev_len..]
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, step)| {
-                            let si = prev_len + offset;
-                            TranscriptItem::AssistantReasoningStep {
-                                id: format!("turn-{tail_turn_id}-reason-{si}"),
-                                turn_id: tail_turn_id.clone(),
-                                step_index: si,
-                                text: step.clone(),
-                            }
-                        })
-                        .collect();
-                    self.cached_items.splice(insert_idx..insert_idx, new_items);
-                    self.splice_preserving_scroll(insert_idx..insert_idx, added);
-                    self.last_item_count = self.cached_items.len();
-                    any_visual_change = true;
-                }
             }
         }
 
@@ -1654,6 +1601,7 @@ impl TranscriptView {
 
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.live_follow = true;
+        self.last_scroll_was_down.set(true);
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
         cx.notify();
@@ -1870,7 +1818,11 @@ impl TranscriptView {
                 .get(&turn_id)
                 .copied()
                 .unwrap_or_default();
-            self.live_thinking_modes.insert(turn_id, current.next());
+            let next = current.next();
+            if next == LiveThinkingMode::ExpandedSteps {
+                self.expanded_thinking_follow_tail = true;
+            }
+            self.live_thinking_modes.insert(turn_id, next);
         } else if !self.expanded_turns.remove(&turn_id) {
             self.expanded_turns.insert(turn_id);
         }
@@ -2427,6 +2379,188 @@ impl TranscriptView {
     /// Render a non-scrolling live tail well while thinking tokens and
     /// intermediate tool-loop narration arrive before the turn finishes.
     /// Zero `overflow_y_scroll()` so GPUI never collapses the box to 0px inside `list()` and
+    /// Render expanded live reasoning as a single height-bounded (`max_h(320px)`)
+    /// matte card with a sticky non-scrolling header and an internal scrollable prose well.
+    /// Keeps the outer transcript `ListState` at one stable item so streaming never
+    /// explodes into hundreds of numbered rows or teleports `FollowMode::Tail`.
+    fn render_expanded_live_thinking_card(
+        &self,
+        work: &TurnWorkSummaryData,
+        selection: Option<&SelectionContext>,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let turn_id = work.turn_id.clone();
+        let toggle_id = turn_id.clone();
+        let collapse_id = turn_id.clone();
+        let selector_id = turn_id.clone();
+        let label = work.collapsed_label();
+
+        let paragraphs: Vec<String> = work
+            .thought
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect();
+        let body_paragraphs = if paragraphs.is_empty() {
+            vec![work.thought.trim().to_string()]
+        } else {
+            paragraphs
+        };
+
+        if self.expanded_thinking_follow_tail {
+            let max_y = f32::from(self.expanded_thinking_scroll.max_offset().y).max(0.0);
+            if max_y > 0.0 {
+                self.expanded_thinking_scroll
+                    .set_offset(gpui::point(px(0.0), px(-max_y)));
+            }
+        }
+
+        div()
+            .id(SharedString::from(format!(
+                "live-thinking-expanded-card-{turn_id}"
+            )))
+            .debug_selector(|| "live-thinking-expanded-card".to_string())
+            .w_full()
+            .max_h(px(320.0))
+            .rounded(px(RADIUS_SM))
+            .border_1()
+            .border_color(t.grid_major)
+            .bg(t.surface)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Sticky non-scrolling header pinned to top of the bounded card.
+            .child(
+                div()
+                    .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
+                    .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(t.grid_minor)
+                    .bg(t.surface)
+                    .hover(|s| s.bg(t.faint))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_turn_expanded(toggle_id.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon(StudioIcon::ChevronDown, 12.0, t.ink_muted))
+                            .child(MonolithIndicator::render(
+                                format!("work-monolith-{turn_id}"),
+                                t,
+                                16.0,
+                                MonolithState::Working,
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_features(tabular_nums())
+                                    .text_size(px(12.0))
+                                    .text_color(t.ink_secondary)
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "live-thinking-collapse-btn-{turn_id}"
+                            )))
+                            .debug_selector(|| "live-thinking-collapse-btn".to_string())
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_1))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .text_size(px(10.5))
+                            .text_color(t.ink_muted)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.live_thinking_modes
+                                    .insert(collapse_id.clone(), LiveThinkingMode::Collapsed);
+                                let (_, items) = this.rebuild_cached_items(cx);
+                                let new_count = items.len();
+                                let prev_offset = this.list_state.logical_scroll_top();
+                                this.cached_items = items;
+                                this.last_item_count = new_count;
+                                this.list_state.reset(new_count);
+                                if this.live_follow {
+                                    this.list_state.set_follow_mode(FollowMode::Tail);
+                                } else {
+                                    this.list_state.scroll_to(prev_offset);
+                                }
+                                cx.notify();
+                            }))
+                            .child("Collapse"),
+                    ),
+            )
+            // Internal vertically scrollable body with bottom-follow semantics.
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "live-thinking-expanded-scroll-{turn_id}"
+                    )))
+                    .debug_selector(|| "live-thinking-expanded-scroll".to_string())
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(px(288.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.expanded_thinking_scroll)
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                        let max_y =
+                            f32::from(this.expanded_thinking_scroll.max_offset().y).max(0.0);
+                        let cur_y = f32::from(-this.expanded_thinking_scroll.offset().y).max(0.0);
+                        let dist = (max_y - cur_y).max(0.0);
+                        // Stop propagation while scrolling inside the bounded reasoning well
+                        // so reading long reasoning chains never drags the outer transcript.
+                        if max_y > 0.5 {
+                            cx.stop_propagation();
+                        }
+                        if dy > 0.5 {
+                            this.expanded_thinking_follow_tail = false;
+                        } else if dy < -0.5 && dist <= 24.0 {
+                            this.expanded_thinking_follow_tail = true;
+                        }
+                    }))
+                    .bg(t.faint)
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(body_paragraphs.into_iter().enumerate().map(|(pi, para)| {
+                        div()
+                            .w_full()
+                            .text_size(px(12.0))
+                            .line_height(px(17.5))
+                            .text_color(t.ink_muted)
+                            .child(SelectableText::plain(
+                                SharedString::from(format!("live-think-para-{turn_id}-{pi}")),
+                                para,
+                                FONT_UI,
+                                FontWeight::NORMAL,
+                                t.ink_muted,
+                                selection,
+                            ))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Render the compact live thinking tail (up to 8 lines) with NO inner scroll container;
     /// mousewheel events flow straight to the outer transcript list.
     fn render_live_thinking_tail(
         &self,
@@ -2856,7 +2990,8 @@ impl TranscriptView {
             work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty();
 
         // Live thinking before visible prose cycles cleanly:
-        // CompactTail (8-line non-scrolling well) -> ExpandedSteps (flat rows in outer ListState)
+        // CompactTail (8-line non-scrolling well) -> ExpandedSteps (single bounded
+        // matte card with sticky header + internal scrollable prose well)
         // -> Collapsed (single header row) -> CompactTail.
         if is_live_thinking {
             let live_mode = self
@@ -2864,19 +2999,19 @@ impl TranscriptView {
                 .get(&turn_id)
                 .copied()
                 .unwrap_or_default();
-            let header = self.render_disclosure_drawer(
-                &turn_id,
-                &work.collapsed_label(),
-                work,
-                live_mode == LiveThinkingMode::ExpandedSteps,
-                false,
-                true,
-                selection,
-                t,
-                cx,
-            );
             return match live_mode {
                 LiveThinkingMode::CompactTail => {
+                    let header = self.render_disclosure_drawer(
+                        &turn_id,
+                        &work.collapsed_label(),
+                        work,
+                        false,
+                        false,
+                        true,
+                        selection,
+                        t,
+                        cx,
+                    );
                     let live_tail = self.render_live_thinking_tail(work, selection, t);
                     div()
                         .w_full()
@@ -2887,7 +3022,20 @@ impl TranscriptView {
                         .child(live_tail)
                         .into_any_element()
                 }
-                LiveThinkingMode::ExpandedSteps | LiveThinkingMode::Collapsed => header,
+                LiveThinkingMode::ExpandedSteps => {
+                    self.render_expanded_live_thinking_card(work, selection, t, cx)
+                }
+                LiveThinkingMode::Collapsed => self.render_disclosure_drawer(
+                    &turn_id,
+                    &work.collapsed_label(),
+                    work,
+                    false,
+                    false,
+                    true,
+                    selection,
+                    t,
+                    cx,
+                ),
             };
         }
 
@@ -3610,7 +3758,7 @@ impl TranscriptView {
                                         let bridge = this.bridge.clone();
                                         bridge.update(cx, |b, cx| {
                                             if !target.is_empty() {
-                                                b.open_file_tab(&target, cx);
+                                                b.record_editor_handoff(&target, cx);
                                             }
                                         });
                                         crate::open_or_focus_editor_window(bridge, cx);
@@ -7164,7 +7312,7 @@ Final paragraph start";
             );
         });
 
-        // 2. Click header once -> ExpandedSteps (flat AssistantReasoningStep rows in outer ListState).
+        // 2. Click header once -> ExpandedSteps (single bounded card, zero outer row explosion).
         root.update(&mut vcx, |view, cx| {
             view.toggle_turn_expanded("t_live_toggle".into(), cx);
         });
@@ -7174,7 +7322,7 @@ Final paragraph start";
         });
         assert!(
             vcx.debug_bounds("live-thinking-tail-well").is_none(),
-            "compact tail well must be replaced by flat reasoning rows when expanded"
+            "compact tail well must be replaced by bounded expanded card when expanded"
         );
         let expanded_header_h = vcx
             .debug_bounds("turn-work-trigger-t_live_toggle")
@@ -7182,6 +7330,15 @@ Final paragraph start";
             .size
             .height;
         assert!(expanded_header_h >= px(28.0));
+        let expanded_card_h = vcx
+            .debug_bounds("live-thinking-expanded-card")
+            .expect("bounded expanded card must render")
+            .size
+            .height;
+        assert!(
+            expanded_card_h <= px(320.5),
+            "expanded live thinking card must stay bounded <= 320px, got {expanded_card_h:?}"
+        );
         root.read_with(&vcx, |view, _| {
             let reason_count = view
                 .cached_items
@@ -7189,12 +7346,12 @@ Final paragraph start";
                 .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
                 .count();
             assert_eq!(
-                reason_count, 2,
-                "expected 2 flat AssistantReasoningStep rows"
+                reason_count, 0,
+                "live ExpandedSteps must not explode into outer AssistantReasoningStep rows"
             );
         });
 
-        // Verify patch_streaming_tail appends a 3rd live reasoning step smoothly while expanded!
+        // Verify patch_streaming_tail updates the single bounded card in place while expanded!
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 let _ =
@@ -7216,9 +7373,16 @@ Final paragraph start";
                 .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
                 .count();
             assert_eq!(
-                reason_count, 3,
-                "patch_streaming_tail must append live reasoning steps in ExpandedSteps mode"
+                reason_count, 0,
+                "patch_streaming_tail must never explode live reasoning into outer rows"
             );
+            let has_step_three = view.cached_items.iter().any(|it| match it {
+                TranscriptItem::AssistantWork { work, .. } => {
+                    work.thought.contains("Step three synthesis.")
+                }
+                _ => false,
+            });
+            assert!(has_step_three, "expanded card must receive streamed delta");
         });
 
         // 3. Click header again -> Collapsed (single non-zero Working header row).
@@ -7263,6 +7427,298 @@ Final paragraph start";
                 .size
                 .height
                 > px(24.0)
+        );
+    }
+
+    #[gpui::test]
+    async fn expanded_thinking_stays_bounded_and_jump_to_latest_never_teleports_during_streaming(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentStateDto, ChatDeltaDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let core_id = runtime.core_instance_id();
+        let sid = SessionId::new("sess_bounded_think").expect("sid");
+        let req = RequestId::new("req_bounded_think").expect("req");
+        let turn = TurnId::new("t_bounded_think").expect("turn");
+        let msg = MessageId::new("m_bounded_think").expect("msg");
+
+        let mut messages = Vec::new();
+        for i in 0..8 {
+            messages.push(MessageDto {
+                message_id: MessageId::new(format!("m_u_{i}")).expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: format!("Prompt {i}: inspect streaming behavior."),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            });
+            messages.push(MessageDto {
+                message_id: MessageId::new(format!("m_a_{i}")).expect("ma"),
+                session_id: sid.clone(),
+                role: MessageRole::Assistant,
+                text: format!(
+                    "Response {i}: detailed paragraph covering layout, scroll stability, and coalesced flushing across frames.\n\nSecond paragraph {i}."
+                ),
+                model_id: Some("test/model".into()),
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            });
+        }
+        messages.push(MessageDto {
+            message_id: MessageId::new("m_u_live").expect("mu_live"),
+            session_id: sid.clone(),
+            role: MessageRole::User,
+            text: "Now trace the streaming path thoroughly.".into(),
+            model_id: None,
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Bounded thinking scroll".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages,
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: true,
+        };
+
+        let make_delta = move |seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    session_id: sid.clone(),
+                    request_id: req.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let sid_for_open = session.session_id.clone();
+        let initial_lines = (1..=40)
+            .map(|i| format!("Reasoning line {i} checking scroll invariants."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let initial_ev = make_delta(1, &format!("<think>\n{initial_lines}\n"));
+        let make_delta_open = make_delta.clone();
+        let _ = make_delta_open;
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(860.0), px(480.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![session];
+                            b.snapshot.selected_session_id = Some(sid_for_open.clone());
+                            b.active_session_id = Some(sid_for_open.clone());
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![initial_ev], cx);
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well").is_some(),
+            "compact live thinking well must render before expanding"
+        );
+
+        // Open ExpandedSteps on the live thinking card.
+        root.update(&mut vcx, |view, cx| {
+            view.toggle_turn_expanded("t_bounded_think".into(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("live-thinking-expanded-card").is_some(),
+            "bounded expanded card must render immediately after toggling"
+        );
+
+        let item_count_before = root.read_with(&vcx, |view, _| view.cached_items.len());
+        let mut seq = 2u64;
+        // Stream 200+ more reasoning lines across 5 coalesced flushes.
+        for batch in 0..5 {
+            let chunk = (0..45)
+                .map(|j| {
+                    let n = 41 + batch * 45 + j;
+                    format!("Reasoning line {n} verifying bounded card stability.\n")
+                })
+                .collect::<String>();
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    let _ = b.apply_runtime_events(vec![make_delta(seq, &chunk)], cx);
+                });
+            });
+            seq += 1;
+            vcx.background_executor.advance_clock(Duration::from_millis(
+                crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+            ));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+
+        // Verify single bounded card with sticky header visible and ZERO row explosion.
+        let card_bounds = vcx
+            .debug_bounds("live-thinking-expanded-card")
+            .expect("bounded expanded card must remain visible");
+        let header_bounds = vcx
+            .debug_bounds("turn-work-trigger-t_bounded_think")
+            .expect("sticky header must remain visible");
+        assert!(
+            card_bounds.size.height <= px(320.5),
+            "expanded thinking card must stay bounded <= 320px, got {:?}",
+            card_bounds.size.height
+        );
+        assert!(header_bounds.size.height >= px(28.0));
+
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items.len(),
+                item_count_before,
+                "outer ListState item count must stay constant during live expanded thinking"
+            );
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantReasoningStep { .. }))
+                    .count(),
+                0,
+                "zero fake numbered AssistantReasoningStep rows allowed in live expanded thinking"
+            );
+        });
+
+        // Simulate user detaching upward on the outer transcript (above the bounded card),
+        // then clicking Jump to latest, then streaming more deltas.
+        vcx.simulate_event(gpui::ScrollEvent {
+            source: gpui::ScrollSource::default(),
+            position: gpui::point(px(430.0), px(60.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(240.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !root.read_with(&vcx, |view, _| view.live_follow),
+            "scrolling up must detach live_follow"
+        );
+
+        root.update(&mut vcx, |view, cx| {
+            view.jump_to_latest(cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (_, dist_after_jump, live_follow, is_tail) =
+            root.read_with(&vcx, |view, _| view.scroll_state_snapshot());
+        assert!(
+            live_follow && is_tail,
+            "Jump to latest must re-engage FollowMode::Tail"
+        );
+        assert!(
+            dist_after_jump <= 2.0,
+            "Jump to latest must pin cleanly to bottom, got dist={dist_after_jump}"
+        );
+
+        // Next streamed delta must remain cleanly pinned at the bottom without bouncing up.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(seq, "Final reasoning check after jump.\n")],
+                    cx,
+                );
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (_, dist_after_delta, live_follow_2, is_tail_2) =
+            root.read_with(&vcx, |view, _| view.scroll_state_snapshot());
+        assert!(
+            live_follow_2 && is_tail_2 && dist_after_delta <= 2.0,
+            "subsequent delta must stay pinned at bottom (follow={live_follow_2}, tail={is_tail_2}, dist={dist_after_delta})"
         );
     }
 

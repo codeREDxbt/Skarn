@@ -179,6 +179,16 @@ fn resolve_shell() -> (String, std::path::PathBuf) {
         if powershell.is_file() {
             return ("powershell".into(), powershell);
         }
+        if let Some(comspec) = std::env::var_os("ComSpec") {
+            let cmd = std::path::PathBuf::from(comspec);
+            if cmd.is_file() {
+                return ("cmd".into(), cmd);
+            }
+        }
+        let cmd = std::path::Path::new(&root).join("System32").join("cmd.exe");
+        if cmd.is_file() {
+            return ("cmd".into(), cmd);
+        }
         (
             "powershell".into(),
             std::path::PathBuf::from("powershell.exe"),
@@ -499,8 +509,10 @@ mod platform {
             }
             // No profile: the workspace root must stay the shell's cwd, and a
             // user profile must not be able to move it or print secrets.
-            command.arg("-NoLogo");
-            command.arg("-NoProfile");
+            if shell == "pwsh" || shell == "powershell" {
+                command.arg("-NoLogo");
+                command.arg("-NoProfile");
+            }
 
             let mut child = pair
                 .slave

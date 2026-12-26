@@ -360,18 +360,37 @@ impl TerminalPaneView {
         self.focus_handle.focus(window, cx);
     }
 
-    fn ensure_initial_terminal(&mut self, cx: &mut Context<Self>) {
-        let (has_term, cols, rows) = self.bridge.read_with(cx, |b, _| {
+    pub fn ensure_initial_terminal(&mut self, cx: &mut Context<Self>) {
+        let (has_term, has_ws, cols, rows) = self.bridge.read_with(cx, |b, _| {
             (
                 !b.terminals.is_empty(),
+                b.workspace_root().is_some(),
                 b.last_terminal_cols,
                 b.last_terminal_rows,
             )
         });
-        if !has_term {
+        if !has_term && has_ws {
             self.bridge
                 .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
         }
+    }
+
+    fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
+        let (active_id, cols, rows) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.active_terminal_id.clone(),
+                b.last_terminal_cols,
+                b.last_terminal_rows,
+            )
+        });
+        self.bridge.update(cx, |b, cx| {
+            if let Some(id) = active_id {
+                b.close_terminal(&id, cx);
+            }
+            if b.workspace_root().is_some() {
+                b.create_terminal(cols, rows, cx);
+            }
+        });
     }
 
     fn on_copy(&mut self, _: &TerminalCopy, _: &mut Window, cx: &mut Context<Self>) {
@@ -578,25 +597,66 @@ impl TerminalPaneView {
                     ),
             )
             .child(
-                StudioButton::new(
-                    "terminal-new-btn",
-                    "New Terminal",
-                    t,
-                    ButtonVariant::Ghost,
-                    Some(StudioIcon::Plus),
-                    false,
-                )
-                .h(px(22.0))
-                .px(px(7.0))
-                .text_size(px(11.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let (cols, rows) = this
-                        .bridge
-                        .read_with(cx, |b, _| (b.last_terminal_cols, b.last_terminal_rows));
-                    this.bridge
-                        .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
-                    this.focus(window, cx);
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .when(active_id.is_some(), |acts| {
+                        acts.child(
+                            StudioButton::icon_only(
+                                "terminal-clear-btn",
+                                t,
+                                StudioIcon::Trash,
+                                20.0,
+                                t.ink_muted,
+                                t.surface_hover,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.clear_active_terminal(cx);
+                                    this.focus(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            StudioButton::icon_only(
+                                "terminal-restart-btn",
+                                t,
+                                StudioIcon::Refresh,
+                                20.0,
+                                t.ink_muted,
+                                t.surface_hover,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.restart_active_terminal(cx);
+                                    this.focus(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        StudioButton::new(
+                            "terminal-new-btn",
+                            "New",
+                            t,
+                            ButtonVariant::Ghost,
+                            Some(StudioIcon::Plus),
+                            false,
+                        )
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .text_size(px(11.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let (cols, rows) = this
+                                .bridge
+                                .read_with(cx, |b, _| (b.last_terminal_cols, b.last_terminal_rows));
+                            this.bridge
+                                .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
+                            this.focus(window, cx);
+                        })),
+                    ),
             )
     }
 
@@ -646,6 +706,7 @@ impl TerminalPaneView {
             .collect();
 
         div()
+            .id("terminal-grid-viewport")
             .flex_1()
             .min_h_0()
             .w_full()
@@ -653,6 +714,7 @@ impl TerminalPaneView {
             .px(px(TERM_PAD_X_PX))
             .py(px(TERM_PAD_Y_PX))
             .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .children(rendered_rows)
@@ -668,13 +730,18 @@ impl Focusable for TerminalPaneView {
 impl Render for TerminalPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        let (t, tabs, active_id) = self.bridge.read_with(cx, |b, _| {
+        let (t, tabs, active_id, has_workspace) = self.bridge.read_with(cx, |b, _| {
             let tabs: Vec<(String, String, Option<i32>)> = b
                 .terminals
                 .iter()
                 .map(|term| (term.terminal_id.clone(), term.title.clone(), term.exit_code))
                 .collect();
-            (b.theme(), tabs, b.active_terminal_id.clone())
+            (
+                b.theme(),
+                tabs,
+                b.active_terminal_id.clone(),
+                b.workspace_root().is_some(),
+            )
         });
 
         let weak_for_resize = cx.entity().downgrade();
@@ -748,12 +815,17 @@ impl Render for TerminalPaneView {
                     .overflow_hidden()
                     .child(resize_probe)
                     .child(body.unwrap_or_else(|| {
+                        let empty_msg = if has_workspace {
+                            "Launch a native PowerShell session in the active workspace."
+                        } else {
+                            "Open a project folder first to launch a terminal rooted at the workspace."
+                        };
                         StudioEmptyState::render(
                             t,
                             StudioIcon::Terminal,
                             "No terminal open",
-                            "Launch a native PowerShell session in the active workspace.",
-                            Some(
+                            empty_msg,
+                            has_workspace.then(|| {
                                 StudioButton::new(
                                     "terminal-empty-launch-btn",
                                     "New Terminal",
@@ -766,8 +838,8 @@ impl Render for TerminalPaneView {
                                     this.ensure_initial_terminal(cx);
                                     this.focus(window, cx);
                                 }))
-                                .into_any_element(),
-                            ),
+                                .into_any_element()
+                            }),
                         )
                         .into_any_element()
                     })),
@@ -847,5 +919,16 @@ mod tests {
             Some("pwsh 7".to_string())
         );
         assert_eq!(crate::runtime_bridge::extract_osc_title("plain text"), None);
+    }
+
+    #[test]
+    fn terminal_buffer_answers_split_dsr_and_da_queries() {
+        let mut term = TerminalSessionBuffer::new("t1".into(), "pwsh".into(), ".".into(), 80, 24);
+        assert!(term.push_output("boot\x1b[").is_empty());
+        let replies = term.push_output("6n");
+        assert_eq!(replies, vec!["\x1b[1;5R".to_string()]);
+        assert_eq!(term.push_output("\x1b[?6n"), vec!["\x1b[?1;5R".to_string()]);
+        assert_eq!(term.push_output("\x1b[5n"), vec!["\x1b[0n".to_string()]);
+        assert_eq!(term.push_output("\x1b[c"), vec!["\x1b[?1;2c".to_string()]);
     }
 }

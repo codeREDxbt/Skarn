@@ -594,7 +594,18 @@ impl CommandPaletteModal {
                 PaletteAction::OpenFolderDialog => {}
                 PaletteAction::OpenFolderAt(path) => b.open_folder_at(path, cx),
                 PaletteAction::CloseProject => b.close_folder(cx),
-                PaletteAction::OpenFile(rel) => b.open_file_tab(&rel, cx),
+                PaletteAction::OpenFile(rel) => {
+                    if in_editor {
+                        b.open_file_tab(&rel, cx);
+                    } else {
+                        b.open_file_preview(
+                            &rel,
+                            false,
+                            crate::runtime_bridge::FilePreviewMode::Preview,
+                            cx,
+                        );
+                    }
+                }
                 PaletteAction::SetTheme(variant) => b.set_theme(variant, cx),
                 PaletteAction::SetViewMode(mode) => b.set_view_mode(mode, cx),
                 PaletteAction::ToggleSidebar => {
@@ -627,14 +638,8 @@ impl CommandPaletteModal {
                         } else {
                             b.open_bottom_dock_tab(BottomDockTab::Terminal, cx);
                         }
-                    } else if b.agents_bottom_drawer_open
-                        && b.bottom_dock_tab == BottomDockTab::Terminal
-                    {
-                        b.toggle_agents_bottom_drawer(cx);
                     } else {
-                        b.bottom_dock_tab = BottomDockTab::Terminal;
-                        b.agents_bottom_drawer_open = true;
-                        cx.notify();
+                        b.toggle_inspector_terminal(cx);
                     }
                 }
                 PaletteAction::OpenDecisions => {
@@ -699,9 +704,6 @@ impl CommandPaletteModal {
                 } else {
                     open_or_focus_editor_window(bridge_clone, cx);
                 }
-            }
-            PaletteAction::OpenFile(_) if !in_editor => {
-                open_or_focus_editor_window(bridge_clone, cx);
             }
             PaletteAction::ToggleLiveBrowser if !in_editor => {
                 open_or_focus_editor_window(bridge_clone, cx);

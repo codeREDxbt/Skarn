@@ -8284,17 +8284,15 @@ pub fn should_auto_retitle(title: &str, title_is_custom: bool) -> bool {
 
 fn is_directive_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
-    lower.starts_with("do not edit")
-        || lower.starts_with("don't edit")
-        || lower.starts_with("do not modify")
-        || lower.starts_with("don't modify")
-        || lower.starts_with("do not touch")
-        || lower.starts_with("don't touch")
-        || lower.starts_with("do not commit")
-        || lower.starts_with("don't commit")
-        || lower.starts_with("do not push")
-        || lower.starts_with("don't push")
-        || lower.starts_with("do not create")
+    lower.starts_with("do not ")
+        || lower.starts_with("don't ")
+        || lower.starts_with("never ")
+        || lower.starts_with("please do not ")
+        || lower.starts_with("please don't ")
+        || lower.starts_with("make sure not to ")
+        || lower.starts_with("remember not to ")
+        || lower.starts_with("without editing ")
+        || lower.starts_with("without modifying ")
         || lower.starts_with("branch:")
         || lower.starts_with("worktree:")
         || lower.starts_with("rules:")
@@ -8304,58 +8302,93 @@ fn is_directive_line(line: &str) -> bool {
         || lower.starts_with("important:")
 }
 
+/// Find the end of the first sentence/clause in `s` (returning `(start, end)` byte
+/// indices of the delimiter). Ignores dots inside filenames/versions like `foo.rs`
+/// or `v0.2` by requiring `.`, `!`, or `?` to be followed by whitespace or EOL.
+fn find_sentence_boundary(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        let next_idx = idx + ch.len_utf8();
+        let at_eol = next_idx >= bytes.len();
+        let followed_by_ws = !at_eol && s[next_idx..].starts_with(char::is_whitespace);
+        if matches!(ch, '.' | '!' | '?') && (at_eol || followed_by_ws) {
+            return Some((idx, next_idx));
+        }
+        if ch == ';' && (at_eol || followed_by_ws) {
+            return Some((idx, next_idx));
+        }
+        if s[idx..].starts_with(" — ") {
+            return Some((idx, idx + " — ".len()));
+        }
+        if s[idx..].starts_with(" - ") {
+            return Some((idx, idx + " - ".len()));
+        }
+    }
+    None
+}
+
 fn strip_leading_directive_clause(line: &str) -> String {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let mut current = line.trim().to_string();
+    const LABEL_PREFIXES: &[&str] = &["goal:", "task:", "objective:"];
     const CLAUSE_PREFIXES: &[&str] = &[
-        "do not edit ",
-        "don't edit ",
-        "do not modify ",
-        "don't modify ",
-        "do not touch ",
-        "don't touch ",
-        "do not commit ",
-        "don't commit ",
-        "do not push ",
-        "don't push ",
+        "please do not ",
+        "please don't ",
+        "make sure not to ",
+        "remember not to ",
+        "without editing ",
+        "without modifying ",
+        "do not ",
+        "don't ",
+        "never ",
         "branch:",
         "worktree:",
-        "goal:",
-        "task:",
-        "objective:",
         "context:",
         "important:",
         "note:",
         "reminder:",
+        "rules:",
+        "constraints:",
+        "design rules:",
     ];
-    for prefix in CLAUSE_PREFIXES {
-        if lower.starts_with(prefix) {
-            if matches!(*prefix, "goal:" | "task:" | "objective:") {
-                return trimmed[prefix.len()..].trim().to_string();
+
+    loop {
+        let trimmed = current.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let mut next: Option<String> = None;
+
+        for prefix in LABEL_PREFIXES {
+            if lower.starts_with(prefix) {
+                next = Some(trimmed[prefix.len()..].trim().to_string());
+                break;
             }
-            // If a sentence delimiter follows the directive, keep the actionable remainder.
-            if let Some(pos) = trimmed
-                .find(". ")
-                .or_else(|| trimmed.find("; "))
-                .or_else(|| trimmed.find(" — "))
-                .or_else(|| trimmed.find(" - "))
-            {
-                let sep_len = if trimmed[pos..].starts_with(" — ") {
-                    " — ".len()
-                } else if trimmed[pos..].starts_with(" - ") {
-                    " - ".len()
+        }
+        if let Some(updated) = next {
+            current = updated;
+            continue;
+        }
+
+        for prefix in CLAUSE_PREFIXES {
+            if lower.starts_with(prefix) {
+                if let Some((_pos, end)) = find_sentence_boundary(trimmed) {
+                    next = Some(trimmed[end..].trim().to_string());
                 } else {
-                    2
-                };
-                let rest = trimmed[pos + sep_len..].trim();
-                if !rest.is_empty() {
-                    return rest.to_string();
+                    // Entire line is a negative-constraint/directive clause with no
+                    // actionable remainder on this line; drop it so callers advance
+                    // to the next line instead of titling `"Any Files"`.
+                    return String::new();
                 }
+                break;
             }
-            return trimmed[prefix.len()..].trim().to_string();
+        }
+        if let Some(updated) = next {
+            current = updated;
+        } else {
+            return trimmed.to_string();
         }
     }
-    trimmed.to_string()
 }
 
 fn is_path_like_token(tok: &str) -> bool {
@@ -8504,6 +8537,12 @@ pub fn derive_session_title(text: &str) -> String {
                 let cleaned = l.trim_start_matches(['#', '>', '-', '*', '•']).trim();
                 !cleaned.is_empty() && !is_directive_line(cleaned)
             })
+            .or_else(|| {
+                candidate_lines.iter().copied().find(|l| {
+                    let cleaned = l.trim_start_matches(['#', '>', '-', '*', '•']).trim();
+                    !strip_leading_directive_clause(cleaned).is_empty()
+                })
+            })
             .or_else(|| candidate_lines.first().copied())
             .or_else(|| fenced_fallback_lines.first().copied())
             .unwrap_or_default()
@@ -8569,6 +8608,10 @@ pub fn derive_session_title(text: &str) -> String {
         "basically ",
         "deliver the first half of the ",
         "deliver the ",
+        "do a ",
+        "do an ",
+        "give me a ",
+        "give me an ",
     ];
 
     loop {
@@ -16465,6 +16508,41 @@ mod tests {
         let after = inner.sessions.get(&sess_id).expect("session after turn");
         assert_eq!(after.title, "My Custom Thread");
         assert!(after.title_is_custom);
+    }
+
+    #[test]
+    fn session_auto_title_skips_full_negative_constraint_sentence() {
+        let t1 = derive_session_title(
+            "DO NOT edit any files or run any tools. Do a thorough architectural walkthrough of Skarn's GPUI streaming",
+        );
+        assert_ne!(t1.to_ascii_lowercase(), "any files");
+        assert!(
+            !t1.to_ascii_lowercase().contains("any files"),
+            "title should skip full constraint sentence, got {t1:?}"
+        );
+        assert!(
+            t1.to_ascii_lowercase().contains("architectural"),
+            "expected meaningful title, got {t1:?}"
+        );
+        assert!((3..=6).contains(&t1.split_whitespace().count()));
+
+        let t2 = derive_session_title(
+            "DO NOT edit any files or run any tools.\nNever modify Cargo.toml!\nDo a thorough architectural walkthrough of Skarn's GPUI streaming",
+        );
+        assert_ne!(t2.to_ascii_lowercase(), "any files");
+        assert!(
+            t2.to_ascii_lowercase().contains("architectural"),
+            "expected meaningful title after multiline constraints, got {t2:?}"
+        );
+
+        let t3 = derive_session_title(
+            "DO NOT edit any files or run any tools! Architectural walkthrough of Skarn streaming",
+        );
+        assert_ne!(t3.to_ascii_lowercase(), "any files");
+        assert!(
+            t3.to_ascii_lowercase().contains("architectural"),
+            "expected meaningful title after exclamation constraint, got {t3:?}"
+        );
     }
 
     #[test]

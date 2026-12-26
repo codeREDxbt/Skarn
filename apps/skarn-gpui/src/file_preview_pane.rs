@@ -608,21 +608,18 @@ impl FilePreviewPaneView {
                             .gap(px(4.0))
                             .flex_shrink_0()
                             .child(
-                                StudioButton::new(
+                                StudioButton::icon_only(
                                     "file-preview-copy-path",
-                                    if copied_path { "Copied" } else { "Path" },
                                     t,
-                                    ButtonVariant::Ghost,
-                                    Some(if copied_path {
+                                    if copied_path {
                                         StudioIcon::Check
                                     } else {
                                         StudioIcon::Copy
-                                    }),
-                                    false,
+                                    },
+                                    22.0,
+                                    if copied_path { t.ok } else { t.ink_muted },
+                                    t.surface_hover,
                                 )
-                                .h(px(22.0))
-                                .px(px(6.0))
-                                .text_size(px(10.5))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.copy_with_feedback(
@@ -640,11 +637,7 @@ impl FilePreviewPaneView {
                                     if copied_content { "Copied" } else { "Copy" },
                                     t,
                                     ButtonVariant::Ghost,
-                                    Some(if copied_content {
-                                        StudioIcon::Check
-                                    } else {
-                                        StudioIcon::Copy
-                                    }),
+                                    None,
                                     self.content.is_empty(),
                                 )
                                 .h(px(22.0))
@@ -672,13 +665,14 @@ impl FilePreviewPaneView {
                                         false,
                                     )
                                     .h(px(22.0))
-                                    .px(px(7.0))
+                                    .px(px(6.0))
                                     .text_size(px(10.5))
+                                    .debug_selector(|| "file-preview-open-editor".to_string())
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             let bridge = this.bridge.clone();
                                             bridge.update(cx, |b, cx| {
-                                                b.open_file_tab(&open_editor_path, cx);
+                                                b.record_editor_handoff(&open_editor_path, cx);
                                             });
                                             open_or_focus_editor_window(bridge, cx);
                                         },
