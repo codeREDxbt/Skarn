@@ -3,6 +3,17 @@
 All notable changes to Skarn are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/) and semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **Partial-Turn Tool History & Stable Live Thinking Streaming**: Persisted
+  completed `(assistant tool_calls, tool_results)` pairs (with strict orphan
+  sanitization) into session history across iteration caps, stops, and mid-turn
+  errors so `continue` retains prior tool outputs; kept `live-thinking-tail-well`
+  mounted without flashing pre-tool narration as temporary white body prose
+  across tool-step boundaries.
+
 ## [0.1.1] - 2026-12-25
 
 Native GPUI polish, virtualized streaming, rich composer ergonomics, brand

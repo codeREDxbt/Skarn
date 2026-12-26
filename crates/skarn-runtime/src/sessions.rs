@@ -4845,6 +4845,7 @@ impl SessionEngine {
         // The loop spawns on tauri's async runtime; the decision sender
         // stays here (parked in the active map) for `AgentDecision`.
         let tokio_handle = crate::async_rt::handle();
+        let initial_conv_len = input.conversation.len();
         let (decision_tx, join) =
             skarn_ai::spawn_agent_turn(&tokio_handle, input, chat, tools, events_tx);
         {
@@ -4873,6 +4874,7 @@ impl SessionEngine {
             api_key,
             events_rx,
             join,
+            initial_conv_len,
         }));
         Ok(())
     }
@@ -5899,6 +5901,7 @@ impl SessionEngine {
         request_id: &RequestId,
         session_id: &SessionId,
         assistant: Option<(MessageId, String, Option<String>)>,
+        partial_tool_history: Vec<ChatMessage>,
         last_error: Option<ProtocolErrorDto>,
         latest_usage: Option<skarn_ai::LatestRoundUsage>,
     ) {
@@ -5938,17 +5941,45 @@ impl SessionEngine {
                 session.pending_question_card = None;
                 session.pending_question_tool_name = None;
                 session.restored_park = false;
+                let pre_partial_len = session.messages.len();
+                let was_fully_flushed = session.durable_entries == pre_partial_len;
+                let has_steering_user = partial_tool_history
+                    .iter()
+                    .any(|m| m.role == skarn_ai::Role::User);
+                let pushed_partial = !partial_tool_history.is_empty();
+                let assistant_model = assistant.as_ref().and_then(|(_, _, m)| m.clone());
+                for msg in partial_tool_history {
+                    let mut stored = stored_message(&msg, skarn_ai::now_millis());
+                    if stored.role == MessageRole::Assistant {
+                        stored.model_id = assistant_model.clone();
+                    }
+                    session.messages.push(stored);
+                }
+                // `ToolCallStarted` / `ToolResult` were already appended live to the
+                // durable JSONL transcript during the turn; advance `durable_entries`
+                // past them so `flush_session` does not duplicate them on disk.
+                if pushed_partial && was_fully_flushed && session.durable && !has_steering_user {
+                    session.durable_entries = session.messages.len();
+                }
                 if let Some((message_id, text, model_id)) = assistant {
-                    push_message(
-                        session,
-                        message_id,
-                        MessageRole::Assistant,
-                        text,
-                        None,
-                        model_id,
-                        Vec::new(),
-                        Vec::new(),
-                    );
+                    let trimmed = text.trim();
+                    let already_in_partial = pushed_partial
+                        && !trimmed.is_empty()
+                        && session.messages[pre_partial_len..]
+                            .iter()
+                            .any(|m| m.role == MessageRole::Assistant && m.text.trim() == trimmed);
+                    if !already_in_partial {
+                        push_message(
+                            session,
+                            message_id,
+                            MessageRole::Assistant,
+                            text,
+                            None,
+                            model_id,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
                 }
                 session.updated_at = skarn_ai::now_millis();
             }
@@ -6396,6 +6427,55 @@ struct AgentRelayCtx {
     api_key: String,
     events_rx: mpsc::UnboundedReceiver<skarn_ai::AgentEvent>,
     join: tokio::task::JoinHandle<skarn_ai::AgentTurnReport>,
+    initial_conv_len: usize,
+}
+
+/// Extract completed `(assistant tool_calls, matching tool_results)` pairs from
+/// an early-terminated turn's conversation, redacting secrets and enforcing the
+/// strict provider wire invariant (zero orphaned `tool_calls` or `tool_results`).
+fn extract_partial_tool_history(
+    conversation: &[ChatMessage],
+    initial_conv_len: usize,
+    compacted: bool,
+    keys: &[String],
+) -> Vec<ChatMessage> {
+    let mut slice = if !compacted && initial_conv_len <= conversation.len() {
+        &conversation[initial_conv_len..]
+    } else if let Some(last_user) = conversation
+        .iter()
+        .rposition(|m| m.role == skarn_ai::Role::User)
+    {
+        &conversation[last_user + 1..]
+    } else {
+        &[]
+    };
+    while slice.last().is_some_and(|m| {
+        m.role == skarn_ai::Role::Assistant
+            && m.tool_calls.as_ref().is_none_or(|calls| calls.is_empty())
+    }) {
+        slice = &slice[..slice.len() - 1];
+    }
+    let mut out: Vec<ChatMessage> = slice.to_vec();
+    skarn_ai::sanitize_tool_call_pairs(&mut out);
+    if !out.iter().any(|m| {
+        m.role == skarn_ai::Role::Tool || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+    }) {
+        return Vec::new();
+    }
+    for msg in &mut out {
+        msg.content = redact_with_keys(&msg.content, keys);
+        if let Some(calls) = msg.tool_calls.as_mut() {
+            for call in calls {
+                call.id = redact_with_keys(&call.id, keys);
+                call.name = redact_with_keys(&call.name, keys);
+                call.arguments = redact_json_text(&call.arguments, keys);
+            }
+        }
+        if let Some(id) = msg.tool_call_id.as_mut() {
+            *id = redact_with_keys(id, keys);
+        }
+    }
+    out
 }
 
 /// Relays the agent loop's `AgentEvent` stream onto the protocol channel —
@@ -6416,12 +6496,14 @@ async fn agent_relay(ctx: AgentRelayCtx) {
         api_key,
         mut events_rx,
         join,
+        initial_conv_len,
     } = ctx;
 
     let mut current_message: Option<MessageId> = None;
     let mut delta_seq: u64 = 0;
     let mut last_call: Option<skarn_ai::ToolCall> = None;
     let mut done_seen = false;
+    let mut compacted = false;
     let mut final_text = String::new();
     let mut delta_buffer = SubagentDeltaBuffer::default();
     let mut failure = None;
@@ -6795,6 +6877,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 );
             }
             skarn_ai::AgentEvent::Compacted(cursor) => {
+                compacted = true;
                 engine.record_compaction(&session_id, cursor);
             }
             skarn_ai::AgentEvent::CompactionFailed(error) => {
@@ -6862,10 +6945,21 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                             http_status: if persisted { report.http_status } else { None },
                         })
                     };
+                let partial_tool_history = if !report.end.is_completed() {
+                    extract_partial_tool_history(
+                        &report.conversation,
+                        initial_conv_len,
+                        compacted,
+                        &keys,
+                    )
+                } else {
+                    Vec::new()
+                };
                 engine.finish_agent(
                     &request_id,
                     &session_id,
                     assistant,
+                    partial_tool_history,
                     turn_error.clone(),
                     report.latest_usage,
                 );
@@ -6937,9 +7031,44 @@ async fn agent_relay(ctx: AgentRelayCtx) {
             // unwritten tool records instead of ending as if they landed.
             failure = Some("Could not persist tool records; credential store unavailable.");
         }
-        let (summary, end_message, used_model, raw_err_code, raw_is_auth, raw_http_status) =
-            if let Some(message) = failure {
-                (
+        let (
+            summary,
+            end_message,
+            used_model,
+            raw_err_code,
+            raw_is_auth,
+            raw_http_status,
+            partial_conv,
+        ) = if let Some(message) = failure {
+            (
+                AgentSummary {
+                    iterations: 0,
+                    tools_used: 0,
+                    approved: 0,
+                    denied: 0,
+                    tokens: 0,
+                    cost_usd: 0.0,
+                    completed: false,
+                },
+                message.to_owned(),
+                Some(model_id.clone()),
+                Some("agent_turn_failed".to_owned()),
+                false,
+                None,
+                None,
+            )
+        } else {
+            match join.await {
+                Ok(report) => (
+                    report.summary,
+                    report.end.toast(),
+                    report.model_id.or_else(|| Some(model_id.clone())),
+                    report.error_code,
+                    report.is_auth_error,
+                    report.http_status,
+                    (!report.end.is_completed()).then_some(report.conversation),
+                ),
+                Err(join_error) => (
                     AgentSummary {
                         iterations: 0,
                         tools_used: 0,
@@ -6949,45 +7078,24 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                         cost_usd: 0.0,
                         completed: false,
                     },
-                    message.to_owned(),
+                    format!("agent worker died: {join_error}"),
                     Some(model_id.clone()),
-                    Some("agent_turn_failed".to_owned()),
+                    Some("agent_worker_died".to_owned()),
                     false,
                     None,
-                )
-            } else {
-                match join.await {
-                    Ok(report) => (
-                        report.summary,
-                        report.end.toast(),
-                        report.model_id.or_else(|| Some(model_id.clone())),
-                        report.error_code,
-                        report.is_auth_error,
-                        report.http_status,
-                    ),
-                    Err(join_error) => (
-                        AgentSummary {
-                            iterations: 0,
-                            tools_used: 0,
-                            approved: 0,
-                            denied: 0,
-                            tokens: 0,
-                            cost_usd: 0.0,
-                            completed: false,
-                        },
-                        format!("agent worker died: {join_error}"),
-                        Some(model_id.clone()),
-                        Some("agent_worker_died".to_owned()),
-                        false,
-                        None,
-                    ),
-                }
-            };
+                    None,
+                ),
+            }
+        };
         let keys = engine
             .subagent_redaction_keys
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let partial_tool_history = partial_conv
+            .as_deref()
+            .map(|conv| extract_partial_tool_history(conv, initial_conv_len, compacted, &keys))
+            .unwrap_or_default();
         let redacted_end = redact_with_keys(&end_message, &keys);
         let turn_error = if summary.completed {
             None
@@ -7009,6 +7117,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
             &request_id,
             &session_id,
             assistant,
+            partial_tool_history,
             turn_error.clone(),
             None,
         );
@@ -8003,16 +8112,14 @@ fn conversation_tail_slice(session: &ChatSession, end_len: usize) -> Vec<ChatMes
         0
     };
     let slice = &session.messages[start..bounded_end];
-    let mut tail: Vec<ChatMessage> = slice
-        .iter()
-        .rev()
-        .take(REQUEST_HISTORY_MESSAGES)
-        .rev()
-        .map(stored_message_to_chat)
-        .collect();
-    while tail.first().is_some_and(|m| m.role == skarn_ai::Role::Tool) {
-        tail.remove(0);
+    let mut cut = slice.len().saturating_sub(REQUEST_HISTORY_MESSAGES);
+    // Keep the owning assistant(tool_calls) message when the tail window lands
+    // inside a tool-result batch so a completed round is never silently dropped.
+    while cut > 0 && slice[cut].role == MessageRole::Tool {
+        cut -= 1;
     }
+    let mut tail: Vec<ChatMessage> = slice[cut..].iter().map(stored_message_to_chat).collect();
+    skarn_ai::sanitize_tool_call_pairs(&mut tail);
     if let Some(ref bridge) = session.handoff_bridge_summary {
         if start == session.handoff_bridge_after_len && !bridge.trim().is_empty() {
             tail.insert(
@@ -10167,6 +10274,7 @@ mod tests {
                     api_key: "secret".into(),
                     events_rx: rx,
                     join,
+                    initial_conv_len: 0,
                 })
                 .await;
             });
@@ -10233,6 +10341,7 @@ mod tests {
                 api_key: "secret".into(),
                 events_rx: rx,
                 join,
+                initial_conv_len: 0,
             })
             .await;
         });
@@ -10299,6 +10408,7 @@ mod tests {
                     api_key: "secret".into(),
                     events_rx: rx,
                     join,
+                    initial_conv_len: 0,
                 })
                 .await;
             });
@@ -15997,5 +16107,203 @@ mod tests {
         assert!(engine.cancel_steering_note(&sid, &queued.id));
         assert!(!engine.cancel_steering_note(&sid, &queued.id));
         assert!(engine.queued_steering_notes(&sid).is_empty());
+    }
+
+    #[test]
+    fn partial_turn_iteration_cap_persists_completed_tool_history_for_continue() {
+        let state = DesktopState::with_settings(skarn_settings::Settings::default());
+        let log = Arc::new(EventLog::new(state.core_instance_id()));
+        let engine = Arc::new(SessionEngine::new(EngineConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            active_model: None,
+            agent: skarn_settings::AgentSettings::default(),
+            key_source: ApiKeySource::Fixed(Some("secret-token".into())),
+        }));
+        let tmp_ws = tempfile::tempdir().expect("tempdir");
+        engine.set_workspace_root(Some(tmp_ws.path().to_path_buf()));
+        let session_id = engine.new_session().expect("new session");
+        let request_id = RequestId::new("req-cap-1").unwrap();
+        let turn_id = TurnId::new("turn-cap-1").unwrap();
+
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            let session = inner.sessions.get_mut(&session_id).unwrap();
+            push_message(
+                session,
+                fresh_message_id(),
+                MessageRole::User,
+                "Audit release files".into(),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            session.durable_entries = session.messages.len();
+        }
+        engine.flush_session(&session_id);
+
+        let initial_conv = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("Audit release files"),
+        ];
+        let initial_conv_len = initial_conv.len();
+        let mut assistant_r1 = ChatMessage::assistant("Checking git and changelog.");
+        assistant_r1.tool_calls = Some(vec![skarn_ai::ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"CHANGELOG.md"}"#.into(),
+        }]);
+        let mut assistant_r2 = ChatMessage::assistant("");
+        assistant_r2.tool_calls = Some(vec![skarn_ai::ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"git status"}"#.into(),
+        }]);
+        let mut full_conv = initial_conv;
+        full_conv.push(assistant_r1);
+        full_conv.push(ChatMessage::tool_result(
+            "c1",
+            "CHANGELOG v0.1.1 secret-token",
+        ));
+        full_conv.push(assistant_r2);
+        full_conv.push(ChatMessage::tool_result("c2", "clean working tree"));
+
+        let report = skarn_ai::AgentTurnReport {
+            summary: AgentSummary {
+                iterations: 2,
+                tools_used: 2,
+                approved: 0,
+                denied: 0,
+                tokens: 200,
+                cost_usd: 0.01,
+                completed: false,
+            },
+            end: skarn_ai::TurnEnd::IterationCap { limit: 2 },
+            final_message: "Checking git and changelog.".into(),
+            conversation: full_conv,
+            model_id: Some("test-model".into()),
+            error_code: Some("agent_turn_failed".into()),
+            is_auth_error: false,
+            http_status: None,
+            latest_usage: None,
+        };
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(skarn_ai::AgentEvent::ToolCallStarted(skarn_ai::ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"CHANGELOG.md"}"#.into(),
+        }))
+        .unwrap();
+        tx.send(skarn_ai::AgentEvent::ToolResult(
+            skarn_ai::ToolResult::success("c1", "CHANGELOG v0.1.1"),
+        ))
+        .unwrap();
+        tx.send(skarn_ai::AgentEvent::ToolCallStarted(skarn_ai::ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"git status"}"#.into(),
+        }))
+        .unwrap();
+        tx.send(skarn_ai::AgentEvent::ToolResult(
+            skarn_ai::ToolResult::success("c2", "clean working tree"),
+        ))
+        .unwrap();
+        tx.send(skarn_ai::AgentEvent::TurnDone(report.clone()))
+            .unwrap();
+        drop(tx);
+
+        crate::async_rt::block_on(async {
+            let join = tokio::spawn(async move { report });
+            agent_relay(AgentRelayCtx {
+                log: Arc::clone(&log),
+                engine: Arc::clone(&engine),
+                request_id,
+                session_id: session_id.clone(),
+                turn_id,
+                model_id: "test-model".into(),
+                api_key: "secret-token".into(),
+                events_rx: rx,
+                join,
+                initial_conv_len,
+            })
+            .await;
+        });
+
+        // Simulate user sending `continue` and inspect prompt tail sent to model.
+        let tail = {
+            let mut inner = engine.inner.lock().unwrap();
+            let session = inner.sessions.get_mut(&session_id).unwrap();
+            // User + A1(c1) + T1 + A2(c2) + T2 (no duplicate final_message).
+            assert_eq!(session.messages.len(), 5);
+            assert_eq!(session.durable_entries, 5);
+            push_message(
+                session,
+                fresh_message_id(),
+                MessageRole::User,
+                "continue".into(),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            conversation_tail_for_turn(session)
+        };
+        assert_eq!(tail.len(), 6);
+        assert_eq!(tail[0].role, skarn_ai::Role::User);
+        assert_eq!(tail[1].role, skarn_ai::Role::Assistant);
+        assert_eq!(tail[1].tool_calls.as_ref().unwrap()[0].id, "c1");
+        assert_eq!(tail[2].role, skarn_ai::Role::Tool);
+        assert_eq!(tail[2].tool_call_id.as_deref(), Some("c1"));
+        assert!(!tail[2].content.contains("secret-token"));
+        assert!(tail[2].content.contains("CHANGELOG v0.1.1"));
+        assert_eq!(tail[3].role, skarn_ai::Role::Assistant);
+        assert_eq!(tail[3].tool_calls.as_ref().unwrap()[0].id, "c2");
+        assert_eq!(tail[4].role, skarn_ai::Role::Tool);
+        assert_eq!(tail[4].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(tail[4].content, "clean working tree");
+        assert_eq!(tail[5].role, skarn_ai::Role::User);
+        assert_eq!(tail[5].content, "continue");
+
+        // On-disk transcript has zero duplicate tool records.
+        let store = AgentSessionStore::new(tmp_ws.path());
+        let entries = store.load_transcript(session_id.as_str()).unwrap().entries;
+        let call_count = entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::ToolCalls { .. }))
+            .count();
+        let result_count = entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Tool { .. }))
+            .count();
+        assert_eq!(call_count, 2);
+        assert_eq!(result_count, 2);
+
+        // Verify disk-loaded orphan tool call before `continue` is sanitized out.
+        let mut inner = engine.inner.lock().unwrap();
+        let session = inner.sessions.get_mut(&session_id).unwrap();
+        let mut orphan_msg = ChatMessage::assistant("");
+        orphan_msg.tool_calls = Some(vec![skarn_ai::ToolCall {
+            id: "c_orphan".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }]);
+        session.messages.push(stored_message(&orphan_msg, 1));
+        push_message(
+            session,
+            fresh_message_id(),
+            MessageRole::User,
+            "continue again".into(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        let cleaned = conversation_tail_for_turn(session);
+        assert!(!cleaned.iter().any(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|c| c.id == "c_orphan"))
+        }));
     }
 }

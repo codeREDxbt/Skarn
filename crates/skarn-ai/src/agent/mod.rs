@@ -66,10 +66,10 @@ pub use subagent_turn::{
 };
 pub use tools::bash::{classify_bash_command, BashAbortHandle, BashClassification};
 pub use turn::{
-    run_agent_turn, spawn_agent_turn, AgentEvent, AgentSummary, AgentTurn, AgentTurnReport,
-    AgentTurnState, ChatStream, ClientChatStream, CompactionConfig, RouterToolRunner, ToolRunner,
-    TurnCaps, TurnDecision, TurnEnd, TurnInput, DEFAULT_QUESTION_TIMEOUT_SECS, DENIED_MESSAGE,
-    QUESTION_AUTO_CONTINUE_MESSAGE,
+    run_agent_turn, sanitize_tool_call_pairs, spawn_agent_turn, AgentEvent, AgentSummary,
+    AgentTurn, AgentTurnReport, AgentTurnState, ChatStream, ClientChatStream, CompactionConfig,
+    RouterToolRunner, ToolRunner, TurnCaps, TurnDecision, TurnEnd, TurnInput,
+    DEFAULT_QUESTION_TIMEOUT_SECS, DENIED_MESSAGE, QUESTION_AUTO_CONTINUE_MESSAGE,
 };
 
 use serde::{Deserialize, Serialize};
