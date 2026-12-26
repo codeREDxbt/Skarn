@@ -19,7 +19,7 @@ Once code signing via SignPath is active:
 
 ## Scope of Signed Artifacts
 
-Once enabled, only official CI-built release artifacts produced from `https://github.com/codeREDxbt/skarn` will be submitted for signing:
+Once enabled, only official CI-built release artifacts produced from `https://github.com/codeREDxbt/Skarn` will be submitted for signing:
 
 - `Skarn.exe` (packaged from the `skarn-gpui` release build)
 - `Skarn-Setup-<version>.exe` (Inno Setup installer)
@@ -40,7 +40,7 @@ Signing requirements:
 
 Every signing request requires **manual approval**. Before approving, the approver verifies:
 
-1. Source repository matches `https://github.com/codeREDxbt/skarn`.
+1. Source repository matches `https://github.com/codeREDxbt/Skarn`.
 2. Originating GitHub Actions workflow run is `.github/workflows/release.yml`.
 3. Git tag is an expected annotated `v*` release tag matching the release version.
 4. Target commit SHA is on `main` and matches the intended release commit.
@@ -58,7 +58,7 @@ Skarn initiates outbound network connections **only** when explicitly requested 
 
 1. **AI model providers:** User-configured BYOK API endpoints or local inference servers selected for a session. Enabling workspace `local-only` mode blocks outbound cloud inference at the orchestrator boundary.
 2. **User-triggered tools and URLs:** Explicit user-initiated `git`, LSP, MCP, or workflow commands, and URLs opened on demand in the lazy Live Browser.
-3. **GitHub Releases updates (future, currently disabled):** Checking for and downloading signed releases from `https://github.com/codeREDxbt/skarn` only after Authenticode signing and in-app updates (`UPDATES_ENABLED`) are enabled.
+3. **GitHub Releases updates (future, currently disabled):** Checking for and downloading signed releases from `https://github.com/codeREDxbt/Skarn` only after Authenticode signing and in-app updates (`UPDATES_ENABLED`) are enabled.
 
 ## Reporting Security Issues or Certificate Misuse
 
