@@ -2726,7 +2726,11 @@ impl SkarnRuntime {
     /// `snapshot_sequence`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_settings_path(settings_path: PathBuf) -> Self {
-        Self::from_settings_path_with_key(settings_path, None, ApiKeySource::Keyring)
+        Self::from_settings_path_with_key(
+            settings_path,
+            None,
+            ApiKeySource::Mutable(Arc::new(Mutex::new(Ok(None)))),
+        )
     }
 
     pub fn from_settings_path_with_fallback(

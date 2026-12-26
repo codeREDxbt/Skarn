@@ -7987,20 +7987,41 @@ mod tests {
         ));
         let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
         bridge.update(cx, |b, _| {
-            b.recent_workspaces = vec![
-                "E:/Projects/Skarn".to_string(),
-                r"e:\projects\skarn".to_string(),
-                r"\\?\E:\Projects\Skarn\".to_string(),
-                "E:/Projects/Other".to_string(),
-            ];
-            let entries = b.recent_workspace_entries();
-            assert_eq!(
-                entries.len(),
-                2,
-                "Windows case/slash/verbatim variants must collapse to 1 entry: {entries:?}"
-            );
-            assert_eq!(entries[0].name, "Skarn");
-            assert_eq!(entries[1].name, "Other");
+            #[cfg(windows)]
+            {
+                b.recent_workspaces = vec![
+                    "E:/Projects/Skarn".to_string(),
+                    r"e:\projects\skarn".to_string(),
+                    r"\\?\E:\Projects\Skarn\".to_string(),
+                    "E:/Projects/Other".to_string(),
+                ];
+                let entries = b.recent_workspace_entries();
+                assert_eq!(
+                    entries.len(),
+                    2,
+                    "Windows case/slash/verbatim variants must collapse to 1 entry: {entries:?}"
+                );
+                assert_eq!(entries[0].name, "Skarn");
+                assert_eq!(entries[1].name, "Other");
+            }
+            #[cfg(not(windows))]
+            {
+                b.recent_workspaces = vec![
+                    "/home/dev/Skarn".to_string(),
+                    "/home/dev//Skarn/".to_string(),
+                    "/home/dev/skarn".to_string(),
+                    "/home/dev/Other".to_string(),
+                ];
+                let entries = b.recent_workspace_entries();
+                assert_eq!(
+                    entries.len(),
+                    3,
+                    "POSIX paths must collapse redundant slashes while preserving case sensitivity: {entries:?}"
+                );
+                assert_eq!(entries[0].name, "Skarn");
+                assert_eq!(entries[1].name, "skarn");
+                assert_eq!(entries[2].name, "Other");
+            }
 
             // Context meter must never render `0 / 0k` or `0%` when empty or limit unknown.
             let unknown_metrics = crate::runtime_bridge::compute_context_metrics(None, None, false);
