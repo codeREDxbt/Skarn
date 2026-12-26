@@ -16,23 +16,26 @@
 
 Skarn is a **100% pure-Rust, native GPUI** desktop coding-agent workstation built for speed, tactile restraint, and deterministic control. File mutations, shell commands, and model handoffs flow through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and dual peer surfaces (`AgentsWindow` + `EditorWindow`) without an Electron or WebView2 runtime tax.
 
-- **~80 MB idle RAM** and a **~10.8 MB Windows installer** (no Chromium / WebView2 bootstrapper)
+- **~80 MB idle RAM** and a **~10.97 MB Windows installer** (no Chromium / WebView2 bootstrapper)
 - **Studio v3 Craft mineral themes** (`Basalt Dark`, `Alabaster Daylight`, `Cordierite Galaxy`) with bundled `Schibsted Grotesk` and `CommitMono` (`tabular-nums`) typography
 - **Per-block virtualized streaming** with non-hijacking sticky scroll and native GPUI **Cleavage Shear** monolith activity indicator
 - **Workspace HUD** with active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
 - **Multi-block native text selection** across streamed prose, diffs, and code blocks
 - **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY terminal and built-in `git2` workbench
 
-*Current release line: `v0.1.1` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
+*Current release line: `v0.1.2` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
 
 ---
 
-## Screenshot
+## Screenshots
 
-<!-- Drop a fresh Basalt Dark screenshot at docs/assets/skarn-basalt-dark.png and uncomment before tagging v0.1.1.
-![Skarn — Basalt Dark](docs/assets/skarn-basalt-dark.png)
--->
-> Screenshot slot: add a fresh **Basalt Dark** capture at `docs/assets/skarn-basalt-dark.png` (and uncomment the image line above) before tagging `v0.1.1`.
+### Agents Window — Basalt Dark
+
+![Skarn Agents — Basalt Dark](docs/assets/skarn-basalt-dark.png)
+
+### Code Editor & Docked Agents — Basalt Dark
+
+![Skarn Code Editor — Basalt Dark](docs/assets/skarn-basalt-dark-editor.png)
 
 ---
 
@@ -43,7 +46,7 @@ Download `Skarn-Setup-<version>.exe` and its companion `.sha256` checksum from t
 Verify the downloaded installer with PowerShell before running it:
 
 ```powershell
-$installer = ".\Skarn-Setup-0.1.1.exe"
+$installer = ".\Skarn-Setup-0.1.2.exe"
 $expected  = (Get-Content "$installer.sha256" -Raw).Trim().Split()[0].ToUpper()
 $actual    = (Get-FileHash $installer -Algorithm SHA256).Hash.ToUpper()
 
