@@ -119,6 +119,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, Conventional Comm
 
 ---
 
+## Code signing policy
+
+Skarn's application to the SignPath Foundation for free open-source Windows Authenticode code signing is currently **pending**. Until signing is enabled, Windows installers are unsigned (verify them via the published `.sha256` checksums above) and automatic in-app updates remain disabled (`UPDATES_ENABLED = false`).
+
+See [CODE_SIGNING.md](CODE_SIGNING.md) for the full code-signing policy, artifact scope, team roles, privacy/network disclosure, and reporting process.
+
 ## Privacy & License
 
 Provider API keys live exclusively in Windows Credential Manager (`skarn-ide`) and are scrubbed from logs, transcripts, and telemetry events. Workspace `local-only` mode blocks outbound cloud inference at the orchestrator boundary.
