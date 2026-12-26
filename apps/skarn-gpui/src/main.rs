@@ -19,6 +19,7 @@ mod runtime_bridge;
 mod settings_modal;
 mod sidebar;
 mod sound;
+mod stream_pacer;
 mod terminal_pane;
 mod theme;
 mod titlebar;
@@ -54,6 +55,7 @@ use theme::{tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_SM};
 use titlebar::TitlebarView;
 use toasts::render_toast_stack;
 use transcript::TranscriptView;
+use ui::motion::{FrameTickClock, SpringConfig, SpringValue, FRAME_BUDGET_120HZ_MS};
 use ui::{
     icon, ButtonVariant, CalloutTone, StudioAssetSource, StudioButton, StudioCallout, StudioIcon,
 };
@@ -298,6 +300,9 @@ pub struct AgentsWindow {
     command_palette: Entity<CommandPaletteModal>,
     was_settings_open: bool,
     last_observer_key: u64,
+    sidebar_width_spring: SpringValue,
+    sidebar_spring_initialized: bool,
+    shell_motion_clock: FrameTickClock,
     focus_handle: FocusHandle,
 }
 
@@ -334,6 +339,7 @@ impl AgentsWindow {
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         let initial_observer_key = bridge.read(cx).agents_window_observer_key();
+        let initial_sidebar_open = bridge.read(cx).sidebar_open;
         cx.observe(&bridge, |this, bridge, cx| {
             let (key, settings_open) =
                 bridge.read_with(cx, |b, _| (b.agents_window_observer_key(), b.settings_open));
@@ -364,6 +370,16 @@ impl AgentsWindow {
             command_palette,
             was_settings_open: false,
             last_observer_key: initial_observer_key,
+            sidebar_width_spring: SpringValue::new(
+                if initial_sidebar_open {
+                    theme::SIDEBAR_WIDTH_PX
+                } else {
+                    0.0
+                },
+                SpringConfig::PANEL,
+            ),
+            sidebar_spring_initialized: false,
+            shell_motion_clock: FrameTickClock::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -842,6 +858,8 @@ impl Render for AgentsWindow {
             settings_open,
             quick_open_visible,
             command_palette_open,
+            frame_hud_visible,
+            telemetry,
             last_error,
             toast_items,
             lightbox_image,
@@ -855,11 +873,106 @@ impl Render for AgentsWindow {
                 b.settings_open,
                 b.quick_open_visible,
                 b.command_palette_open,
+                b.frame_timing_hud_visible,
+                b.frame_telemetry.clone(),
                 b.last_error.clone(),
                 b.toasts.items().to_vec(),
                 b.lightbox_image.clone(),
             )
         });
+        let reduce_motion = cx.reduce_motion();
+        let target_sidebar_w = if sidebar_open {
+            theme::SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        if !self.sidebar_spring_initialized || reduce_motion {
+            self.sidebar_width_spring.snap_to(target_sidebar_w);
+            self.sidebar_spring_initialized = true;
+        } else {
+            self.sidebar_width_spring
+                .set_target(target_sidebar_w, false);
+        }
+        let sidebar_dt = self.shell_motion_clock.tick(cx.background_executor());
+        let sidebar_anim_active = if sidebar_dt > 0.0 {
+            self.sidebar_width_spring.step_dt(sidebar_dt)
+        } else {
+            !self.sidebar_width_spring.is_settled()
+        };
+        let sidebar_display_w = self
+            .sidebar_width_spring
+            .value
+            .clamp(0.0, theme::SIDEBAR_WIDTH_PX);
+        let show_sidebar = sidebar_open || sidebar_display_w > 0.5;
+        self.bridge
+            .read(cx)
+            .set_live_sidebar_width_px(if show_sidebar { sidebar_display_w } else { 0.0 });
+        self.sidebar.update(cx, |s, _| {
+            s.set_animated_width(if sidebar_anim_active || !sidebar_open {
+                Some(sidebar_display_w)
+            } else {
+                None
+            });
+        });
+        telemetry.set_shell_active(usize::from(sidebar_anim_active));
+        if sidebar_anim_active {
+            window.request_animation_frame();
+        } else {
+            self.shell_motion_clock.reset();
+        }
+        let frame_hud_el = if frame_hud_visible {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let epoch = *EPOCH.get_or_init(std::time::Instant::now);
+            telemetry.record_frame_secs(epoch.elapsed().as_secs_f64());
+            let snap = telemetry.snapshot();
+            let budget_color = if snap.p99_ms <= FRAME_BUDGET_120HZ_MS {
+                t.ok
+            } else if snap.p99_ms <= FRAME_BUDGET_120HZ_MS * 2.0 {
+                t.warn
+            } else {
+                t.err
+            };
+            let idle_label = if snap.active_animations == 0 {
+                "0 idle".to_string()
+            } else {
+                format!("{} active", snap.active_animations)
+            };
+            Some(
+                div()
+                    .id("frame-timing-hud")
+                    .debug_selector(|| "frame-timing-hud".to_string())
+                    .absolute()
+                    .top(px(theme::TITLEBAR_HEIGHT_PX + 8.0))
+                    .right(px(12.0))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(theme::RADIUS_PILL))
+                    .bg(t.surface_floating)
+                    .border_1()
+                    .border_color(budget_color.alpha(0.65))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .font_family(FONT_MONO)
+                    .font_features(tabular_nums())
+                    .text_size(px(10.0))
+                    .text_color(t.ink_secondary)
+                    .occlude()
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(theme::RADIUS_PILL))
+                            .bg(budget_color),
+                    )
+                    .child(format!(
+                        "avg {:.2}ms · p99 {:.2}ms · {idle_label}",
+                        snap.avg_ms, snap.p99_ms
+                    )),
+            )
+        } else {
+            None
+        };
         if self.was_settings_open && !settings_open {
             self.composer.update(cx, |c, cx| c.focus(window, cx));
         }
@@ -943,7 +1056,7 @@ impl Render for AgentsWindow {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(sidebar_open, |row| row.child(self.sidebar.clone()))
+                    .when(show_sidebar, |row| row.child(self.sidebar.clone()))
                     .child(
                         div()
                             .id("agents-chat-drop-surface")
@@ -985,6 +1098,7 @@ impl Render for AgentsWindow {
                 root.child(self.command_palette.clone())
             })
             .when_some(toast_layer, |root, el| root.child(el))
+            .when_some(frame_hud_el, |root, el| root.child(el))
     }
 }
 
@@ -2336,6 +2450,14 @@ mod tests {
         });
     }
 
+    fn settle_animations(vcx: &mut VisualTestContext) {
+        for _ in 0..24 {
+            vcx.background_executor
+                .advance_clock(std::time::Duration::from_millis(16));
+            draw_frame(vcx);
+        }
+    }
+
     fn dispatch_wheel(vcx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, dy: f32) {
         vcx.simulate_event(gpui::ScrollEvent {
             position,
@@ -2692,8 +2814,7 @@ mod tests {
             .debug_bounds("inspector-expand-btn")
             .expect("inspector-expand-btn bounds");
         vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let expanded_inspector = vcx
             .debug_bounds("agents-right-inspector")
@@ -2730,8 +2851,7 @@ mod tests {
             .debug_bounds("inspector-expand-btn")
             .expect("restore btn bounds");
         vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let restored_inspector = vcx
             .debug_bounds("agents-right-inspector")
@@ -2759,8 +2879,7 @@ mod tests {
             .debug_bounds("inspector-expand-btn")
             .expect("expand btn with sidebar");
         vcx.simulate_click(expand_btn_sb.center(), gpui::Modifiers::none());
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let sb_expanded_chat = vcx
             .debug_bounds("agents-chat-drop-surface")
@@ -2908,7 +3027,7 @@ mod tests {
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| b.toggle_inspector_expanded(cx));
         });
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
         assert!(bridge.read_with(&vcx, |b, _| b.inspector_expanded));
         let handle3 = vcx
             .debug_bounds("inspector-resize-handle")
@@ -2988,7 +3107,7 @@ mod tests {
             modifiers: gpui::Modifiers::none(),
             click_count: 2,
         });
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
         let reset_insp = vcx
             .debug_bounds("agents-right-inspector")
             .expect("reset inspector bounds");

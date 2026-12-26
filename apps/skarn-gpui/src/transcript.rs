@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    actions, div, img, list, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity,
-    FocusHandle, FollowMode, FontWeight, KeyBinding, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, SharedString,
-    Task, Window,
+    actions, canvas, div, img, list, prelude::*, px, radians, AnyElement, App, ClipboardItem,
+    Context, DispatchPhase, Entity, FocusHandle, FollowMode, FontWeight, KeyBinding, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    Render, ScrollDelta, ScrollEvent, SharedString, Task, Transformation, Window,
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
@@ -30,11 +30,12 @@ use skarn_protocol::{
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
 use crate::image_preview_window::{open_image_preview_window, PreviewImageData};
 use crate::markdown::{
-    clamp_to_char_boundary, extract_markdown_blocks_plain_text, point_distance_px,
-    render_cached_markdown_blocks, render_single_cached_markdown_block, split_top_level_blocks,
-    unclosed_code_fence_marker, MarkdownBlockCache, MarkdownRenderOptions, OpenFileChipCallback,
-    ResolveFileChipCallback, RunCodeCallback, SelectableBlockGeometry, SelectableBlockRegistry,
-    SelectableText, SelectionContext, ToggleWrapCallback, SELECTION_DRAG_THRESHOLD_PX,
+    clamp_to_char_boundary, estimate_rendered_block_byte_len, extract_markdown_blocks_plain_text,
+    point_distance_px, render_cached_markdown_blocks, render_single_cached_markdown_block,
+    split_top_level_blocks, unclosed_code_fence_marker, MarkdownBlockCache, MarkdownRenderOptions,
+    OpenFileChipCallback, ResolveFileChipCallback, RunCodeCallback, SelectableBlockGeometry,
+    SelectableBlockRegistry, SelectableText, SelectionContext, TailFadeContext, ToggleWrapCallback,
+    SELECTION_DRAG_THRESHOLD_PX,
 };
 use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
@@ -43,10 +44,12 @@ use crate::runtime_bridge::{
     ComposerWorkMode, FilePreviewMode, PlanCardData, RuntimeBridge, SettingsTab, SubagentCardState,
     ToolWorkItem, TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
 };
+use crate::stream_pacer::StreamPacer;
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
     RADIUS_SM,
 };
+use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
     MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
@@ -315,6 +318,16 @@ pub struct TranscriptView {
     selectable_registry: SelectableBlockRegistry,
     on_search_dismiss: Option<SearchDismissCallback>,
     context_menu: Option<Entity<StudioContextMenu>>,
+    tail_pacer: StreamPacer,
+    active_tail_block_id: Option<String>,
+    thinking_pacer: StreamPacer,
+    active_thinking_turn_id: Option<String>,
+    wheel_scroll_spring: SpringValue,
+    last_wheel_applied: f32,
+    wheel_pending_tail_reengage: bool,
+    tool_group_springs: HashMap<String, SpringValue>,
+    motion_clock: FrameTickClock,
+    motion_reduce: bool,
     _copy_reset_task: Task<()>,
 }
 
@@ -500,6 +513,16 @@ impl TranscriptView {
             selectable_registry: SelectableBlockRegistry::new(),
             on_search_dismiss,
             context_menu: None,
+            tail_pacer: StreamPacer::new_markdown(),
+            active_tail_block_id: None,
+            thinking_pacer: StreamPacer::new_plain(),
+            active_thinking_turn_id: None,
+            wheel_scroll_spring: SpringValue::new(0.0, SpringConfig::SCROLL),
+            last_wheel_applied: 0.0,
+            wheel_pending_tail_reengage: false,
+            tool_group_springs: HashMap::new(),
+            motion_clock: FrameTickClock::new(),
+            motion_reduce: false,
             _copy_reset_task: Task::ready(()),
         };
         view.sync_list_state(false, cx);
@@ -1778,15 +1801,250 @@ impl TranscriptView {
     }
 
     fn toggle_tool_group(&mut self, turn_id: &str, group_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_tool_groups.remove(&group_id) {
-            self.expanded_tool_groups.insert(group_id);
-        }
+        let expanding = if self.expanded_tool_groups.remove(&group_id) {
+            false
+        } else {
+            self.expanded_tool_groups.insert(group_id.clone());
+            true
+        };
+        let reduce_motion = cx.reduce_motion();
+        let entry = self.tool_group_springs.entry(group_id).or_insert_with(|| {
+            SpringValue::new(if expanding { 0.0 } else { 1.0 }, SpringConfig::SNAPPY)
+        });
+        entry.set_target(if expanding { 1.0 } else { 0.0 }, reduce_motion);
         if let Some(work_idx) = self.cached_items.iter().position(
             |it| matches!(it, TranscriptItem::AssistantWork { turn_id: tid, .. } if tid == turn_id),
         ) {
             self.splice_preserving_scroll(work_idx..work_idx + 1, 1);
         }
         cx.notify();
+    }
+
+    fn push_wheel_impulse(&mut self, delta_down_px: f32, cx: &mut Context<Self>) {
+        if !delta_down_px.is_finite() || delta_down_px.abs() < 0.1 {
+            return;
+        }
+        if delta_down_px < 0.0 {
+            self.last_scroll_was_down.set(false);
+            self.wheel_pending_tail_reengage = false;
+            if self.live_follow {
+                self.live_follow = false;
+                self.list_state.set_follow_mode(FollowMode::Normal);
+            }
+        } else {
+            self.last_scroll_was_down.set(true);
+            self.wheel_pending_tail_reengage = true;
+        }
+
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
+        let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
+        let remaining = self.wheel_scroll_spring.target - self.last_wheel_applied;
+        let clamped_total = (cur_y + remaining + delta_down_px).clamp(0.0, max_y);
+        let next_remaining = clamped_total - cur_y;
+        self.wheel_scroll_spring.target = self.last_wheel_applied + next_remaining;
+        let _ = self.motion_clock.tick(cx.background_executor());
+        // Do NOT call `window.request_animation_frame()` inside a mouse event listener:
+        // GPUI 0.3.0 requires `current_view()` during render/layout/prepaint/paint.
+        // `cx.notify()` triggers `render()` -> `advance_motion()`, which schedules the frame.
+        cx.notify();
+    }
+
+    fn advance_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reduce_motion = cx.reduce_motion();
+        self.motion_reduce = reduce_motion;
+        let dt_secs = self.motion_clock.tick(cx.background_executor());
+
+        // 1. Sync & advance active streaming tail block pacer.
+        let tail_info = self.cached_items.last().and_then(|item| match item {
+            TranscriptItem::AssistantBlock {
+                id,
+                raw_markdown,
+                is_streaming_tail: true,
+                turn_finished: false,
+                ..
+            } => Some((id.clone(), raw_markdown.clone())),
+            _ => None,
+        });
+        let tail_active = if let Some((id, raw)) = tail_info {
+            if self.active_tail_block_id.as_deref() != Some(id.as_str()) {
+                self.tail_pacer
+                    .reset_for_new_block(&raw, true, reduce_motion);
+                self.active_tail_block_id = Some(id);
+            } else {
+                self.tail_pacer.sync_target(&raw, true, reduce_motion);
+            }
+            if reduce_motion {
+                false
+            } else if dt_secs > 0.0 {
+                self.tail_pacer.step_dt(&raw, dt_secs)
+            } else {
+                !self.tail_pacer.is_settled()
+            }
+        } else {
+            self.active_tail_block_id = None;
+            self.tail_pacer.flush(0);
+            false
+        };
+
+        // 2. Sync & advance bounded expanded live thinking card pacer.
+        let think_info = self.cached_items.iter().rev().find_map(|item| match item {
+            TranscriptItem::AssistantWork { turn_id, work, .. }
+                if work.is_streaming
+                    && !work.has_visible_prose
+                    && !work.thought.trim().is_empty()
+                    && self
+                        .live_thinking_modes
+                        .get(turn_id)
+                        .copied()
+                        .unwrap_or_default()
+                        == LiveThinkingMode::ExpandedSteps =>
+            {
+                Some((turn_id.clone(), work.thought.clone()))
+            }
+            _ => None,
+        });
+        let think_active = if let Some((tid, thought)) = think_info {
+            if self.active_thinking_turn_id.as_deref() != Some(tid.as_str()) {
+                self.thinking_pacer
+                    .reset_for_new_block(&thought, true, reduce_motion);
+                self.active_thinking_turn_id = Some(tid);
+            } else {
+                self.thinking_pacer
+                    .sync_target(&thought, true, reduce_motion);
+            }
+            if reduce_motion {
+                false
+            } else if dt_secs > 0.0 {
+                self.thinking_pacer.step_dt(&thought, dt_secs)
+            } else {
+                !self.thinking_pacer.is_settled()
+            }
+        } else {
+            self.active_thinking_turn_id = None;
+            self.thinking_pacer.flush(0);
+            false
+        };
+
+        // 3. Advance discrete mouse-wheel spring safely outside `scroll_handler`.
+        let wheel_active = if reduce_motion {
+            self.wheel_scroll_spring.snap_to(0.0);
+            self.last_wheel_applied = 0.0;
+            self.wheel_pending_tail_reengage = false;
+            false
+        } else if !self.wheel_scroll_spring.is_settled() {
+            let running = if dt_secs > 0.0 {
+                self.wheel_scroll_spring.step_dt(dt_secs)
+            } else {
+                true
+            };
+            let desired_delta = self.wheel_scroll_spring.value - self.last_wheel_applied;
+            if desired_delta.abs() > 0.01 {
+                let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
+                let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
+                let clamped_next = (cur_y + desired_delta).clamp(0.0, max_y);
+                let actual_delta = clamped_next - cur_y;
+                if actual_delta.abs() > 0.01 {
+                    self.list_state.scroll_by(px(actual_delta));
+                    self.last_wheel_applied += actual_delta;
+                }
+                if (clamped_next <= 0.01 && desired_delta < 0.0)
+                    || (max_y - clamped_next <= 0.5 && desired_delta > 0.0)
+                {
+                    self.wheel_scroll_spring.snap_to(0.0);
+                    self.last_wheel_applied = 0.0;
+                    if desired_delta > 0.0 && self.wheel_pending_tail_reengage && !self.live_follow
+                    {
+                        self.wheel_pending_tail_reengage = false;
+                        self.live_follow = true;
+                        self.list_state.set_follow_mode(FollowMode::Tail);
+                    }
+                    false
+                } else if !running {
+                    self.wheel_scroll_spring.snap_to(0.0);
+                    self.last_wheel_applied = 0.0;
+                    if self.wheel_pending_tail_reengage
+                        && !self.live_follow
+                        && self.distance_from_bottom() <= 24.0
+                    {
+                        self.wheel_pending_tail_reengage = false;
+                        self.live_follow = true;
+                        self.list_state.set_follow_mode(FollowMode::Tail);
+                    }
+                    false
+                } else {
+                    true
+                }
+            } else {
+                running
+            }
+        } else {
+            self.wheel_scroll_spring.snap_to(0.0);
+            self.last_wheel_applied = 0.0;
+            false
+        };
+
+        // 4. Advance grouped transcript tool row chevron/opacity springs.
+        let mut group_active_count = 0usize;
+        for (gid, spring) in self.tool_group_springs.iter_mut() {
+            let tgt = if self.expanded_tool_groups.contains(gid) {
+                1.0
+            } else {
+                0.0
+            };
+            spring.set_target(tgt, reduce_motion);
+            if dt_secs > 0.0 {
+                if spring.step_dt(dt_secs) {
+                    group_active_count += 1;
+                }
+            } else if !spring.is_settled() {
+                group_active_count += 1;
+            }
+        }
+
+        let active_count = usize::from(tail_active)
+            + usize::from(think_active)
+            + usize::from(wheel_active)
+            + group_active_count;
+        self.bridge
+            .read(cx)
+            .frame_telemetry
+            .set_transcript_active(active_count);
+        if active_count > 0 {
+            window.request_animation_frame();
+        } else {
+            self.motion_clock.reset();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_animation_count(&self) -> usize {
+        usize::from(!self.tail_pacer.is_settled())
+            + usize::from(!self.thinking_pacer.is_settled())
+            + usize::from(!self.wheel_scroll_spring.is_settled())
+            + self
+                .tool_group_springs
+                .values()
+                .filter(|s| !s.is_settled())
+                .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tail_pacer_snapshot(&self) -> (usize, usize, bool, usize) {
+        (
+            self.tail_pacer.revealed_byte_len(),
+            self.tail_pacer.target_byte_len(),
+            self.tail_pacer.is_settled(),
+            self.tail_pacer.active_rendered_fade_alphas().len(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wheel_spring_snapshot(&self) -> (f32, f32, bool) {
+        (
+            self.wheel_scroll_spring.value,
+            self.wheel_scroll_spring.target,
+            self.wheel_scroll_spring.is_settled(),
+        )
     }
 
     fn set_confirming_undo_turn(
@@ -1938,6 +2196,14 @@ impl TranscriptView {
             self.is_dragging_selection = false;
             self.drag_origin = None;
             self.shared_is_dragging.set(false);
+            self.active_tail_block_id = None;
+            self.tail_pacer.flush(0);
+            self.active_thinking_turn_id = None;
+            self.thinking_pacer.flush(0);
+            self.wheel_scroll_spring.snap_to(0.0);
+            self.last_wheel_applied = 0.0;
+            self.wheel_pending_tail_reengage = false;
+            self.tool_group_springs.clear();
             self.list_state.reset(new_count);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.last_session_id = sid;
@@ -2402,15 +2668,22 @@ impl TranscriptView {
         let selector_id = turn_id.clone();
         let label = work.collapsed_label();
 
-        let paragraphs: Vec<String> = work
-            .thought
+        let visible_thought = if work.is_streaming
+            && !self.motion_reduce
+            && self.active_thinking_turn_id.as_deref() == Some(turn_id.as_str())
+        {
+            self.thinking_pacer.revealed_slice(&work.thought)
+        } else {
+            work.thought.as_str()
+        };
+        let paragraphs: Vec<String> = visible_thought
             .split("\n\n")
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(|p| p.to_string())
             .collect();
         let body_paragraphs = if paragraphs.is_empty() {
-            vec![work.thought.trim().to_string()]
+            vec![visible_thought.trim().to_string()]
         } else {
             paragraphs
         };
@@ -2712,6 +2985,11 @@ impl TranscriptView {
     ) -> AnyElement {
         let group_id = format!("{turn_id}-g{group_ix}");
         let is_expanded = self.expanded_tool_groups.contains(&group_id);
+        let group_progress = self
+            .tool_group_springs
+            .get(&group_id)
+            .map(|s| s.value.clamp(0.0, 1.0))
+            .unwrap_or(if is_expanded { 1.0 } else { 0.0 });
         let toggle_turn_id = turn_id.to_string();
         let toggle_group_id = group_id.clone();
         let selector_group_id = group_id.clone();
@@ -2760,15 +3038,12 @@ impl TranscriptView {
                             .gap(px(6.0))
                             .min_w_0()
                             .flex_1()
-                            .child(icon(
-                                if is_expanded {
-                                    StudioIcon::ChevronDown
-                                } else {
-                                    StudioIcon::ChevronRight
-                                },
-                                11.0,
-                                t.ink_muted,
-                            ))
+                            .child(
+                                icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)
+                                    .with_transformation(Transformation::rotate(radians(
+                                        group_progress * std::f32::consts::FRAC_PI_2,
+                                    ))),
+                            )
                             .child(icon(
                                 if is_edit_group {
                                     StudioIcon::Diff
@@ -2819,6 +3094,9 @@ impl TranscriptView {
             .when(is_expanded, |el| {
                 el.child(
                     div()
+                        .relative()
+                        .top(px(3.0 * (1.0 - group_progress)))
+                        .opacity(group_progress)
                         .p(px(6.0))
                         .border_t_1()
                         .border_color(t.grid_minor)
@@ -4348,6 +4626,8 @@ impl TranscriptView {
                 block_index,
                 raw_markdown,
                 is_unclosed_fence,
+                is_streaming_tail,
+                turn_finished,
                 ..
             } => {
                 let block_turn_id = turn_id.clone();
@@ -4504,10 +4784,29 @@ impl TranscriptView {
                         },
                     );
 
-                let cached_block =
-                    self.md_cache
-                        .parse_single_block(raw_markdown, *is_unclosed_fence, t);
+                let use_pacer = *is_streaming_tail
+                    && !*turn_finished
+                    && !self.motion_reduce
+                    && self.active_tail_block_id.as_deref() == Some(id.as_str());
+                let (cached_block, fade_spans) = if use_pacer {
+                    let revealed_md = self.tail_pacer.revealed_slice(raw_markdown);
+                    let revealed_unclosed = unclosed_code_fence_marker(revealed_md).is_some();
+                    let block = self
+                        .md_cache
+                        .parse_single_block(revealed_md, revealed_unclosed, t);
+                    let rendered_len = estimate_rendered_block_byte_len(&block.blocks);
+                    self.tail_pacer.record_rendered_len(rendered_len);
+                    let fades = self.tail_pacer.active_rendered_fade_alphas();
+                    (block, fades)
+                } else {
+                    (
+                        self.md_cache
+                            .parse_single_block(raw_markdown, *is_unclosed_fence, t),
+                        Vec::new(),
+                    )
+                };
                 let sel_ctx = self.make_selection_context(idx, t);
+                let tail_fade = (!fade_spans.is_empty()).then(|| TailFadeContext::new(&fade_spans));
                 let opts = MarkdownRenderOptions {
                     copied_key: self.copied_key.as_deref(),
                     wrapped_keys: Some(&self.wrapped_code_blocks),
@@ -4518,6 +4817,7 @@ impl TranscriptView {
                     resolve_file_path: Some(&resolve_file_path),
                     on_open_file: Some(&on_open_file),
                     selection: Some(&sel_ctx),
+                    tail_fade,
                 };
                 let clicked_block_md = raw_markdown.clone();
                 let scope_id = format!("{id}-blk-{block_index}");
@@ -4984,6 +5284,7 @@ impl TranscriptView {
                             resolve_file_path: Some(&resolve_file_path),
                             on_open_file: Some(&on_open_file),
                             selection: Some(&sel_ctx),
+                            tail_fade: None,
                         };
                         el.child(render_cached_markdown_blocks(id, &cached_blocks, t, &opts))
                     })
@@ -5218,11 +5519,12 @@ impl TranscriptView {
 }
 
 impl Render for TranscriptView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.render_count += 1;
         }
+        self.advance_motion(window, cx);
         let t = self.theme(cx);
         let (_, mode, items) = self.current_items(cx);
         let has_provider = self.bridge.read(cx).has_configured_provider();
@@ -5383,6 +5685,7 @@ impl Render for TranscriptView {
             }))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -5401,6 +5704,54 @@ impl Render for TranscriptView {
                         .min_h_0()
                         .w_full(),
                     )
+                    // Discrete mouse-wheel (`ScrollDelta::Lines`) smoothing interceptor.
+                    // Painted immediately after `list(...)` so in reverse Bubble order it runs
+                    // BEFORE `list`'s own scroll handler, while running AFTER overlays/receipts
+                    // painted later. Trackpad `ScrollDelta::Pixels` gestures pass straight through.
+                    .child({
+                        let weak_wheel = cx.weak_entity();
+                        let think_scroll = self.expanded_thinking_scroll.clone();
+                        canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                            },
+                            move |_bounds, hitbox, window, _cx| {
+                                let weak = weak_wheel.clone();
+                                let think_scroll = think_scroll.clone();
+                                window.on_mouse_event(
+                                    move |ev: &ScrollEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Bubble
+                                            || !hitbox.should_handle_scroll(window)
+                                            || cx.reduce_motion()
+                                            || ev.modifiers.control
+                                            || ev.modifiers.platform
+                                        {
+                                            return;
+                                        }
+                                        let ScrollDelta::Lines(pt) = ev.delta else {
+                                            return;
+                                        };
+                                        if pt.y.abs() <= f32::EPSILON || pt.x.abs() > pt.y.abs() {
+                                            return;
+                                        }
+                                        if f32::from(think_scroll.max_offset().y) > 0.5
+                                            && think_scroll.bounds().contains(&ev.position)
+                                        {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        let impulse_down_px = -pt.y * 20.0;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.push_wheel_impulse(impulse_down_px, cx);
+                                        });
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                    })
                     .when(!answered_receipts.is_empty(), |col| {
                         col.child(
                             div()
@@ -9834,5 +10185,383 @@ Final paragraph start";
             vcx.debug_bounds("turn-checkpoint-undo-t_mut").is_none(),
             "Undo must be hidden once a later checkpoint modifies the same file"
         );
+    }
+
+    #[gpui::test]
+    async fn streaming_tail_pacer_and_alpha_fade_preserve_tail_follow_and_settle_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_pacer_stream").expect("sid");
+        let req = RequestId::new("req_pacer_stream").expect("req");
+        let turn = TurnId::new("t_pacer_stream").expect("turn");
+        let msg = MessageId::new("m_pacer_stream").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Pacer test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_pacer").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Stream smoothly please".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: ev_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+        let make_done = |ev_seq: u64, full_text: &str| RuntimeEvent::Protocol {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    model_id: Some("test/model".into()),
+                    text: full_text.to_string(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                }),
+            },
+        };
+
+        let sid_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open transcript pacer window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        // Stream a chunk containing UTF-8 and inline code.
+        let chunk = "Liquid streaming 🌍 with `src/ui/motion.rs` settles smoothly.";
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, chunk)], cx);
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Initially pacing (revealed < target, FollowMode::Tail preserved).
+        let (rev0, tgt0, settled0, _) = root.read_with(&vcx, |v, _| v.tail_pacer_snapshot());
+        assert_eq!(tgt0, chunk.len());
+        assert!(!settled0);
+        assert!(
+            rev0 < tgt0,
+            "expected pacer to smoothly trail initial burst"
+        );
+        let (_, _, live_follow0, is_tail0) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(live_follow0 && is_tail0);
+
+        // Advance a few 120Hz frames -> text advances and active fade spans appear.
+        for _ in 0..4 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(9));
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+        let (rev1, _, settled1, fade_count1) = root.read_with(&vcx, |v, _| v.tail_pacer_snapshot());
+        assert!(rev1 > rev0, "pacer must advance revealed bytes over frames");
+        assert!(!settled1);
+        assert!(
+            fade_count1 > 0,
+            "expected active per-run fade spans mid-stream"
+        );
+
+        // Turn completion flushes immediately and settles to 0 active animations (0 idle draw).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_done(2, chunk)], cx);
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+        let (_, _, settled_end, fade_end) = root.read_with(&vcx, |v, _| v.tail_pacer_snapshot());
+        assert!(settled_end);
+        assert_eq!(fade_end, 0);
+        let (_, _, live_follow_end, is_tail_end) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(live_follow_end && is_tail_end);
+    }
+
+    #[gpui::test]
+    async fn wheel_lines_activates_scroll_spring_and_pixels_bypass_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_wheel_spring").expect("sid");
+        let messages: Vec<MessageDto> = (0..18)
+            .map(|i| MessageDto {
+                message_id: MessageId::new(format!("m_wheel_{i}")).expect("mid"),
+                session_id: sid.clone(),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                text: format!(
+                    "Message {i}\n\n{}\n\n{}",
+                    "Line of transcript content to make the viewport tall and scrollable. "
+                        .repeat(4),
+                    "Second paragraph confirming smooth wheel interpolation."
+                ),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            })
+            .collect();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Wheel spring test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages,
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(540.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open wheel test window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let vp = root.read_with(&vcx, |v, _| v.list_state_for_test().viewport_bounds());
+        let max_offset = root.read_with(&vcx, |v, _| {
+            f32::from(v.list_state_for_test().max_offset_for_scrollbar().y)
+        });
+        assert!(
+            max_offset > 300.0,
+            "transcript must be scrollable, got max_offset={max_offset}"
+        );
+
+        // 1. ScrollDelta::Pixels bypasses wheel_scroll_spring and scrolls directly.
+        let (_, dist_before_px, _, _) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(120.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        draw(&mut vcx);
+        let (_, dist_after_px, live_after_px, _) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        let (px_val, px_tgt, px_settled) = root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            px_settled && px_val == 0.0 && px_tgt == 0.0,
+            "ScrollDelta::Pixels must bypass wheel_scroll_spring, got ({px_val}, {px_tgt}, {px_settled})"
+        );
+        assert!(
+            (dist_after_px - dist_before_px - 120.0).abs() <= 2.0,
+            "ScrollDelta::Pixels must scroll immediately by ~120px: before_dist={dist_before_px}, after_dist={dist_after_px}"
+        );
+        assert!(!live_after_px);
+
+        // 2. ScrollDelta::Lines activates wheel_scroll_spring, interpolates smoothly, and settles cleanly.
+        let (_, dist_before_ln, _, _) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        let (ln_val0, ln_tgt0, ln_settled0) =
+            root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            !ln_settled0 && (ln_tgt0 - (-60.0)).abs() < 0.5 && ln_val0 == 0.0,
+            "ScrollDelta::Lines must activate wheel_scroll_spring with -60px target, got ({ln_val0}, {ln_tgt0}, {ln_settled0})"
+        );
+
+        // Advance a few 120Hz frames -> scrolls partway toward target while still unsettled.
+        for _ in 0..3 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(8));
+            draw(&mut vcx);
+        }
+        let (_, dist_mid_ln, _, _) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        let (_, _, ln_settled_mid) = root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            dist_mid_ln > dist_before_ln + 1.0 && dist_mid_ln < dist_before_ln + 60.0,
+            "expected progressive mid-flight scroll: before_dist={dist_before_ln}, mid_dist={dist_mid_ln}"
+        );
+        assert!(!ln_settled_mid);
+
+        // Advance past SCROLL settle (~200ms) -> settles cleanly to idle with 0 active animations.
+        for _ in 0..24 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let (_, dist_end_ln, _, _) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        let (ln_val_end, ln_tgt_end, ln_settled_end) =
+            root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            ln_settled_end && ln_val_end == 0.0 && ln_tgt_end == 0.0,
+            "wheel_scroll_spring must reset cleanly at rest, got ({ln_val_end}, {ln_tgt_end}, {ln_settled_end})"
+        );
+        assert!(
+            ((dist_end_ln - dist_before_ln) - 60.0).abs() <= 2.0,
+            "expected ~60px total upward scroll after settle, got {}",
+            dist_end_ln - dist_before_ln
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
     }
 }

@@ -1115,6 +1115,8 @@ impl StudioPopover {
         width_px: f32,
         body: AnyElement,
     ) -> AnyElement {
+        let id: ElementId = id.into();
+        let anim_id = SharedString::from(format!("{id:?}-enter"));
         deferred(
             anchored()
                 .anchor(anchor)
@@ -1122,6 +1124,7 @@ impl StudioPopover {
                 .child(
                     div()
                         .id(id)
+                        .relative()
                         .w(px(width_px))
                         .p(px(4.0))
                         .rounded(px(RADIUS_MD))
@@ -1133,7 +1136,13 @@ impl StudioPopover {
                         .gap(px(2.0))
                         .occlude()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(body),
+                        .child(body)
+                        .with_animation(
+                            anim_id,
+                            Animation::new(Duration::from_millis(110))
+                                .with_easing(crate::ui::motion::ease_out_cubic),
+                            |el, delta| el.opacity(delta).top(px(4.0 * (1.0 - delta))),
+                        ),
                 ),
         )
         .priority(20)

@@ -4,12 +4,15 @@
 //! with a calm, matte, hairline-divided inspector panel spanning all 3 mineral
 //! themes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`).
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, Context, CursorStyle,
-    Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    SharedString, Window,
+    canvas, div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, Context,
+    CursorStyle, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Render, SharedString, Window,
 };
 use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoDto, TodoStatusDto};
 
@@ -17,9 +20,13 @@ use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel}
 use crate::explorer_pane::ExplorerPaneView;
 use crate::file_preview_pane::FilePreviewPaneView;
 use crate::git_pane::GitPaneView;
-use crate::runtime_bridge::{InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind};
+use crate::runtime_bridge::{
+    InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind, INSPECTOR_MIN_WIDTH_PX,
+    TRANSCRIPT_MIN_WIDTH_PX,
+};
 use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
+use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
 
 /// Shared Studio v3 todo checklist row used by both the Right Inspector `Tasks`
@@ -248,6 +255,15 @@ pub struct InspectorPaneView {
     file_preview_pane: Entity<FilePreviewPaneView>,
     terminal_pane: Entity<TerminalPaneView>,
     last_observer_key: u64,
+    width_spring: SpringValue,
+    width_spring_initialized: bool,
+    tab_indicator_x: SpringValue,
+    tab_indicator_w: SpringValue,
+    tab_indicator_initialized: bool,
+    last_effective_tab: Option<InspectorTab>,
+    tab_strip_left: Rc<Cell<f32>>,
+    tab_bounds: Rc<RefCell<HashMap<InspectorTab, (f32, f32)>>>,
+    motion_clock: FrameTickClock,
 }
 
 impl InspectorPaneView {
@@ -260,6 +276,7 @@ impl InspectorPaneView {
         let explorer_pane = cx.new(|cx| ExplorerPaneView::new_inline_preview(bridge.clone(), cx));
         let file_preview_pane = cx.new(|cx| FilePreviewPaneView::new(bridge.clone(), cx));
         let initial_observer_key = bridge.read(cx).inspector_observer_key();
+        let initial_width = bridge.read(cx).inspector_width_px;
         cx.observe(&bridge, |this, b, cx| {
             let key = b.read(cx).inspector_observer_key();
             if key == this.last_observer_key {
@@ -276,7 +293,37 @@ impl InspectorPaneView {
             file_preview_pane,
             terminal_pane,
             last_observer_key: initial_observer_key,
+            width_spring: SpringValue::new(initial_width, SpringConfig::PANEL),
+            width_spring_initialized: false,
+            tab_indicator_x: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
+            tab_indicator_w: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
+            tab_indicator_initialized: false,
+            last_effective_tab: None,
+            tab_strip_left: Rc::new(Cell::new(0.0)),
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
+            motion_clock: FrameTickClock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_animation_count(&self) -> usize {
+        usize::from(!self.width_spring.is_settled())
+            + usize::from(!self.tab_indicator_x.is_settled() || !self.tab_indicator_w.is_settled())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_indicator_snapshot(&self) -> (f32, f32, f32, f32) {
+        (
+            self.tab_indicator_x.value,
+            self.tab_indicator_x.target,
+            self.tab_indicator_w.value,
+            self.tab_indicator_w.target,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn width_spring_snapshot(&self) -> (f32, f32) {
+        (self.width_spring.value, self.width_spring.target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -295,15 +342,18 @@ impl InspectorPaneView {
             |tab: InspectorTab, label: String, badge_active: bool, cx: &mut Context<Self>| {
                 let active = active_tab == tab;
                 let sel_name = format!("inspector-tab-{}", tab.label().to_ascii_lowercase());
+                let strip_left = self.tab_strip_left.clone();
+                let tab_bounds_map = self.tab_bounds.clone();
                 div()
                     .id(SharedString::from(sel_name.clone()))
                     .debug_selector(move || sel_name.clone())
-                    .h(px(24.0))
+                    .relative()
+                    .h(px(26.0))
                     .px(px(6.0))
                     .rounded(px(RADIUS_SM))
                     .bg(if active { t.elevated } else { t.surface })
                     .border_1()
-                    .border_color(if active { t.grid_major } else { t.surface })
+                    .border_color(if active { t.grid_minor } else { t.surface })
                     .hover(|s| s.bg(t.surface_hover))
                     .cursor_pointer()
                     .flex()
@@ -337,6 +387,20 @@ impl InspectorPaneView {
                         el.child(icon(StudioIcon::Spinner, 10.5, t.pyrite))
                     })
                     .child(label)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let rel_x =
+                                    (f32::from(bounds.origin.x) - strip_left.get()).max(0.0);
+                                let w = f32::from(bounds.size.width).max(0.0);
+                                tab_bounds_map.borrow_mut().insert(tab, (rel_x, w));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
             };
 
         let agents_label = if running_subagents > 0 {
@@ -366,6 +430,11 @@ impl InspectorPaneView {
         let files_btn = make_tab(InspectorTab::Files, "Files".to_string(), false, cx);
         let terminal_btn = make_tab(InspectorTab::Terminal, "Terminal".to_string(), false, cx);
 
+        let strip_left_probe = self.tab_strip_left.clone();
+        let show_indicator = self.tab_indicator_w.value > 1.0;
+        let ind_x = self.tab_indicator_x.value;
+        let ind_w = self.tab_indicator_w.value;
+
         div()
             .id("inspector-tab-bar")
             .h(px(34.0))
@@ -380,16 +449,42 @@ impl InspectorPaneView {
             .gap(px(4.0))
             .child(
                 div()
+                    .relative()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(2.0))
                     .min_w_0()
                     .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                strip_left_probe.set(f32::from(bounds.origin.x));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .when(has_subagents, |el| el.child(agents_btn))
                     .child(tasks_btn)
                     .child(changes_btn)
                     .child(files_btn)
-                    .child(terminal_btn),
+                    .child(terminal_btn)
+                    .when(show_indicator, |el| {
+                        el.child(
+                            div()
+                                .id("inspector-tab-indicator")
+                                .debug_selector(|| "inspector-tab-indicator".to_string())
+                                .absolute()
+                                .bottom_0()
+                                .left(px(ind_x))
+                                .w(px(ind_w))
+                                .h(px(1.5))
+                                .bg(t.pyrite),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1075,7 +1170,7 @@ impl Render for InspectorPaneView {
         let (
             t,
             active_tab,
-            width_px,
+            target_width_px,
             is_expanded,
             resizing,
             running_subagents,
@@ -1083,6 +1178,8 @@ impl Render for InspectorPaneView {
             todos_open_count,
             subagents,
             focused_id,
+            live_sidebar_w,
+            telemetry,
         ) = self.bridge.read_with(cx, |b, _| {
             let list: Vec<SubagentCardState> = b.session_subagents().into_iter().cloned().collect();
             let running = list.iter().filter(|s| s.is_running()).count();
@@ -1106,8 +1203,20 @@ impl Render for InspectorPaneView {
                 todos_open,
                 list,
                 b.focused_subagent_id.clone(),
+                b.live_sidebar_width_px(),
+                b.frame_telemetry.clone(),
             )
         });
+
+        let reduce_motion = cx.reduce_motion();
+        let dt_secs = self.motion_clock.tick(cx.background_executor());
+
+        if !self.width_spring_initialized || resizing || reduce_motion {
+            self.width_spring.snap_to(target_width_px);
+            self.width_spring_initialized = true;
+        } else {
+            self.width_spring.set_target(target_width_px, false);
+        }
 
         let has_subagents = !subagents.is_empty();
         let effective_tab = if active_tab == InspectorTab::Agents && !has_subagents {
@@ -1118,6 +1227,61 @@ impl Render for InspectorPaneView {
             }
         } else {
             active_tab
+        };
+
+        let tab_changed = self.last_effective_tab != Some(effective_tab);
+        self.last_effective_tab = Some(effective_tab);
+        if let Some(&(tx, tw)) = self.tab_bounds.borrow().get(&effective_tab) {
+            if !self.tab_indicator_initialized || reduce_motion {
+                self.tab_indicator_x.snap_to(tx);
+                self.tab_indicator_w.snap_to(tw);
+                self.tab_indicator_initialized = true;
+            } else if tab_changed
+                || (self.tab_indicator_x.target - tx).abs() > 0.25
+                || (self.tab_indicator_w.target - tw).abs() > 0.25
+            {
+                self.tab_indicator_x.set_target(tx, false);
+                self.tab_indicator_w.set_target(tw, false);
+            }
+        }
+
+        let width_active = if dt_secs > 0.0 {
+            self.width_spring.step_dt(dt_secs)
+        } else {
+            !self.width_spring.is_settled()
+        };
+        let ind_x_active = if dt_secs > 0.0 {
+            self.tab_indicator_x.step_dt(dt_secs)
+        } else {
+            !self.tab_indicator_x.is_settled()
+        };
+        let ind_w_active = if dt_secs > 0.0 {
+            self.tab_indicator_w.step_dt(dt_secs)
+        } else {
+            !self.tab_indicator_w.is_settled()
+        };
+        // If we haven't measured the initial active tab yet, schedule one frame to snap indicator.
+        let needs_initial_tab_measure =
+            !self.tab_indicator_initialized && self.tab_bounds.borrow().is_empty();
+        let active_anim_count =
+            usize::from(width_active) + usize::from(ind_x_active || ind_w_active);
+        telemetry.set_inspector_active(active_anim_count);
+        if active_anim_count > 0 || needs_initial_tab_measure {
+            window.request_animation_frame();
+        } else {
+            self.motion_clock.reset();
+        }
+
+        // Guarantee the 480px center transcript readability floor even mid-transition
+        // while the sidebar is auto-collapsing.
+        let width_px = if resizing || reduce_motion {
+            target_width_px
+        } else if is_expanded && viewport_w > 0.0 {
+            let live_max =
+                (viewport_w - live_sidebar_w - TRANSCRIPT_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX);
+            self.width_spring.value.min(live_max)
+        } else {
+            self.width_spring.value
         };
 
         let body = match effective_tab {
@@ -1913,5 +2077,143 @@ mod tests {
             contents.contains("skarn-ok"),
             "terminal screen must render streamed output, got {contents:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn animated_panel_and_tab_transitions_preserve_readability_floor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(760.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.sidebar_open = true;
+                            b.set_live_sidebar_width_px(crate::theme::SIDEBAR_WIDTH_PX);
+                            b.inspector_open = true;
+                            b.inspector_width_px = 380.0;
+                            b.inspector_tab = InspectorTab::Tasks;
+                        });
+                        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open inspector transition window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("inspector root");
+        let bridge = root.read_with(&vcx, |v, _| v.bridge.clone());
+
+        // Initial frame measures tabs and snaps indicator without animating from x=0.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (ind_x0, _, ind_w0, _) = root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
+        assert!(
+            ind_w0 > 10.0,
+            "expected measured Tasks tab width, got {ind_w0}"
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+
+        // Switch tab Tasks -> Files -> slides indicator smoothly to target.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.set_inspector_tab(InspectorTab::Files, cx));
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (ind_x_mid, ind_x_target, _, _) =
+            root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
+        assert!(
+            ind_x_target > ind_x0 + 10.0,
+            "expected Files tab target {ind_x_target} > Tasks {ind_x0}"
+        );
+        assert!(
+            ind_x_mid < ind_x_target,
+            "expected indicator to animate mid-flight"
+        );
+
+        // Advance past SNAPPY settle (~180ms) -> settles cleanly to exact target & 0 idle animations.
+        for _ in 0..25 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+        let (ind_x_end, ind_x_tgt2, _, _) = root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
+        assert!((ind_x_end - ind_x_tgt2).abs() < 0.25);
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+
+        // Expand inspector at 1280px while sidebar auto-collapses -> 480px transcript floor holds every frame.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.toggle_inspector_expanded_for_viewport(1280.0, cx);
+            });
+        });
+        for step in 0..30 {
+            let live_sb = (crate::theme::SIDEBAR_WIDTH_PX * (1.0 - (step as f32 / 29.0))).max(0.0);
+            vcx.update(|_, cx| {
+                bridge.read(cx).set_live_sidebar_width_px(live_sb);
+            });
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            let rendered_w = f32::from(
+                vcx.debug_bounds("agents-right-inspector")
+                    .expect("inspector bounds")
+                    .size
+                    .width,
+            );
+            assert!(
+                1280.0 - live_sb - rendered_w >= TRANSCRIPT_MIN_WIDTH_PX - 0.5,
+                "step {step}: readability floor violated (sidebar={live_sb}, inspector={rendered_w})"
+            );
+        }
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+
+        // Under reduce_motion, width & tab switch snap instantaneously with 0 animations.
+        vcx.update(|_, cx| {
+            cx.set_reduce_motion(true);
+            bridge.update(cx, |b, cx| {
+                b.set_inspector_tab(InspectorTab::Terminal, cx);
+                b.toggle_inspector_expanded_for_viewport(1280.0, cx);
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (ws_val, ws_tgt) = root.read_with(&vcx, |v, _| v.width_spring_snapshot());
+        assert_eq!(ws_val, ws_tgt);
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
     }
 }
