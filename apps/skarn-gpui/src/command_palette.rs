@@ -440,14 +440,23 @@ pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<Pal
         });
     }
 
-    // 7. Workspace Files
+    // 7. Workspace Files (prioritize source/config/markdown above binary assets)
     if let Some(root) = bridge.file_tree.root.as_ref() {
-        for (path, dir_tag) in collect_workspace_files(root).into_iter().take(250) {
+        let mut files = collect_workspace_files(root);
+        files.sort_by(|a, b| {
+            let da = skarn_fs::fuzzy::display_path(&a.0);
+            let db = skarn_fs::fuzzy::display_path(&b.0);
+            crate::explorer_pane::quick_open_file_priority(&da)
+                .cmp(&crate::explorer_pane::quick_open_file_priority(&db))
+                .then_with(|| da.cmp(&db))
+        });
+        for (path, dir_tag) in files.into_iter().take(250) {
             let rel = skarn_fs::fuzzy::display_path(&path);
             let leaf = rel
                 .rsplit_once('/')
                 .map(|(_, f)| f.to_string())
                 .unwrap_or_else(|| rel.clone());
+            let is_bin = crate::explorer_pane::is_binary_asset_path(&rel);
             items.push(PaletteItem {
                 category: PaletteCategory::File,
                 title: leaf,
@@ -455,7 +464,7 @@ pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<Pal
                 shortcut: None,
                 active: false,
                 action: PaletteAction::OpenFile(rel),
-                priority: 10,
+                priority: if is_bin { 2 } else { 10 },
             });
         }
     }

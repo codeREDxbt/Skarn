@@ -95,6 +95,162 @@ fn push_node(
     }
 }
 
+/// Return `true` when `path` has a known binary/asset extension that should be
+/// deprioritized below source, config, and Markdown files in Quick Open.
+pub fn is_binary_asset_path(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "otf"
+            | "ttf"
+            | "woff"
+            | "woff2"
+            | "eot"
+            | "ico"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "pdb"
+            | "lib"
+            | "a"
+            | "bin"
+            | "wasm"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "avi"
+            | "mov"
+            | "webm"
+    )
+}
+
+/// Ranking tier for Quick Open (`0` = source/config/docs, `1` = other text, `2` = binary assets).
+pub fn quick_open_file_priority(path: &str) -> u8 {
+    if is_binary_asset_path(path) {
+        return 2;
+    }
+    let lower = path.to_ascii_lowercase();
+    let leaf = lower
+        .rsplit_once(['/', '\\'])
+        .map(|(_, f)| f)
+        .unwrap_or(lower.as_str());
+    let ext = std::path::Path::new(leaf)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    if matches!(
+        ext,
+        "rs" | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "zig"
+            | "toml"
+            | "json"
+            | "jsonc"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "mdx"
+            | "markdown"
+            | "txt"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "xml"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "psm1"
+            | "iss"
+    ) || matches!(leaf, "cargo.lock" | "makefile" | "dockerfile" | "license")
+    {
+        0
+    } else {
+        1
+    }
+}
+
+/// Rank workspace files for Quick Open (`Ctrl+P`), ensuring source/config/markdown
+/// files always outrank binary assets (`.otf`, `.ttf`, `.woff2`, `.ico`, `.png`, `.exe`, `.dll`).
+pub fn rank_quick_open_files(files: &[(PathBuf, String)], query: &str) -> Vec<(String, String)> {
+    let q = query.trim();
+    if q.is_empty() {
+        let mut ordered: Vec<(u8, String, String)> = files
+            .iter()
+            .map(|(p, tag)| {
+                let disp = skarn_fs::fuzzy::display_path(p);
+                let prio = quick_open_file_priority(&disp);
+                (prio, disp, tag.clone())
+            })
+            .collect();
+        ordered.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        return ordered
+            .into_iter()
+            .take(40)
+            .map(|(_, path, tag)| (path, tag))
+            .collect();
+    }
+    let mut scored: Vec<(bool, std::cmp::Reverse<u16>, String, String)> =
+        skarn_fs::fuzzy::fuzzy_find(q, files)
+            .into_iter()
+            .map(|m| {
+                let disp = skarn_fs::fuzzy::display_path(&m.path);
+                let is_bin = is_binary_asset_path(&disp);
+                (is_bin, std::cmp::Reverse(m.score), disp, m.tag)
+            })
+            .collect();
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored
+        .into_iter()
+        .map(|(_, _, path, tag)| (path, tag))
+        .collect()
+}
+
 /// Collect every workspace file `(PathBuf, parent_tag)` for Quick Open fuzzy search.
 pub fn collect_workspace_files(root: &FileTreeNodeDto) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
@@ -770,8 +926,6 @@ impl ExplorerPaneView {
                             )
                             .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
                                 let p = proj.path.clone();
-                                let trust_path = proj.path.clone();
-                                let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("explorer-recent", i))
                                     .h(px(30.0))
@@ -820,44 +974,6 @@ impl ExplorerPaneView {
                                                     .text_color(t.ink_muted)
                                                     .child(proj.path),
                                             ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("explorer-recent-trust", i))
-                                            .px(px(4.0))
-                                            .py(px(1.5))
-                                            .rounded(px(RADIUS_2))
-                                            .bg(if proj_trusted { t.ok_well } else { t.warn_well })
-                                            .border_1()
-                                            .border_color(if proj_trusted {
-                                                t.ok.alpha(0.35)
-                                            } else {
-                                                t.warn.alpha(0.45)
-                                            })
-                                            .flex_shrink_0()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(8.5))
-                                            .text_color(if proj_trusted { t.ok } else { t.warn })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.bridge.update(cx, |b, cx| {
-                                                    if proj_trusted {
-                                                        b.revoke_workspace_trust_path(
-                                                            &trust_path,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        b.trust_workspace_path(&trust_path, cx);
-                                                    }
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(if proj_trusted {
-                                                "Trusted"
-                                            } else {
-                                                "Untrusted"
-                                            }),
                                     )
                                     .when(proj.is_active, |row| {
                                         row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
@@ -1291,18 +1407,7 @@ impl QuickOpenModal {
             return Vec::new();
         };
         let all = collect_workspace_files(root);
-        let q = self.query.trim();
-        if q.is_empty() {
-            return all
-                .into_iter()
-                .take(40)
-                .map(|(p, tag)| (skarn_fs::fuzzy::display_path(&p), tag))
-                .collect();
-        }
-        skarn_fs::fuzzy::fuzzy_find(q, &all)
-            .into_iter()
-            .map(|m| (skarn_fs::fuzzy::display_path(&m.path), m.tag))
-            .collect()
+        rank_quick_open_files(&all, &self.query)
     }
 
     fn accept_selected(&mut self, cx: &mut Context<Self>) {
@@ -1639,5 +1744,65 @@ mod tests {
         });
         let queued = bridge.update(&mut vcx, |b, _| b.take_composer_context());
         assert_eq!(queued.as_deref(), Some("@src/main.rs"));
+    }
+
+    #[test]
+    fn quick_open_ranks_source_files_above_binary_fonts() {
+        let files = vec![
+            (
+                PathBuf::from("assets/fonts/CommitMono.otf"),
+                "assets/fonts".into(),
+            ),
+            (
+                PathBuf::from("assets/fonts/Inter.ttf"),
+                "assets/fonts".into(),
+            ),
+            (
+                PathBuf::from("assets/fonts/Mono.woff2"),
+                "assets/fonts".into(),
+            ),
+            (PathBuf::from("assets/icon.ico"), "assets".into()),
+            (PathBuf::from("assets/logo.png"), "assets".into()),
+            (PathBuf::from("bin/tool.exe"), "bin".into()),
+            (PathBuf::from("bin/lib.dll"), "bin".into()),
+            (PathBuf::from("src/main.rs"), "src".into()),
+            (PathBuf::from("README.md"), "".into()),
+            (PathBuf::from("Cargo.toml"), "".into()),
+        ];
+
+        // Empty query puts source/config/markdown strictly ahead of all binary assets.
+        let empty_ranked = rank_quick_open_files(&files, "");
+        let top_three: Vec<&str> = empty_ranked
+            .iter()
+            .take(3)
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert!(
+            top_three.contains(&"Cargo.toml")
+                && top_three.contains(&"README.md")
+                && top_three.contains(&"src/main.rs"),
+            "expected source/config/markdown in top 3, got {empty_ranked:?}"
+        );
+        for (path, _) in empty_ranked.iter().skip(3) {
+            assert!(
+                is_binary_asset_path(path),
+                "expected only binary assets after source/config/md, got {path}"
+            );
+        }
+
+        // Fuzzy query matching both font and source still ranks `.rs` ahead of `.otf`/`.ttf`.
+        let fuzzy_ranked = rank_quick_open_files(&files, "m");
+        let first_binary_idx = fuzzy_ranked
+            .iter()
+            .position(|(p, _)| is_binary_asset_path(p))
+            .expect("binary matches present");
+        let last_text_idx = fuzzy_ranked
+            .iter()
+            .rposition(|(p, _)| !is_binary_asset_path(p))
+            .expect("text matches present");
+        assert!(
+            last_text_idx < first_binary_idx,
+            "all text matches must rank above binary assets: {fuzzy_ranked:?}"
+        );
     }
 }

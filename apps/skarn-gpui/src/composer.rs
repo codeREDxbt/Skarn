@@ -49,7 +49,7 @@ use crate::theme::{
 use crate::toasts::ToastTone;
 use crate::ui::{
     context_menu::reveal_in_file_explorer, icon, CalloutTone, ContextMenuEntry, ContextMenuItem,
-    StudioCallout, StudioContextMenu, StudioIcon,
+    StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -1004,6 +1004,58 @@ pub fn leaf_model_label(full: &str) -> &str {
     full.rsplit_once('/').map(|(_, leaf)| leaf).unwrap_or(full)
 }
 
+/// Extract a clean provider group heading from a model ID / display name.
+pub fn model_provider_group(model_id: &str, display_name: &str) -> String {
+    let raw = if let Some((prefix, _)) = model_id.split_once('/') {
+        prefix
+    } else if let Some((prefix, _)) = display_name.split_once('/') {
+        prefix
+    } else {
+        return "Models".to_string();
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => "OpenAI".to_string(),
+        "anthropic" => "Anthropic".to_string(),
+        "google" => "Google".to_string(),
+        "nvidia" => "NVIDIA".to_string(),
+        "moonshotai" | "moonshot" => "Moonshot".to_string(),
+        "deepseek-ai" | "deepseek" => "DeepSeek".to_string(),
+        "meta-llama" | "meta" => "Meta".to_string(),
+        "mistralai" | "mistral" => "Mistral".to_string(),
+        "x-ai" | "xai" => "xAI".to_string(),
+        "qwen" => "Qwen".to_string(),
+        "openrouter" => "OpenRouter".to_string(),
+        "ollama" => "Ollama".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => "Models".to_string(),
+            }
+        }
+    }
+}
+
+/// Format a model label inside its provider group without dropping distinguishing suffixes.
+pub fn model_display_name_in_group(model_id: &str, display_name: &str) -> String {
+    let preferred = if !display_name.trim().is_empty() {
+        display_name.trim()
+    } else {
+        model_id.trim()
+    };
+    if let Some((_, suffix)) = preferred.split_once('/') {
+        if !suffix.trim().is_empty() {
+            return suffix.trim().to_string();
+        }
+    }
+    if let Some((_, suffix)) = model_id.split_once('/') {
+        if !suffix.trim().is_empty() && preferred == model_id {
+            return suffix.trim().to_string();
+        }
+    }
+    preferred.to_string()
+}
+
 /// Abbreviate reasoning effort labels cleanly for narrow docks (`compact: true`).
 pub fn compact_reasoning_label(label: &str) -> String {
     match label.trim().to_ascii_lowercase().as_str() {
@@ -1025,6 +1077,7 @@ pub fn compact_reasoning_label(label: &str) -> String {
 pub struct ComposerFooterBounds {
     pub card: Option<Bounds<Pixels>>,
     pub input_area: Option<Bounds<Pixels>>,
+    pub permission_mode: Option<Bounds<Pixels>>,
     pub row: Option<Bounds<Pixels>>,
     pub model: Option<Bounds<Pixels>>,
     pub reasoning: Option<Bounds<Pixels>>,
@@ -1066,6 +1119,8 @@ pub struct ComposerView {
     is_selecting: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
     active_popover: Option<ActivePopover>,
+    model_search_input: Entity<StudioTextInput>,
+    model_search_query: String,
     workspace_launch_menu_open: bool,
     ws_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1101,7 +1156,29 @@ impl ComposerView {
 
     fn new_with_mode(bridge: Entity<RuntimeBridge>, compact: bool, cx: &mut Context<Self>) -> Self {
         let initial_observer_key = bridge.read(cx).composer_observer_key();
+        let initial_theme = bridge.read(cx).theme();
+        let weak_for_model_search = cx.entity().downgrade();
+        let model_search_input = cx.new(|cx| {
+            StudioTextInput::new(
+                "composer-model-search-input",
+                "Filter models…",
+                initial_theme,
+                cx,
+            )
+            .with_compact(true)
+            .with_monospace(true)
+            .on_change(move |val, _, cx| {
+                let next = val.to_string();
+                let _ = weak_for_model_search.update(cx, |this, cx| {
+                    this.model_search_query = next;
+                    cx.notify();
+                });
+            })
+        });
         cx.observe(&bridge, |this, b, cx| {
+            let t = b.read(cx).theme();
+            this.model_search_input
+                .update(cx, |inp, cx| inp.set_theme(t, cx));
             let injected = b.update(cx, |br, _| br.take_composer_context());
             if let Some(ctx_block) = injected {
                 let current = this.content.to_string();
@@ -1134,7 +1211,7 @@ impl ComposerView {
             placeholder: if compact {
                 "Ask Skarn… (@ files, / cmds)".into()
             } else {
-                "Ask Skarn Agents… (@ for files, / for commands)".into()
+                "Ask Skarn… (@ for files, / for commands)".into()
             },
             selected_range: 0..0,
             selection_reversed: false,
@@ -1149,6 +1226,8 @@ impl ComposerView {
             is_selecting: false,
             context_menu: None,
             active_popover: None,
+            model_search_input,
+            model_search_query: String::new(),
             workspace_launch_menu_open: false,
             ws_pill_bounds: Rc::new(Cell::new(None)),
             tasks_pill_bounds: Rc::new(Cell::new(None)),
@@ -3068,7 +3147,6 @@ impl ComposerView {
         let (
             active_project,
             recent,
-            active_trusted,
             diff_stats,
             todos,
             is_streaming,
@@ -3082,7 +3160,6 @@ impl ComposerView {
             (
                 b.active_project(),
                 b.recent_workspace_entries(),
-                b.is_active_workspace_trusted(),
                 b.git_diff_stats,
                 todos,
                 b.is_active_turn_running(),
@@ -3485,7 +3562,6 @@ impl ComposerView {
                 let ws_root_for_explorer = clean_root.clone();
                 let ws_root_for_explorer_sub = clean_root.clone();
                 let ws_root_for_copy = clean_root.clone();
-                let trust_root = active_root.clone();
 
                 let body = div()
                     .id("composer-workspace-popover")
@@ -3594,58 +3670,6 @@ impl ComposerView {
                                                         .child("Local checkout"),
                                                 ),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .id("composer-ws-trust-toggle")
-                                        .h(px(20.0))
-                                        .px(px(6.0))
-                                        .rounded(px(RADIUS_2))
-                                        .bg(if active_trusted {
-                                            t.ok_well
-                                        } else {
-                                            t.warn_well
-                                        })
-                                        .border_1()
-                                        .border_color(if active_trusted {
-                                            t.ok.alpha(0.4)
-                                        } else {
-                                            t.warn.alpha(0.55)
-                                        })
-                                        .hover(|s| s.opacity(0.88))
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if active_trusted { t.ok } else { t.warn })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.bridge.update(cx, |b, cx| {
-                                                if active_trusted {
-                                                    b.revoke_workspace_trust_path(&trust_root, cx);
-                                                } else {
-                                                    b.trust_workspace_path(&trust_root, cx);
-                                                }
-                                            });
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            if active_trusted {
-                                                StudioIcon::Shield
-                                            } else {
-                                                StudioIcon::Warning
-                                            },
-                                            10.0,
-                                            if active_trusted { t.ok } else { t.warn },
-                                        ))
-                                        .child(if active_trusted {
-                                            "Trusted"
-                                        } else {
-                                            "Untrusted"
-                                        }),
                                 ),
                         )
                         // Split row: Open in File Explorer | Chevron sub-picker
@@ -4195,8 +4219,6 @@ impl ComposerView {
                             )
                             .children(recent.into_iter().take(4).enumerate().map(|(i, proj)| {
                                 let target_path = proj.path.clone();
-                                let trust_path = proj.path.clone();
-                                let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("composer-ws-recent", i))
                                     .h(px(25.0))
@@ -4233,44 +4255,6 @@ impl ComposerView {
                                                 t.ink_primary
                                             })
                                             .child(proj.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("composer-ws-recent-trust", i))
-                                            .px(px(4.0))
-                                            .py(px(1.0))
-                                            .rounded(px(RADIUS_2))
-                                            .bg(if proj_trusted { t.ok_well } else { t.warn_well })
-                                            .border_1()
-                                            .border_color(if proj_trusted {
-                                                t.ok.alpha(0.35)
-                                            } else {
-                                                t.warn.alpha(0.45)
-                                            })
-                                            .flex_shrink_0()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(8.5))
-                                            .text_color(if proj_trusted { t.ok } else { t.warn })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.bridge.update(cx, |b, cx| {
-                                                    if proj_trusted {
-                                                        b.revoke_workspace_trust_path(
-                                                            &trust_path,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        b.trust_workspace_path(&trust_path, cx);
-                                                    }
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(if proj_trusted {
-                                                "Trusted"
-                                            } else {
-                                                "Untrusted"
-                                            }),
                                     )
                                     .when(proj.is_active, |row| {
                                         row.child(icon(StudioIcon::Check, 10.5, t.pyrite))
@@ -4584,6 +4568,9 @@ impl ComposerView {
             ),
         ];
 
+        #[cfg(test)]
+        let perm_bounds_sink = self.last_footer_bounds.clone();
+
         div()
             .id("composer-permission-mode-root")
             .relative()
@@ -4591,6 +4578,7 @@ impl ComposerView {
             .child(
                 div()
                     .id("composer-permission-mode-trigger")
+                    .relative()
                     .h(px(20.0))
                     .px(px(6.0))
                     .rounded(px(RADIUS_2))
@@ -4602,6 +4590,26 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .when(cfg!(test), |el| {
+                        #[cfg(test)]
+                        {
+                            el.child(
+                                gpui::canvas(
+                                    move |b, _, _| {
+                                        perm_bounds_sink.borrow_mut().permission_mode = Some(b);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            el
+                        }
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.active_popover == Some(ActivePopover::PermissionMode) {
                             this.active_popover = None;
@@ -5149,9 +5157,9 @@ impl ComposerView {
                     .id("composer-model-trigger")
                     .relative()
                     .h(px(26.0))
-                    .px(px(if self.compact { 6.0 } else { 8.0 }))
+                    .px(px(if self.compact { 5.0 } else { 8.0 }))
                     .min_w_0()
-                    .max_w(px(if self.compact { 180.0 } else { 240.0 }))
+                    .max_w(px(if self.compact { 136.0 } else { 240.0 }))
                     .overflow_hidden()
                     .rounded(px(RADIUS_SM))
                     .bg(if open { t.surface_3 } else { t.surface })
@@ -5161,15 +5169,21 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .text_size(px(11.5))
                     .text_color(t.ink_primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_popover = if this.active_popover == Some(ActivePopover::Model) {
-                            None
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let opening = this.active_popover != Some(ActivePopover::Model);
+                        if opening {
+                            this.model_search_query.clear();
+                            this.model_search_input.update(cx, |inp, cx| {
+                                inp.set_value("", cx);
+                                inp.focus(window, cx);
+                            });
+                            this.active_popover = Some(ActivePopover::Model);
                         } else {
-                            Some(ActivePopover::Model)
-                        };
+                            this.active_popover = None;
+                        }
                         cx.notify();
                     }))
                     .when(cfg!(test), |el| {
@@ -5202,6 +5216,27 @@ impl ComposerView {
                     ),
             )
             .when(open, |el| {
+                let query = self.model_search_query.trim().to_ascii_lowercase();
+                let filtered: Vec<_> = models
+                    .into_iter()
+                    .filter(|m| {
+                        if query.is_empty() {
+                            return true;
+                        }
+                        m.id.to_ascii_lowercase().contains(&query)
+                            || m.display_name.to_ascii_lowercase().contains(&query)
+                    })
+                    .collect();
+                let mut groups: Vec<(String, Vec<_>)> = Vec::new();
+                for model in filtered {
+                    let group_label = model_provider_group(&model.id, &model.display_name);
+                    if let Some((_, bucket)) = groups.iter_mut().find(|(g, _)| *g == group_label) {
+                        bucket.push(model);
+                    } else {
+                        groups.push((group_label, vec![model]));
+                    }
+                }
+                let has_matches = !groups.is_empty();
                 el.child(
                     div().absolute().top_0().left_0().child(
                         deferred(
@@ -5212,88 +5247,161 @@ impl ComposerView {
                                 .child(
                                     div()
                                         .id("composer-model-popover")
-                                        .w(px(280.0))
-                                        .max_h(px(280.0))
-                                        .overflow_y_scroll()
-                                        .p(px(4.0))
+                                        .w(px(340.0))
+                                        .max_h(px(340.0))
                                         .rounded(px(RADIUS_MD))
                                         .bg(t.surface_floating)
                                         .border_1()
                                         .border_color(t.grid_major)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .overflow_hidden()
                                         .occlude()
                                         .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                             this.active_popover = None;
                                             cx.notify();
                                         }))
-                                        .when(models.is_empty(), |pop| {
-                                            pop.child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(8.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(t.ink_muted)
-                                                    .child("No models configured in settings."),
-                                            )
-                                        })
-                                        .children(models.into_iter().map(|model| {
-                                            let is_selected =
-                                                active_id.as_deref() == Some(model.id.as_str());
-                                            let model_id = model.id.clone();
+                                        .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "model-option-{}",
-                                                    model.id
-                                                )))
-                                                .h(px(28.0))
-                                                .px(px(8.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(if is_selected {
-                                                    t.surface_active
-                                                } else {
-                                                    t.surface_floating
-                                                })
-                                                .hover(|s| s.bg(t.surface_hover))
-                                                .cursor_pointer()
+                                                .p(px(6.0))
+                                                .border_b_1()
+                                                .border_color(t.grid_minor)
+                                                .flex_shrink_0()
+                                                .child(self.model_search_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("composer-model-popover-list")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .max_h(px(286.0))
+                                                .overflow_y_scroll()
+                                                .p(px(4.0))
                                                 .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .text_size(px(12.0))
-                                                .text_color(if is_selected {
-                                                    t.ink_bright
-                                                } else {
-                                                    t.ink_primary
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let chosen = model_id.clone();
-                                                    this.bridge.update(cx, |b, cx| {
-                                                        b.select_model(chosen, cx);
-                                                    });
-                                                    this.active_popover = None;
-                                                    cx.notify();
-                                                }))
-                                                .child(div().truncate().child(
-                                                    if model.display_name.contains('/') {
-                                                        model.display_name
-                                                    } else if model.id.contains('/') {
-                                                        model.id
-                                                    } else {
-                                                        model.display_name
-                                                    },
-                                                ))
-                                                .when(is_selected, |row| {
-                                                    row.child(
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .when(!has_matches, |pop| {
+                                                    pop.child(
                                                         div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(t.pyrite)
-                                                            .child("✓"),
+                                                            .px(px(8.0))
+                                                            .py(px(8.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(t.ink_muted)
+                                                            .child(if query.is_empty() {
+                                                                "No models configured in settings."
+                                                            } else {
+                                                                "No matching models."
+                                                            }),
                                                     )
                                                 })
-                                        })),
+                                                .children(groups.into_iter().map(
+                                                    |(group_name, group_models)| {
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(8.0))
+                                                                    .pt(px(4.0))
+                                                                    .pb(px(2.0))
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(9.5))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(t.ink_muted)
+                                                                    .child(
+                                                                        group_name
+                                                                            .to_ascii_uppercase(),
+                                                                    ),
+                                                            )
+                                                            .children(group_models.into_iter().map(
+                                                                |model| {
+                                                                    let is_selected = active_id
+                                                                        .as_deref()
+                                                                        == Some(model.id.as_str());
+                                                                    let model_id = model.id.clone();
+                                                                    let label =
+                                                                        model_display_name_in_group(
+                                                                            &model.id,
+                                                                            &model.display_name,
+                                                                        );
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "model-option-{}",
+                                                                                model.id
+                                                                            ),
+                                                                        ))
+                                                                        .w_full()
+                                                                        .min_h(px(28.0))
+                                                                        .px(px(8.0))
+                                                                        .py(px(4.0))
+                                                                        .rounded(px(RADIUS_SM))
+                                                                        .bg(if is_selected {
+                                                                            t.surface_active
+                                                                        } else {
+                                                                            t.surface_floating
+                                                                        })
+                                                                        .hover(|s| {
+                                                                            s.bg(t.surface_hover)
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap(px(8.0))
+                                                                        .text_size(px(12.0))
+                                                                        .text_color(if is_selected {
+                                                                            t.ink_bright
+                                                                        } else {
+                                                                            t.ink_primary
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let chosen =
+                                                                                    model_id
+                                                                                        .clone();
+                                                                                this.bridge.update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        b.select_model(chosen, cx);
+                                                                                    },
+                                                                                );
+                                                                                this.model_search_query.clear();
+                                                                                this.model_search_input.update(cx, |inp, cx| {
+                                                                                    inp.set_value("", cx);
+                                                                                });
+                                                                                this.active_popover = None;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .child(label),
+                                                                        )
+                                                                        .when(is_selected, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .text_size(px(
+                                                                                        11.0,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        t.pyrite,
+                                                                                    )
+                                                                                    .child("✓"),
+                                                                            )
+                                                                        })
+                                                                },
+                                                            ))
+                                                    },
+                                                )),
+                                        ),
                                 ),
                         )
                         .priority(10),
@@ -5340,7 +5448,7 @@ impl ComposerView {
                         .id("composer-reasoning-trigger")
                         .relative()
                         .h(px(26.0))
-                        .px(px(if self.compact { 6.0 } else { 8.0 }))
+                        .px(px(if self.compact { 5.0 } else { 8.0 }))
                         .rounded(px(RADIUS_SM))
                         .bg(if open { t.surface_3 } else { t.surface })
                         .border_1()
@@ -5515,7 +5623,7 @@ impl ComposerView {
                     .id("composer-context-trigger")
                     .relative()
                     .h(px(26.0))
-                    .px(px(if self.compact { 6.0 } else { 7.0 }))
+                    .px(px(if self.compact { 5.0 } else { 7.0 }))
                     .rounded(px(RADIUS_SM))
                     .bg(if open { t.surface_3 } else { t.surface })
                     .border_1()
@@ -5587,8 +5695,18 @@ impl ComposerView {
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
                             .text_size(px(11.0))
-                            .text_color(tone_color)
-                            .child(format!("{}%", metrics.percent_rounded)),
+                            .text_color(if metrics.used_tokens == 0 {
+                                t.ink_muted
+                            } else {
+                                tone_color
+                            })
+                            .child(if metrics.used_tokens == 0 {
+                                "—".to_string()
+                            } else if metrics.context_window == 0 {
+                                format_compact_tokens(metrics.used_tokens)
+                            } else {
+                                format!("{}%", metrics.percent_rounded)
+                            }),
                     ),
             )
             .when(open, |el| {
@@ -6232,13 +6350,14 @@ impl Render for ComposerView {
                             .relative()
                             .w_full()
                             .min_w_0()
-                            .h(px(30.0))
+                            .min_h(px(30.0))
                             .flex()
                             .flex_row()
-                            .flex_nowrap()
+                            .when(self.compact, |el| el.flex_wrap())
+                            .when(!self.compact, |el| el.flex_nowrap())
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(if self.compact { 4.0 } else { 6.0 }))
                             .when(cfg!(test), |el| {
                                 #[cfg(test)]
                                 {
@@ -6263,12 +6382,12 @@ impl Render for ComposerView {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .flex_nowrap()
+                                    .when(self.compact, |el| el.flex_wrap())
+                                    .when(!self.compact, |el| el.flex_nowrap())
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(if self.compact { 4.0 } else { 6.0 }))
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
                                     .child(model_picker)
                                     .when_some(reasoning_picker, |row, picker| row.child(picker))
                                     .child(context_indicator),
@@ -7541,6 +7660,171 @@ mod tests {
         assert!(
             first_row.left() >= pop.left() && first_row.right() <= pop.right(),
             "first task row ({first_row:?}) must have zero horizontal overflow inside popover ({pop:?})"
+        );
+    }
+
+    #[gpui::test]
+    async fn recent_projects_deduplicate_windows_case_and_omit_untrusted_badges(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+        bridge.update(cx, |b, _| {
+            b.recent_workspaces = vec![
+                "E:/Projects/Skarn".to_string(),
+                r"e:\projects\skarn".to_string(),
+                r"\\?\E:\Projects\Skarn\".to_string(),
+                "E:/Projects/Other".to_string(),
+            ];
+            let entries = b.recent_workspace_entries();
+            assert_eq!(
+                entries.len(),
+                2,
+                "Windows case/slash/verbatim variants must collapse to 1 entry: {entries:?}"
+            );
+            assert_eq!(entries[0].name, "Skarn");
+            assert_eq!(entries[1].name, "Other");
+
+            // Context meter must never render `0 / 0k` or `0%` when empty or limit unknown.
+            let unknown_metrics = crate::runtime_bridge::compute_context_metrics(None, None, false);
+            assert_eq!(unknown_metrics.header_summary, "—");
+            assert!(!unknown_metrics.header_summary.contains("0 / 0k"));
+        });
+
+        // Verify model grouping and suffix preservation helpers.
+        assert_eq!(
+            model_provider_group("moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro"),
+            "Moonshot"
+        );
+        assert_eq!(
+            model_display_name_in_group("moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro"),
+            "kimi-k3.1-pro"
+        );
+        assert_eq!(
+            model_display_name_in_group("openai/gpt-5.4-mini", "openai/gpt-5.4-mini"),
+            "gpt-5.4-mini"
+        );
+
+        // Verify workspace switcher sources render zero loud Untrusted pill badges.
+        for src in [
+            include_str!("composer.rs"),
+            include_str!("sidebar.rs"),
+            include_str!("explorer_pane.rs"),
+        ] {
+            let code_only = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(
+                !code_only.contains("\"Untrusted\"")
+                    && !code_only.contains("Untrusted — Trust")
+                    && !code_only.contains("composer-ws-trust-toggle")
+                    && !code_only.contains("composer-ws-recent-trust")
+                    && !code_only.contains("sidebar-ws-trust-toggle")
+                    && !code_only.contains("sidebar-ws-recent-trust")
+                    && !code_only.contains("explorer-recent-trust"),
+                "workspace dropdown still contains Untrusted badge markup"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn docked_editor_composer_zero_horizontal_overflow_at_380px(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+
+        let bounds_opt = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(380.0), px(260.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds_opt)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.selected_model_id =
+                                Some("moonshotai/kimi-k3.1-pro-thinking-preview".to_string());
+                            b.bootstrap.models.push(skarn_protocol::ModelDto {
+                                id: "moonshotai/kimi-k3.1-pro-thinking-preview".to_string(),
+                                display_name: "moonshotai/kimi-k3.1-pro-thinking-preview"
+                                    .to_string(),
+                                available: true,
+                                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                                context_window: Some(128_000),
+                                reasoning_capability: skarn_protocol::ReasoningCapabilityDto {
+                                    kind: ReasoningKindDto::Levels,
+                                    supported_levels: vec![
+                                        "low".into(),
+                                        "medium".into(),
+                                        "high".into(),
+                                    ],
+                                    default_level: Some("medium".into()),
+                                    mandatory: false,
+                                    supports_custom_passthrough: false,
+                                },
+                                supports_vision: false,
+                            });
+                        });
+                        cx.new(|cx| ComposerView::new_compact(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open 380px composer window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.draw(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(380.0), px(260.0)),
+            |_, _| gpui::div(),
+        );
+        let root = window.root(&mut vcx).expect("composer root");
+        let cap = root.read_with(&vcx, |view, _| view.last_footer_bounds.borrow().clone());
+
+        let card = cap.card.expect("card bounds");
+        let perm = cap.permission_mode.expect("permission mode bounds");
+        let model = cap.model.expect("model bounds");
+        let reasoning = cap.reasoning.expect("reasoning bounds");
+        let context = cap.context.expect("context bounds");
+        let attach = cap.attach.expect("attach bounds");
+        let send = cap.send.expect("send bounds");
+
+        for (name, b) in [
+            ("permission", perm),
+            ("model", model),
+            ("reasoning", reasoning),
+            ("context", context),
+            ("attach", attach),
+            ("send", send),
+        ] {
+            assert!(
+                f32::from(b.left()) >= f32::from(card.left()) - 0.5
+                    && f32::from(b.right()) <= f32::from(card.right()) + 0.5
+                    && f32::from(b.right()) <= 380.0 + 0.5,
+                "{name} {b:?} overflowed 380px docked composer card {card:?}"
+            );
+        }
+        assert!(
+            f32::from(model.right()) <= f32::from(reasoning.left()) + 0.5
+                || f32::from(model.bottom()) <= f32::from(reasoning.top()) + 0.5,
+            "model {model:?} overlapped reasoning {reasoning:?}"
+        );
+        assert!(
+            f32::from(attach.right()) <= f32::from(send.left()) + 0.5,
+            "attach {attach:?} overlapped send {send:?}"
         );
     }
 }

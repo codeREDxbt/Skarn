@@ -31,10 +31,16 @@ use crate::markdown::{
     MdBlock,
 };
 use crate::open_or_focus_editor_window;
-use crate::runtime_bridge::{FilePreviewMode, FilePreviewState, RuntimeBridge};
+use crate::runtime_bridge::{
+    binary_file_type_label, format_file_size_bytes, FilePreviewMode, FilePreviewState,
+    RuntimeBridge,
+};
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
 use crate::toasts::ToastTone;
-use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+use crate::ui::{
+    context_menu::open_file_externally, icon, ButtonVariant, StudioButton, StudioEmptyState,
+    StudioIcon,
+};
 
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -160,6 +166,14 @@ pub fn added_lines_from_diff(rows: &[DiffRow]) -> HashSet<u32> {
         .collect()
 }
 
+#[derive(Clone, Debug)]
+struct BinaryPreviewMeta {
+    file_name: String,
+    file_type: String,
+    size_bytes: u64,
+    abs_path: PathBuf,
+}
+
 pub struct FilePreviewPaneView {
     bridge: gpui::Entity<RuntimeBridge>,
     loaded_key: Option<(String, bool, bool)>, // (rel_path, staged, is_inline)
@@ -171,6 +185,7 @@ pub struct FilePreviewPaneView {
     md_blocks: Vec<MdBlock>,
     is_markdown: bool,
     language: Option<&'static str>,
+    binary_meta: Option<BinaryPreviewMeta>,
     load_error: Option<String>,
     added_lines: HashSet<u32>,
     copied_key: Option<String>,
@@ -195,6 +210,7 @@ impl FilePreviewPaneView {
             md_blocks: Vec::new(),
             is_markdown: false,
             language: None,
+            binary_meta: None,
             load_error: None,
             added_lines: HashSet::new(),
             copied_key: None,
@@ -272,6 +288,7 @@ impl FilePreviewPaneView {
             self.lines.clear();
             self.md_blocks.clear();
             self.added_lines.clear();
+            self.binary_meta = None;
             self.load_error = None;
             return;
         };
@@ -300,6 +317,7 @@ impl FilePreviewPaneView {
                 };
                 self.lines = inline.split('\n').map(|s| s.to_string()).collect();
                 self.content = inline;
+                self.binary_meta = None;
                 self.load_error = None;
                 self.loaded_key = Some(next_key);
                 self.loaded_revision = rev;
@@ -310,6 +328,7 @@ impl FilePreviewPaneView {
         }
 
         let Some(root) = ws_root else {
+            self.binary_meta = None;
             self.load_error = Some("Open a workspace folder to preview files from disk.".into());
             self.loaded_key = Some(next_key);
             self.loaded_revision = rev;
@@ -350,6 +369,7 @@ impl FilePreviewPaneView {
                 self.content = content;
                 self.last_mtime = mtime;
                 self.last_len = len;
+                self.binary_meta = None;
                 self.load_error = None;
             }
             Err(err) => {
@@ -358,7 +378,24 @@ impl FilePreviewPaneView {
                 self.md_blocks.clear();
                 self.last_mtime = None;
                 self.last_len = 0;
-                self.load_error = Some(err);
+                if err == "Binary file cannot be previewed as text."
+                    || err == "File is not valid UTF-8 text."
+                {
+                    let abs_path = std::fs::canonicalize(Path::new(&root).join(&fp.rel_path))
+                        .unwrap_or_else(|_| Path::new(&root).join(&fp.rel_path));
+                    let size_bytes = std::fs::metadata(&abs_path).map(|m| m.len()).unwrap_or(0);
+                    let (leaf, _) = split_leaf_and_dir(&fp.rel_path);
+                    self.binary_meta = Some(BinaryPreviewMeta {
+                        file_name: leaf.to_string(),
+                        file_type: binary_file_type_label(&fp.rel_path).to_string(),
+                        size_bytes,
+                        abs_path,
+                    });
+                    self.load_error = None;
+                } else {
+                    self.binary_meta = None;
+                    self.load_error = Some(err);
+                }
             }
         }
     }
@@ -823,7 +860,41 @@ impl Render for FilePreviewPaneView {
         let body = match fp.mode {
             FilePreviewMode::Diff => render_diff_rows_only("file-preview-diff", diff_rows, t),
             FilePreviewMode::Preview => {
-                if let Some(err) = self.load_error.clone() {
+                if let Some(meta) = self.binary_meta.clone() {
+                    let abs = meta.abs_path.clone();
+                    let detail = format!(
+                        "{} · {}",
+                        meta.file_type,
+                        format_file_size_bytes(meta.size_bytes)
+                    );
+                    div()
+                        .id("file-preview-binary-card")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(t.well)
+                        .child(StudioEmptyState::render(
+                            t,
+                            StudioIcon::File,
+                            meta.file_name,
+                            detail,
+                            Some(
+                                StudioButton::new(
+                                    "file-preview-open-external",
+                                    "Open externally",
+                                    t,
+                                    ButtonVariant::Hairline,
+                                    Some(StudioIcon::PopOut),
+                                    false,
+                                )
+                                .on_click(move |_, _, _| {
+                                    open_file_externally(&abs);
+                                })
+                                .into_any_element(),
+                            ),
+                        ))
+                        .into_any_element()
+                } else if let Some(err) = self.load_error.clone() {
                     div()
                         .flex_1()
                         .min_h_0()

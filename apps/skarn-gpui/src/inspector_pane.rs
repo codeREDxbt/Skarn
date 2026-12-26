@@ -282,6 +282,7 @@ impl InspectorPaneView {
         &self,
         active_tab: InspectorTab,
         is_expanded: bool,
+        has_subagents: bool,
         running_subagents: usize,
         changed_count: usize,
         todos_open_count: usize,
@@ -376,7 +377,7 @@ impl InspectorPaneView {
                     .gap(px(2.0))
                     .min_w_0()
                     .overflow_hidden()
-                    .child(agents_btn)
+                    .when(has_subagents, |el| el.child(agents_btn))
                     .child(tasks_btn)
                     .child(changes_btn)
                     .child(files_btn),
@@ -419,9 +420,11 @@ impl InspectorPaneView {
                             })
                             .into()
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge
-                                .update(cx, |b, cx| b.toggle_inspector_expanded(cx));
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let vp_w = f32::from(window.viewport_size().width);
+                            this.bridge.update(cx, |b, cx| {
+                                b.toggle_inspector_expanded_for_viewport(vp_w, cx);
+                            });
                         }))
                     })
                     .child(
@@ -460,8 +463,8 @@ impl InspectorPaneView {
                 .child(StudioEmptyState::render(
                     t,
                     StudioIcon::Spark,
-                    "No subagents yet",
-                    "Spawned child agents appear here with live step progress, policy pills, and isolated mini-logs.",
+                    "No active agents",
+                    "Spawned agents appear here with live progress and logs.",
                     None,
                 ))
                 .into_any_element();
@@ -1079,7 +1082,18 @@ impl Render for InspectorPaneView {
             )
         });
 
-        let body = match active_tab {
+        let has_subagents = !subagents.is_empty();
+        let effective_tab = if active_tab == InspectorTab::Agents && !has_subagents {
+            if todos_open_count > 0 {
+                InspectorTab::Tasks
+            } else {
+                InspectorTab::Changes
+            }
+        } else {
+            active_tab
+        };
+
+        let body = match effective_tab {
             InspectorTab::Agents => self.render_agents_tab(subagents, focused_id, t, cx),
             InspectorTab::Tasks => self.render_tasks_tab(t, cx),
             InspectorTab::Changes => self.render_changes_tab(t, cx),
@@ -1160,8 +1174,9 @@ impl Render for InspectorPaneView {
                     .flex_col()
                     .overflow_hidden()
                     .child(self.render_tab_bar(
-                        active_tab,
+                        effective_tab,
                         is_expanded,
+                        has_subagents,
                         running_subagents,
                         changed_count,
                         todos_open_count,

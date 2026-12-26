@@ -3601,15 +3601,14 @@ impl SkarnRuntime {
             .recent_projects
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let norm_new = path_str
-            .trim()
-            .trim_end_matches(['/', '\\'])
+        let norm_new = skarn_fs::strip_verbatim_prefix(path_str.trim())
+            .replace('\\', "/")
+            .trim_end_matches('/')
             .to_ascii_lowercase();
         guard.retain(|entry| {
-            entry
-                .path
-                .trim()
-                .trim_end_matches(['/', '\\'])
+            skarn_fs::strip_verbatim_prefix(entry.path.trim())
+                .replace('\\', "/")
+                .trim_end_matches('/')
                 .to_ascii_lowercase()
                 != norm_new
         });

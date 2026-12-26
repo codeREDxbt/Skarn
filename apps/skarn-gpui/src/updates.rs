@@ -77,10 +77,12 @@ impl fmt::Display for UpdateError {
     }
 }
 
+/// Canonical user-facing copy when `UPDATES_ENABLED` is `false`.
+pub const UPDATES_DISABLED_MESSAGE: &str =
+    "In-app updates are currently disabled while release signing is being finalized. Check GitHub Releases for new builds.";
+
 fn updates_disabled_error() -> UpdateError {
-    UpdateError::Disabled(
-        "In-app updates are disabled in this build (release channel not configured yet).".into(),
-    )
+    UpdateError::Disabled(UPDATES_DISABLED_MESSAGE.into())
 }
 
 /// Result of checking the release feed against [`CURRENT_VERSION`].
