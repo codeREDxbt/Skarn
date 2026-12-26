@@ -63,6 +63,13 @@ refinements, harness reliability, and Windows packaging/release hygiene update
 - **Dependency Security Fix (`RUSTSEC-2026-0706`)**: Upgraded `git2` from
   `0.21.0` to `0.22.0` to resolve the unsound advisory in
   `DiffBinaryFile::data()`.
+- **Scroll Isolation, Turbo Bash Classification & Approval/Tail Reliability**:
+  Isolated scroll-wheel events across modals, popovers, menus, side panes, and
+  overlays, classified safe read-only/compound `bash` commands (including
+  `2>&1` merges) as `LowRisk` under `Turbo` while keeping workflow agents
+  gated, prevented stale/resolved approval cards from resurrecting, kept
+  transcript scroll detached during live streaming, and fixed Active Task
+  Mini-Popover row clipping.
 
 ### Changed
 

@@ -1,0 +1,42 @@
+# Fallback categories for manual "Generate release notes" in the GitHub UI.
+# Automated releases in .github/workflows/release.yml pull notes directly from
+# CHANGELOG.md via `--notes-file release-notes.md`.
+
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: Features
+      labels:
+        - feat
+        - feature
+        - enhancement
+    - title: Fixes
+      labels:
+        - fix
+        - bug
+        - bugfix
+    - title: Performance
+      labels:
+        - perf
+        - performance
+    - title: Maintenance
+      labels:
+        - chore
+        - ci
+        - build
+        - refactor
+        - docs
+        - test
+        - maintenance
+        - dependencies
+    - title: Other Changes
+      labels:
+        - '*'

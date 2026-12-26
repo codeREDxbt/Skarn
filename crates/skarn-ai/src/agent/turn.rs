@@ -568,6 +568,9 @@ pub struct TurnInput {
     pub reasoning_effort: Option<String>,
     /// Stage 3: canonical 4-mode permission policy (replaces binary `auto_approve_writes`).
     pub permission_mode: skarn_decision::PermissionMode,
+    /// Optional live-updated permission mode cell shared with the runtime so
+    /// mid-turn switches (e.g. to `Turbo`) take effect immediately.
+    pub live_permission_mode: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Stage 3: countdown duration in seconds for non-destructive Question cards (default 300s).
     pub question_timeout_secs: u64,
     /// Stage 3: cooperative cancel token wired to Stop and live trust revocation.
@@ -592,6 +595,7 @@ impl TurnInput {
             temperature: None,
             reasoning_effort: None,
             permission_mode: skarn_decision::PermissionMode::AskBeforeChanges,
+            live_permission_mode: None,
             question_timeout_secs: DEFAULT_QUESTION_TIMEOUT_SECS,
             cancel_token: skarn_decision::DecisionCancelToken::new(),
             compaction: None,
@@ -615,6 +619,15 @@ impl TurnInput {
     /// Stage 3: set the canonical 4-mode permission policy.
     pub fn with_permission_mode(mut self, mode: skarn_decision::PermissionMode) -> Self {
         self.permission_mode = mode;
+        self
+    }
+
+    /// Attach a shared live permission mode cell read before each approval check.
+    pub fn with_live_permission_mode(
+        mut self,
+        mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> Self {
+        self.live_permission_mode = Some(mode);
         self
     }
 
@@ -902,11 +915,10 @@ fn classify_card(
             skarn_decision::RiskLevel::High,
             path.clone(),
         ),
-        ApprovalCard::Command { command } => (
-            skarn_decision::ActionClass::CommandGated,
-            skarn_decision::RiskLevel::High,
-            command.clone(),
-        ),
+        ApprovalCard::Command { command } => {
+            let class = super::tools::bash::classify_bash_command(command);
+            (class.action_class, class.risk, command.clone())
+        }
         ApprovalCard::Workflow { name, .. } => (
             skarn_decision::ActionClass::Workflow,
             skarn_decision::RiskLevel::High,
@@ -1096,6 +1108,7 @@ where
     let caps = input.caps.clone();
     let model = input.model.clone();
     let permission_mode = input.permission_mode;
+    let live_permission_mode = input.live_permission_mode;
     let question_timeout_secs = input.question_timeout_secs;
     let cancel_token = input.cancel_token.clone();
     let compaction = input.compaction.clone();
@@ -1407,15 +1420,28 @@ where
                                 | crate::agent::ApprovalCard::Plan { .. }
                                 | crate::agent::ApprovalCard::Question(_)
                         );
+                        let effective_mode = live_permission_mode
+                            .as_ref()
+                            .map(|a| {
+                                router::decode_permission_mode(
+                                    a.load(std::sync::atomic::Ordering::Acquire),
+                                )
+                            })
+                            .unwrap_or(permission_mode);
                         // High/Critical actions have 0% silent auto-exec regardless of
                         // mode (`FullAccess`, `AutoEdit`) or scoped grants.
                         let auto_by_mode = risk < skarn_decision::RiskLevel::High
-                            && action_class == skarn_decision::ActionClass::FileEdit
-                            && matches!(
-                                permission_mode,
-                                skarn_decision::PermissionMode::AutoEdit
-                                    | skarn_decision::PermissionMode::FullAccess
-                            );
+                            && (action_class == skarn_decision::ActionClass::ReadInspect
+                                || (action_class == skarn_decision::ActionClass::FileEdit
+                                    && matches!(
+                                        effective_mode,
+                                        skarn_decision::PermissionMode::AutoEdit
+                                            | skarn_decision::PermissionMode::FullAccess
+                                    ))
+                                || (action_class
+                                    == skarn_decision::ActionClass::CommandAllowlisted
+                                    && effective_mode
+                                        == skarn_decision::PermissionMode::FullAccess));
                         let auto_by_grant = risk < skarn_decision::RiskLevel::High
                             && action_class != skarn_decision::ActionClass::Question
                             && matches!(

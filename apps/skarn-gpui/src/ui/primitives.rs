@@ -1058,6 +1058,8 @@ impl StudioModal {
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, on_backdrop_click)
                 .child(
                     div()
@@ -1075,6 +1077,8 @@ impl StudioModal {
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -1127,6 +1131,8 @@ impl StudioPopover {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(body),
                 ),
         )

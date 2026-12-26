@@ -523,6 +523,7 @@ pub fn open_image_preview_window(
     crate::ensure_registry(cx);
     let options = preview_window_options(&data, cx);
     let task = cx.open_window(options, move |window, cx| {
+        crate::apply_window_icon(window);
         let root = cx.new(|cx| ImagePreviewWindow::new(data, bridge.clone(), cx));
         let win_handle = window.window_handle();
         cx.observe_release(&root, move |_, cx| {

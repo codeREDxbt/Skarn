@@ -430,6 +430,90 @@ jobs:
             }
           }
 
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TAG_NAME)) {
+            throw 'TAG_NAME is empty.'
+          }
+
+          $tag = $env:TAG_NAME.Trim()
+          $version = $tag -replace '^v', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "TAG_NAME '$tag' does not match vX.Y.Z."
+          }
+
+          $changelogPath = 'CHANGELOG.md'
+          if (-not (Test-Path -LiteralPath $changelogPath -PathType Leaf)) {
+            throw "CHANGELOG.md not found at $changelogPath."
+          }
+
+          $lines = (Get-Content -LiteralPath $changelogPath -Raw -Encoding utf8) -split '\r?\n'
+          $headingPattern = '^##\s+\[' + [regex]::Escape($version) + '\](\s|$)'
+          $inSection = $false
+          $sectionLines = [System.Collections.Generic.List[string]]::new()
+
+          foreach ($line in $lines) {
+            if (-not $inSection) {
+              if ($line -match $headingPattern) {
+                $inSection = $true
+              }
+              continue
+            }
+            if ($line -match '^##\s' -or $line -match '^---\s*$') {
+              break
+            }
+            $sectionLines.Add($line)
+          }
+
+          if (-not $inSection) {
+            throw "CHANGELOG.md has no '## [$version]' section."
+          }
+
+          $section = ($sectionLines -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($section)) {
+            throw "CHANGELOG.md section '## [$version]' is empty."
+          }
+
+          $rawTags = & git tag --sort=-v:refname
+          if ($LASTEXITCODE -ne 0) {
+            throw "git tag --sort=-v:refname failed with exit code $LASTEXITCODE."
+          }
+          $prevTag = $rawTags |
+            Where-Object { $_ -match '^v0\.' -and $_ -ne $tag } |
+            Select-Object -First 1
+
+          $installerName = "Skarn-Setup-$version.exe"
+          $parts = [System.Collections.Generic.List[string]]::new()
+          $parts.Add($section)
+          $parts.Add('---')
+          $parts.Add(@"
+          ### Installation (Windows x64)
+
+          Download ``$installerName`` and its ``$installerName.sha256`` sidecar from the assets below, then verify the checksum before running the installer:
+
+          ``````powershell
+          Get-FileHash .\$installerName -Algorithm SHA256
+          ``````
+
+          > **Note:** Release binaries are not yet Authenticode-signed, so Windows SmartScreen may display an "Unknown publisher" prompt. In-app auto-updates remain disabled until release signing is enabled.
+          "@.Replace("`r`n", "`n"))
+
+          if (-not [string]::IsNullOrWhiteSpace($prevTag)) {
+            $parts.Add("**Full Changelog**: https://github.com/codeREDxbt/skarn/compare/$prevTag...$tag")
+          }
+
+          $notes = ($parts -join "`n`n") + "`n"
+          $notesPath = Join-Path (Get-Location).Path 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf) -or (Get-Item -LiteralPath $notesPath).Length -eq 0) {
+            throw "Failed to write non-empty release-notes.md at $notesPath."
+          }
+          "Wrote release-notes.md for $tag (previous tag: $(if ($prevTag) { $prevTag } else { 'none' }))."
+
       - name: Draft GitHub release
         shell: pwsh
         env:
@@ -443,6 +527,10 @@ jobs:
 
           $tag = $env:GITHUB_REF_NAME
           $title = "Skarn $tag"
+          $notesPath = Join-Path $env:GITHUB_WORKSPACE 'release-notes.md'
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+            throw "Release notes file not found at $notesPath."
+          }
           $outputDir = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
           $assets = @(
             (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe"),
@@ -459,9 +547,11 @@ jobs:
             if (-not $existing.isDraft) {
               throw "Release $tag is already published."
             }
+            & gh release edit $tag --title $title --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with $LASTEXITCODE." }
           }
           elseif ($viewOut -match 'release not found') {
-            & gh release create $tag --draft --title $title --target $env:GITHUB_SHA --generate-notes
+            & gh release create $tag --draft --title $title --target $env:GITHUB_SHA --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE." }
           }
           else {

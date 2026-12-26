@@ -2753,6 +2753,9 @@ pub struct RuntimeBridge {
     pub permission_mode: AgentModeDto,
     pub work_mode: ComposerWorkMode,
     pub approved_plan_ids: HashSet<String>,
+    /// Guard set of approval/question IDs already resolved or pruned locally so
+    /// racing runtime snapshots or local projection hydrations can never resurrect them.
+    pub resolved_approval_ids: HashSet<ApprovalId>,
     pub steering_notes: HashMap<SessionId, Vec<SteeringNote>>,
     pub trust_banner_dismissed_for: Option<String>,
     pub answered_questions: HashMap<SessionId, Vec<AnsweredQuestionReceipt>>,
@@ -3142,6 +3145,7 @@ impl RuntimeBridge {
             permission_mode,
             work_mode: ComposerWorkMode::Build,
             approved_plan_ids: HashSet::new(),
+            resolved_approval_ids: HashSet::new(),
             steering_notes: HashMap::new(),
             trust_banner_dismissed_for: None,
             answered_questions: HashMap::new(),
@@ -3417,35 +3421,49 @@ impl RuntimeBridge {
                     needs_snapshot = true;
                 }
                 RuntimeEvent::ApprovalRequested { envelope } => {
-                    self.projection.apply(envelope);
-                    let detail = match &envelope.payload {
-                        FrontendEvent::ApprovalNeeded(a) => {
-                            Some(format!("{}: {}", a.tool_name, a.path_or_command))
-                        }
-                        _ => None,
-                    };
-                    self.push_toast(
-                        ToastTone::Warn,
-                        "Approval required",
-                        detail,
-                        Some(SoundCue::ApprovalRequired),
-                        cx,
+                    let already_resolved = matches!(
+                        &envelope.payload,
+                        FrontendEvent::ApprovalNeeded(a)
+                            if self.resolved_approval_ids.contains(&a.approval_id)
                     );
-                    needs_snapshot = true;
-                }
-                RuntimeEvent::UserQuestionPrompt { envelope } => {
-                    self.projection.apply(envelope);
-                    if let FrontendEvent::ApprovalNeeded(q) = &envelope.payload {
-                        let detail = Some(q.path_or_command.clone());
+                    if !already_resolved {
+                        self.projection.apply(envelope);
+                        let detail = match &envelope.payload {
+                            FrontendEvent::ApprovalNeeded(a) => {
+                                Some(format!("{}: {}", a.tool_name, a.path_or_command))
+                            }
+                            _ => None,
+                        };
                         self.push_toast(
-                            ToastTone::Info,
-                            "Question for you",
+                            ToastTone::Warn,
+                            "Approval required",
                             detail,
                             Some(SoundCue::ApprovalRequired),
                             cx,
                         );
+                        needs_snapshot = true;
                     }
-                    needs_snapshot = true;
+                }
+                RuntimeEvent::UserQuestionPrompt { envelope } => {
+                    let already_resolved = matches!(
+                        &envelope.payload,
+                        FrontendEvent::ApprovalNeeded(q)
+                            if self.resolved_approval_ids.contains(&q.approval_id)
+                    );
+                    if !already_resolved {
+                        self.projection.apply(envelope);
+                        if let FrontendEvent::ApprovalNeeded(q) = &envelope.payload {
+                            let detail = Some(q.path_or_command.clone());
+                            self.push_toast(
+                                ToastTone::Info,
+                                "Question for you",
+                                detail,
+                                Some(SoundCue::ApprovalRequired),
+                                cx,
+                            );
+                        }
+                        needs_snapshot = true;
+                    }
                 }
                 RuntimeEvent::ModelHandoff { envelope }
                 | RuntimeEvent::SessionUpdated { envelope } => {
@@ -3973,12 +3991,51 @@ impl RuntimeBridge {
         } else {
             self.projection.hydrate(&mut self.snapshot.sessions);
         }
+        self.prune_resolved_approvals();
         let _ = self.sync_auto_open_task_list();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         if turn_activity_seen {
             self.ensure_turn_timer(cx);
         }
         true
+    }
+
+    /// Consume an approval/question ID from both the local snapshot and the
+    /// local `AgentsProjection`, recording it in `resolved_approval_ids` so no
+    /// racing snapshot or streaming hydration can resurrect it.
+    fn mark_approval_resolved(&mut self, approval_id: &ApprovalId) {
+        self.resolved_approval_ids.insert(approval_id.clone());
+        self.projection.consume_approval(approval_id);
+        self.projection.consume_question(approval_id);
+        for session in &mut self.snapshot.sessions {
+            session
+                .approvals
+                .retain(|existing| &existing.approval_id != approval_id);
+        }
+    }
+
+    /// Strip any approval/question whose ID has already been resolved locally.
+    #[cfg(test)]
+    pub(crate) fn pending_approvals_for_test(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<ApprovalNeededDto> {
+        self.projection.pending_approvals(session_id).to_vec()
+    }
+
+    fn prune_resolved_approvals(&mut self) {
+        if self.resolved_approval_ids.is_empty() {
+            return;
+        }
+        for id in &self.resolved_approval_ids {
+            self.projection.consume_approval(id);
+            self.projection.consume_question(id);
+        }
+        for session in &mut self.snapshot.sessions {
+            session
+                .approvals
+                .retain(|existing| !self.resolved_approval_ids.contains(&existing.approval_id));
+        }
     }
 
     fn schedule_stream_flush(&mut self, cx: &mut Context<Self>) {
@@ -4007,6 +4064,7 @@ impl RuntimeBridge {
             return;
         }
         self.projection.hydrate(&mut self.snapshot.sessions);
+        self.prune_resolved_approvals();
         self.streaming_delta_seq = self.streaming_delta_seq.wrapping_add(1);
         self.last_delta_only_session_id = self.pending_delta_session.take();
         cx.notify();
@@ -4031,6 +4089,7 @@ impl RuntimeBridge {
             self.selected_model_id = self.bootstrap.active_model_id.clone();
         }
         self.seed_task_auto_open_state();
+        self.prune_resolved_approvals();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
     }
 
@@ -5136,6 +5195,9 @@ impl RuntimeBridge {
             cx.notify();
             return;
         }
+        // Optimistically remove immediately so the card disappears on the same
+        // frame and cannot be resurrected by a racing snapshot or hydration.
+        self.mark_approval_resolved(&approval.approval_id);
         let env = self.envelope(
             FrontendCommand::AgentDecision {
                 request_id: approval.request_id.clone(),
@@ -5146,7 +5208,25 @@ impl RuntimeBridge {
             Some(approval.session_id.clone()),
         );
         let res = self.runtime.dispatch_result(env);
-        self.record_result(res);
+        if let Err(err) = res {
+            let already_gone = matches!(
+                err.code.as_str(),
+                "approval_expired"
+                    | "approval_mismatch"
+                    | "approval_not_pending"
+                    | "no_pending_approval"
+                    | "park_expired"
+                    | "stale_session"
+            );
+            if already_gone {
+                // Keep the stale card pruned cleanly rather than leaving a dead button.
+                self.last_error = None;
+            } else {
+                self.last_error = Some(err.message);
+            }
+        } else {
+            self.last_error = None;
+        }
         self.resync_from_runtime();
         cx.notify();
     }
@@ -5202,6 +5282,7 @@ impl RuntimeBridge {
             }) => (header.clone(), q.clone()),
             None => (None, question.path_or_command.clone()),
         };
+        self.mark_approval_resolved(&question.approval_id);
         let res =
             self.runtime
                 .submit_user_question_answer(skarn_runtime::SubmitUserQuestionAnswer {

@@ -4268,6 +4268,7 @@ impl SkarnRuntime {
                     ..Default::default()
                 })?;
         }
+        self.sessions.set_live_permission_mode(mode);
         Ok(mode)
     }
 

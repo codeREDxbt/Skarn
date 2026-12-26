@@ -144,6 +144,55 @@ fn editor_window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Explicitly assign `WM_SETICON` (`ICON_BIG` and `ICON_SMALL`) from the
+/// embedded PE icon resource `1` so the Windows 11 taskbar, Alt+Tab switcher,
+/// and window frame always receive exact native-sized icons.
+#[cfg(all(windows, not(test)))]
+pub(crate) fn apply_window_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = win32.hwnd.get() as HWND;
+            unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let res_id = std::ptr::without_provenance::<u16>(1);
+                let big = LoadImageW(
+                    hinst,
+                    res_id,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXICON),
+                    GetSystemMetrics(SM_CYICON),
+                    LR_SHARED,
+                );
+                if !big.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+                }
+                let small = LoadImageW(
+                    hinst,
+                    res_id,
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_SHARED,
+                );
+                if !small.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn apply_window_icon(_window: &Window) {}
+
 /// Open (or focus if already open) the peer `AgentsWindow` inside the same OS process.
 pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) {
     ensure_registry(cx);
@@ -161,6 +210,7 @@ pub fn open_or_focus_agents_window(bridge: Entity<RuntimeBridge>, cx: &mut App) 
     }
     let options = agents_window_options(cx);
     let task = cx.open_window(options, move |window, cx| {
+        apply_window_icon(window);
         let root = cx.new(|cx| AgentsWindow::new(bridge.clone(), cx));
         cx.observe_release(&root, |_, cx| clear_agents_window_handle(cx))
             .detach();
@@ -195,7 +245,8 @@ pub fn open_or_focus_editor_window(bridge: Entity<RuntimeBridge>, cx: &mut App) 
         cx.global_mut::<WindowRegistry>().editor = None;
     }
     let options = editor_window_options(cx);
-    let task = cx.open_window(options, move |_, cx| {
+    let task = cx.open_window(options, move |window, cx| {
+        apply_window_icon(window);
         let root = cx.new(|cx| EditorWindow::new(bridge.clone(), cx));
         cx.observe_release(&root, |_, cx| clear_editor_window_handle(cx))
             .detach();
@@ -412,6 +463,7 @@ impl AgentsWindow {
         );
 
         div()
+            .id("agents-bottom-drawer")
             .flex_shrink_0()
             .w_full()
             .h(px(height_px))
@@ -420,6 +472,7 @@ impl AgentsWindow {
             .border_color(t.grid_major)
             .flex()
             .flex_col()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .h(px(30.0))
@@ -552,6 +605,8 @@ impl AgentsWindow {
             .items_center()
             .justify_center()
             .p(px(28.0))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.bridge.update(cx, |b, cx| b.close_lightbox(cx));
             }))
@@ -568,6 +623,8 @@ impl AgentsWindow {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -976,6 +1033,9 @@ fn main() {
     application()
         .with_assets(StudioAssetSource)
         .run(move |cx: &mut App| {
+            // Match the Start Menu shortcut's AppUserModelID in installer/skarn.iss
+            // so Windows 11 taskbar identity and icon grouping resolve cleanly.
+            cx.set_app_identity("app.skarn.gpui", "Skarn");
             if let Err(err) = theme::register_studio_fonts(cx) {
                 eprintln!("skarn-gpui font registration warning: {err:#}");
             }
@@ -2231,5 +2291,377 @@ mod tests {
                 if path.as_str() == "src/main.rs"
             ));
         });
+    }
+
+    fn seed_tall_transcript_session(
+        bridge: &Entity<RuntimeBridge>,
+        todos: Vec<skarn_protocol::TodoDto>,
+        cx: &mut gpui::App,
+    ) {
+        let sid = bridge
+            .read(cx)
+            .active_session_id
+            .clone()
+            .expect("active sid");
+        bridge.update(cx, |b, cx| {
+            if let Some(sess) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                sess.messages.clear();
+                for i in 0..24 {
+                    sess.messages.push(skarn_protocol::MessageDto {
+                        message_id: skarn_protocol::MessageId::new(format!("m-scroll-u-{i}"))
+                            .expect("uid"),
+                        session_id: sid.clone(),
+                        role: skarn_protocol::MessageRole::User,
+                        text: format!(
+                            "User prompt #{i}: verify scroll isolation across every pane and overlay."
+                        ),
+                        model_id: None,
+                        images: Vec::new(),
+                        context_mentions: Vec::new(),
+                    });
+                    sess.messages.push(skarn_protocol::MessageDto {
+                        message_id: skarn_protocol::MessageId::new(format!("m-scroll-a-{i}"))
+                            .expect("aid"),
+                        session_id: sid.clone(),
+                        role: skarn_protocol::MessageRole::Assistant,
+                        text: format!(
+                            "Assistant reply #{i}:\n\nLine A of detailed response.\nLine B with extra vertical height so the transcript always overflows.\nLine C ensuring substantial scroll travel."
+                        ),
+                        model_id: None,
+                        images: Vec::new(),
+                        context_mentions: Vec::new(),
+                    });
+                }
+                sess.todos = todos;
+            }
+            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+            cx.notify();
+        });
+    }
+
+    fn draw_frame(vcx: &mut VisualTestContext) {
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn dispatch_wheel(vcx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, dy: f32) {
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(dy))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        draw_frame(vcx);
+    }
+
+    async fn open_scroll_test_window(
+        cx: &mut gpui::TestAppContext,
+        todos: Vec<skarn_protocol::TodoDto>,
+    ) -> (
+        tempfile::TempDir,
+        VisualTestContext,
+        Entity<RuntimeBridge>,
+        Entity<AgentsWindow>,
+        Entity<TranscriptView>,
+        Entity<ComposerView>,
+        Entity<SettingsModalView>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bridge: Entity<RuntimeBridge> =
+            cx.update(|cx| cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx)));
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(1280.0), px(760.0)),
+        };
+        let b_win = bridge.clone();
+        let win = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| cx.new(|cx| AgentsWindow::new(b_win, cx)),
+                )
+            })
+            .await
+            .expect("open agents window");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let root = win.root(&mut vcx).expect("agents root");
+        let (transcript, composer, settings_modal) = root.read_with(&vcx, |w, _| {
+            (
+                w.transcript.clone(),
+                w.composer.clone(),
+                w.settings_modal.clone(),
+            )
+        });
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.new_session(cx);
+            });
+        });
+        // Drain any SessionUpdated events emitted by `new_session` before seeding
+        // synthetic tall messages/todos into the bridge snapshot.
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            seed_tall_transcript_session(&bridge, todos, cx);
+        });
+        // Pump two frames so GPUI ListState measures the tall items.
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let max_scroll = transcript.read_with(&vcx, |t, _| {
+            f32::from(t.list_state_for_test().max_offset_for_scrollbar().y)
+        });
+        assert!(
+            max_scroll > 200.0,
+            "seeded transcript must be tall and scrollable; got max_offset={max_scroll}"
+        );
+
+        (dir, vcx, bridge, root, transcript, composer, settings_modal)
+    }
+
+    #[gpui::test]
+    async fn settings_modal_blocks_scroll_pass_through_to_transcript(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, mut vcx, bridge, _root, transcript, _composer, settings_modal) =
+            open_scroll_test_window(cx, Vec::new()).await;
+
+        // Open SettingsModal on the Appearance tab.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.open_settings(SettingsTab::Appearance, cx));
+        });
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let content_vp = settings_modal
+            .read_with(&vcx, |s, _| s.bounds_snapshot().content_viewport)
+            .expect("settings Appearance content viewport bounds");
+        let settings_scroll = settings_modal.read_with(&vcx, |s, _| s.content_scroll_handle());
+        let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        let settings_y_0 = f32::from(settings_scroll.offset().y);
+
+        // 1. Scroll down inside Settings Appearance viewport -> Settings moves, transcript does NOT.
+        dispatch_wheel(&mut vcx, content_vp.center(), -240.0);
+        let settings_y_mid = f32::from(settings_scroll.offset().y);
+        assert!(
+            settings_y_mid < settings_y_0 - 1.0,
+            "expected Settings Appearance viewport to scroll down; before={settings_y_0}, after={settings_y_mid}"
+        );
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "scrolling inside Settings modal must NEVER move transcript or toggle Jump to latest"
+        );
+
+        // 2. Overscroll past bottom limit inside Settings -> transcript STILL unchanged.
+        for _ in 0..8 {
+            dispatch_wheel(&mut vcx, content_vp.center(), -600.0);
+        }
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "bottom overscroll inside Settings modal must NEVER leak to transcript"
+        );
+
+        // 3. Overscroll past top limit inside Settings -> transcript STILL unchanged.
+        for _ in 0..8 {
+            dispatch_wheel(&mut vcx, content_vp.center(), 600.0);
+        }
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "top overscroll inside Settings modal must NEVER leak to transcript"
+        );
+
+        // 4. Scroll over dimmed backdrop scrim outside modal surface -> transcript STILL unchanged.
+        let scrim_pt = gpui::point(px(12.0), px(12.0));
+        dispatch_wheel(&mut vcx, scrim_pt, 300.0);
+        dispatch_wheel(&mut vcx, scrim_pt, -300.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "scrolling over Settings backdrop scrim must NEVER move transcript"
+        );
+
+        // 5. Repeat with transcript detached (Jump to latest visible): must NOT flip FollowMode or offset.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_settings(cx));
+        });
+        draw_frame(&mut vcx);
+        let tx_vp = transcript.read_with(&vcx, |t, _| t.list_state_for_test().viewport_bounds());
+        dispatch_wheel(&mut vcx, tx_vp.center(), 300.0);
+        let detached_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        assert!(
+            !detached_tx.2,
+            "sanity check: scrolling directly over transcript should detach live_follow"
+        );
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.open_settings(SettingsTab::Appearance, cx));
+        });
+        draw_frame(&mut vcx);
+        dispatch_wheel(&mut vcx, content_vp.center(), -2000.0);
+        dispatch_wheel(&mut vcx, scrim_pt, -2000.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            detached_tx,
+            "Settings modal + scrim must never re-engage tail follow or move detached transcript"
+        );
+    }
+
+    #[gpui::test]
+    async fn composer_popovers_block_scroll_pass_through_to_transcript(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let todos: Vec<skarn_protocol::TodoDto> = (0..8)
+            .map(|i| skarn_protocol::TodoDto {
+                id: format!("task-{i}"),
+                title: format!(
+                    "Task #{i}: audit scroll isolation and ensure multi-line wrapping stays inside popover viewport"
+                ),
+                status: if i == 0 {
+                    skarn_protocol::TodoStatusDto::Completed
+                } else if i == 1 {
+                    skarn_protocol::TodoStatusDto::InProgress
+                } else {
+                    skarn_protocol::TodoStatusDto::Pending
+                },
+                active_form: None,
+                updated_at: i as u64,
+            })
+            .collect();
+
+        let (_dir, mut vcx, _bridge, _root, transcript, composer, _settings) =
+            open_scroll_test_window(cx, todos).await;
+
+        let hud = composer.read_with(&vcx, |c, _| c.hud_bounds_snapshot());
+        let tasks_pill = hud.tasks_pill.expect("tasks pill bounds");
+        let ws_pill = hud.workspace_pill.expect("workspace pill bounds");
+        let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+
+        // 1. Open ActivePopover::Tasks -> scroll inside popover moves popover list, NOT transcript.
+        vcx.simulate_click(tasks_pill.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+        assert!(composer.read_with(&vcx, |c, _| c.is_tasks_popover_open()));
+        let tasks_pop = composer
+            .read_with(&vcx, |c, _| c.hud_bounds_snapshot().tasks_popover)
+            .expect("tasks popover bounds");
+        let pop_y_0 = f32::from(composer.read_with(&vcx, |c, _| c.task_popover_scroll_offset().y));
+
+        dispatch_wheel(&mut vcx, tasks_pop.center(), -180.0);
+        let pop_y_1 = f32::from(composer.read_with(&vcx, |c, _| c.task_popover_scroll_offset().y));
+        assert!(
+            pop_y_1 < pop_y_0 - 1.0,
+            "expected Active Task Mini-Popover to scroll downward; before={pop_y_0}, after={pop_y_1}"
+        );
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "scrolling Tasks popover must NEVER move transcript"
+        );
+
+        // Overscroll past top & bottom limits of Tasks popover -> transcript STILL unchanged.
+        for _ in 0..6 {
+            dispatch_wheel(&mut vcx, tasks_pop.center(), -600.0);
+        }
+        for _ in 0..6 {
+            dispatch_wheel(&mut vcx, tasks_pop.center(), 600.0);
+        }
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "overscrolling Tasks popover must NEVER leak to transcript"
+        );
+
+        // 2. Open ActivePopover::Workspace -> scrolling over popover must NEVER move transcript.
+        vcx.simulate_click(ws_pill.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+        assert!(composer.read_with(&vcx, |c, _| c.is_workspace_popover_open()));
+        let ws_pop = composer
+            .read_with(&vcx, |c, _| c.hud_bounds_snapshot().workspace_popover)
+            .expect("workspace popover bounds");
+        dispatch_wheel(&mut vcx, ws_pop.center(), 240.0);
+        dispatch_wheel(&mut vcx, ws_pop.center(), -240.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "scrolling Workspace popover must NEVER move transcript"
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_and_sidebar_isolate_scroll_from_transcript(cx: &mut gpui::TestAppContext) {
+        let (_dir, mut vcx, bridge, _root, transcript, _composer, _settings) =
+            open_scroll_test_window(cx, Vec::new()).await;
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.sidebar_open = true;
+                b.inspector_open = true;
+                b.set_inspector_tab(runtime_bridge::InspectorTab::Tasks, cx);
+                cx.notify();
+            });
+        });
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        let inspector_pt = gpui::point(px(1160.0), px(380.0));
+        let sidebar_pt = gpui::point(px(120.0), px(380.0));
+
+        // 1. Right Inspector (Tasks tab)
+        dispatch_wheel(&mut vcx, inspector_pt, 300.0);
+        dispatch_wheel(&mut vcx, inspector_pt, -300.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_tx,
+            "scrolling Right Inspector (Tasks) must NEVER move transcript"
+        );
+
+        // 2. Right Inspector (Files tab)
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_inspector_tab(runtime_bridge::InspectorTab::Files, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            // `set_inspector_tab(Files)` calls `refresh_tree` -> `resync_from_runtime()`,
+            // so restore synthetic transcript messages before asserting scroll isolation.
+            seed_tall_transcript_session(&bridge, Vec::new(), cx);
+        });
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+        let before_files_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
+        dispatch_wheel(&mut vcx, inspector_pt, 300.0);
+        dispatch_wheel(&mut vcx, inspector_pt, -300.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_files_tx,
+            "scrolling Right Inspector (Files) must NEVER move transcript"
+        );
+
+        // 3. Left Sidebar
+        dispatch_wheel(&mut vcx, sidebar_pt, 300.0);
+        dispatch_wheel(&mut vcx, sidebar_pt, -300.0);
+        assert_eq!(
+            transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot()),
+            before_files_tx,
+            "scrolling Left Sidebar must NEVER move transcript"
+        );
     }
 }

@@ -284,6 +284,14 @@ impl AgentsProjection {
                 Some(AgentTimelineEventDto::AgentTurnDone(dto.clone()))
             }
             AgentStateChanged(dto) => {
+                if matches!(dto.state, skarn_protocol::AgentPhase::Done) {
+                    session
+                        .approvals
+                        .retain(|_, approval| approval.subagent_id.is_some());
+                    session
+                        .questions
+                        .retain(|_, question| question.subagent_id.is_some());
+                }
                 session.state = Some(dto.clone());
                 None
             }

@@ -34,8 +34,9 @@ pub use plan::{
     new_store, PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanStore, TodoItem, TodoStatus,
 };
 pub use router::{
-    denied_result, execute_approved, execute_tool, plan_approved_result, revise_plan_result,
-    tool_manifest, AgentToolSettings, ToolContext, ToolDecisionTrace, ToolOutcome,
+    decode_permission_mode, denied_result, encode_permission_mode, execute_approved, execute_tool,
+    plan_approved_result, revise_plan_result, tool_manifest, AgentToolSettings, ToolContext,
+    ToolDecisionTrace, ToolOutcome,
 };
 pub use session::{
     bound_summary, build_handoff_summary_with_fallback, compact_conversation,
@@ -63,7 +64,7 @@ pub use subagent_turn::{
     run_subagent_turn, run_subagent_turn_blocking, spawn_child_turn, strip_think_blocks,
     SubagentBackend, SubagentSession,
 };
-pub use tools::bash::BashAbortHandle;
+pub use tools::bash::{classify_bash_command, BashAbortHandle, BashClassification};
 pub use turn::{
     run_agent_turn, spawn_agent_turn, AgentEvent, AgentSummary, AgentTurn, AgentTurnReport,
     AgentTurnState, ChatStream, ClientChatStream, CompactionConfig, RouterToolRunner, ToolRunner,

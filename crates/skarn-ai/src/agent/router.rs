@@ -236,6 +236,9 @@ pub struct ToolContext {
     pub subagent_caps: Option<crate::agent::TurnCaps>,
     /// Stage 3: canonical 4-mode permission policy.
     pub permission_mode: PermissionMode,
+    /// Optional live-updated permission mode cell shared with the runtime so
+    /// mid-turn switches (e.g. to `Turbo`) take effect immediately.
+    pub live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
     /// Stage 3: live workspace state reader (open buffers, trust epoch, local_only).
     pub workspace_reader: Arc<dyn WorkspaceStateReader>,
     /// Stage 3: provider-neutral decision orchestrator.
@@ -253,6 +256,10 @@ pub struct ToolContext {
     /// Scratch ("No Project") mode where workspace filesystem/execution tools
     /// return structured attach-project guidance instead of raw path errors.
     pub has_workspace: bool,
+    /// When `true` (e.g. background workflow agents), every `bash` invocation
+    /// emits `ApprovalCard::Command` regardless of read-only classification or
+    /// auto-approve settings.
+    pub force_bash_approval: bool,
     pending_executions: Arc<Mutex<HashMap<String, PendingExecutionState>>>,
     turn_changes: Arc<Mutex<Vec<TurnFileChange>>>,
     traces: Arc<Mutex<Vec<ToolDecisionTrace>>>,
@@ -289,6 +296,7 @@ impl ToolContext {
             subagent_model: None,
             subagent_caps: None,
             permission_mode: PermissionMode::AskBeforeChanges,
+            live_permission_mode: None,
             workspace_reader: reader,
             orchestrator,
             scoped_policy: Arc::new(Mutex::new(ScopedPolicyStore::new())),
@@ -298,6 +306,7 @@ impl ToolContext {
             checkpoint_turn_id: None,
             cancel_token: DecisionCancelToken::new(),
             has_workspace: true,
+            force_bash_approval: false,
             pending_executions: Arc::new(Mutex::new(HashMap::new())),
             turn_changes: Arc::new(Mutex::new(Vec::new())),
             traces: Arc::new(Mutex::new(Vec::new())),
@@ -322,6 +331,19 @@ impl ToolContext {
     pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
         self.permission_mode = mode;
         self
+    }
+
+    #[must_use]
+    pub fn with_live_permission_mode(mut self, mode: Arc<std::sync::atomic::AtomicU8>) -> Self {
+        self.live_permission_mode = Some(mode);
+        self
+    }
+
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        self.live_permission_mode
+            .as_ref()
+            .map(|a| decode_permission_mode(a.load(std::sync::atomic::Ordering::Acquire)))
+            .unwrap_or(self.permission_mode)
     }
 
     #[must_use]
@@ -910,6 +932,27 @@ fn build_tier1_explanation(
     }
 }
 
+/// Compact atomic encoding for [`PermissionMode`] shared across live turns.
+pub const fn encode_permission_mode(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::ReadOnly => 0,
+        PermissionMode::AskBeforeChanges => 1,
+        PermissionMode::AutoEdit => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
+/// Inverse of [`encode_permission_mode`] (fails closed to `AskBeforeChanges`).
+pub const fn decode_permission_mode(raw: u8) -> PermissionMode {
+    match raw {
+        0 => PermissionMode::ReadOnly,
+        1 => PermissionMode::AskBeforeChanges,
+        2 => PermissionMode::AutoEdit,
+        3 => PermissionMode::FullAccess,
+        _ => PermissionMode::AskBeforeChanges,
+    }
+}
+
 fn evaluate_ctx_policy(
     ctx: &ToolContext,
     snapshot: &WorkspaceSnapshot,
@@ -922,7 +965,7 @@ fn evaluate_ctx_policy(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     evaluate_policy(
-        ctx.permission_mode,
+        ctx.effective_permission_mode(),
         snapshot,
         action_class,
         risk,
@@ -1089,7 +1132,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                         risk: RiskLevel::Low,
                         target_path: Some(path.clone()),
                     }],
-                    permission_mode: ctx.permission_mode,
+                    permission_mode: ctx.effective_permission_mode(),
                     rules_digest: None,
                 },
                 untrusted_evidence: Vec::new(),
@@ -1749,68 +1792,120 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                     "workspace is untrusted; trust this workspace before running risky commands",
                 )))
             } else {
-                if let PolicyVerdict::Reject { reason_code } = evaluate_ctx_policy(
-                    ctx,
-                    &snapshot,
-                    ActionClass::CommandGated,
-                    RiskLevel::High,
-                    &command,
-                ) {
-                    ctx.push_trace(ToolDecisionTrace::simple(
-                        call.id.clone(),
-                        "bash_gated",
-                        RiskLevel::High,
-                        DecisionPhase::Rejected,
-                        build_tier1_explanation(
-                            reason_code.clone(),
+                let classification = bash::classify_bash_command(&command);
+                let action_id = if classification.risk == RiskLevel::Low
+                    && classification.action_class == ActionClass::ReadInspect
+                {
+                    "bash_readonly"
+                } else if classification.risk < RiskLevel::High {
+                    "bash_standard"
+                } else {
+                    "bash_gated"
+                };
+                let verdict = if ctx.force_bash_approval {
+                    PolicyVerdict::RequireApproval {
+                        reason_code: "workflow_bash_always_gated".into(),
+                    }
+                } else {
+                    evaluate_ctx_policy(
+                        ctx,
+                        &snapshot,
+                        classification.action_class,
+                        classification.risk,
+                        &command,
+                    )
+                };
+                match verdict {
+                    PolicyVerdict::Reject { reason_code } => {
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            action_id,
+                            classification.risk,
+                            DecisionPhase::Rejected,
+                            build_tier1_explanation(
+                                reason_code.clone(),
+                                vec![
+                                    DecisionPhase::Snapshotted,
+                                    DecisionPhase::PolicyEvaluated,
+                                    DecisionPhase::Rejected,
+                                ],
+                            ),
+                        ));
+                        Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
+                            &call.id,
+                            format!("rejected by policy ({reason_code})"),
+                        )))
+                    }
+                    PolicyVerdict::AutoProceed { reason_code, .. } => {
+                        let res =
+                            bash::run_bash(ctx, &call.id, &command, timeout_secs, cwd.as_deref())
+                                .await;
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            action_id,
+                            classification.risk,
+                            if res.ok {
+                                DecisionPhase::Verified
+                            } else {
+                                DecisionPhase::Failed
+                            },
+                            build_tier1_explanation(
+                                reason_code,
+                                vec![
+                                    DecisionPhase::Snapshotted,
+                                    DecisionPhase::Routed,
+                                    DecisionPhase::PolicyEvaluated,
+                                    DecisionPhase::Executed,
+                                    if res.ok {
+                                        DecisionPhase::Verified
+                                    } else {
+                                        DecisionPhase::Failed
+                                    },
+                                ],
+                            ),
+                        ));
+                        Ok(ToolOutcome::Ready(res))
+                    }
+                    PolicyVerdict::RequireApproval { reason_code }
+                    | PolicyVerdict::Escalate { reason_code, .. } => {
+                        let explanation = build_tier1_explanation(
+                            reason_code,
                             vec![
                                 DecisionPhase::Snapshotted,
+                                DecisionPhase::Routed,
+                                DecisionPhase::SchemaValidated,
                                 DecisionPhase::PolicyEvaluated,
-                                DecisionPhase::Rejected,
+                                DecisionPhase::ApprovalPending,
                             ],
-                        ),
-                    ));
-                    return Ok(ToolOutcome::Ready(ToolResult::policy_blocked(
-                        &call.id,
-                        format!("rejected by policy ({reason_code})"),
-                    )));
+                        );
+                        ctx.push_trace(ToolDecisionTrace::simple(
+                            call.id.clone(),
+                            action_id,
+                            classification.risk,
+                            DecisionPhase::ApprovalPending,
+                            explanation.clone(),
+                        ));
+                        ctx.pending_executions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                call.id.clone(),
+                                PendingExecutionState {
+                                    snapshot,
+                                    precondition: None,
+                                    action_id: action_id.to_owned(),
+                                    action_class: classification.action_class,
+                                    risk: classification.risk,
+                                    target: command.clone(),
+                                    target_paths: Vec::new(),
+                                    explanation,
+                                },
+                            );
+                        Ok(ToolOutcome::NeedsApproval(ApprovalCard::Command {
+                            command,
+                        }))
+                    }
                 }
-                let explanation = build_tier1_explanation(
-                    "high_risk_requires_approval",
-                    vec![
-                        DecisionPhase::Snapshotted,
-                        DecisionPhase::Routed,
-                        DecisionPhase::SchemaValidated,
-                        DecisionPhase::PolicyEvaluated,
-                        DecisionPhase::ApprovalPending,
-                    ],
-                );
-                ctx.push_trace(ToolDecisionTrace::simple(
-                    call.id.clone(),
-                    "bash_gated",
-                    RiskLevel::High,
-                    DecisionPhase::ApprovalPending,
-                    explanation.clone(),
-                ));
-                ctx.pending_executions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(
-                        call.id.clone(),
-                        PendingExecutionState {
-                            snapshot,
-                            precondition: None,
-                            action_id: "bash_gated".to_owned(),
-                            action_class: ActionClass::CommandGated,
-                            risk: RiskLevel::High,
-                            target: command.clone(),
-                            target_paths: Vec::new(),
-                            explanation,
-                        },
-                    );
-                Ok(ToolOutcome::NeedsApproval(ApprovalCard::Command {
-                    command,
-                }))
             }
         }
 
@@ -2375,11 +2470,20 @@ pub async fn execute_approved(ctx: &ToolContext, call: ToolCall) -> ToolResult {
             }
             let timeout_secs = opt_u64(&args, &call.name, "timeout_secs").ok().flatten();
             let cwd = opt_str(&args, &call.name, "cwd").ok().flatten();
+            let classification = bash::classify_bash_command(&command);
             let res = bash::run_bash(ctx, &call.id, &command, timeout_secs, cwd.as_deref()).await;
             ctx.push_trace(ToolDecisionTrace::simple(
                 call.id.clone(),
-                "bash_gated",
-                RiskLevel::High,
+                if classification.risk == RiskLevel::Low
+                    && classification.action_class == ActionClass::ReadInspect
+                {
+                    "bash_readonly"
+                } else if classification.risk < RiskLevel::High {
+                    "bash_standard"
+                } else {
+                    "bash_gated"
+                },
+                classification.risk,
                 if res.ok {
                     DecisionPhase::Verified
                 } else {
@@ -3607,7 +3711,10 @@ mod tests {
                 ..AgentToolSettings::default()
             },
         );
-        let c = call("bash", r#"{"command":"Write-Output ran"}"#);
+        let c = call(
+            "bash",
+            r#"{"command":"Set-Content -LiteralPath ran.txt -Value ran; Get-Content ran.txt"}"#,
+        );
         match execute_tool(&ctx, c.clone()).await {
             ToolOutcome::NeedsApproval(_) => {}
             other => panic!("expected a command card, got {other:?}"),
