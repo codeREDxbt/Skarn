@@ -977,6 +977,7 @@ pub struct SessionEngine {
     checkpoint_store: Mutex<Arc<TurnCheckpointStore>>,
     turn_checkpoints: Mutex<Vec<TurnCheckpointSummaryDto>>,
     active_cancel_tokens: Mutex<BTreeMap<RequestId, DecisionCancelToken>>,
+    live_permission_mode: Arc<std::sync::atomic::AtomicU8>,
     question_timeouts: Mutex<BTreeMap<ApprovalId, QuestionTimeoutDto>>,
     rules_state: Mutex<(Vec<RuleSourceDto>, String, Option<String>)>,
     decision_settings: Mutex<skarn_settings::DecisionProviderSettings>,
@@ -1059,6 +1060,9 @@ impl SessionEngine {
             checkpoint_store: Mutex::new(checkpoint_store),
             turn_checkpoints: Mutex::new(Vec::new()),
             active_cancel_tokens: Mutex::new(BTreeMap::new()),
+            live_permission_mode: Arc::new(std::sync::atomic::AtomicU8::new(
+                skarn_ai::encode_permission_mode(PermissionMode::AskBeforeChanges),
+            )),
             question_timeouts: Mutex::new(BTreeMap::new()),
             rules_state: Mutex::new((Vec::new(), String::new(), None)),
             decision_settings: Mutex::new(skarn_settings::DecisionProviderSettings::default()),
@@ -1431,7 +1435,47 @@ impl SessionEngine {
         }
     }
 
+    /// Propagate a validated permission mode change into running turns and the
+    /// active session immediately (including mid-turn switches to `Turbo`).
+    pub(crate) fn set_live_permission_mode(&self, mode: AgentModeDto) {
+        let perm = permission_mode_from_dto(mode);
+        self.live_permission_mode.store(
+            skarn_ai::encode_permission_mode(perm),
+            std::sync::atomic::Ordering::Release,
+        );
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active_sid = inner.active_session.clone();
+        if let Some(sid) = active_sid {
+            if let Some(session) = inner.sessions.get_mut(&sid) {
+                session.mode = persist_mode(mode);
+                session.auto_approve = matches!(mode, AgentModeDto::FullAccess);
+            }
+        }
+    }
+
     pub(crate) fn revoke_live_trust(&self) {
+        self.live_permission_mode.store(
+            skarn_ai::encode_permission_mode(PermissionMode::AskBeforeChanges),
+            std::sync::atomic::Ordering::Release,
+        );
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for session in inner.sessions.values_mut() {
+                session.auto_approve = false;
+                if matches!(
+                    session.mode,
+                    AgentModeDto::AutoEdit | AgentModeDto::FullAccess
+                ) {
+                    session.mode = AgentModeDto::AskBeforeChanges;
+                }
+            }
+        }
         let tokens: Vec<DecisionCancelToken> = self
             .active_cancel_tokens
             .lock()
@@ -4675,6 +4719,10 @@ impl SessionEngine {
             self.persist_and_emit_handoff(&log, &payload.session_id, &ev, Some(request_id.clone()));
         }
         let perm_mode = permission_mode_from_dto(effective_mode);
+        self.live_permission_mode.store(
+            skarn_ai::encode_permission_mode(perm_mode),
+            std::sync::atomic::Ordering::Release,
+        );
         let effective_local_only = self.trust.effective_local_only();
         let _ = RulesBoundaryPolicy::enforce_immutable_frame(
             perm_mode,
@@ -4712,6 +4760,7 @@ impl SessionEngine {
             .with_caps(caps.clone())
             .with_manifest(manifest_for(effective_mode))
             .with_permission_mode(perm_mode)
+            .with_live_permission_mode(Arc::clone(&self.live_permission_mode))
             .with_question_timeout_secs(skarn_ai::DEFAULT_QUESTION_TIMEOUT_SECS)
             .with_cancel_token(cancel_token.clone())
             .with_compaction(CompactionConfig::default())
@@ -4760,6 +4809,7 @@ impl SessionEngine {
                 .with_subagents(self.subagents.clone(), payload.session_id.as_str())
                 .with_subagent_backend(backend, model.clone(), caps.clone())
                 .with_permission_mode(perm_mode)
+                .with_live_permission_mode(Arc::clone(&self.live_permission_mode))
                 .with_workspace_reader(self.workspace_reader_for(root))
                 .with_orchestrator(orchestrator)
                 .with_scoped_policy(Arc::clone(&self.scoped_policy))
@@ -4777,6 +4827,7 @@ impl SessionEngine {
                 .with_subagents(self.subagents.clone(), payload.session_id.as_str())
                 .with_subagent_backend(backend, model.clone(), caps.clone())
                 .with_permission_mode(perm_mode)
+                .with_live_permission_mode(Arc::clone(&self.live_permission_mode))
                 .with_orchestrator(orchestrator)
                 .with_scoped_policy(Arc::clone(&self.scoped_policy))
                 .with_cancel_token(cancel_token.clone())
@@ -9179,14 +9230,15 @@ fn pending_card_classification(
     match card {
         ApprovalCard::Diff { .. } => (ActionClassDto::FileEdit, RiskLevelDto::Medium),
         ApprovalCard::Delete { .. } => (ActionClassDto::FileDelete, RiskLevelDto::High),
-        ApprovalCard::Command { .. } => (
-            ActionClassDto::CommandGated,
-            if trusted {
-                RiskLevelDto::High
-            } else {
+        ApprovalCard::Command { command } => {
+            let class = skarn_ai::classify_bash_command(command);
+            let risk = if !trusted && class.risk >= RiskLevel::High {
                 RiskLevelDto::Critical
-            },
-        ),
+            } else {
+                risk_dto(class.risk)
+            };
+            (action_class_dto(class.action_class), risk)
+        }
         ApprovalCard::Workflow { .. } => (ActionClassDto::Workflow, RiskLevelDto::High),
         ApprovalCard::Plan { .. } => (ActionClassDto::PlanControl, RiskLevelDto::High),
         ApprovalCard::Question(_) => (ActionClassDto::Question, RiskLevelDto::Low),

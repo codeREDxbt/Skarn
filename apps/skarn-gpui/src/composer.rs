@@ -22,8 +22,8 @@ use gpui::{
     CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PaintQuad, PathPromptOptions, Pixels, Point, Render, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    PaintQuad, PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use skarn_protocol::{
     AgentModeDto, MentionCandidateDto, MentionEntryKindDto, ReasoningKindDto, SkillSourceDto,
@@ -1043,6 +1043,8 @@ pub struct ComposerHudBounds {
     pub tasks_pill: Option<Bounds<Pixels>>,
     pub workspace_popover: Option<Bounds<Pixels>>,
     pub tasks_popover: Option<Bounds<Pixels>>,
+    pub tasks_popover_header: Option<Bounds<Pixels>>,
+    pub tasks_popover_first_row: Option<Bounds<Pixels>>,
 }
 
 pub struct ComposerView {
@@ -1067,6 +1069,7 @@ pub struct ComposerView {
     workspace_launch_menu_open: bool,
     ws_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    task_popover_scroll: ScrollHandle,
     mention_range: Option<Range<usize>>,
     mention_query: String,
     mention_items: Vec<MentionCandidateDto>,
@@ -1149,6 +1152,7 @@ impl ComposerView {
             workspace_launch_menu_open: false,
             ws_pill_bounds: Rc::new(Cell::new(None)),
             tasks_pill_bounds: Rc::new(Cell::new(None)),
+            task_popover_scroll: ScrollHandle::new(),
             mention_range: None,
             mention_query: String::new(),
             mention_items: Vec::new(),
@@ -1413,6 +1417,26 @@ impl ComposerView {
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_popover_scroll_offset(&self) -> gpui::Point<Pixels> {
+        self.task_popover_scroll.offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hud_bounds_snapshot(&self) -> ComposerHudBounds {
+        self.last_hud_bounds.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_tasks_popover_open(&self) -> bool {
+        self.active_popover == Some(ActivePopover::Tasks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_workspace_popover_open(&self) -> bool {
+        self.active_popover == Some(ActivePopover::Workspace)
     }
 
     fn toggle_work_mode(
@@ -2317,6 +2341,7 @@ impl ComposerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         let max_scroll = (self.total_content_height - self.last_viewport_height).max(px(0.0));
         if f32::from(max_scroll) <= 0.5 {
             return;
@@ -3093,6 +3118,8 @@ impl ComposerView {
             let mut hb = self.last_hud_bounds.borrow_mut();
             hb.workspace_popover = None;
             hb.tasks_popover = None;
+            hb.tasks_popover_header = None;
+            hb.tasks_popover_first_row = None;
             hb.diff_pill = None;
             hb.tasks_pill = None;
         }
@@ -3373,6 +3400,7 @@ impl ComposerView {
                             if this.active_popover == Some(ActivePopover::Tasks) {
                                 this.active_popover = None;
                             } else {
+                                this.task_popover_scroll.set_offset(point(px(0.0), px(0.0)));
                                 this.active_popover = Some(ActivePopover::Tasks);
                                 window.focus(&this.focus_handle, cx);
                             }
@@ -3473,6 +3501,8 @@ impl ComposerView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -4005,6 +4035,8 @@ impl ComposerView {
                                     .gap(px(5.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.workspace_launch_menu_open = false;
+                                        this.task_popover_scroll
+                                            .set_offset(point(px(0.0), px(0.0)));
                                         this.active_popover = Some(ActivePopover::Tasks);
                                         cx.notify();
                                     }))
@@ -4275,6 +4307,8 @@ impl ComposerView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -4292,10 +4326,11 @@ impl ComposerView {
                     .when(cfg!(test), |el| {
                         #[cfg(test)]
                         {
+                            let pop_sink = hud_tasks_pop_sink.clone();
                             el.child(
                                 gpui::canvas(
                                     move |b, _, _| {
-                                        hud_tasks_pop_sink.borrow_mut().tasks_popover = Some(b);
+                                        pop_sink.borrow_mut().tasks_popover = Some(b);
                                     },
                                     |_, _, _, _| {},
                                 )
@@ -4312,6 +4347,7 @@ impl ComposerView {
                     // Header: TASKS · N/M + Open in Inspector button
                     .child(
                         div()
+                            .relative()
                             .h(px(34.0))
                             .px(px(10.0))
                             .flex_shrink_0()
@@ -4322,6 +4358,28 @@ impl ComposerView {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
+                            .when(cfg!(test), |el| {
+                                #[cfg(test)]
+                                {
+                                    let header_sink = hud_tasks_pop_sink.clone();
+                                    el.child(
+                                        gpui::canvas(
+                                            move |b, _, _| {
+                                                header_sink.borrow_mut().tasks_popover_header =
+                                                    Some(b);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    el
+                                }
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -4380,15 +4438,54 @@ impl ComposerView {
                     .child(
                         div()
                             .id("composer-tasks-popover-scroll")
-                            .flex_1()
+                            .w_full()
+                            .max_h(px(272.0))
                             .min_h_0()
                             .overflow_y_scroll()
-                            .p(px(8.0))
+                            .track_scroll(&self.task_popover_scroll)
+                            .px(px(8.0))
+                            .py(px(8.0))
                             .flex()
                             .flex_col()
+                            .justify_start()
+                            .items_stretch()
                             .gap(px(6.0))
                             .children(todos.iter().enumerate().map(|(idx, todo)| {
-                                render_todo_row("peek-task", idx, todo, is_streaming, t)
+                                let row = render_todo_row("peek-task", idx, todo, is_streaming, t);
+                                if idx == 0 {
+                                    #[cfg(test)]
+                                    let row_sink = hud_tasks_pop_sink.clone();
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .child(row)
+                                        .when(cfg!(test), |el| {
+                                            #[cfg(test)]
+                                            {
+                                                el.child(
+                                                    gpui::canvas(
+                                                        move |b, _, _| {
+                                                            row_sink
+                                                                .borrow_mut()
+                                                                .tasks_popover_first_row = Some(b);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .size_full(),
+                                                )
+                                            }
+                                            #[cfg(not(test))]
+                                            {
+                                                el
+                                            }
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    row
+                                }
                             })),
                     );
 
@@ -4726,6 +4823,8 @@ impl ComposerView {
                                         .border_color(t.grid_major)
                                         .flex()
                                         .flex_col()
+                                        .occlude()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .child(body),
                                 ),
                         )
@@ -4855,6 +4954,8 @@ impl ComposerView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(body),
                         ),
                 )
@@ -5007,6 +5108,8 @@ impl ComposerView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(body),
                         ),
                 )
@@ -5120,6 +5223,8 @@ impl ComposerView {
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
+                                        .occlude()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                             this.active_popover = None;
                                             cx.notify();
@@ -5305,6 +5410,8 @@ impl ComposerView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
+                                            .occlude()
+                                            .on_scroll(|_, _, cx| cx.stop_propagation())
                                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                                 this.active_popover = None;
                                                 cx.notify();
@@ -5504,6 +5611,8 @@ impl ComposerView {
                                         .flex()
                                         .flex_col()
                                         .gap(px(10.0))
+                                        .occlude()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                             this.active_popover = None;
                                             cx.notify();
@@ -5795,6 +5904,7 @@ impl Render for ComposerView {
         let card_pad = if self.compact { 8.0 } else { 10.0 };
 
         div()
+            .id("composer-root")
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -5806,6 +5916,7 @@ impl Render for ComposerView {
             .flex_col()
             .items_center()
             .gap(px(6.0))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .when(vision_blocked, |el| {
                 el.child(
                     div().w_full().max_w(px(820.0)).child(StudioCallout::render(
@@ -7358,6 +7469,78 @@ mod tests {
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.inspector_tab),
             InspectorTab::Changes
+        );
+    }
+
+    #[gpui::test]
+    async fn task_popover_does_not_clip_top_row_under_header_or_overflow_horizontally(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let todos = vec![
+            make_hud_test_todo(
+                "1",
+                "Inspect approval card resurrection lifecycle across runtime bridge and projection",
+                TodoStatusDto::Completed,
+            ),
+            make_hud_test_todo(
+                "2",
+                "Classify read-only bash commands and compound git inspection chains as low risk",
+                TodoStatusDto::Completed,
+            ),
+            make_hud_test_todo(
+                "3",
+                "Propagate live permission mode switches immediately into running turns",
+                TodoStatusDto::InProgress,
+            ),
+            make_hud_test_todo(
+                "4",
+                "Detach transcript from tail follow permanently on upward user scroll",
+                TodoStatusDto::Pending,
+            ),
+            make_hud_test_todo(
+                "5",
+                "Fix active task mini-popover clipping for multi-line task checklists",
+                TodoStatusDto::Pending,
+            ),
+            make_hud_test_todo(
+                "6",
+                "Run all release verification gates and report exact root causes",
+                TodoStatusDto::Pending,
+            ),
+        ];
+
+        let (_window, mut vcx, root, _bridge) =
+            open_hud_test_window(cx, ws.path(), 900.0, 620.0, todos).await;
+
+        let pill = root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_pill)
+            .expect("tasks pill bounds");
+        vcx.simulate_click(pill.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let (pop, header, first_row) = root.read_with(&vcx, |v, _| {
+            let hb = v.last_hud_bounds.borrow();
+            (
+                hb.tasks_popover.expect("tasks popover bounds"),
+                hb.tasks_popover_header.expect("tasks header bounds"),
+                hb.tasks_popover_first_row.expect("tasks first row bounds"),
+            )
+        });
+        assert_bounds_inside_window(pop, 900.0, 620.0, "tasks popover");
+        assert!(
+            first_row.top() >= header.bottom(),
+            "first task row ({:?}) must start below header bottom ({:?}) with zero top clipping",
+            first_row.top(),
+            header.bottom()
+        );
+        assert!(
+            first_row.left() >= pop.left() && first_row.right() <= pop.right(),
+            "first task row ({first_row:?}) must have zero horizontal overflow inside popover ({pop:?})"
         );
     }
 }

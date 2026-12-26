@@ -50,6 +50,7 @@ pub(crate) fn render_todo_row(
             )))
             .debug_selector(move || format!("{id_prefix}-row-active-{todo_id}"))
             .relative()
+            .flex_shrink_0()
             .overflow_hidden()
             .pl(px(10.0))
             .pr(px(8.0))
@@ -116,6 +117,7 @@ pub(crate) fn render_todo_row(
             )))
             .debug_selector(move || format!("{id_prefix}-row-interrupted-{todo_id}"))
             .relative()
+            .flex_shrink_0()
             .overflow_hidden()
             .pl(px(10.0))
             .pr(px(8.0))
@@ -183,6 +185,7 @@ pub(crate) fn render_todo_row(
         .id(SharedString::from(format!(
             "{id_prefix}-row-{idx}-{todo_id}"
         )))
+        .flex_shrink_0()
         .pl(px(10.0))
         .pr(px(8.0))
         .py(px(7.0))
@@ -1029,6 +1032,7 @@ impl Render for InspectorPaneView {
             .flex()
             .flex_row()
             .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing && ev.pressed_button == Some(MouseButton::Left) {
                     let dx = f32::from(ev.position.x) - this.drag_start_x;

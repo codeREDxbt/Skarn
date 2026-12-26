@@ -279,6 +279,7 @@ pub struct TranscriptView {
     cached_items: Vec<TranscriptItem>,
     last_item_count: usize,
     live_follow: bool,
+    last_scroll_was_down: std::rc::Rc<std::cell::Cell<bool>>,
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
@@ -416,6 +417,27 @@ impl TranscriptView {
 
         let list_state = ListState::new(0, ListAlignment::Bottom, px(400.0));
         list_state.set_follow_mode(FollowMode::Tail);
+        let last_scroll_was_down = std::rc::Rc::new(std::cell::Cell::new(false));
+        let scroll_was_down_for_handler = last_scroll_was_down.clone();
+        let weak_self = cx.entity().downgrade();
+        list_state.set_scroll_handler(move |ev, _window, cx| {
+            // Re-engage Tail follow only when an explicit downward scroll
+            // reaches the exact bottom (`!ev.is_scrolled`).
+            if !ev.is_scrolled && scroll_was_down_for_handler.get() {
+                scroll_was_down_for_handler.set(false);
+                let _ = weak_self.update(cx, |this, cx| {
+                    if !this.live_follow {
+                        this.live_follow = true;
+                        this.list_state.set_follow_mode(FollowMode::Tail);
+                        #[cfg(test)]
+                        {
+                            this.notify_count += 1;
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        });
 
         let mut view = Self {
             bridge,
@@ -432,6 +454,7 @@ impl TranscriptView {
             cached_items: Vec::new(),
             last_item_count: 0,
             live_follow: true,
+            last_scroll_was_down,
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
@@ -958,7 +981,8 @@ impl TranscriptView {
         self.shared_is_dragging.set(true);
         if self.live_follow {
             self.live_follow = false;
-            self.list_state.pause_following_tail();
+            self.last_scroll_was_down.set(false);
+            self.list_state.set_follow_mode(FollowMode::Normal);
         }
         let Some(new_head) = self.resolve_selection_point_for_drag(ev.position) else {
             return;
@@ -1596,6 +1620,23 @@ impl TranscriptView {
         let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
         let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
         (max_y - cur_y).max(0.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_state_snapshot(&self) -> (f32, f32, bool, bool) {
+        let offset_y = f32::from(self.list_state.scroll_px_offset_for_scrollbar().y);
+        let dist = self.distance_from_bottom();
+        (
+            offset_y,
+            dist,
+            self.live_follow,
+            self.list_state.is_following_tail(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_state_for_test(&self) -> ListState {
+        self.list_state.clone()
     }
 
     fn get_or_decode_image(&mut self, dto: &MessageImageAttachmentDto) -> Option<PreviewImageData> {
@@ -4313,6 +4354,8 @@ impl TranscriptView {
             .on_action(cx.listener(Self::on_search_prev))
             .on_action(cx.listener(Self::on_search_next))
             .on_action(cx.listener(Self::on_search_close))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -4463,10 +4506,9 @@ impl Render for TranscriptView {
         let viewport_height = self.list_state.viewport_bounds().size.height;
         let show_scrollbar = max_offset > px(1.0) && viewport_height > px(0.0);
         let dist_from_bottom = (f32::from(max_offset) - f32::from(current_offset)).max(0.0);
-        if show_scrollbar && dist_from_bottom <= 24.0 && !self.live_follow {
-            self.live_follow = true;
-            self.list_state.set_follow_mode(FollowMode::Tail);
-        }
+        // Never auto-re-engage `FollowMode::Tail` inside `render()`: streaming
+        // deltas, timer ticks, and pre-layout scroll offsets can momentarily
+        // report `dist_from_bottom <= 24.0` after the user scrolled upward.
         let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 24.0;
         let fraction = if max_offset > px(0.0) {
             (current_offset / max_offset).clamp(0.0, 1.0)
@@ -4522,25 +4564,31 @@ impl Render for TranscriptView {
             .overflow_hidden()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _window, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                if dy > 2.0 {
-                    // User manually scrolled upward: pause live-follow immediately.
+                if dy > 0.5 {
+                    // User manually scrolled upward: detach permanently from tail
+                    // (`FollowMode::Normal`) until they explicitly scroll back down,
+                    // click Jump to latest, switch sessions, or send a new message.
+                    this.last_scroll_was_down.set(false);
                     if this.live_follow {
                         this.live_follow = false;
-                        this.list_state.pause_following_tail();
+                        this.list_state.set_follow_mode(FollowMode::Normal);
                         #[cfg(test)]
                         {
                             this.notify_count += 1;
                         }
                         cx.notify();
                     }
-                } else if dy < -2.0 && this.distance_from_bottom() <= 24.0 && !this.live_follow {
-                    this.live_follow = true;
-                    this.list_state.set_follow_mode(FollowMode::Tail);
-                    #[cfg(test)]
-                    {
-                        this.notify_count += 1;
+                } else if dy < -0.5 {
+                    this.last_scroll_was_down.set(true);
+                    if this.distance_from_bottom() <= 24.0 && !this.live_follow {
+                        this.live_follow = true;
+                        this.list_state.set_follow_mode(FollowMode::Tail);
+                        #[cfg(test)]
+                        {
+                            this.notify_count += 1;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }))
             .child(
@@ -4571,6 +4619,7 @@ impl Render for TranscriptView {
                                 .flex_shrink_0()
                                 .max_h(px(160.0))
                                 .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .px(px(24.0))
                                 .py(px(6.0))
                                 .flex()
@@ -4612,6 +4661,8 @@ impl Render for TranscriptView {
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.ok)
+                                .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(icon(StudioIcon::Check, 11.0, t.ok))
                                 .child("Copied selection"),
                         ),
@@ -4643,6 +4694,8 @@ impl Render for TranscriptView {
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.ink_bright)
+                                .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.jump_to_latest(cx);
                                 }))
@@ -5165,7 +5218,7 @@ mod tests {
     async fn live_streaming_deltas_render_incrementally_before_turn_done_or_stop(
         cx: &mut gpui::TestAppContext,
     ) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5192,7 +5245,7 @@ mod tests {
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -5429,7 +5482,7 @@ mod tests {
     async fn tall_streaming_preserves_scroll_offset_and_timer_ticks_skip_splice(
         cx: &mut gpui::TestAppContext,
     ) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5456,7 +5509,7 @@ mod tests {
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -5636,7 +5689,7 @@ mod tests {
     async fn thinking_block_renders_non_zero_height_and_advances_live_before_prose(
         cx: &mut gpui::TestAppContext,
     ) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5663,7 +5716,7 @@ mod tests {
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -5843,7 +5896,7 @@ mod tests {
 
     #[gpui::test]
     async fn per_block_virtualization_and_tail_only_splice(cx: &mut gpui::TestAppContext) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5870,7 +5923,7 @@ mod tests {
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -6022,7 +6075,7 @@ Final paragraph start";
 
     #[gpui::test]
     async fn scroll_smoothness_and_anchor_stability_while_streaming(cx: &mut gpui::TestAppContext) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6049,7 +6102,7 @@ Final paragraph start";
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -6225,7 +6278,7 @@ Final paragraph start";
     async fn live_thinking_header_cycles_compact_expanded_and_collapsed_without_zero_height(
         cx: &mut gpui::TestAppContext,
     ) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6252,7 +6305,7 @@ Final paragraph start";
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -6823,7 +6876,7 @@ Final paragraph start";
     async fn live_streaming_tail_delta_preserves_earlier_block_selection(
         cx: &mut gpui::TestAppContext,
     ) {
-        use skarn_protocol::{AgentPhase, AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
         use skarn_runtime::RuntimeEvent;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6850,7 +6903,7 @@ Final paragraph start";
                 request_id: req.clone(),
                 session_id: sid.clone(),
                 turn_id: turn.clone(),
-                state: AgentPhase::Thinking,
+                state: skarn_protocol::AgentPhase::Thinking,
                 tool_name: None,
             }),
             messages: vec![MessageDto {
@@ -6997,5 +7050,492 @@ Final paragraph start";
             );
             assert_eq!(view.selected_text().as_deref(), Some("prefix block"));
         });
+    }
+
+    #[gpui::test]
+    async fn approving_card_removes_immediately_and_resync_or_delta_never_resurrects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{
+            ActionClassDto, AgentStateDto, ApprovalId, ChatDeltaDto, EventEnvelope, FrontendEvent,
+            MessageId, MessageRole, RequestId, RiskLevelDto, SessionId, TurnId,
+        };
+        use skarn_runtime::{RuntimeEvent, SkarnRuntime};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(SkarnRuntime::from_settings_path(
+            tmp.path().join("settings.json"),
+        ));
+        let core_id = runtime.bootstrap().core_instance_id;
+        let sid = SessionId::new("sess_zombie_guard").expect("sid");
+        let req = RequestId::new("req_zombie_guard").expect("req");
+        let turn = TurnId::new("turn_zombie_guard").expect("turn");
+        let msg = MessageId::new("m_zombie_guard").expect("msg");
+        let aid_1 = ApprovalId::new("00000000-0000-4000-8000-000000000001").expect("aid1");
+        let aid_2 = ApprovalId::new("00000000-0000-4000-8000-000000000002").expect("aid2");
+
+        let seed_session = skarn_protocol::AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Zombie Approval Guard".into(),
+            created_at: Some(1_000),
+            updated_at: Some(1_000),
+            model_id: Some("mock-model".into()),
+            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::AwaitingApproval,
+                tool_name: Some("bash".into()),
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_z").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Check branches".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_approval_ev =
+            |seq: u64, aid: &ApprovalId, cmd: &str| RuntimeEvent::ApprovalRequested {
+                envelope: EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    core_instance_id: core_id.clone(),
+                    workspace_id: None,
+                    session_id: Some(sid.clone()),
+                    request_id: Some(req.clone()),
+                    sequence: seq,
+                    payload: FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: turn.clone(),
+                        approval_id: aid.clone(),
+                        tool_name: "bash".into(),
+                        path_or_command: cmd.into(),
+                        diff_or_input: None,
+                        workflow: None,
+                        plan: None,
+                        prompt: None,
+                        subagent_id: None,
+                        risk: Some(RiskLevelDto::Low),
+                        action_class: Some(ActionClassDto::ReadInspect),
+                        question_timeout: None,
+                    }),
+                },
+            };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(520.0)),
+        };
+        let sid_win = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![seed_session];
+                            b.active_session_id = Some(sid_win.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(cx).expect("root");
+
+        // Create a real session in `runtime` so `resync_from_runtime()` preserves it.
+        let sid = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.new_session(cx);
+                b.active_session_id.clone().expect("real session id")
+            })
+        });
+        vcx.run_until_parked();
+        let make_approval_for_sid = |seq: u64, aid: &ApprovalId, cmd: &str| {
+            let mut ev = make_approval_ev(seq, aid, cmd);
+            if let RuntimeEvent::ApprovalRequested { ref mut envelope } = ev {
+                envelope.session_id = Some(sid.clone());
+                if let FrontendEvent::ApprovalNeeded(ref mut a) = envelope.payload {
+                    a.session_id = sid.clone();
+                }
+            }
+            ev
+        };
+        let make_delta_for_sid = |ev_seq: u64, delta_seq: u64, text: &str| {
+            let mut ev = make_delta(ev_seq, delta_seq, text);
+            if let RuntimeEvent::TurnDelta { ref mut envelope } = ev {
+                envelope.session_id = Some(sid.clone());
+                if let FrontendEvent::ChatDelta(ref mut d) = envelope.payload {
+                    d.session_id = sid.clone();
+                }
+            }
+            ev
+        };
+        let ev_1 = make_approval_for_sid(1, &aid_1, "git branch --show-current");
+        let ev_2 = make_approval_for_sid(2, &aid_2, "git branch -a");
+        let dto_1 = match &ev_1 {
+            RuntimeEvent::ApprovalRequested { envelope } => match &envelope.payload {
+                FrontendEvent::ApprovalNeeded(a) => a.clone(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let dto_2 = match &ev_2 {
+            RuntimeEvent::ApprovalRequested { envelope } => match &envelope.payload {
+                FrontendEvent::ApprovalNeeded(a) => a.clone(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+
+        // Push two approval cards into both the local projection and snapshot.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![ev_1, ev_2], cx);
+                if let Some(sess) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    sess.approvals = vec![dto_1.clone(), dto_2.clone()];
+                }
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        bridge.read_with(&vcx, |b, _| {
+            let apps = &b.active_session().expect("session").approvals;
+            assert_eq!(apps.len(), 2, "both approval cards should render");
+        });
+
+        // Approve card 1 -> must disappear immediately.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.resolve_approval(&dto_1, DecisionDto::Approve, cx);
+                assert!(
+                    !b.resolved_approval_ids.is_empty(),
+                    "resolved_approval_ids must record approved card"
+                );
+                assert!(
+                    b.snapshot
+                        .sessions
+                        .iter()
+                        .all(|s| s.approvals.iter().all(|a| a.approval_id != aid_1)),
+                    "card 1 must be removed immediately on resolve"
+                );
+            });
+        });
+
+        // Streaming deltas + flush + duplicate event replay must NOT resurrect card 1.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![
+                        make_delta_for_sid(3, 1, "Still working..."),
+                        make_approval_for_sid(4, &aid_1, "git branch --show-current"),
+                    ],
+                    cx,
+                );
+                b.flush_stream_deltas(cx);
+                b.resync_from_runtime();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        bridge.read_with(&vcx, |b, _| {
+            assert!(
+                b.pending_approvals_for_test(&sid_of(&dto_1))
+                    .iter()
+                    .all(|a| a.approval_id != aid_1),
+                "projection must never resurrect resolved card 1"
+            );
+            assert!(
+                b.snapshot
+                    .sessions
+                    .iter()
+                    .all(|s| s.approvals.iter().all(|a| a.approval_id != aid_1)),
+                "snapshot must never resurrect resolved card 1 after delta + resync"
+            );
+        });
+
+        // Approve stale/already-gone card 2 -> still removes cleanly with no dead card left.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.resolve_approval(&dto_2, DecisionDto::Approve, cx);
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        bridge.read_with(&vcx, |b, _| {
+            assert!(
+                b.snapshot.sessions.iter().all(|s| s.approvals.is_empty()),
+                "stale approval must be pruned cleanly, never left as a dead card"
+            );
+            assert!(
+                b.last_error.is_none(),
+                "stale/expired approval should not leave an error banner: {:?}",
+                b.last_error
+            );
+        });
+        // Confirm transcript renders zero approval buttons afterwards.
+        root.read_with(&vcx, |view, _| {
+            assert!(
+                !view
+                    .cached_items
+                    .iter()
+                    .any(|it| matches!(it, TranscriptItem::ApprovalCard { .. })),
+                "transcript must contain zero zombie approval items"
+            );
+        });
+
+        fn sid_of(dto: &ApprovalNeededDto) -> SessionId {
+            dto.session_id.clone()
+        }
+    }
+
+    #[gpui::test]
+    async fn transcript_stays_detached_across_streaming_deltas_and_timer_ticks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{
+            AgentStateDto, ChatDeltaDto, EventEnvelope, FrontendEvent, MessageId, MessageRole,
+            RequestId, SessionId, TurnId,
+        };
+        use skarn_runtime::{RuntimeEvent, SkarnRuntime};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(SkarnRuntime::from_settings_path(
+            tmp.path().join("settings.json"),
+        ));
+        let core_id = runtime.bootstrap().core_instance_id;
+        let sid = SessionId::new("sess_detach_timer").expect("sid");
+        let req = RequestId::new("req_detach_timer").expect("req");
+        let turn = TurnId::new("turn_detach_timer").expect("turn");
+        let msg = MessageId::new("m_detach_timer").expect("msg");
+
+        let seed_session = skarn_protocol::AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Detach Timer Test".into(),
+            created_at: Some(1_000),
+            updated_at: Some(1_000),
+            model_id: Some("mock-model".into()),
+            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_dt").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Stream long reasoning".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: delta_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(420.0)),
+        };
+        let sid_win = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.snapshot.sessions = vec![seed_session];
+                            b.active_session_id = Some(sid_win.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(cx).expect("root");
+
+        // Seed tall streaming content (scrollable).
+        let tall = (1..=35)
+            .map(|i| format!("Streaming paragraph {i} with enough lines to overflow viewport."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, 1, &tall)], cx);
+                cx.notify();
+            });
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+        // User scrolls UP slightly (even within 24px of bottom!) -> must detach and STAY detached.
+        let center = gpui::point(px(450.0), px(210.0));
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: center,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(16.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        root.read_with(&vcx, |view, _| {
+            assert!(
+                !view.live_follow,
+                "small upward scroll must detach live_follow and render() must NOT re-engage it"
+            );
+            assert!(
+                !view.list_state.is_following_tail(),
+                "list_state must leave FollowMode::Tail (FollowMode::Normal)"
+            );
+        });
+
+        // Scroll up further, then fire multiple streaming deltas + 1000ms timer ticks.
+        for _ in 0..4 {
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(40.0))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+        }
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let anchor_offset = root.read_with(&vcx, |view, _| view.list_state.logical_scroll_top());
+
+        for step in 2..=5u64 {
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    let _ = b.apply_runtime_events(
+                        vec![make_delta(
+                            step,
+                            step,
+                            &format!("\n\nNew streamed block {step} while detached."),
+                        )],
+                        cx,
+                    );
+                });
+            });
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(1000));
+            vcx.run_until_parked();
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+            root.read_with(&vcx, |view, _| {
+                assert!(
+                    !view.live_follow,
+                    "live_follow must remain detached after delta+1000ms tick {step}"
+                );
+                assert!(
+                    !view.list_state.is_following_tail(),
+                    "list_state must remain detached after delta+1000ms tick {step}"
+                );
+                let now_offset = view.list_state.logical_scroll_top();
+                assert_eq!(
+                    now_offset.item_ix, anchor_offset.item_ix,
+                    "scroll item_ix snapped back on tick {step}: anchor={anchor_offset:?}, now={now_offset:?}"
+                );
+            });
+        }
     }
 }

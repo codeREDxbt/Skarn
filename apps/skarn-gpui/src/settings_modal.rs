@@ -69,11 +69,11 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
 
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
-struct SettingsBoundsCapture {
-    modal_body: Option<gpui::Bounds<gpui::Pixels>>,
-    tab_rail: Option<gpui::Bounds<gpui::Pixels>>,
-    content_viewport: Option<gpui::Bounds<gpui::Pixels>>,
-    cards: Vec<(String, gpui::Bounds<gpui::Pixels>)>,
+pub(crate) struct SettingsBoundsCapture {
+    pub(crate) modal_body: Option<gpui::Bounds<gpui::Pixels>>,
+    pub(crate) tab_rail: Option<gpui::Bounds<gpui::Pixels>>,
+    pub(crate) content_viewport: Option<gpui::Bounds<gpui::Pixels>>,
+    pub(crate) cards: Vec<(String, gpui::Bounds<gpui::Pixels>)>,
 }
 
 #[cfg(test)]
@@ -116,6 +116,7 @@ pub struct SettingsModalView {
     api_key_input: Entity<StudioTextInput>,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
+    content_scroll: gpui::ScrollHandle,
     #[cfg(test)]
     bounds_capture: std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
 }
@@ -156,11 +157,22 @@ impl SettingsModalView {
             api_key_input,
             selected_preset: None,
             reveal_key: false,
+            content_scroll: gpui::ScrollHandle::new(),
             #[cfg(test)]
             bounds_capture: std::rc::Rc::new(std::cell::RefCell::new(
                 SettingsBoundsCapture::default(),
             )),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_scroll_handle(&self) -> gpui::ScrollHandle {
+        self.content_scroll.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounds_snapshot(&self) -> SettingsBoundsCapture {
+        self.bounds_capture.borrow().clone()
     }
 
     pub fn sync_from_runtime(&mut self, cx: &mut Context<Self>) {
@@ -1564,6 +1576,8 @@ impl Render for SettingsModalView {
             .h_full()
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .track_scroll(&self.content_scroll)
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .pl(px(20.0))
             .pr(px(24.0))
             .py(px(20.0))
@@ -1582,6 +1596,7 @@ impl Render for SettingsModalView {
             .flex_shrink_0()
             .min_h_0()
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(t.surface)
             .border_r_1()
             .border_color(t.grid_major)

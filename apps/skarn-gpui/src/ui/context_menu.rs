@@ -365,6 +365,8 @@ impl Render for StudioContextMenu {
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                             this.dismiss(window, cx);
                         }))
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .w(menu_size.width)
                         .max_h(px(max_h))
                         .p(px(CONTEXT_MENU_PADDING_PX))

@@ -443,6 +443,7 @@ impl TerminalPaneView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         let delta_y = f32::from(event.delta.pixel_delta(px(TERM_CELL_HEIGHT_PX)).y);
         let lines = (delta_y / TERM_CELL_HEIGHT_PX).round() as isize;
         if lines == 0 {

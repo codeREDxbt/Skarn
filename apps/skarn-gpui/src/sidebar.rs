@@ -1045,6 +1045,7 @@ impl Render for SidebarView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             // Top segmented rail switcher: Sessions | Automations
             .child(
                 div()

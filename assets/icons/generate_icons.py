@@ -8,9 +8,11 @@
 #   python assets/icons/generate_icons.py
 # (Requires Pillow; zero SVG/Cairo native dependencies.)
 
+from io import BytesIO
 from pathlib import Path
-from PIL import Image, ImageDraw
 import shutil
+import struct
+from PIL import Image, ImageDraw
 
 REF = 64.0
 SS = 8  # high supersampling for crisp 30-degree edges on small sizes
@@ -83,19 +85,85 @@ def render_mark(size: int, optical_small: bool = False) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
+def encode_dib_frame(img: Image.Image) -> bytes:
+    """Encode an RGBA image as a classic 32-bpp BGRA DIB + 1-bpp AND mask."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    pixels = rgba.load()
+
+    xor = bytearray()
+    and_row_bytes = ((w + 31) // 32) * 4
+    and_mask = bytearray()
+
+    for y in range(h - 1, -1, -1):
+        row_mask = bytearray(and_row_bytes)
+        for x in range(w):
+            r, g, b, a = pixels[x, y]
+            xor.extend((b, g, r, a))
+            if a == 0:
+                row_mask[x >> 3] |= 0x80 >> (x & 7)
+        and_mask.extend(row_mask)
+
+    header = struct.pack(
+        "<IIIHHIIIIII",
+        40,  # biSize
+        w,  # biWidth
+        h * 2,  # biHeight (XOR + AND)
+        1,  # biPlanes
+        32,  # biBitCount
+        0,  # biCompression (BI_RGB)
+        len(xor) + len(and_mask),  # biSizeImage
+        0,
+        0,
+        0,
+        0,
+    )
+    return header + bytes(xor) + bytes(and_mask)
+
+
+def encode_png_frame(img: Image.Image) -> bytes:
+    buf = BytesIO()
+    img.convert("RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def write_windows_ico(path: Path, frames: list[Image.Image]) -> None:
+    """Write a spec-compliant Windows ICO: DIB/BMP for <256px, PNG for 256px."""
+    blobs: list[bytes] = []
+    entries: list[bytes] = []
+    offset = 6 + 16 * len(frames)
+
+    for frame in frames:
+        w, h = frame.size
+        blob = encode_png_frame(frame) if w >= 256 or h >= 256 else encode_dib_frame(frame)
+        blobs.append(blob)
+        entries.append(
+            struct.pack(
+                "<BBBBHHII",
+                0 if w >= 256 else w,
+                0 if h >= 256 else h,
+                0,  # color count
+                0,  # reserved
+                1,  # planes
+                32,  # bpp
+                len(blob),
+                offset,
+            )
+        )
+        offset += len(blob)
+
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    path.write_bytes(header + b"".join(entries) + b"".join(blobs))
+
+
 def main() -> None:
     ico_sizes = [16, 24, 32, 48, 64, 128, 256]
     frames = [render_mark(sz, optical_small=(sz <= 24)) for sz in ico_sizes]
 
-    # Save multi-resolution Windows ICO using exact pre-rendered frames
-    # (optical simplified mark at 16px/24px, beveled full mark at 32px+).
+    # Save multi-resolution Windows ICO using exact pre-rendered frames:
+    # 32-bpp DIB/BMP for 16-128px, PNG for 256px (optical mark at 16px/24px).
     ico_path = HERE / "skarn.ico"
-    frames[-1].save(
-        ico_path,
-        format="ICO",
-        sizes=[(sz, sz) for sz in ico_sizes],
-        append_images=frames[:-1],
-    )
+    write_windows_ico(ico_path, frames)
 
     # Copy identical ICO to apps/skarn-gpui/assets/icons/icon.ico (embedded by build.rs)
     GPUI_ICONS.mkdir(parents=True, exist_ok=True)

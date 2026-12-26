@@ -184,10 +184,11 @@ impl Drop for ToolJobGuard {
 
 impl WorkflowTools {
     fn new(
-        context: ToolContext,
+        mut context: ToolContext,
         effects: Option<Arc<EffectRecorder>>,
         effect_step: Option<skarn_workflow::ToolEffectStep>,
     ) -> Self {
+        context.force_bash_approval = true;
         Self {
             control: Arc::new(ToolWorkerControl {
                 cancelled: AtomicBool::new(false),

@@ -229,6 +229,8 @@ pub fn render_toast_stack(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(cards),
         )
         .priority(40)
