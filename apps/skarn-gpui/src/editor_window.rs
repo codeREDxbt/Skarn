@@ -26,7 +26,7 @@ use crate::git_pane::GitPaneView;
 use crate::live_browser::LiveBrowserView;
 use crate::open_or_focus_agents_window;
 use crate::runtime_bridge::{
-    BottomDockTab, EditorLeftTab, EditorTabKind, RuntimeBridge, SettingsTab,
+    format_file_size_bytes, BottomDockTab, EditorLeftTab, EditorTabKind, RuntimeBridge, SettingsTab,
 };
 use crate::settings_modal::SettingsModalView;
 use crate::terminal_pane::TerminalPaneView;
@@ -37,7 +37,8 @@ use crate::theme::{
 use crate::toasts::render_toast_stack;
 use crate::transcript::TranscriptView;
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+    context_menu::open_file_externally, icon, ButtonVariant, CalloutTone, StudioButton,
+    StudioCallout, StudioEmptyState, StudioIcon,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -93,6 +94,9 @@ enum ResizeDrag {
     Right,
     Bottom,
 }
+
+pub(crate) const EDITOR_EMPTY_SUBTITLE: &str =
+    "Select a file in the explorer or press Ctrl+P to Quick Open.";
 
 pub struct EditorWindow {
     pub bridge: Entity<RuntimeBridge>,
@@ -339,6 +343,7 @@ impl EditorWindow {
                         let side = if *staged { "staged" } else { "working" };
                         format!("{} ({side})", path.as_str())
                     }
+                    Some(EditorTabKind::Binary { path, .. }) => path.as_str().to_string(),
                     None => b.workspace_display_name(),
                 }
             };
@@ -931,6 +936,11 @@ impl EditorWindow {
                             let suffix = if *staged { " · S" } else { " · Δ" };
                             (tab.clone(), format!("{name}{suffix}"), false, true)
                         }
+                        EditorTabKind::Binary { path, .. } => {
+                            let p = path.as_str().replace('\\', "/");
+                            let name = p.rsplit_once('/').map(|(_, f)| f.to_string()).unwrap_or(p);
+                            (tab.clone(), name, false, false)
+                        }
                     })
                     .collect();
                 let diff_payload = match &b.active_tab {
@@ -1106,11 +1116,54 @@ impl EditorWindow {
                                     .into_any_element()
                                 }
                             }
+                            Some(EditorTabKind::Binary {
+                                path,
+                                size_bytes,
+                                file_type,
+                            }) => {
+                                let p = path.as_str().replace('\\', "/");
+                                let file_name = p
+                                    .rsplit_once('/')
+                                    .map(|(_, f)| f.to_string())
+                                    .unwrap_or_else(|| p.clone());
+                                let abs_path = self
+                                    .bridge
+                                    .read(cx)
+                                    .workspace_root()
+                                    .map(|root| std::path::PathBuf::from(root).join(&p));
+                                let detail =
+                                    format!("{file_type} · {}", format_file_size_bytes(size_bytes));
+                                div()
+                                    .id("editor-binary-preview-card")
+                                    .size_full()
+                                    .bg(t.well)
+                                    .child(StudioEmptyState::render(
+                                        t,
+                                        StudioIcon::File,
+                                        file_name,
+                                        detail,
+                                        abs_path.map(|abs| {
+                                            StudioButton::new(
+                                                "editor-binary-open-external",
+                                                "Open externally",
+                                                t,
+                                                ButtonVariant::Hairline,
+                                                Some(StudioIcon::PopOut),
+                                                false,
+                                            )
+                                            .on_click(move |_, _, _| {
+                                                open_file_externally(&abs);
+                                            })
+                                            .into_any_element()
+                                        }),
+                                    ))
+                                    .into_any_element()
+                            }
                             None => StudioEmptyState::render(
                                 t,
                                 StudioIcon::Code,
-                                "Skarn Code Editor",
-                                "Select a file in the Explorer or press Ctrl+P to Quick Open.",
+                                "Editor",
+                                EDITOR_EMPTY_SUBTITLE,
                                 Some(
                                     StudioButton::new(
                                         "editor-empty-quick-open-btn",
@@ -1217,86 +1270,6 @@ impl Render for EditorWindow {
             .flex_col()
             .overflow_hidden()
             .child(self.render_titlebar(t, window, cx))
-            .when_some(
-                self.bridge.read(cx).should_show_trust_banner().then(|| {
-                    self.bridge.read(cx).active_project().map(|p| p.root)
-                }).flatten(),
-                |el, root| {
-                    let bridge_trust = self.bridge.clone();
-                    let bridge_stay = self.bridge.clone();
-                    let detail = gpui::SharedString::from(format!(
-                        "{root} — auto-edits, shell commands, workflows, and LSP auto-spawn stay restricted until trusted."
-                    ));
-                    let actions = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .id("editor-trust-stay-readonly")
-                                .h(px(26.0))
-                                .px(px(9.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.grid_major)
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.ink_primary)
-                                .on_click(move |_, _, cx| {
-                                    bridge_stay.update(cx, |b, cx| {
-                                        b.stay_readonly_for_active_workspace(cx);
-                                    });
-                                })
-                                .child("Stay Read-Only"),
-                        )
-                        .child(
-                            div()
-                                .id("editor-trust-confirm")
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(t.pyrite)
-                                .border_1()
-                                .border_color(t.pyrite)
-                                .hover(|s| s.opacity(0.92))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.pyrite_ink)
-                                .on_click(move |_, _, cx| {
-                                    bridge_trust.update(cx, |b, cx| {
-                                        b.trust_active_workspace(cx);
-                                    });
-                                })
-                                .child(icon(StudioIcon::Shield, 12.0, t.pyrite_ink))
-                                .child("Trust Workspace"),
-                        )
-                        .into_any_element();
-                    el.child(
-                        div()
-                            .id("editor-workspace-trust-banner")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .child(StudioCallout::render(
-                                t,
-                                CalloutTone::Warn,
-                                "Untrusted workspace",
-                                Some(detail),
-                                Some(actions),
-                            )),
-                    )
-                },
-            )
             .when_some(last_error, |el, err| {
                 el.child(
                     div()

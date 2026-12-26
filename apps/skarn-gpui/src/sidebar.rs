@@ -476,12 +476,8 @@ impl SidebarView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (active_project, recent, active_trusted) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.active_project(),
-                b.recent_workspace_entries(),
-                b.is_active_workspace_trusted(),
-            )
+        let (active_project, recent) = self.bridge.read_with(cx, |b, _| {
+            (b.active_project(), b.recent_workspace_entries())
         });
         let open = self.workspace_menu_open;
         let is_scratch = active_project.is_none();
@@ -635,65 +631,6 @@ impl SidebarView {
                                 .child("New Session in Worktree"),
                         )
                     })
-                    .when(!is_scratch, |col| {
-                        let active_root = active_project
-                            .as_ref()
-                            .map(|p| p.root.clone())
-                            .unwrap_or_default();
-                        col.child(
-                            div()
-                                .id("sidebar-ws-trust-toggle")
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(RADIUS_SM))
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.workspace_menu_open = false;
-                                    this.bridge.update(cx, |b, cx| {
-                                        if active_trusted {
-                                            b.revoke_workspace_trust_path(&active_root, cx);
-                                        } else {
-                                            b.trust_workspace_path(&active_root, cx);
-                                        }
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .text_color(if active_trusted { t.ok } else { t.warn })
-                                        .child(icon(
-                                            if active_trusted {
-                                                StudioIcon::Shield
-                                            } else {
-                                                StudioIcon::Warning
-                                            },
-                                            11.5,
-                                            if active_trusted { t.ok } else { t.warn },
-                                        ))
-                                        .child(if active_trusted {
-                                            "Trusted"
-                                        } else {
-                                            "Untrusted — Trust…"
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
-                                        .text_color(t.ink_muted)
-                                        .child(if active_trusted { "Revoke" } else { "Grant" }),
-                                ),
-                        )
-                    })
                     .when(!recent.is_empty(), |col| {
                         col.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.grid_minor))
                             .child(
@@ -707,8 +644,6 @@ impl SidebarView {
                             )
                             .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
                                 let target_path = proj.path.clone();
-                                let trust_path = proj.path.clone();
-                                let proj_trusted = proj.is_trusted;
                                 div()
                                     .id(("sidebar-ws-recent", i))
                                     .h(px(30.0))
@@ -757,44 +692,6 @@ impl SidebarView {
                                                     .text_color(t.ink_muted)
                                                     .child(proj.path),
                                             ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("sidebar-ws-recent-trust", i))
-                                            .px(px(4.5))
-                                            .py(px(1.5))
-                                            .rounded(px(RADIUS_2))
-                                            .bg(if proj_trusted { t.ok_well } else { t.warn_well })
-                                            .border_1()
-                                            .border_color(if proj_trusted {
-                                                t.ok.alpha(0.35)
-                                            } else {
-                                                t.warn.alpha(0.45)
-                                            })
-                                            .flex_shrink_0()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(8.5))
-                                            .text_color(if proj_trusted { t.ok } else { t.warn })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.bridge.update(cx, |b, cx| {
-                                                    if proj_trusted {
-                                                        b.revoke_workspace_trust_path(
-                                                            &trust_path,
-                                                            cx,
-                                                        );
-                                                    } else {
-                                                        b.trust_workspace_path(&trust_path, cx);
-                                                    }
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(if proj_trusted {
-                                                "Trusted"
-                                            } else {
-                                                "Untrusted"
-                                            }),
                                     )
                                     .when(proj.is_active, |row| {
                                         row.child(icon(StudioIcon::Check, 11.0, t.pyrite))

@@ -4567,7 +4567,7 @@ impl Render for TranscriptView {
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink_bright)
-                                .child("Skarn Agents"),
+                                .child("Skarn"),
                         )
                         .child(
                             div().text_size(px(13.0)).text_color(t.ink_secondary).child(

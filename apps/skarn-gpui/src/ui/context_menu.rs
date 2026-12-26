@@ -57,6 +57,27 @@ pub fn reveal_in_file_explorer(abs_path: &std::path::Path) {
     }
 }
 
+/// Open a file with the OS default application without shell interpolation.
+pub fn open_file_externally(abs_path: &std::path::Path) {
+    if !abs_path.exists() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(abs_path)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(abs_path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(abs_path).spawn();
+    }
+}
+
 /// Register keyboard navigation bindings for `StudioContextMenu`.
 pub fn register_context_menu_keybindings(cx: &mut App) {
     cx.bind_keys([

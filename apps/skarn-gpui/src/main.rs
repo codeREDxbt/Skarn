@@ -120,7 +120,7 @@ fn agents_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Skarn Agents".into()),
+            title: Some("Skarn — Agents".into()),
             appears_transparent: true,
             ..Default::default()
         }),
@@ -135,7 +135,7 @@ fn editor_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Skarn Code Editor".into()),
+            title: Some("Skarn — Editor".into()),
             appears_transparent: true,
             ..Default::default()
         }),
@@ -871,90 +871,6 @@ impl Render for AgentsWindow {
                 }),
             )
             .child(self.titlebar.clone())
-            .when_some(
-                self.bridge.read(cx).should_show_trust_banner().then(|| {
-                    self.bridge.read(cx).active_project().map(|p| p.root)
-                }).flatten(),
-                |el, root| {
-                    let bridge_trust = self.bridge.clone();
-                    let bridge_stay = self.bridge.clone();
-                    let detail = gpui::SharedString::from(format!(
-                        "{root} — auto-edits, shell commands, workflows, and LSP auto-spawn stay restricted until trusted."
-                    ));
-                    let actions = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .id("workspace-trust-stay-readonly")
-                                .h(px(26.0))
-                                .px(px(9.0))
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.grid_major)
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.ink_primary)
-                                .on_click(move |_, _, cx| {
-                                    bridge_stay.update(cx, |b, cx| {
-                                        b.stay_readonly_for_active_workspace(cx);
-                                    });
-                                })
-                                .child("Stay Read-Only"),
-                        )
-                        .child(
-                            div()
-                                .id("workspace-trust-confirm")
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(t.pyrite)
-                                .border_1()
-                                .border_color(t.pyrite)
-                                .hover(|s| s.opacity(0.92))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.pyrite_ink)
-                                .on_click(move |_, _, cx| {
-                                    bridge_trust.update(cx, |b, cx| {
-                                        b.trust_active_workspace(cx);
-                                    });
-                                })
-                                .child(crate::ui::icon(
-                                    crate::ui::StudioIcon::Shield,
-                                    12.0,
-                                    t.pyrite_ink,
-                                ))
-                                .child("Trust Workspace"),
-                        )
-                        .into_any_element();
-                    el.child(
-                        div()
-                            .id("workspace-trust-banner")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .child(StudioCallout::render(
-                                t,
-                                CalloutTone::Warn,
-                                "Untrusted workspace",
-                                Some(detail),
-                                Some(actions),
-                            )),
-                    )
-                },
-            )
             .when_some(last_error, |el, err| {
                 el.child(
                     div()
@@ -2777,7 +2693,8 @@ mod tests {
             restored_inspector.size.width
         );
 
-        // With Left Sidebar open on 1280px window, Expand still keeps composer >= 360px.
+        // With Left Sidebar open on 1280px window, Expand auto-collapses sidebar
+        // so the center transcript stays >= 480px, and Restore brings sidebar back.
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 b.sidebar_open = true;
@@ -2794,19 +2711,33 @@ mod tests {
 
         let sb_expanded_chat = vcx
             .debug_bounds("agents-chat-drop-surface")
-            .expect("chat bounds with sidebar + expanded inspector");
+            .expect("chat bounds with sidebar auto-collapsed + expanded inspector");
         let sb_expanded_insp = vcx
             .debug_bounds("agents-right-inspector")
-            .expect("inspector bounds with sidebar + expanded inspector");
+            .expect("inspector bounds with sidebar auto-collapsed + expanded inspector");
         assert!(
-            f32::from(sb_expanded_chat.size.width) >= 359.5,
-            "composer/chat surface must stay >= 360px even with sidebar open, got {:?}",
+            !bridge.read_with(&vcx, |b, _| b.sidebar_open),
+            "expanding inspector at 1280px must auto-collapse the left sidebar"
+        );
+        assert!(
+            f32::from(sb_expanded_chat.size.width) >= 479.5,
+            "center transcript must stay >= 480px when expanded, got {:?}",
             sb_expanded_chat.size.width
         );
         assert!(
-            (f32::from(sb_expanded_insp.size.width) - 660.0).abs() <= 1.5,
-            "expected sidebar-aware expanded width 660px (1280-260-360), got {:?}",
+            (f32::from(sb_expanded_insp.size.width) - 800.0).abs() <= 1.5,
+            "expected expanded inspector width 800px (1280-480), got {:?}",
             sb_expanded_insp.size.width
+        );
+
+        let restore_btn_sb = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("restore btn with auto-collapsed sidebar");
+        vcx.simulate_click(restore_btn_sb.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.sidebar_open),
+            "restoring inspector must restore auto-collapsed left sidebar"
         );
     }
 
@@ -3022,6 +2953,85 @@ mod tests {
                 - runtime_bridge::INSPECTOR_DEFAULT_WIDTH_PX as f64)
                 .abs()
                 <= 1.0
+        );
+    }
+
+    #[gpui::test]
+    async fn expanded_inspector_auto_collapses_sidebar_to_protect_transcript_readability(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(800.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.sidebar_open = true;
+                            b.inspector_open = true;
+                            b.inspector_width_px = 380.0;
+                            b.inspector_tab = runtime_bridge::InspectorTab::Changes;
+                        });
+                        cx.new(|cx| AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open 1280x800 agents window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("agents root");
+        let bridge = root.read_with(&vcx, |w, _| w.bridge.clone());
+        let draw_frame = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let expand_btn = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("inspector-expand-btn bounds");
+        vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        draw_frame(&mut vcx);
+
+        let chat_bounds = vcx
+            .debug_bounds("agents-chat-drop-surface")
+            .expect("agents-chat-drop-surface bounds");
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.sidebar_open),
+            "left sidebar must auto-collapse when expanding inspector at 1280x800"
+        );
+        assert!(
+            f32::from(chat_bounds.size.width) >= runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX - 0.5,
+            "center transcript must stay >= 480px at 1280x800 when expanded, got {:?}",
+            chat_bounds.size.width
+        );
+
+        let restore_btn = vcx
+            .debug_bounds("inspector-expand-btn")
+            .expect("restore button bounds");
+        vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
+        draw_frame(&mut vcx);
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.sidebar_open),
+            "restoring inspector must re-open the auto-collapsed left sidebar"
         );
     }
 }

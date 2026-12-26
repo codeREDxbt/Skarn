@@ -14,6 +14,16 @@ use crate::ui::{
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
+pub(crate) const UPDATES_CHECKING_DETAIL: &str =
+    "Checking GitHub Releases for a newer version of Skarn.";
+pub(crate) const UPDATES_PAUSED_TITLE: &str = "Updates paused";
+pub(crate) const UPDATES_SUBTITLE: &str =
+    "Verify SHA-256 checksums before launching Windows installers from GitHub Releases.";
+pub(crate) const UPDATES_AUTO_CHECK_DESC: &str =
+    "Notify when a newer version is published on GitHub Releases. Skipped in Local-only mode.";
+pub(crate) const SETTINGS_PROVIDERS_KEY_NOTE: &str =
+    "Bring your own key. Keys stay in Windows Credential Manager.";
+
 struct ProviderPreset {
     id: &'static str,
     label: &'static str,
@@ -49,7 +59,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         label: "Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         needs_key: true,
-        detail: "Google Gemini OpenAI-compatible",
+        detail: "Google Gemini API",
     },
     ProviderPreset {
         id: "ollama",
@@ -63,7 +73,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         label: "Custom endpoint",
         base_url: "",
         needs_key: true,
-        detail: "Any OpenAI-compatible gateway URL",
+        detail: "Any OpenAI-compatible endpoint",
     },
 ];
 
@@ -293,7 +303,7 @@ impl SettingsModalView {
                     status.base_url.as_str()
                 }
             ),
-            None => "Bring your own key. Keys stay in Windows Credential Manager.".to_string(),
+            None => SETTINGS_PROVIDERS_KEY_NOTE.to_string(),
         };
 
         let status_card = div()
@@ -1265,6 +1275,156 @@ impl SettingsModalView {
             .child(auto_open_tasks_card)
     }
 
+    fn render_workspace_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (active_project, is_scratch, is_trusted) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.active_project(),
+                b.is_scratch_mode(),
+                b.is_active_workspace_trusted(),
+            )
+        });
+        let (project_name, project_path) = match active_project {
+            Some(proj) => (proj.name, proj.root),
+            None => (
+                "No project open".to_string(),
+                "Open a folder to configure project trust settings.".to_string(),
+            ),
+        };
+        let trust_root = project_path.clone();
+
+        let project_card = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(12.0))
+            .rounded(px(RADIUS_SM))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink_muted)
+                    .child("ACTIVE FOLDER"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink_bright)
+                    .child(project_name),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.0))
+                    .text_color(t.ink_muted)
+                    .child(project_path),
+            );
+        #[cfg(test)]
+        let project_card = project_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "workspace.project_card",
+        ));
+
+        let trust_card = StudioToggleRow::render(
+            t,
+            StudioIcon::Shield,
+            if is_trusted && !is_scratch {
+                t.ok
+            } else {
+                t.ink_muted
+            },
+            if is_trusted && !is_scratch {
+                t.ok
+            } else {
+                t.grid_minor
+            },
+            "Trust this workspace",
+            "Allow automatic edits, shell commands, workflows, and language servers in this folder.",
+            StudioButton::new(
+                "settings-workspace-trust-toggle",
+                if is_trusted && !is_scratch {
+                    "Trusted"
+                } else {
+                    "Read-only"
+                },
+                t,
+                if is_trusted && !is_scratch {
+                    ButtonVariant::Accent
+                } else {
+                    ButtonVariant::Hairline
+                },
+                None,
+                is_scratch,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if is_scratch {
+                    return;
+                }
+                let root = trust_root.clone();
+                this.bridge.update(cx, |b, cx| {
+                    if is_trusted {
+                        b.revoke_workspace_trust_path(&root, cx);
+                    } else {
+                        b.trust_workspace_path(&root, cx);
+                    }
+                });
+            }))
+            .into_any_element(),
+        );
+        #[cfg(test)]
+        let trust_card = trust_card.child(probe_card(
+            self.bounds_capture.clone(),
+            "workspace.trust_card",
+        ));
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Project / Workspace"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
+                            .text_color(t.ink_secondary)
+                            .child(
+                                "Mutating tools still ask for approval until you trust a folder.",
+                            ),
+                    ),
+            )
+            .child(project_card)
+            .child(trust_card)
+    }
+
     fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let (local_only, auto_check, status) = self.bridge.read_with(cx, |b, _| {
             (
@@ -1284,14 +1444,12 @@ impl SettingsModalView {
             UpdateStatus::Checking => Some((
                 CalloutTone::Info,
                 "Checking for updates…".to_string(),
-                Some("Querying GitHub Releases for a newer Skarn GPUI build.".into()),
+                Some(UPDATES_CHECKING_DETAIL.into()),
             )),
             UpdateStatus::UpToDate { checked_version } => Some((
                 CalloutTone::Ok,
                 "You are up to date".to_string(),
-                Some(format!(
-                    "Skarn v{checked_version} is the latest available GPUI release."
-                )),
+                Some(format!("Skarn v{checked_version} is up to date.")),
             )),
             UpdateStatus::UpdateAvailable(info) => Some((
                 CalloutTone::Info,
@@ -1331,7 +1489,7 @@ impl SettingsModalView {
             )),
             UpdateStatus::Disabled(msg) => Some((
                 CalloutTone::Info,
-                "Release channel not active".to_string(),
+                UPDATES_PAUSED_TITLE.to_string(),
                 Some(msg.clone()),
             )),
             UpdateStatus::Failed(msg) => Some((
@@ -1468,7 +1626,7 @@ impl SettingsModalView {
                 t.grid_minor
             },
             "Check automatically on startup",
-            "Shows a non-intrusive toast when a newer GPUI release is found. Always skipped in Local-only mode.",
+            UPDATES_AUTO_CHECK_DESC,
             StudioButton::new(
                 "settings-auto-update-toggle",
                 if auto_check { "Enabled" } else { "Off" },
@@ -1524,7 +1682,7 @@ impl SettingsModalView {
                             .overflow_hidden()
                             .text_size(px(12.0))
                             .text_color(t.ink_secondary)
-                            .child("Verify SHA-256 checksums before launching native Windows installers from GitHub Releases."),
+                            .child(UPDATES_SUBTITLE),
                     ),
             )
             // Current version card
@@ -1558,11 +1716,13 @@ impl Render for SettingsModalView {
 
         let scroll_id = match active_tab {
             SettingsTab::Providers => "settings-providers-scroll",
+            SettingsTab::Workspace => "settings-workspace-scroll",
             SettingsTab::Appearance => "settings-appearance-scroll",
             SettingsTab::Updates => "settings-updates-pane",
         };
         let tab_content = match active_tab {
             SettingsTab::Providers => self.render_providers_tab(t, cx).into_any_element(),
+            SettingsTab::Workspace => self.render_workspace_tab(t, cx).into_any_element(),
             SettingsTab::Appearance => self.render_appearance_tab(t, cx).into_any_element(),
             SettingsTab::Updates => self.render_updates_tab(t, cx).into_any_element(),
         };
@@ -1609,6 +1769,14 @@ impl Render for SettingsModalView {
                 active_tab,
                 "Providers",
                 StudioIcon::Spark,
+                t,
+                cx,
+            ))
+            .child(self.render_tab_btn(
+                SettingsTab::Workspace,
+                active_tab,
+                "Workspace",
+                StudioIcon::Folder,
                 t,
                 cx,
             ))
@@ -2029,10 +2197,8 @@ mod tests {
         // 3. Updates tab (Disabled state)
         bridge.update(&mut vcx, |b, cx| {
             b.open_settings(SettingsTab::Updates, cx);
-            b.update_status = UpdateStatus::Disabled(
-                "In-app updates are disabled in this build (release channel not configured yet)."
-                    .into(),
-            );
+            b.update_status =
+                UpdateStatus::Disabled(crate::updates::UPDATES_DISABLED_MESSAGE.into());
             cx.notify();
         });
         crate::ui::primitives::begin_row_bounds_capture();
@@ -2048,8 +2214,7 @@ mod tests {
             &rows,
         );
         assert!(
-            rows.iter()
-                .any(|r| r.label.contains("Release channel not active"))
+            rows.iter().any(|r| r.label.contains(UPDATES_PAUSED_TITLE))
                 && rows
                     .iter()
                     .any(|r| r.label.contains("Check automatically on startup")),
@@ -2098,5 +2263,55 @@ mod tests {
         run_bounds_sweep_for_size(cx, 900.0, 620.0, true).await;
         run_bounds_sweep_for_size(cx, 1280.0, 800.0, true).await;
         run_bounds_sweep_for_size(cx, 640.0, 460.0, false).await;
+    }
+
+    #[test]
+    fn settings_providers_have_unique_ids_and_zero_internal_jargon() {
+        let mut ids = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
+        for preset in PROVIDER_PRESETS {
+            assert!(
+                ids.insert(preset.id),
+                "duplicate provider preset id: {}",
+                preset.id
+            );
+            assert!(
+                labels.insert(preset.label),
+                "duplicate provider preset label: {}",
+                preset.label
+            );
+        }
+
+        let copy_corpus = [
+            SETTINGS_PROVIDERS_KEY_NOTE,
+            UPDATES_CHECKING_DETAIL,
+            UPDATES_PAUSED_TITLE,
+            UPDATES_SUBTITLE,
+            UPDATES_AUTO_CHECK_DESC,
+            crate::updates::UPDATES_DISABLED_MESSAGE,
+            crate::live_browser::LIVE_BROWSER_EMPTY_TITLE,
+            crate::live_browser::LIVE_BROWSER_EMPTY_DESC,
+            crate::editor_window::EDITOR_EMPTY_SUBTITLE,
+        ];
+        let banned = [
+            "GPUI",
+            "viewport/input",
+            "release channel not configured",
+            "non-blocking",
+            "in the browser",
+            "WebView2",
+            "lazy child",
+            "0 / 0k",
+            "No subagents yet",
+        ];
+        for text in copy_corpus {
+            let lower = text.to_ascii_lowercase();
+            for term in banned {
+                assert!(
+                    !lower.contains(&term.to_ascii_lowercase()),
+                    "banned internal jargon `{term}` leaked in user-visible copy: {text:?}"
+                );
+            }
+        }
     }
 }

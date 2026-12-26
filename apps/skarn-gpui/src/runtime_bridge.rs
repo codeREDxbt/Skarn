@@ -368,6 +368,7 @@ pub const INSPECTOR_MIN_WIDTH_PX: f32 = 300.0;
 pub const INSPECTOR_MAX_WIDTH_PX: f32 = 560.0;
 pub const INSPECTOR_MAX_WIDTH_FLOOR_PX: f32 = 480.0;
 pub const COMPOSER_MIN_WIDTH_PX: f32 = 360.0;
+pub const TRANSCRIPT_MIN_WIDTH_PX: f32 = 480.0;
 pub const INSPECTOR_EXPANDED_RATIO: f32 = 0.68;
 pub const INSPECTOR_EXPANDED_MIN_PX: f32 = 680.0;
 pub const INSPECTOR_PERSIST_MAX_WIDTH_PX: f32 = 2400.0;
@@ -397,13 +398,24 @@ pub fn clamp_inspector_width(width_px: f32, window_width_px: f32, sidebar_open: 
 }
 
 /// Target inspector width when expanded: `min(available, max(680.0, window_width * 0.68))`
-/// while preserving at least `360px` for the transcript/composer.
+/// while preserving at least `TRANSCRIPT_MIN_WIDTH_PX` (`480px`) for the center transcript.
 pub fn expanded_inspector_width(window_width_px: f32, sidebar_open: bool) -> f32 {
     let sidebar_w = if sidebar_open { SIDEBAR_WIDTH_PX } else { 0.0 };
     let available =
-        (window_width_px - sidebar_w - COMPOSER_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX);
+        (window_width_px - sidebar_w - TRANSCRIPT_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX);
     let target = (window_width_px * INSPECTOR_EXPANDED_RATIO).max(INSPECTOR_EXPANDED_MIN_PX);
     target.min(available).max(INSPECTOR_MIN_WIDTH_PX)
+}
+
+/// Whether expanding the right inspector with the left sidebar open would crush
+/// the center transcript below `TRANSCRIPT_MIN_WIDTH_PX` (`480px`).
+pub fn expanded_inspector_needs_sidebar_collapse(window_width_px: f32) -> bool {
+    if !window_width_px.is_finite() || window_width_px <= 0.0 {
+        return false;
+    }
+    let target = (window_width_px * INSPECTOR_EXPANDED_RATIO).max(INSPECTOR_EXPANDED_MIN_PX);
+    let remaining = window_width_px - SIDEBAR_WIDTH_PX - target;
+    remaining < TRANSCRIPT_MIN_WIDTH_PX
 }
 pub const MAX_SUBAGENT_LOG_ENTRIES: usize = 120;
 
@@ -695,7 +707,62 @@ pub fn extract_osc_title(data: &str) -> Option<String> {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum EditorTabKind {
     File(BufferId),
-    Diff { path: WorkspacePath, staged: bool },
+    Diff {
+        path: WorkspacePath,
+        staged: bool,
+    },
+    Binary {
+        path: WorkspacePath,
+        size_bytes: u64,
+        file_type: String,
+    },
+}
+
+/// Human-readable file type label for binary preview cards.
+pub fn binary_file_type_label(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "otf" => "OpenType font (.otf)",
+        "ttf" => "TrueType font (.ttf)",
+        "woff" => "WOFF font (.woff)",
+        "woff2" => "WOFF2 font (.woff2)",
+        "ico" => "Icon image (.ico)",
+        "png" => "PNG image (.png)",
+        "jpg" | "jpeg" => "JPEG image",
+        "gif" => "GIF image (.gif)",
+        "webp" => "WebP image (.webp)",
+        "bmp" => "Bitmap image (.bmp)",
+        "pdf" => "PDF document (.pdf)",
+        "exe" => "Windows executable (.exe)",
+        "dll" => "Dynamic library (.dll)",
+        "so" => "Shared library (.so)",
+        "dylib" => "Dynamic library (.dylib)",
+        "lib" | "a" => "Static library",
+        "pdb" => "Debug symbols (.pdb)",
+        "wasm" => "WebAssembly module (.wasm)",
+        "zip" => "ZIP archive (.zip)",
+        "tar" | "gz" | "7z" => "Compressed archive",
+        "mp3" | "wav" | "ogg" | "flac" => "Audio file",
+        "mp4" | "mov" | "avi" | "webm" => "Video file",
+        _ => "Binary file",
+    }
+}
+
+/// Format byte sizes cleanly for binary file preview metadata.
+pub fn format_file_size_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
 }
 
 /// Cached structured diff for a file (`skarn_git::FileDiff` + unified text fallback).
@@ -807,6 +874,7 @@ fn text_position_to_byte_offset(text: &str, pos: TextPosition) -> usize {
 pub enum SettingsTab {
     #[default]
     Providers,
+    Workspace,
     Appearance,
     Updates,
 }
@@ -2534,7 +2602,7 @@ pub fn compute_live_context_metrics(
         .map(|u| u.context_window)
         .filter(|&w| w > 0)
         .or_else(|| fallback_window.map(u64::from).filter(|&w| w > 0))
-        .unwrap_or(128_000);
+        .unwrap_or(0);
     let threshold_ratio = usage
         .map(|u| u.compaction_threshold_ratio)
         .filter(|r| r.is_finite() && *r > 0.0)
@@ -2699,19 +2767,24 @@ pub fn compute_context_metrics(
     fallback_window: Option<u32>,
     in_flight: bool,
 ) -> ContextWindowMetrics {
-    const DEFAULT_WINDOW: u64 = 128_000;
     let context_window = usage
         .map(|u| u.context_window)
         .filter(|&w| w > 0)
         .or_else(|| fallback_window.map(u64::from).filter(|&w| w > 0))
-        .unwrap_or(DEFAULT_WINDOW);
+        .unwrap_or(0);
     let used_tokens = usage.map(|u| u.used_tokens).unwrap_or(0);
     let ratio_threshold = usage
         .map(|u| u.compaction_threshold_ratio)
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(0.85);
-    let ratio = (used_tokens as f64) / (context_window as f64);
-    let tone = if ratio >= f64::from(ratio_threshold) {
+    let ratio = if context_window > 0 {
+        (used_tokens as f64) / (context_window as f64)
+    } else {
+        0.0
+    };
+    let tone = if context_window == 0 {
+        ContextTone::Neutral
+    } else if ratio >= f64::from(ratio_threshold) {
         ContextTone::Danger
     } else if ratio >= 0.70 {
         ContextTone::Warn
@@ -2726,11 +2799,19 @@ pub fn compute_context_metrics(
         .unwrap_or(&precise_pct_raw);
     let is_estimated = usage.map(|u| u.is_estimated).unwrap_or(true);
     let approx = if is_estimated { "~" } else { "" };
-    let header_summary = format!(
-        "{approx}{} / {} · {precise_pct}%",
-        format_compact_tokens(used_tokens),
-        format_compact_tokens(context_window)
-    );
+    let header_summary = if used_tokens == 0 && context_window == 0 {
+        "—".to_string()
+    } else if context_window == 0 {
+        format!("{approx}{} used", format_compact_tokens(used_tokens))
+    } else if used_tokens == 0 {
+        format!("{} limit", format_compact_tokens(context_window))
+    } else {
+        format!(
+            "{approx}{} / {} · {precise_pct}%",
+            format_compact_tokens(used_tokens),
+            format_compact_tokens(context_window)
+        )
+    };
 
     let system_tokens = usage.map(|u| u.system_and_tools_tokens).unwrap_or(0);
     let messages_tokens = usage.map(|u| u.messages_tokens).unwrap_or(0);
@@ -2818,6 +2899,7 @@ pub struct RuntimeBridge {
     pub last_workspace: Option<PathBuf>,
     folder_picker_hook: Option<FolderPickerHook>,
     pub sidebar_open: bool,
+    pub sidebar_auto_collapsed_by_inspector: bool,
     pub sidebar_search: String,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -2958,10 +3040,11 @@ impl RuntimeBridge {
         let mut recent_workspaces: Vec<String> = Vec::new();
         for raw in &loaded_prefs.recent_workspaces {
             let clean = skarn_fs::strip_verbatim_prefix(raw.trim()).into_owned();
+            let key = project_key(Some(&clean));
             if !clean.is_empty()
                 && !recent_workspaces
                     .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&clean))
+                    .any(|p| project_key(Some(p)) == key)
             {
                 recent_workspaces.push(clean);
             }
@@ -2997,7 +3080,8 @@ impl RuntimeBridge {
         let bootstrap = runtime.bootstrap();
         if let Some(ref active_root) = bootstrap.workspace.root {
             let clean = skarn_fs::strip_verbatim_prefix(active_root).into_owned();
-            recent_workspaces.retain(|p| !p.eq_ignore_ascii_case(&clean));
+            let key = project_key(Some(&clean));
+            recent_workspaces.retain(|p| project_key(Some(p)) != key);
             recent_workspaces.insert(0, clean.clone());
             recent_workspaces.truncate(skarn_settings::MAX_RECENT_PROJECTS);
             last_workspace = Some(PathBuf::from(clean));
@@ -3025,10 +3109,7 @@ impl RuntimeBridge {
         let initial_update_status = if local_only {
             UpdateStatus::BlockedLocalOnly
         } else if !crate::updates::UPDATES_ENABLED {
-            UpdateStatus::Disabled(
-                "In-app updates are disabled in this build (release channel not configured yet)."
-                    .into(),
-            )
+            UpdateStatus::Disabled(crate::updates::UPDATES_DISABLED_MESSAGE.into())
         } else {
             UpdateStatus::Idle
         };
@@ -3214,6 +3295,7 @@ impl RuntimeBridge {
             last_workspace,
             folder_picker_hook: None,
             sidebar_open: true,
+            sidebar_auto_collapsed_by_inspector: false,
             sidebar_search: String::new(),
             settings_open: false,
             settings_tab: SettingsTab::Providers,
@@ -4428,7 +4510,7 @@ impl RuntimeBridge {
                     t.to_string()
                 }
             })
-            .unwrap_or_else(|| "Skarn Agents".to_string())
+            .unwrap_or_else(|| "Skarn".to_string())
     }
 
     pub fn is_active_turn_running(&self) -> bool {
@@ -4643,6 +4725,7 @@ impl RuntimeBridge {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        self.sidebar_auto_collapsed_by_inspector = false;
         cx.notify();
     }
 
@@ -4678,7 +4761,7 @@ impl RuntimeBridge {
                     .map(skarn_fs::strip_verbatim_path),
             };
             if let Err(err) = prefs.save(path) {
-                self.last_error = Some(format!("Could not save GPUI preferences: {err}"));
+                self.last_error = Some(format!("Could not save preferences: {err}"));
             }
         }
     }
@@ -4718,10 +4801,7 @@ impl RuntimeBridge {
             self.update_status = if crate::updates::UPDATES_ENABLED {
                 UpdateStatus::Idle
             } else {
-                UpdateStatus::Disabled(
-                    "In-app updates are disabled in this build (release channel not configured yet)."
-                        .into(),
-                )
+                UpdateStatus::Disabled(crate::updates::UPDATES_DISABLED_MESSAGE.into())
             };
         }
         let patch = SettingsPatchDto {
@@ -5640,7 +5720,7 @@ impl RuntimeBridge {
             .collect();
         self.open_tabs.retain(|tab| match tab {
             EditorTabKind::File(id) => valid_ids.contains(id),
-            EditorTabKind::Diff { .. } => true,
+            EditorTabKind::Diff { .. } | EditorTabKind::Binary { .. } => true,
         });
         for buf in &self.open_buffers {
             let tab = EditorTabKind::File(buf.buffer_id.clone());
@@ -5903,9 +5983,38 @@ impl RuntimeBridge {
             cx.notify();
             return;
         };
-        let env = self.envelope(FrontendCommand::OpenFile { path: ws_path }, None);
+        let env = self.envelope(
+            FrontendCommand::OpenFile {
+                path: ws_path.clone(),
+            },
+            None,
+        );
         let res = self.runtime.dispatch_result(env);
         if let Err(err) = res {
+            if err.code == "binary_file" {
+                let size_bytes = self
+                    .workspace_root()
+                    .and_then(|root| std::fs::metadata(Path::new(root).join(&normalized)).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let tab = EditorTabKind::Binary {
+                    path: ws_path,
+                    size_bytes,
+                    file_type: binary_file_type_label(&normalized).to_string(),
+                };
+                if !self.open_tabs.iter().any(|existing| match existing {
+                    EditorTabKind::Binary { path, .. } => {
+                        path.as_str().replace('\\', "/") == normalized
+                    }
+                    _ => false,
+                }) {
+                    self.open_tabs.push(tab.clone());
+                }
+                self.active_tab = Some(tab);
+                self.last_error = None;
+                cx.notify();
+                return;
+            }
             self.last_error = Some(err.message);
             cx.notify();
             return;
@@ -6465,6 +6574,10 @@ impl RuntimeBridge {
         self.inspector_open = false;
         self.agents_changes_open = false;
         self.auto_surface_inspector_pending = false;
+        if self.sidebar_auto_collapsed_by_inspector {
+            self.sidebar_open = true;
+            self.sidebar_auto_collapsed_by_inspector = false;
+        }
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.insert(sid);
         }
@@ -6503,13 +6616,41 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_inspector_expanded(&mut self, cx: &mut Context<Self>) {
-        self.inspector_expanded = !self.inspector_expanded;
+        self.toggle_inspector_expanded_for_viewport(1280.0, cx);
+    }
+
+    /// Expand or restore the right inspector while protecting at least
+    /// `TRANSCRIPT_MIN_WIDTH_PX` (`480px`) for the center transcript. If the
+    /// left sidebar is open and expanding would crush the transcript below
+    /// `480px`, auto-collapse the sidebar and restore it cleanly on Restore.
+    pub fn toggle_inspector_expanded_for_viewport(
+        &mut self,
+        window_width_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.inspector_expanded {
+            self.inspector_expanded = true;
+            if self.sidebar_open && expanded_inspector_needs_sidebar_collapse(window_width_px) {
+                self.sidebar_open = false;
+                self.sidebar_auto_collapsed_by_inspector = true;
+            }
+        } else {
+            self.inspector_expanded = false;
+            if self.sidebar_auto_collapsed_by_inspector {
+                self.sidebar_open = true;
+                self.sidebar_auto_collapsed_by_inspector = false;
+            }
+        }
         cx.notify();
     }
 
     pub fn reset_inspector_width(&mut self, cx: &mut Context<Self>) {
         self.inspector_expanded = false;
         self.inspector_resizing = false;
+        if self.sidebar_auto_collapsed_by_inspector {
+            self.sidebar_open = true;
+            self.sidebar_auto_collapsed_by_inspector = false;
+        }
         self.inspector_width_px = INSPECTOR_DEFAULT_WIDTH_PX;
         self.save_gpui_preferences();
         cx.notify();
@@ -6540,6 +6681,10 @@ impl RuntimeBridge {
         let next_w = self.inspector_drag_start_width - dx;
         let was_expanded = self.inspector_expanded;
         self.inspector_expanded = false;
+        if was_expanded && self.sidebar_auto_collapsed_by_inspector {
+            self.sidebar_open = true;
+            self.sidebar_auto_collapsed_by_inspector = false;
+        }
         let clamped = clamp_inspector_width(next_w, window_width_px, self.sidebar_open);
         if was_expanded || (self.inspector_width_px - clamped).abs() > 0.01 {
             self.inspector_width_px = clamped;
@@ -7334,10 +7479,8 @@ impl RuntimeBridge {
             return;
         }
         if !crate::updates::UPDATES_ENABLED {
-            let msg =
-                "In-app updates are disabled in this build (release channel not configured yet)."
-                    .to_string();
-            self.update_status = UpdateStatus::Disabled(msg);
+            self.update_status =
+                UpdateStatus::Disabled(crate::updates::UPDATES_DISABLED_MESSAGE.into());
             cx.notify();
             return;
         }
@@ -7416,10 +7559,8 @@ impl RuntimeBridge {
             _ => return,
         };
         if !crate::updates::UPDATES_ENABLED {
-            self.update_status = UpdateStatus::Disabled(
-                "In-app updates are disabled in this build (release channel not configured yet)."
-                    .into(),
-            );
+            self.update_status =
+                UpdateStatus::Disabled(crate::updates::UPDATES_DISABLED_MESSAGE.into());
             cx.notify();
             return;
         }

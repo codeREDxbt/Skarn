@@ -24,6 +24,8 @@ use crate::ui::{
 };
 
 pub const DEFAULT_PREVIEW_URL: &str = "http://localhost:5173";
+pub(crate) const LIVE_BROWSER_EMPTY_TITLE: &str = "Enter a local URL or start a dev server";
+pub(crate) const LIVE_BROWSER_EMPTY_DESC: &str = "Preview stays on localhost and 127.0.0.1 only.";
 
 /// Viewport width preset for responsive testing inside Live Browser.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -274,6 +276,7 @@ pub struct LiveBrowserView {
     bridge: Entity<RuntimeBridge>,
     url_input: Entity<StudioTextInput>,
     current_url: String,
+    has_navigated: bool,
     active_origin: Option<String>,
     active_port: Option<u16>,
     viewport: BrowserViewport,
@@ -288,10 +291,9 @@ impl LiveBrowserView {
         let t = bridge.read(cx).theme();
         let weak_submit = cx.entity().downgrade();
         let url_input = cx.new(|cx| {
-            StudioTextInput::new("live-browser-url-input", "http://localhost:5173", t, cx)
+            StudioTextInput::new("live-browser-url-input", DEFAULT_PREVIEW_URL, t, cx)
                 .with_compact(true)
                 .with_monospace(true)
-                .with_value(DEFAULT_PREVIEW_URL)
                 .on_submit(move |val, window, cx| {
                     let next = val.to_string();
                     let _ = weak_submit.update(cx, |view, cx| {
@@ -314,13 +316,14 @@ impl LiveBrowserView {
         Self {
             bridge,
             url_input,
-            current_url: DEFAULT_PREVIEW_URL.to_string(),
+            current_url: String::new(),
+            has_navigated: false,
             active_origin: None,
             active_port: None,
             viewport: BrowserViewport::Desktop,
             blocked_reason: None,
             console_entries: Arc::new(Mutex::new(Vec::new())),
-            // Invariant: NEVER instantiate WebView2 on startup.
+            // Invariant: NEVER instantiate WebView2 on startup or auto-navigate cold.
             host: None,
             last_slot_bounds: None,
         }
@@ -333,6 +336,7 @@ impl LiveBrowserView {
 
     pub fn teardown_host(&mut self) {
         self.host = None;
+        self.has_navigated = false;
         self.active_origin = None;
         self.active_port = None;
     }
@@ -362,6 +366,7 @@ impl LiveBrowserView {
             Ok(validated) => {
                 self.blocked_reason = None;
                 self.current_url = validated.normalized.clone();
+                self.has_navigated = true;
                 self.active_origin = Some(validated.origin.clone());
                 self.active_port = Some(validated.port);
                 self.url_input.update(cx, |inp, cx| {
@@ -403,6 +408,7 @@ impl LiveBrowserView {
             }
             Err(reason) => {
                 self.blocked_reason = Some(reason);
+                self.has_navigated = false;
                 // Drop live host if user attempted navigating outside localhost guardrail.
                 self.host = None;
             }
@@ -429,7 +435,7 @@ impl LiveBrowserView {
         self.last_slot_bounds = Some(slot);
         #[cfg(all(windows, not(test)))]
         {
-            if self.blocked_reason.is_some() {
+            if self.blocked_reason.is_some() || !self.has_navigated || self.current_url.is_empty() {
                 return;
             }
             let (ox, oy, w, h) = self.viewport.compute_rect(slot.2, slot.3);
@@ -675,9 +681,9 @@ impl Render for LiveBrowserView {
                         if self.host.is_some() {
                             "Live Browser active"
                         } else {
-                            "On-demand localhost preview"
+                            LIVE_BROWSER_EMPTY_TITLE
                         },
-                        "Hosts a lazy child WebView2 strictly isolated to localhost / 127.0.0.1.",
+                        LIVE_BROWSER_EMPTY_DESC,
                         None,
                     )),
             )
@@ -756,8 +762,10 @@ mod tests {
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         let view = window.root(&mut vcx).expect("live browser root");
 
-        // Lazy invariant: zero WebView2 controller created.
+        // Lazy invariant: zero WebView2 controller created and no cold auto-navigation.
         assert!(!view.read_with(&vcx, |v, _| v.has_live_host()));
+        assert!(!view.read_with(&vcx, |v, _| v.has_navigated));
+        assert!(view.read_with(&vcx, |v, _| v.current_url.is_empty()));
         assert_eq!(
             view.read_with(&vcx, |v, _| v.viewport()),
             BrowserViewport::Desktop
