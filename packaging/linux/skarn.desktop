@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Skarn
+GenericName=Coding Agent Workstation
+Comment=Native pure-Rust coding-agent workstation
+Exec=skarn %F
+Icon=skarn
+Terminal=false
+Type=Application
+Categories=Development;IDE;
+StartupWMClass=app.skarn.gpui
