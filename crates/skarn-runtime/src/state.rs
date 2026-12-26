@@ -4969,6 +4969,7 @@ impl SkarnRuntime {
                 | FrontendCommand::SetQuestionCountdown { .. }
                 | FrontendCommand::SetSessionReasoningEffort { .. }
                 | FrontendCommand::SetSessionPinned { .. }
+                | FrontendCommand::SetSessionExpectedBranch { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
                 | FrontendCommand::HandoffSessionModel { .. }
@@ -5050,6 +5051,7 @@ impl SkarnRuntime {
                 | FrontendCommand::ResumeAgentQueue { .. }
                 | FrontendCommand::SetSessionReasoningEffort { .. }
                 | FrontendCommand::SetSessionPinned { .. }
+                | FrontendCommand::SetSessionExpectedBranch { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
                 | FrontendCommand::HandoffSessionModel { .. }
@@ -5090,6 +5092,7 @@ impl SkarnRuntime {
             | FrontendCommand::ResumeAgentQueue { session_id }
             | FrontendCommand::SetSessionReasoningEffort { session_id, .. }
             | FrontendCommand::SetSessionPinned { session_id, .. }
+            | FrontendCommand::SetSessionExpectedBranch { session_id, .. }
             | FrontendCommand::ToggleSessionTask { session_id, .. }
             | FrontendCommand::MutateSessionTasks { session_id, .. }
             | FrontendCommand::HandoffSessionModel { session_id, .. } => Some(session_id),
@@ -5183,6 +5186,15 @@ impl SkarnRuntime {
             }
             FrontendCommand::SetSessionPinned { session_id, pinned } => {
                 self.sessions.set_session_pinned(&session_id, pinned)?;
+                self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::SetSessionExpectedBranch {
+                session_id,
+                branch_name,
+            } => {
+                self.sessions
+                    .set_session_expected_branch(&session_id, branch_name)?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }

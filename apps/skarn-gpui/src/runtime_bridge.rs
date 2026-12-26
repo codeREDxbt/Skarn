@@ -2630,6 +2630,8 @@ pub struct ContextWindowMetrics {
     pub header_summary: String,
     pub tone: ContextTone,
     pub system_tokens: u64,
+    pub system_and_rules_tokens: u64,
+    pub tools_tokens: u64,
     pub messages_tokens: u64,
     pub attachments_tokens: u64,
     pub auto_compact_buffer_tokens: u64,
@@ -2637,6 +2639,78 @@ pub struct ContextWindowMetrics {
     pub threshold_pct: u64,
     pub is_estimated: bool,
     pub can_compact: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUntrustedRecovery {
+    pub reason: String,
+    pub requested_mode: Option<AgentModeDto>,
+    pub workspace_key: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ComposerRecoveryState {
+    FolderMissing {
+        path: String,
+        session_id: SessionId,
+    },
+    WorkspaceUntrusted {
+        reason: String,
+        requested_mode: Option<AgentModeDto>,
+    },
+    BranchDrifted {
+        session_id: SessionId,
+        expected: String,
+        current: String,
+    },
+    TurnFailed {
+        session_id: SessionId,
+        message: String,
+        retry_message_id: Option<skarn_protocol::MessageId>,
+        retry_prompt: Option<String>,
+    },
+}
+
+pub fn is_untrusted_error(code: &str, message: &str) -> bool {
+    let lower_msg = message.to_ascii_lowercase();
+    code.eq_ignore_ascii_case("workspace_untrusted")
+        || lower_msg.contains("workspace_untrusted")
+        || lower_msg.contains("workspace trust required")
+}
+
+pub fn compact_human_error(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return "The last turn failed.".to_string();
+    }
+    const MAX_CHARS: usize = 128;
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(MAX_CHARS - 1).collect();
+        format!("{}…", prefix.trim_end())
+    }
+}
+
+fn split_system_tokens(
+    total_sys: u64,
+    usage: Option<&skarn_protocol::ContextWindowUsageDto>,
+) -> (u64, u64) {
+    if let Some(u) = usage {
+        if u.system_and_rules_tokens > 0 || u.tools_tokens > 0 {
+            if u.system_and_rules_tokens + u.tools_tokens == total_sys || total_sys == 0 {
+                return (u.system_and_rules_tokens, u.tools_tokens);
+            }
+            let sr = u.system_and_rules_tokens.min(total_sys);
+            return (sr, total_sys.saturating_sub(sr));
+        }
+    }
+    if total_sys == 0 {
+        return (0, 0);
+    }
+    let sys_rules = total_sys.min(400);
+    (sys_rules, total_sys.saturating_sub(sys_rules))
 }
 
 fn estimate_chars_to_tokens(chars: usize) -> u64 {
@@ -2821,12 +2895,15 @@ pub fn compute_live_context_metrics(
     let subagent_count = session.subagents.len();
     let subagent_offloaded_tokens = estimate_subagent_offloaded_tokens(&session.subagents);
 
+    let (sr_tokens, tools_tok) = split_system_tokens(system_and_tools_tokens, usage);
     let mut metrics = compute_context_metrics(
         Some(&skarn_protocol::ContextWindowUsageDto {
             used_tokens,
             context_window: base_window,
             compaction_threshold_ratio: threshold_ratio,
             system_and_tools_tokens,
+            system_and_rules_tokens: sr_tokens,
+            tools_tokens: tools_tok,
             messages_tokens,
             attachments_tokens,
             is_estimated,
@@ -2834,6 +2911,11 @@ pub fn compute_live_context_metrics(
         fallback_window,
         in_flight,
     );
+    if used_tokens == 0 {
+        let (idle_sr, idle_tools) = split_system_tokens(base_system_tokens, usage);
+        metrics.system_and_rules_tokens = idle_sr;
+        metrics.tools_tokens = idle_tools;
+    }
     metrics.main_thread_tokens = used_tokens;
     metrics.subagent_count = subagent_count;
     metrics.subagent_offloaded_tokens = subagent_offloaded_tokens;
@@ -2899,7 +2981,10 @@ pub fn compute_context_metrics(
     } else if context_window == 0 {
         format!("{approx}{} used", format_compact_tokens(used_tokens))
     } else if used_tokens == 0 {
-        format!("{} limit", format_compact_tokens(context_window))
+        format!(
+            "No tokens used yet · {} window",
+            format_compact_tokens(context_window)
+        )
     } else {
         format!(
             "{approx}{} / {} · {precise_pct}%",
@@ -2909,6 +2994,7 @@ pub fn compute_context_metrics(
     };
 
     let system_tokens = usage.map(|u| u.system_and_tools_tokens).unwrap_or(0);
+    let (system_and_rules_tokens, tools_tokens) = split_system_tokens(system_tokens, usage);
     let messages_tokens = usage.map(|u| u.messages_tokens).unwrap_or(0);
     let attachments_tokens = usage.map(|u| u.attachments_tokens).unwrap_or(0);
     let auto_compact_at = ((context_window as f64) * f64::from(ratio_threshold)).round() as u64;
@@ -2927,6 +3013,8 @@ pub fn compute_context_metrics(
         header_summary,
         tone,
         system_tokens,
+        system_and_rules_tokens,
+        tools_tokens,
         messages_tokens,
         attachments_tokens,
         auto_compact_buffer_tokens,
@@ -3009,8 +3097,13 @@ pub struct RuntimeBridge {
     pub resolved_approval_ids: HashSet<ApprovalId>,
     pub steering_notes: HashMap<SessionId, Vec<SteeringNote>>,
     pub trust_banner_dismissed_for: Option<String>,
+    pub pending_untrusted_recovery: Option<PendingUntrustedRecovery>,
+    pub dismissed_turn_error_for: Option<(SessionId, String)>,
+    pub relinked_missing_folder_sessions: HashMap<SessionId, String>,
     pub answered_questions: HashMap<SessionId, Vec<AnsweredQuestionReceipt>>,
     pub last_error: Option<String>,
+    pub git_op_in_flight: bool,
+    pub last_editor_handoff_path: Option<String>,
 
     // Dual-window IDE workbench state (shared across AgentsWindow & EditorWindow)
     pub file_tree: FileTreeDto,
@@ -3405,8 +3498,13 @@ impl RuntimeBridge {
             resolved_approval_ids: HashSet::new(),
             steering_notes: HashMap::new(),
             trust_banner_dismissed_for: None,
+            pending_untrusted_recovery: None,
+            dismissed_turn_error_for: None,
+            relinked_missing_folder_sessions: HashMap::new(),
             answered_questions: HashMap::new(),
             last_error: None,
+            git_op_in_flight: false,
+            last_editor_handoff_path: None,
             file_tree,
             open_buffers,
             active_buffer_id,
@@ -3765,6 +3863,12 @@ impl RuntimeBridge {
                                 result.turn_id.as_str(),
                                 false,
                             );
+                            if result.is_err && is_untrusted_error("", &result.result_summary) {
+                                self.trigger_untrusted_recovery(
+                                    "Trust this workspace to allow file edits and commands",
+                                    None,
+                                );
+                            }
                             turn_activity_seen = true;
                         }
                         FrontendEvent::BootstrapState(bs) => {
@@ -4463,7 +4567,13 @@ impl RuntimeBridge {
                 (sa.elapsed_ms / 1000).hash(&mut h);
             }
         }
+        self.git_op_in_flight.hash(&mut h);
         self.git_entries.len().hash(&mut h);
+        for entry in &self.git_entries {
+            entry.path.hash(&mut h);
+            (entry.staged as u8).hash(&mut h);
+            (entry.worktree as u8).hash(&mut h);
+        }
         self.git_branch.hash(&mut h);
         self.is_active_turn_running().hash(&mut h);
         self.file_tree
@@ -4509,6 +4619,61 @@ impl RuntimeBridge {
         self.bootstrap.available_skills.len().hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
         self.is_active_workspace_trusted().hash(&mut h);
+        if let Some(pending) = self.pending_untrusted_recovery.as_ref() {
+            1u8.hash(&mut h);
+            pending.reason.hash(&mut h);
+            pending
+                .requested_mode
+                .as_ref()
+                .map(std::mem::discriminant)
+                .hash(&mut h);
+            pending.workspace_key.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.dismissed_turn_error_for.hash(&mut h);
+        self.relinked_missing_folder_sessions.len().hash(&mut h);
+        match self.active_recovery_state() {
+            None => 0u8.hash(&mut h),
+            Some(ComposerRecoveryState::FolderMissing { path, session_id }) => {
+                1u8.hash(&mut h);
+                path.hash(&mut h);
+                session_id.hash(&mut h);
+            }
+            Some(ComposerRecoveryState::WorkspaceUntrusted {
+                reason,
+                requested_mode,
+            }) => {
+                2u8.hash(&mut h);
+                reason.hash(&mut h);
+                requested_mode
+                    .as_ref()
+                    .map(std::mem::discriminant)
+                    .hash(&mut h);
+            }
+            Some(ComposerRecoveryState::BranchDrifted {
+                session_id,
+                expected,
+                current,
+            }) => {
+                3u8.hash(&mut h);
+                session_id.hash(&mut h);
+                expected.hash(&mut h);
+                current.hash(&mut h);
+            }
+            Some(ComposerRecoveryState::TurnFailed {
+                session_id,
+                message,
+                retry_message_id,
+                retry_prompt,
+            }) => {
+                4u8.hash(&mut h);
+                session_id.hash(&mut h);
+                message.hash(&mut h);
+                retry_message_id.hash(&mut h);
+                retry_prompt.hash(&mut h);
+            }
+        }
         self.git_is_repo.hash(&mut h);
         self.git_branch.hash(&mut h);
         self.git_diff_stats.files.hash(&mut h);
@@ -4819,6 +4984,12 @@ impl RuntimeBridge {
 
     fn record_result(&mut self, res: Result<skarn_protocol::CommandResultDto, ProtocolErrorDto>) {
         if let Err(err) = res {
+            if is_untrusted_error(&err.code, &err.message) {
+                self.trigger_untrusted_recovery(
+                    "Trust this workspace to allow file edits and commands",
+                    None,
+                );
+            }
             self.last_error = Some(err.message);
         } else {
             self.last_error = None;
@@ -5104,6 +5275,12 @@ impl RuntimeBridge {
                 true
             }
             Err(err) => {
+                if is_untrusted_error(&err.code, &err.message) {
+                    self.trigger_untrusted_recovery(
+                        "Trust this workspace to allow file edits and commands",
+                        Some(mode),
+                    );
+                }
                 self.push_toast(
                     ToastTone::Warn,
                     "Workspace trust required",
@@ -5161,6 +5338,7 @@ impl RuntimeBridge {
                 if self.trust_banner_dismissed_for.as_deref() == Some(key.as_str()) {
                     self.trust_banner_dismissed_for = None;
                 }
+                self.pending_untrusted_recovery = None;
                 self.permission_mode = self.runtime.effective_permission_mode();
                 self.last_error = None;
                 self.push_toast(ToastTone::Ok, "Workspace trusted", Some(clean), None, cx);
@@ -5925,6 +6103,13 @@ impl RuntimeBridge {
 
     pub fn open_folder_at(&mut self, root: String, cx: &mut Context<Self>) {
         let clean_root = skarn_fs::strip_verbatim_prefix(root.trim()).into_owned();
+        let prev_missing = self
+            .active_session()
+            .and_then(|s| s.project_path.clone().map(|p| (s.session_id.clone(), p)))
+            .filter(|(_, p)| {
+                let norm = skarn_fs::strip_verbatim_prefix(p.trim());
+                !norm.is_empty() && !Path::new(norm.as_ref()).is_dir()
+            });
         let env = self.envelope(FrontendCommand::OpenFolderAt { root: clean_root }, None);
         let res = self.runtime.dispatch_result(env);
         let ok = res.is_ok();
@@ -5936,9 +6121,14 @@ impl RuntimeBridge {
         self.file_preview = None;
         self.git_feedback = None;
         self.trust_banner_dismissed_for = None;
+        self.pending_untrusted_recovery = None;
         self.resync_from_runtime();
         self.permission_mode = self.runtime.effective_permission_mode();
         if ok {
+            if let Some((sid, missing_path)) = prev_missing {
+                self.relinked_missing_folder_sessions
+                    .insert(sid, missing_path);
+            }
             if let Some(ws_root) = self.workspace_root().map(str::to_string) {
                 self.record_recent_workspace(&ws_root);
                 self.save_gpui_preferences();
@@ -5967,6 +6157,7 @@ impl RuntimeBridge {
         self.git_is_repo = false;
         self.git_diff_stats = WorkingTreeDiffStats::default();
         self.trust_banner_dismissed_for = None;
+        self.pending_untrusted_recovery = None;
         self.resync_from_runtime();
         self.permission_mode = self.runtime.effective_permission_mode();
         if ok {
@@ -6381,7 +6572,13 @@ impl RuntimeBridge {
         ));
         match res {
             Ok(_) => {
-                self.git_feedback = Some(Ok(format!("Committed: {trimmed}")));
+                let short_sha = self.latest_git_short_sha();
+                let summary = match short_sha {
+                    Some(sha) => format!("Committed {sha}"),
+                    None => format!("Committed: {trimmed}"),
+                };
+                self.git_feedback = Some(Ok(summary.clone()));
+                self.push_toast(ToastTone::Ok, summary, Some(trimmed.to_string()), None, cx);
                 self.refresh_git(cx);
                 true
             }
@@ -6397,6 +6594,386 @@ impl RuntimeBridge {
                 cx.notify();
                 false
             }
+        }
+    }
+
+    fn latest_git_short_sha(&self) -> Option<String> {
+        let root = self.bootstrap.workspace.root.as_deref()?;
+        let repo = skarn_git::GitRepo::open(Path::new(root)).ok()?;
+        let commits = repo.log(1, None).ok()?;
+        commits.into_iter().next().map(|c| c.short_id)
+    }
+
+    /// Commit staged changes (or stage all tracked/untracked workspace changes when
+    /// nothing is staged yet) from the Right Inspector `Changes` rail, honoring
+    /// workspace trust and refreshing status immediately.
+    pub fn commit_workspace_changes(&mut self, message: &str, cx: &mut Context<Self>) -> bool {
+        let trimmed = message.trim();
+        if trimmed.is_empty() || self.git_op_in_flight {
+            return false;
+        }
+        if !self.is_active_workspace_trusted() {
+            let reason = "Trust this workspace to allow file edits and commands";
+            self.trigger_untrusted_recovery(reason, None);
+            self.git_feedback = Some(Err("Trust this workspace to commit changes.".to_string()));
+            self.push_toast(
+                ToastTone::Warn,
+                "Workspace trust required",
+                Some("Trust this workspace to commit changes.".to_string()),
+                None,
+                cx,
+            );
+            cx.notify();
+            return false;
+        }
+        self.git_op_in_flight = true;
+        cx.notify();
+
+        let has_staged = self.git_entries.iter().any(|e| e.is_staged());
+        if !has_staged {
+            let stage_res = self
+                .runtime
+                .dispatch_result(self.envelope(FrontendCommand::GitStageAll, None));
+            if let Err(err) = stage_res {
+                self.git_op_in_flight = false;
+                self.git_feedback = Some(Err(err.message.clone()));
+                self.push_toast(
+                    ToastTone::Error,
+                    "Commit failed",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+                cx.notify();
+                return false;
+            }
+        }
+
+        let commit_res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::GitCommit {
+                message: trimmed.to_string(),
+            },
+            None,
+        ));
+        self.git_op_in_flight = false;
+        match commit_res {
+            Ok(_) => {
+                let short_sha = self.latest_git_short_sha();
+                let summary = match short_sha {
+                    Some(sha) => format!("Committed {sha}"),
+                    None => format!("Committed: {trimmed}"),
+                };
+                self.git_feedback = Some(Ok(summary.clone()));
+                self.push_toast(ToastTone::Ok, summary, Some(trimmed.to_string()), None, cx);
+                self.refresh_git(cx);
+                true
+            }
+            Err(err) => {
+                self.git_feedback = Some(Err(err.message.clone()));
+                self.push_toast(
+                    ToastTone::Error,
+                    "Commit failed",
+                    Some(err.message),
+                    Some(SoundCue::Error),
+                    cx,
+                );
+                self.refresh_git(cx);
+                false
+            }
+        }
+    }
+
+    pub fn record_editor_handoff(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        self.last_editor_handoff_path = Some(rel_path.replace('\\', "/"));
+        self.open_file_tab(rel_path, cx);
+    }
+
+    pub fn trigger_untrusted_recovery(
+        &mut self,
+        reason: impl Into<String>,
+        requested_mode: Option<AgentModeDto>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        if self.is_active_workspace_trusted() {
+            return;
+        }
+        self.pending_untrusted_recovery = Some(PendingUntrustedRecovery {
+            reason: reason.into(),
+            requested_mode,
+            workspace_key: project_key(Some(&proj.root)),
+        });
+    }
+
+    pub fn active_recovery_state(&self) -> Option<ComposerRecoveryState> {
+        let session = self.active_session()?;
+
+        // 1. Workspace folder missing on disk (highest priority).
+        if let Some(proj_path) = session.project_path.as_deref() {
+            let clean = skarn_fs::strip_verbatim_prefix(proj_path.trim()).into_owned();
+            let already_relinked = self
+                .relinked_missing_folder_sessions
+                .get(&session.session_id)
+                .is_some_and(|old| project_key(Some(old)) == project_key(Some(&clean)));
+            if !clean.is_empty() && !already_relinked && !Path::new(&clean).is_dir() {
+                return Some(ComposerRecoveryState::FolderMissing {
+                    path: clean,
+                    session_id: session.session_id.clone(),
+                });
+            }
+        } else if let Some(root) = self.workspace_root() {
+            let clean = skarn_fs::strip_verbatim_prefix(root.trim()).into_owned();
+            if !clean.is_empty() && !Path::new(&clean).is_dir() {
+                return Some(ComposerRecoveryState::FolderMissing {
+                    path: clean,
+                    session_id: session.session_id.clone(),
+                });
+            }
+        }
+
+        // 2. Workspace trust required (resolves PR #13 follow-up inline).
+        if let Some(proj) = self.active_project() {
+            if !self.is_active_workspace_trusted() {
+                let ws_key = project_key(Some(&proj.root));
+                if let Some(pending) = self.pending_untrusted_recovery.as_ref() {
+                    if pending.workspace_key == ws_key {
+                        return Some(ComposerRecoveryState::WorkspaceUntrusted {
+                            reason: pending.reason.clone(),
+                            requested_mode: pending.requested_mode,
+                        });
+                    }
+                }
+                if let Some(err) = session.last_error.as_ref() {
+                    if is_untrusted_error(&err.code, &err.message) {
+                        let sig = format!("{}:{}", err.code, err.message);
+                        if self.dismissed_turn_error_for.as_ref()
+                            != Some(&(session.session_id.clone(), sig))
+                        {
+                            return Some(ComposerRecoveryState::WorkspaceUntrusted {
+                                reason: "Trust this workspace to allow file edits and commands"
+                                    .to_string(),
+                                requested_mode: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Branch drift relative to the session's recorded starting/expected branch.
+        if let Some(proj) = self.active_project() {
+            let same_workspace = match session.project_path.as_deref() {
+                Some(p) => project_key(Some(p)) == project_key(Some(&proj.root)),
+                None => true,
+            };
+            if same_workspace && self.git_is_repo {
+                if let (Some(expected), Some(current)) = (
+                    session
+                        .branch_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    self.git_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    if expected != current {
+                        return Some(ComposerRecoveryState::BranchDrifted {
+                            session_id: session.session_id.clone(),
+                            expected: expected.to_string(),
+                            current: current.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Most recent turn failed due to provider/auth/model error.
+        if !self.is_active_turn_running() {
+            if let Some(err) = session.last_error.as_ref() {
+                if !is_untrusted_error(&err.code, &err.message) {
+                    let sig = format!("{}:{}", err.code, err.message);
+                    if self.dismissed_turn_error_for.as_ref()
+                        != Some(&(session.session_id.clone(), sig))
+                    {
+                        let last_user = session
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == skarn_protocol::MessageRole::User);
+                        return Some(ComposerRecoveryState::TurnFailed {
+                            session_id: session.session_id.clone(),
+                            message: compact_human_error(&err.message),
+                            retry_message_id: last_user.map(|m| m.message_id.clone()),
+                            retry_prompt: last_user.map(|m| m.text.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn dismiss_recovery_bar(&mut self, cx: &mut Context<Self>) {
+        match self.active_recovery_state() {
+            Some(ComposerRecoveryState::WorkspaceUntrusted { .. }) => {
+                self.pending_untrusted_recovery = None;
+                if let Some(session) = self.active_session() {
+                    if let Some(err) = session.last_error.as_ref() {
+                        if is_untrusted_error(&err.code, &err.message) {
+                            let sig = format!("{}:{}", err.code, err.message);
+                            self.dismissed_turn_error_for = Some((session.session_id.clone(), sig));
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            Some(ComposerRecoveryState::TurnFailed { session_id, .. }) => {
+                if let Some(session) = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == session_id)
+                {
+                    if let Some(err) = session.last_error.as_ref() {
+                        let sig = format!("{}:{}", err.code, err.message);
+                        self.dismissed_turn_error_for = Some((session_id, sig));
+                    }
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn restore_expected_branch(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(ComposerRecoveryState::BranchDrifted { expected, .. }) =
+            self.active_recovery_state()
+        else {
+            return false;
+        };
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::GitSwitchBranch {
+                name: expected.clone(),
+            },
+            None,
+        ));
+        match res {
+            Ok(_) => {
+                self.last_error = None;
+                self.refresh_git(cx);
+                self.push_toast(
+                    ToastTone::Ok,
+                    format!("Restored branch {expected}"),
+                    None,
+                    None,
+                    cx,
+                );
+                true
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Warn,
+                    format!("Could not switch to {expected}"),
+                    Some(err.message),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn keep_current_branch(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(ComposerRecoveryState::BranchDrifted {
+            session_id,
+            current,
+            ..
+        }) = self.active_recovery_state()
+        else {
+            return false;
+        };
+        let res = self.runtime.dispatch_result(self.envelope(
+            FrontendCommand::SetSessionExpectedBranch {
+                session_id: session_id.clone(),
+                branch_name: Some(current.clone()),
+            },
+            Some(session_id.clone()),
+        ));
+        match res {
+            Ok(_) => {
+                if let Some(session) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    session.branch_name = Some(current.clone());
+                }
+                self.resync_from_runtime();
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Warn,
+                    "Could not update session branch",
+                    Some(err.message),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn retry_last_failed_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(ComposerRecoveryState::TurnFailed {
+            session_id,
+            retry_message_id,
+            retry_prompt,
+            ..
+        }) = self.active_recovery_state()
+        else {
+            return;
+        };
+        self.dismissed_turn_error_for = None;
+        if let Some(message_id) = retry_message_id {
+            let res = self.runtime.dispatch_result(self.envelope(
+                FrontendCommand::RetryMessage {
+                    session_id: session_id.clone(),
+                    message_id,
+                },
+                Some(session_id.clone()),
+            ));
+            match res {
+                Ok(_) => {
+                    self.pending_turn_start_ms.insert(session_id, now_unix_ms());
+                    self.ensure_turn_timer(cx);
+                    self.resync_from_runtime();
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.last_error = Some(err.message.clone());
+                    self.push_toast(
+                        ToastTone::Warn,
+                        "Retry unavailable",
+                        Some(err.message),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if let Some(prompt) = retry_prompt.filter(|p| !p.trim().is_empty()) {
+            self.send_prompt(prompt, cx);
         }
     }
 
@@ -8021,6 +8598,8 @@ mod tests {
             context_window: 128_000,
             compaction_threshold_ratio: 0.85,
             system_and_tools_tokens: 12_000,
+            system_and_rules_tokens: 2_000,
+            tools_tokens: 10_000,
             messages_tokens: 84_000,
             attachments_tokens: 0,
             is_estimated: false,

@@ -2360,6 +2360,50 @@ impl SessionEngine {
         Ok(())
     }
 
+    pub(crate) fn set_session_expected_branch(
+        &self,
+        session_id: &SessionId,
+        branch_name: Option<String>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let normalized = branch_name
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+            ..Default::default()
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let durable = inner
+            .sessions
+            .get(session_id)
+            .is_none_or(|session| session.durable);
+        if durable {
+            let store = store.ok_or_else(no_workspace)?;
+            let mut state = if let Some(session) = inner.sessions.get(session_id) {
+                session_state(session_id, session)
+            } else {
+                store
+                    .load_state(session_id.as_str())
+                    .map_err(|e| session_persistence_error(&e))?
+                    .ok_or_else(|| unknown_session(session_id))?
+            };
+            state.branch_name = normalized.clone();
+            store
+                .save_state(&state)
+                .map_err(|e| session_persistence_error(&e))?;
+        } else if !inner.sessions.contains_key(session_id) {
+            return Err(unknown_session(session_id));
+        }
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.branch_name = normalized;
+        }
+        Ok(())
+    }
+
     pub(crate) fn toggle_session_task(
         &self,
         session_id: &SessionId,
@@ -3084,7 +3128,9 @@ impl SessionEngine {
                 img_tokens + (mention_chars / 4) as u64
             })
             .sum();
-        let system_and_tools_tokens = estimate_system_and_tools_tokens(session.mode, rules_chars);
+        let (system_and_rules_tokens, tools_tokens) =
+            estimate_system_and_tools_breakdown(session.mode, rules_chars);
+        let system_and_tools_tokens = system_and_rules_tokens.saturating_add(tools_tokens);
         let projected =
             skarn_ai::project_context_window_usage(skarn_ai::ContextWindowProjectionInput {
                 context_window,
@@ -3095,11 +3141,23 @@ impl SessionEngine {
                 compacted_summary_tokens,
                 latest_usage: session.latest_usage,
             });
+        let (proj_sys_rules, proj_tools) =
+            if projected.system_and_tools_tokens >= system_and_tools_tokens {
+                (system_and_rules_tokens, tools_tokens)
+            } else {
+                let sys_r = system_and_rules_tokens.min(projected.system_and_tools_tokens);
+                (
+                    sys_r,
+                    projected.system_and_tools_tokens.saturating_sub(sys_r),
+                )
+            };
         ContextWindowUsageDto {
             used_tokens: projected.used_tokens,
             context_window: projected.context_window,
             compaction_threshold_ratio: projected.compaction_threshold_ratio,
             system_and_tools_tokens: projected.system_and_tools_tokens,
+            system_and_rules_tokens: proj_sys_rules,
+            tools_tokens: proj_tools,
             messages_tokens: projected.messages_tokens,
             attachments_tokens: projected.attachments_tokens,
             is_estimated: projected.is_estimated,
@@ -9389,7 +9447,7 @@ fn manifest_for(mode: AgentModeDto) -> Vec<ToolSpec> {
     }
 }
 
-fn estimate_system_and_tools_tokens(mode: AgentModeDto, rules_chars: usize) -> u64 {
+fn estimate_system_and_tools_breakdown(mode: AgentModeDto, rules_chars: usize) -> (u64, u64) {
     let manifest_chars: usize = manifest_for(mode)
         .iter()
         .map(|spec| {
@@ -9397,7 +9455,9 @@ fn estimate_system_and_tools_tokens(mode: AgentModeDto, rules_chars: usize) -> u
         })
         .sum();
     let base_prompt_chars = 1_600usize;
-    ((base_prompt_chars + rules_chars + manifest_chars) / 4) as u64
+    let system_and_rules_tokens = ((base_prompt_chars + rules_chars) / 4) as u64;
+    let tools_tokens = (manifest_chars / 4) as u64;
+    (system_and_rules_tokens, tools_tokens)
 }
 
 fn map_state(state: &AgentTurnState) -> (AgentPhase, Option<String>) {
@@ -16747,5 +16807,28 @@ mod tests {
                 .as_ref()
                 .is_some_and(|calls| calls.iter().any(|c| c.id == "c_orphan"))
         }));
+    }
+
+    #[test]
+    fn set_session_expected_branch_persists_and_context_breakdown_sums_cleanly() {
+        let (sys_rules, tools) =
+            estimate_system_and_tools_breakdown(AgentModeDto::AskBeforeChanges, 800);
+        assert_eq!(sys_rules, 600);
+        assert!(tools > 0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = SessionEngine::new(EngineConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            active_model: None,
+            agent: skarn_settings::AgentSettings::default(),
+            key_source: ApiKeySource::Fixed(Some("secret".into())),
+        });
+        engine.set_workspace_root(Some(dir.path().to_path_buf()));
+        let sid = engine.new_session().expect("new session");
+        engine
+            .set_session_expected_branch(&sid, Some("release/v0.2".to_string()))
+            .expect("set expected branch");
+        let loaded = engine.load_session_from_disk(&sid).expect("reload");
+        assert_eq!(loaded.branch_name.as_deref(), Some("release/v0.2"));
     }
 }
