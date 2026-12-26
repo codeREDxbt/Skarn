@@ -430,6 +430,9 @@ pub struct AgentSessionState {
     /// Latest provider token usage observed on the session's most recent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_usage: Option<crate::types::LatestRoundUsage>,
+    /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
+    #[serde(default)]
+    pub title_is_custom: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -479,6 +482,9 @@ pub struct AgentSessionSummary {
     /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// `true` once the user explicitly renamed this session.
+    #[serde(default)]
+    pub title_is_custom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,6 +710,7 @@ impl AgentSessionStore {
             project_name: self.project_name.clone(),
             handoff_events: Vec::new(),
             latest_usage: None,
+            title_is_custom: false,
         };
         self.save_state(&state)?;
         self.save_todos(session_id, &[])?;
@@ -970,6 +977,7 @@ impl AgentSessionStore {
                 reasoning_effort: state.reasoning_effort,
                 project_path: state.project_path,
                 project_name: state.project_name,
+                title_is_custom: state.title_is_custom,
             });
         }
         summaries.sort_by(|a, b| {
@@ -2318,6 +2326,7 @@ mod tests {
         assert_eq!(legacy_state.reasoning_effort, None);
         assert!(!legacy_state.pinned);
         assert_eq!(legacy_state.branch_name, None);
+        assert!(!legacy_state.title_is_custom);
 
         let legacy_msg: ChatMessage =
             serde_json::from_str(r#"{"role":"user","content":"hello plain world"}"#)

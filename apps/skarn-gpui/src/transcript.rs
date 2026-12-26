@@ -24,7 +24,7 @@ use gpui::{
 };
 use skarn_protocol::{
     ApprovalNeededDto, DecisionDto, DecisionPromptDto, MessageImageAttachmentDto, RiskLevelDto,
-    SessionId, SubagentPolicyDto, SubagentTerminalStatus,
+    SessionId, SubagentPolicyDto, SubagentTerminalStatus, TurnId,
 };
 
 use crate::image_attachments::{format_byte_size, preview_from_message_dto};
@@ -38,7 +38,7 @@ use crate::markdown::{
 };
 use crate::question_card::{render_answered_receipt, QuestionCardView};
 use crate::runtime_bridge::{
-    build_transcript_items_with_timings, extract_structured_plan,
+    build_transcript_items_with_timings, compute_tool_line_delta, extract_structured_plan,
     extract_subagent_id_from_tool_result, leaf_filename, now_unix_ms, parse_spawn_subagent_args,
     ComposerWorkMode, FilePreviewMode, PlanCardData, RuntimeBridge, SettingsTab, SubagentCardState,
     ToolWorkItem, TranscriptItem, TranscriptViewMode, TurnWorkSummaryData, WorkStep,
@@ -283,6 +283,8 @@ pub struct TranscriptView {
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
+    expanded_tool_groups: HashSet<String>,
+    confirming_undo_turn: Option<String>,
     live_thinking_modes: HashMap<String, LiveThinkingMode>,
     #[cfg(test)]
     pub(crate) splice_count: usize,
@@ -458,6 +460,8 @@ impl TranscriptView {
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
+            expanded_tool_groups: HashSet::new(),
+            confirming_undo_turn: None,
             live_thinking_modes: HashMap::new(),
             #[cfg(test)]
             splice_count: 0,
@@ -1819,6 +1823,33 @@ impl TranscriptView {
         }
     }
 
+    fn toggle_tool_group(&mut self, turn_id: &str, group_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_tool_groups.remove(&group_id) {
+            self.expanded_tool_groups.insert(group_id);
+        }
+        if let Some(work_idx) = self.cached_items.iter().position(
+            |it| matches!(it, TranscriptItem::AssistantWork { turn_id: tid, .. } if tid == turn_id),
+        ) {
+            self.splice_preserving_scroll(work_idx..work_idx + 1, 1);
+        }
+        cx.notify();
+    }
+
+    fn set_confirming_undo_turn(
+        &mut self,
+        turn_id: &str,
+        next: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_undo_turn = next;
+        if let Some(footer_idx) = self.cached_items.iter().position(|it| {
+            matches!(it, TranscriptItem::AssistantFooter { turn_id: tid, .. } if tid == turn_id)
+        }) {
+            self.splice_preserving_scroll(footer_idx..footer_idx + 1, 1);
+        }
+        cx.notify();
+    }
+
     fn toggle_turn_expanded(&mut self, turn_id: String, cx: &mut Context<Self>) {
         let is_live_thinking = self.cached_items.iter().any(|it| {
             matches!(
@@ -2022,6 +2053,14 @@ impl TranscriptView {
         };
 
         div()
+            .id(SharedString::from(format!(
+                "transcript-tool-row-{}",
+                tool.call_id
+            )))
+            .debug_selector({
+                let cid = tool.call_id.clone();
+                move || format!("transcript-tool-row-{cid}")
+            })
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
@@ -2522,6 +2561,137 @@ impl TranscriptView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_tool_group_row(
+        &self,
+        turn_id: &str,
+        group_ix: usize,
+        tools: &[&ToolWorkItem],
+        is_edit_group: bool,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group_id = format!("{turn_id}-g{group_ix}");
+        let is_expanded = self.expanded_tool_groups.contains(&group_id);
+        let toggle_turn_id = turn_id.to_string();
+        let toggle_group_id = group_id.clone();
+        let selector_group_id = group_id.clone();
+        let (summary_text, edit_totals) = if is_edit_group {
+            summarize_completed_edit_group(tools)
+        } else {
+            (summarize_completed_activity_group(tools), None)
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "transcript-tool-group-{group_id}"
+            )))
+            .debug_selector(move || format!("transcript-tool-group-{selector_group_id}"))
+            .w_full()
+            .rounded(px(RADIUS_SM))
+            .bg(t.surface)
+            .border_1()
+            .border_color(if is_expanded {
+                t.grid_major
+            } else {
+                t.grid_minor
+            })
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "transcript-tool-group-toggle-{group_id}"
+                    )))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .hover(|s| s.bg(t.faint))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_tool_group(&toggle_turn_id, toggle_group_id.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon(
+                                if is_expanded {
+                                    StudioIcon::ChevronDown
+                                } else {
+                                    StudioIcon::ChevronRight
+                                },
+                                11.0,
+                                t.ink_muted,
+                            ))
+                            .child(icon(
+                                if is_edit_group {
+                                    StudioIcon::Diff
+                                } else {
+                                    StudioIcon::Check
+                                },
+                                11.0,
+                                if is_edit_group { t.ink_secondary } else { t.ok },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(if is_edit_group { FONT_MONO } else { FONT_UI })
+                                    .font_features(tabular_nums())
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_secondary)
+                                    .child(summary_text),
+                            ),
+                    )
+                    .when_some(edit_totals, |hdr, (add, del)| {
+                        hdr.when(add > 0 || del > 0, |h| {
+                            h.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(10.5))
+                                    .child(div().text_color(t.ok).child(format!("+{add}")))
+                                    .child(div().text_color(t.err).child(format!("-{del}"))),
+                            )
+                        })
+                    })
+                    .when(edit_totals.is_none(), |hdr| {
+                        hdr.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(10.0))
+                                .text_color(t.ink_muted)
+                                .child(format!("{} steps", tools.len())),
+                        )
+                    }),
+            )
+            .when(is_expanded, |el| {
+                el.child(
+                    div()
+                        .p(px(6.0))
+                        .border_t_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(tools.iter().map(|tool| self.render_tool_row(tool, t, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_chronological_work_steps(
         &mut self,
         turn_id: &str,
@@ -2536,7 +2706,11 @@ impl TranscriptView {
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let mut reasoning_batch: Vec<String> = Vec::new();
+        let mut tool_batch: Vec<&ToolWorkItem> = Vec::new();
+        let mut tool_batch_is_edit = false;
         let mut batch_ix = 0usize;
+        let mut group_ix = 0usize;
+
         let flush_reasoning = |this: &mut Self,
                                batch: &mut Vec<String>,
                                b_ix: &mut usize,
@@ -2558,12 +2732,47 @@ impl TranscriptView {
                 batch.clear();
             }
         };
+
+        let flush_tools = |this: &Self,
+                           batch: &mut Vec<&ToolWorkItem>,
+                           is_edit: bool,
+                           g_ix: &mut usize,
+                           out: &mut Vec<AnyElement>,
+                           cx: &mut Context<Self>| {
+            if batch.is_empty() {
+                return;
+            }
+            if is_edit || batch.len() >= 2 {
+                out.push(this.render_tool_group_row(turn_id, *g_ix, batch, is_edit, t, cx));
+                *g_ix += 1;
+            } else {
+                out.push(this.render_tool_row(batch[0], t, cx));
+            }
+            batch.clear();
+        };
+
         for step in steps {
             match step {
                 WorkStep::Reasoning(s) => {
+                    flush_tools(
+                        self,
+                        &mut tool_batch,
+                        tool_batch_is_edit,
+                        &mut group_ix,
+                        &mut out,
+                        cx,
+                    );
                     reasoning_batch.push(s.clone());
                 }
                 WorkStep::InterimNarration(text) => {
+                    flush_tools(
+                        self,
+                        &mut tool_batch,
+                        tool_batch_is_edit,
+                        &mut group_ix,
+                        &mut out,
+                        cx,
+                    );
                     flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
                     if include_interim {
                         out.push(self.render_interim_narration(text, t));
@@ -2571,12 +2780,63 @@ impl TranscriptView {
                 }
                 WorkStep::Tool(tool) => {
                     flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
-                    if include_tools {
-                        out.push(self.render_tool_row(tool, t, cx));
+                    if !include_tools {
+                        continue;
+                    }
+                    match classify_completed_tool(tool) {
+                        None => {
+                            // Active/running, errored/blocked, or subagent/control tools
+                            // MUST ALWAYS remain ungrouped and directly visible.
+                            flush_tools(
+                                self,
+                                &mut tool_batch,
+                                tool_batch_is_edit,
+                                &mut group_ix,
+                                &mut out,
+                                cx,
+                            );
+                            out.push(self.render_tool_row(tool, t, cx));
+                        }
+                        Some(ToolActivityCategory::Edit) => {
+                            if !tool_batch.is_empty() && !tool_batch_is_edit {
+                                flush_tools(
+                                    self,
+                                    &mut tool_batch,
+                                    false,
+                                    &mut group_ix,
+                                    &mut out,
+                                    cx,
+                                );
+                            }
+                            tool_batch_is_edit = true;
+                            tool_batch.push(tool);
+                        }
+                        Some(_) => {
+                            if !tool_batch.is_empty() && tool_batch_is_edit {
+                                flush_tools(
+                                    self,
+                                    &mut tool_batch,
+                                    true,
+                                    &mut group_ix,
+                                    &mut out,
+                                    cx,
+                                );
+                            }
+                            tool_batch_is_edit = false;
+                            tool_batch.push(tool);
+                        }
                     }
                 }
             }
         }
+        flush_tools(
+            self,
+            &mut tool_batch,
+            tool_batch_is_edit,
+            &mut group_ix,
+            &mut out,
+            cx,
+        );
         flush_reasoning(self, &mut reasoning_batch, &mut batch_ix, &mut out, cx);
         out
     }
@@ -2857,6 +3117,29 @@ impl TranscriptView {
                         )
                     }),
             )
+            .when(!is_expanded && !hide_body, |el| {
+                // Keep active/running and failed/blocked tool calls always visible outside collapsed drawers.
+                let visible_tools: Vec<AnyElement> = work
+                    .tools
+                    .iter()
+                    .filter(|tool| !tool.finished || tool.is_err || tool.policy_blocked)
+                    .map(|tool| self.render_tool_row(tool, t, cx))
+                    .collect();
+                if visible_tools.is_empty() {
+                    el
+                } else {
+                    el.child(
+                        div()
+                            .p(px(8.0))
+                            .border_t_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(visible_tools),
+                    )
+                }
+            })
             .when(is_expanded && !hide_body, |el| {
                 let body_items = self.render_chronological_work_steps(
                     turn_id,
@@ -3075,7 +3358,7 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    fn render_file_change_strip(
+    fn render_turn_checkpoint_card(
         &self,
         turn_id: &str,
         work: &TurnWorkSummaryData,
@@ -3086,175 +3369,422 @@ impl TranscriptView {
         let total_add = work.total_additions();
         let total_del = work.total_deletions();
         let in_editor = self.in_editor;
+        let first_path = work
+            .file_changes
+            .first()
+            .map(|fc| fc.path.clone())
+            .unwrap_or_default();
+
+        let (active_sid, is_undone, can_undo) = self.bridge.read_with(cx, |b, _| {
+            let sid = b.active_session_id.clone();
+            let undone = sid
+                .as_ref()
+                .and_then(|s| b.checkpoint_for_turn(s, turn_id))
+                .is_some_and(|cp| cp.undone);
+            let safe = sid
+                .as_ref()
+                .is_some_and(|s| b.is_checkpoint_safely_undoable(s, turn_id));
+            (sid, undone, safe)
+        });
+        let confirming = self.confirming_undo_turn.as_deref() == Some(turn_id);
+        let turn_id_view = turn_id.to_string();
+        let turn_id_editor = turn_id.to_string();
+        let turn_id_undo = turn_id.to_string();
+        let turn_id_undo_target = turn_id.to_string();
+        let turn_id_confirm = turn_id.to_string();
+        let turn_id_cancel = turn_id.to_string();
+        let turn_id_confirm_sel = turn_id.to_string();
+        let turn_id_cancel_sel = turn_id.to_string();
+        let turn_id_confirm_footer = turn_id.to_string();
+        let turn_id_cancel_footer = turn_id.to_string();
 
         div()
-            .id(SharedString::from(format!("turn-file-changes-{turn_id}")))
+            .id(SharedString::from(format!("turn-checkpoint-{turn_id}")))
+            .debug_selector(|| "transcript-turn-checkpoint".to_string())
             .w_full()
             .px(px(10.0))
-            .py(px(7.0))
+            .py(px(8.0))
             .rounded(px(RADIUS_SM))
             .bg(t.surface)
             .border_1()
             .border_color(t.grid_minor)
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
+            .flex_col()
+            .gap(px(7.0))
+            // Primary checkpoint summary + action bar
             .child(
                 div()
+                    .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .pr(px(4.0))
-                    .child(icon(StudioIcon::Diff, 12.0, t.ink_muted))
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .font_family(FONT_MONO)
-                            .font_features(tabular_nums())
-                            .text_size(px(11.0))
-                            .text_color(t.ink_secondary)
-                            .child(format!(
-                                "Edited {count} {}",
-                                if count == 1 { "file" } else { "files" }
-                            )),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(StudioIcon::Diff, 12.0, t.ink_muted))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.ink_primary)
+                                    .child(format!(
+                                        "Edited {count} {}",
+                                        if count == 1 { "file" } else { "files" }
+                                    )),
+                            )
+                            .when(total_add > 0 || total_del > 0, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .font_family(FONT_MONO)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(10.5))
+                                        .child(
+                                            div().text_color(t.ok).child(format!("+{total_add}")),
+                                        )
+                                        .child(
+                                            div().text_color(t.err).child(format!("-{total_del}")),
+                                        ),
+                                )
+                            })
+                            .when(is_undone, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(t.ink_muted)
+                                        .child("· Undone"),
+                                )
+                            }),
                     )
-                    .when(total_add > 0 || total_del > 0, |hdr| {
-                        hdr.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .font_family(FONT_MONO)
-                                .font_features(tabular_nums())
-                                .text_size(px(10.5))
-                                .child(div().text_color(t.ok).child(format!("+{total_add}")))
-                                .child(div().text_color(t.err).child(format!("-{total_del}"))),
-                        )
+                    .child(if confirming {
+                        let sid_for_confirm = active_sid.clone();
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_secondary)
+                                    .child(if count == 1 {
+                                        "Undo this 1 file edit?".to_string()
+                                    } else {
+                                        format!("Undo these {count} file edits?")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "turn-checkpoint-undo-confirm-{turn_id_confirm}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!(
+                                            "turn-checkpoint-undo-confirm-{turn_id_confirm_sel}"
+                                        )
+                                    })
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.err_well)
+                                    .border_1()
+                                    .border_color(t.err.alpha(0.5))
+                                    .hover(|s| s.bg(t.tint_err))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.err)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target_turn = turn_id_confirm_footer.clone();
+                                        this.set_confirming_undo_turn(&target_turn, None, cx);
+                                        if let (Some(sid), Ok(tid)) =
+                                            (sid_for_confirm.clone(), TurnId::new(target_turn))
+                                        {
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.undo_agent_turn(sid, tid, cx)
+                                            });
+                                        }
+                                    }))
+                                    .child("Confirm"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "turn-checkpoint-undo-cancel-{turn_id_cancel}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("turn-checkpoint-undo-cancel-{turn_id_cancel_sel}")
+                                    })
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_secondary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_confirming_undo_turn(
+                                            &turn_id_cancel_footer,
+                                            None,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "turn-checkpoint-view-changes-{turn_id_view}"
+                                    )))
+                                    .debug_selector({
+                                        let sel = turn_id_view.clone();
+                                        move || format!("turn-checkpoint-view-changes-{sel}")
+                                    })
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_changes_inspector(cx);
+                                        });
+                                    }))
+                                    .child("View changes"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "turn-checkpoint-open-editor-{turn_id_editor}"
+                                    )))
+                                    .debug_selector({
+                                        let sel = turn_id_editor.clone();
+                                        move || format!("turn-checkpoint-open-editor-{sel}")
+                                    })
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(t.ink_secondary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = first_path.clone();
+                                        let bridge = this.bridge.clone();
+                                        bridge.update(cx, |b, cx| {
+                                            if !target.is_empty() {
+                                                b.open_file_tab(&target, cx);
+                                            }
+                                        });
+                                        crate::open_or_focus_editor_window(bridge, cx);
+                                    }))
+                                    .child("Open in Editor"),
+                            )
+                            .when(can_undo, |bar| {
+                                bar.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "turn-checkpoint-undo-{turn_id_undo}"
+                                        )))
+                                        .debug_selector({
+                                            let sel = turn_id_undo.clone();
+                                            move || format!("turn-checkpoint-undo-{sel}")
+                                        })
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(RADIUS_2))
+                                        .bg(t.surface)
+                                        .border_1()
+                                        .border_color(t.grid_minor)
+                                        .hover(|s| s.bg(t.err_well).border_color(t.err.alpha(0.45)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink_secondary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let target = turn_id_undo_target.clone();
+                                            this.set_confirming_undo_turn(
+                                                &target,
+                                                Some(target.clone()),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Undo"),
+                                )
+                            })
+                            .into_any_element()
                     }),
             )
-            .children(work.file_changes.iter().enumerate().map(|(i, fc)| {
-                let target_path = fc.path.clone();
-                let target_path_menu = fc.path.clone();
-                let leaf = leaf_filename(&fc.path).to_string();
-                let add = fc.additions;
-                let del = fc.deletions;
+            // Compact per-file diff pills row
+            .child(
                 div()
-                    .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(RADIUS_2))
-                    .bg(t.elevated)
-                    .border_1()
-                    .border_color(t.grid_minor)
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                    .cursor_pointer()
+                    .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(5.0))
-                    .font_family(FONT_MONO)
-                    .font_features(tabular_nums())
-                    .text_size(px(10.5))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.bridge.update(cx, |b, cx| {
-                            b.open_turn_file_diff(&target_path, in_editor, cx);
-                        });
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            let p_prev = target_path_menu.clone();
-                            let p_diff = target_path_menu.clone();
-                            let p_chat = target_path_menu.clone();
-                            let p_copy = target_path_menu.clone();
-                            let bridge_prev = this.bridge.clone();
-                            let bridge_diff = this.bridge.clone();
-                            let bridge_chat = this.bridge.clone();
-                            let entries = vec![
-                                ContextMenuEntry::Action(
-                                    ContextMenuItem::new(
-                                        "pill-open-preview",
-                                        "Open in Preview",
-                                        move |_, cx| {
-                                            bridge_prev.update(cx, |b, cx| {
-                                                b.open_file_preview(
-                                                    &p_prev,
-                                                    false,
-                                                    FilePreviewMode::Preview,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    )
-                                    .with_icon(StudioIcon::File),
-                                ),
-                                ContextMenuEntry::Action(
-                                    ContextMenuItem::new(
-                                        "pill-open-diff",
-                                        "Open Diff",
-                                        move |_, cx| {
-                                            bridge_diff.update(cx, |b, cx| {
-                                                if in_editor {
-                                                    b.open_git_diff_tab(&p_diff, false, cx);
-                                                } else {
-                                                    b.open_file_preview(
-                                                        &p_diff,
-                                                        false,
-                                                        FilePreviewMode::Diff,
-                                                        cx,
+                    .children(work.file_changes.iter().enumerate().map(|(i, fc)| {
+                        let target_path = fc.path.clone();
+                        let target_path_menu = fc.path.clone();
+                        let leaf = leaf_filename(&fc.path).to_string();
+                        let add = fc.additions;
+                        let del = fc.deletions;
+                        div()
+                            .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(RADIUS_2))
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(10.5))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.open_turn_file_diff(&target_path, in_editor, cx);
+                                });
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let p_prev = target_path_menu.clone();
+                                    let p_diff = target_path_menu.clone();
+                                    let p_chat = target_path_menu.clone();
+                                    let p_copy = target_path_menu.clone();
+                                    let bridge_prev = this.bridge.clone();
+                                    let bridge_diff = this.bridge.clone();
+                                    let bridge_chat = this.bridge.clone();
+                                    let entries = vec![
+                                        ContextMenuEntry::Action(
+                                            ContextMenuItem::new(
+                                                "pill-open-preview",
+                                                "Open in Preview",
+                                                move |_, cx| {
+                                                    bridge_prev.update(cx, |b, cx| {
+                                                        b.open_file_preview(
+                                                            &p_prev,
+                                                            false,
+                                                            FilePreviewMode::Preview,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                            .with_icon(StudioIcon::File),
+                                        ),
+                                        ContextMenuEntry::Action(
+                                            ContextMenuItem::new(
+                                                "pill-open-diff",
+                                                "Open Diff",
+                                                move |_, cx| {
+                                                    bridge_diff.update(cx, |b, cx| {
+                                                        if in_editor {
+                                                            b.open_git_diff_tab(&p_diff, false, cx);
+                                                        } else {
+                                                            b.open_file_preview(
+                                                                &p_diff,
+                                                                false,
+                                                                FilePreviewMode::Diff,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            )
+                                            .with_icon(StudioIcon::Diff),
+                                        ),
+                                        ContextMenuEntry::Action(
+                                            ContextMenuItem::new(
+                                                "pill-add-chat",
+                                                "Add to Chat (@file)",
+                                                move |_, cx| {
+                                                    bridge_chat.update(cx, |b, cx| {
+                                                        b.queue_composer_mention(
+                                                            format!("@{p_chat}"),
+                                                            "Added @file mention",
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                            .with_icon(StudioIcon::Plus),
+                                        ),
+                                        ContextMenuEntry::Separator,
+                                        ContextMenuEntry::Action(
+                                            ContextMenuItem::new(
+                                                "pill-copy-path",
+                                                "Copy Path",
+                                                move |_, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(p_copy.clone()),
                                                     );
-                                                }
-                                            });
-                                        },
-                                    )
-                                    .with_icon(StudioIcon::Diff),
-                                ),
-                                ContextMenuEntry::Action(
-                                    ContextMenuItem::new(
-                                        "pill-add-chat",
-                                        "Add to Chat (@file)",
-                                        move |_, cx| {
-                                            bridge_chat.update(cx, |b, cx| {
-                                                b.queue_composer_mention(
-                                                    format!("@{p_chat}"),
-                                                    "Added @file mention",
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    )
-                                    .with_icon(StudioIcon::Plus),
-                                ),
-                                ContextMenuEntry::Separator,
-                                ContextMenuEntry::Action(
-                                    ContextMenuItem::new(
-                                        "pill-copy-path",
-                                        "Copy Path",
-                                        move |_, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                p_copy.clone(),
-                                            ));
-                                        },
-                                    )
-                                    .with_icon(StudioIcon::Copy),
-                                ),
-                            ];
-                            this.show_context_menu(ev.position, entries, window, cx);
-                        }),
-                    )
-                    .child(div().text_color(t.ink_primary).child(leaf))
-                    .when(add > 0 || del > 0, |pill| {
-                        pill.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .text_size(px(10.0))
-                                .child(div().text_color(t.ok).child(format!("+{add}")))
-                                .child(div().text_color(t.err).child(format!("-{del}"))),
-                        )
-                    })
-            }))
+                                                },
+                                            )
+                                            .with_icon(StudioIcon::Copy),
+                                        ),
+                                    ];
+                                    this.show_context_menu(ev.position, entries, window, cx);
+                                }),
+                            )
+                            .child(div().text_color(t.ink_primary).child(leaf))
+                            .when(add > 0 || del > 0, |pill| {
+                                pill.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .text_size(px(10.0))
+                                        .child(div().text_color(t.ok).child(format!("+{add}")))
+                                        .child(div().text_color(t.err).child(format!("-{del}"))),
+                                )
+                            })
+                    })),
+            )
             .into_any_element()
     }
 
@@ -3923,12 +4453,12 @@ impl TranscriptView {
             }
             TranscriptItem::AssistantFooter {
                 id,
+                turn_id,
                 full_prose,
                 work,
                 is_streaming,
                 error,
                 has_work,
-                ..
             } => {
                 let copy_key = format!("asst-{id}");
                 let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
@@ -3945,7 +4475,7 @@ impl TranscriptView {
                 let file_change_strip = if !*is_streaming {
                     work.as_deref()
                         .filter(|w| !w.file_changes.is_empty())
-                        .map(|w| self.render_file_change_strip(id, w, t, cx))
+                        .map(|w| self.render_turn_checkpoint_card(turn_id, w, t, cx))
                 } else {
                     None
                 };
@@ -4030,11 +4560,11 @@ impl TranscriptView {
             }
             TranscriptItem::AssistantTurn {
                 id,
+                turn_id,
                 work,
                 prose,
                 is_streaming,
                 error,
-                ..
             } => {
                 let copy_key = format!("asst-{id}");
                 let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
@@ -4203,7 +4733,7 @@ impl TranscriptView {
                 let file_change_strip = if !*is_streaming {
                     work.as_deref()
                         .filter(|w| !w.file_changes.is_empty())
-                        .map(|w| self.render_file_change_strip(id, w, t, cx))
+                        .map(|w| self.render_turn_checkpoint_card(turn_id, w, t, cx))
                 } else {
                     None
                 };
@@ -4837,6 +5367,101 @@ impl Render for TranscriptView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolActivityCategory {
+    Read,
+    Search,
+    Command,
+    Edit,
+    Other,
+}
+
+fn classify_completed_tool(tool: &ToolWorkItem) -> Option<ToolActivityCategory> {
+    if !tool.finished || tool.is_err || tool.policy_blocked {
+        return None;
+    }
+    match tool.tool_name.as_str() {
+        "spawn_subagent" | "ask_user_question" | "ask_user" | "todo_write" | "exit_plan_mode"
+        | "plan" => None,
+        "edit_file" | "write_file" | "apply_patch" => Some(ToolActivityCategory::Edit),
+        "read_file" | "read" | "view_file" | "list_dir" | "list_directory" | "find_files"
+        | "glob" | "read_dir" => Some(ToolActivityCategory::Read),
+        "search" | "grep" | "grep_search" | "search_files" | "ripgrep" | "web_search"
+        | "search_web" | "fetch_url" | "web_fetch" => Some(ToolActivityCategory::Search),
+        "bash" | "run_command" | "shell" | "execute" | "exec" | "terminal" => {
+            Some(ToolActivityCategory::Command)
+        }
+        _ => Some(ToolActivityCategory::Other),
+    }
+}
+
+fn summarize_completed_activity_group(tools: &[&ToolWorkItem]) -> String {
+    let mut searches = 0usize;
+    let mut reads = 0usize;
+    let mut commands = 0usize;
+    let mut others = 0usize;
+    for tool in tools {
+        match classify_completed_tool(tool) {
+            Some(ToolActivityCategory::Search) => searches += 1,
+            Some(ToolActivityCategory::Read) => reads += 1,
+            Some(ToolActivityCategory::Command) => commands += 1,
+            Some(ToolActivityCategory::Other) => others += 1,
+            Some(ToolActivityCategory::Edit) | None => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if searches > 0 {
+        parts.push(format!(
+            "Searched {searches} {}",
+            if searches == 1 { "query" } else { "queries" }
+        ));
+    }
+    if reads > 0 {
+        parts.push(format!(
+            "Read {reads} {}",
+            if reads == 1 { "file" } else { "files" }
+        ));
+    }
+    if commands > 0 {
+        parts.push(format!(
+            "Ran {commands} {}",
+            if commands == 1 { "command" } else { "commands" }
+        ));
+    }
+    if others > 0 {
+        parts.push(format!(
+            "Called {others} {}",
+            if others == 1 { "tool" } else { "tools" }
+        ));
+    }
+    if parts.is_empty() {
+        format!("{} steps", tools.len())
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn summarize_completed_edit_group(tools: &[&ToolWorkItem]) -> (String, Option<(usize, usize)>) {
+    let mut paths: Vec<String> = Vec::new();
+    let mut total_add = 0usize;
+    let mut total_del = 0usize;
+    for tool in tools {
+        let path = tool.target_hint().replace('\\', "/");
+        if !path.is_empty() && !paths.iter().any(|p| p == &path) {
+            paths.push(path);
+        }
+        let (a, d) = compute_tool_line_delta(tool);
+        total_add += a;
+        total_del += d;
+    }
+    let label = if paths.len() == 1 {
+        format!("Edited {}", paths[0])
+    } else {
+        format!("Edited {} files", paths.len())
+    };
+    (label, Some((total_add, total_del)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4997,6 +5622,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let sid_for_open = sid.clone();
@@ -5206,6 +5832,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
         // Attach a pending interactive question to prove it NEVER becomes a binary ApprovalCard.
         session.approvals.push(ApprovalNeededDto {
@@ -5378,6 +6005,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -5642,6 +6270,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -5849,6 +6478,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -6056,6 +6686,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -6235,6 +6866,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -6438,6 +7070,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -6704,6 +7337,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let sid_for_open = sid.clone();
@@ -6879,6 +7513,7 @@ Final paragraph start";
             project_name: Some("ws".into()),
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let sid_for_open = sid.clone();
@@ -7036,6 +7671,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7221,6 +7857,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_approval_ev =
@@ -7509,6 +8146,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7707,6 +8345,7 @@ Final paragraph start";
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         };
 
         let make_delta =
@@ -7999,5 +8638,601 @@ Final paragraph start";
                 .collect();
             assert_eq!(final_blocks, vec!["Found `run_rg_source` at line 42."]);
         });
+    }
+
+    #[gpui::test]
+    async fn transcript_groups_consecutive_completed_readonly_tools_and_expands_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let sid = SessionId::new("sess_tool_groups").expect("sid");
+        let req = RequestId::new("req_tool_groups").expect("req");
+        let tid = TurnId::new("t_groups").expect("tid");
+        let m_final = MessageId::new("m_groups_final").expect("mid");
+
+        let sample_tools = [
+            ToolWorkItem {
+                call_id: "r1".into(),
+                tool_name: "read_file".into(),
+                args_summary: r#"{"path":"a.rs"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+            ToolWorkItem {
+                call_id: "r2".into(),
+                tool_name: "read_file".into(),
+                args_summary: r#"{"path":"b.rs"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+            ToolWorkItem {
+                call_id: "r3".into(),
+                tool_name: "read_file".into(),
+                args_summary: r#"{"path":"c.rs"}"#.into(),
+                result_summary: Some("ok".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+            ToolWorkItem {
+                call_id: "cmd1".into(),
+                tool_name: "run_command".into(),
+                args_summary: r#"{"command":"cargo check"}"#.into(),
+                result_summary: Some("exit 0".into()),
+                is_err: false,
+                policy_blocked: false,
+                finished: true,
+            },
+        ];
+        let refs: Vec<&ToolWorkItem> = sample_tools.iter().collect();
+        assert_eq!(
+            summarize_completed_activity_group(&refs),
+            "Read 3 files · Ran 1 command"
+        );
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Grouped tools".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_u_grp").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Inspect files and check".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: m_final.clone(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Done inspecting.".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![
+                AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r1".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"a.rs"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r1".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r2".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"b.rs"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 4,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r2".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 5,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r3".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"c.rs"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 6,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "r3".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 7,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "cmd1".into(),
+                        tool_name: "run_command".into(),
+                        args_json: r#"{"command":"cargo check"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 8,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "cmd1".into(),
+                        result_summary: "exit 0".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 9,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "err1".into(),
+                        tool_name: "run_command".into(),
+                        args_json: r#"{"command":"cargo bad"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 10,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        call_id: "err1".into(),
+                        result_summary: "failed".into(),
+                        is_err: true,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 11,
+                    event: AgentTimelineEventDto::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid.clone(),
+                        message_id: m_final,
+                        text: "Done inspecting.".into(),
+                        total_tokens: 0,
+                        cost_usd: 0.0,
+                        model_id: Some("test/model".into()),
+                    }),
+                },
+            ],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid_init = sid.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(760.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                crate::ui::register_context_menu_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.view_mode = TranscriptViewMode::Verbose;
+                            b.snapshot.sessions = vec![session];
+                            b.active_session_id = Some(sid_init);
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open grouped tools window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let flush_and_draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        flush_and_draw(&mut vcx);
+
+        // 4 consecutive completed read/command tools collapse into 1 group row;
+        // errored tool stays ungrouped and visible outside the collapsed group.
+        let group_bounds = vcx
+            .debug_bounds("transcript-tool-group-t_groups-g0")
+            .expect("group row must be rendered");
+        assert!(
+            vcx.debug_bounds("transcript-tool-row-r1").is_none(),
+            "completed read tool r1 must stay hidden while group is collapsed"
+        );
+        assert!(
+            vcx.debug_bounds("transcript-tool-row-err1").is_some(),
+            "errored tool err1 must ALWAYS remain visible outside collapsed group"
+        );
+
+        // Click the grouped summary row -> expands all 4 individual tool rows in-place.
+        vcx.simulate_click(group_bounds.center(), gpui::Modifiers::default());
+        flush_and_draw(&mut vcx);
+
+        assert!(vcx.debug_bounds("transcript-tool-row-r1").is_some());
+        assert!(vcx.debug_bounds("transcript-tool-row-r2").is_some());
+        assert!(vcx.debug_bounds("transcript-tool-row-r3").is_some());
+        assert!(vcx.debug_bounds("transcript-tool-row-cmd1").is_some());
+        assert!(vcx.debug_bounds("transcript-tool-row-err1").is_some());
+    }
+
+    #[gpui::test]
+    async fn turn_checkpoint_card_renders_for_mutating_turn_and_routes_to_changes_and_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let sid = SessionId::new("sess_cp").expect("sid");
+        let req = RequestId::new("req_cp").expect("req");
+        let tid_mut = TurnId::new("t_mut").expect("tid_mut");
+        let tid_ro = TurnId::new("t_ro").expect("tid_ro");
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Checkpoint test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_u_ro").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Read only turn".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: MessageId::new("m_a_ro").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Read only complete.".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: MessageId::new("m_u_mut").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Edit composer".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: MessageId::new("m_a_mut").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Updated composer.".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![
+                AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_ro.clone(),
+                        call_id: "ro1".into(),
+                        tool_name: "read_file".into(),
+                        args_json: r#"{"path":"README.md"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_ro.clone(),
+                        call_id: "ro1".into(),
+                        result_summary: "ok".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: AgentTimelineEventDto::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_ro,
+                        message_id: MessageId::new("m_a_ro").unwrap(),
+                        text: "Read only complete.".into(),
+                        total_tokens: 0,
+                        cost_usd: 0.0,
+                        model_id: Some("test/model".into()),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 4,
+                    event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_mut.clone(),
+                        call_id: "ed1".into(),
+                        tool_name: "edit_file".into(),
+                        args_json: r#"{"path":"apps/skarn-gpui/src/composer.rs","old_string":"a\nb","new_string":"a\nc\nd\ne"}"#.into(),
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 5,
+                    event: AgentTimelineEventDto::ToolResult(ToolResultDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_mut.clone(),
+                        call_id: "ed1".into(),
+                        result_summary: "+3 -1".into(),
+                        is_err: false,
+                        policy_blocked: false,
+                    }),
+                },
+                AgentTimelineEntryDto {
+                    sequence: 6,
+                    event: AgentTimelineEventDto::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: tid_mut.clone(),
+                        message_id: MessageId::new("m_a_mut").unwrap(),
+                        text: "Updated composer.".into(),
+                        total_tokens: 0,
+                        cost_usd: 0.0,
+                        model_id: Some("test/model".into()),
+                    }),
+                },
+            ],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid_init = sid.clone();
+        let tid_mut_init = tid_mut.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                crate::ui::register_context_menu_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session];
+                            b.active_session_id = Some(sid_init.clone());
+                            b.turn_checkpoints
+                                .push(skarn_protocol::TurnCheckpointSummaryDto {
+                                    session_id: sid_init,
+                                    turn_id: tid_mut_init,
+                                    created_at_ms: 1000,
+                                    files: vec![skarn_protocol::TurnCheckpointFileDto {
+                                        path: "apps/skarn-gpui/src/composer.rs".into(),
+                                        existed_before: true,
+                                        existed_after: true,
+                                    }],
+                                    undone: false,
+                                    conflicts: Vec::new(),
+                                });
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open checkpoint window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let bridge = root.read_with(&vcx, |v, _| v.bridge.clone());
+        let flush_and_draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        flush_and_draw(&mut vcx);
+
+        // Checkpoint card renders within transcript bounds and exposes Undo for the valid checkpoint.
+        let cp_bounds = vcx
+            .debug_bounds("transcript-turn-checkpoint")
+            .expect("checkpoint card must render for mutating turn");
+        assert!(f32::from(cp_bounds.right()) <= 800.5);
+        assert!(f32::from(cp_bounds.bottom()) <= 640.5);
+        assert!(
+            vcx.debug_bounds("turn-checkpoint-undo-t_mut").is_some(),
+            "Undo must render when turn has a valid, safe checkpoint"
+        );
+        assert!(
+            vcx.debug_bounds("turn-checkpoint-undo-t_ro").is_none(),
+            "Read-only turn must NOT render a checkpoint card or Undo action"
+        );
+
+        // Verify tabular line delta computed from edit_file args (+3 -1).
+        let (add, del) = root.read_with(&vcx, |v, _| {
+            v.cached_items
+                .iter()
+                .find_map(|it| match it {
+                    TranscriptItem::AssistantFooter {
+                        turn_id,
+                        work: Some(w),
+                        ..
+                    } if turn_id == "t_mut" => Some((w.total_additions(), w.total_deletions())),
+                    _ => None,
+                })
+                .expect("footer with work")
+        });
+        assert_eq!((add, del), (3, 1));
+
+        // Clicking `View changes` opens Right Inspector directly on `Changes`.
+        let view_btn = vcx
+            .debug_bounds("turn-checkpoint-view-changes-t_mut")
+            .expect("View changes button");
+        vcx.simulate_click(view_btn.center(), gpui::Modifiers::default());
+        flush_and_draw(&mut vcx);
+
+        let (insp_open, insp_tab) =
+            bridge.read_with(&vcx, |b, _| (b.inspector_open, b.inspector_tab));
+        assert!(insp_open);
+        assert_eq!(insp_tab, crate::runtime_bridge::InspectorTab::Changes);
+
+        // Clicking `Undo` reveals inline 1-step confirmation [Confirm] [Cancel].
+        let undo_btn = vcx
+            .debug_bounds("turn-checkpoint-undo-t_mut")
+            .expect("Undo button");
+        vcx.simulate_click(undo_btn.center(), gpui::Modifiers::default());
+        flush_and_draw(&mut vcx);
+        assert!(vcx
+            .debug_bounds("turn-checkpoint-undo-confirm-t_mut")
+            .is_some());
+        let cancel_btn = vcx
+            .debug_bounds("turn-checkpoint-undo-cancel-t_mut")
+            .expect("Cancel button");
+        vcx.simulate_click(cancel_btn.center(), gpui::Modifiers::default());
+        flush_and_draw(&mut vcx);
+        assert!(vcx
+            .debug_bounds("turn-checkpoint-undo-confirm-t_mut")
+            .is_none());
+
+        // Subsequent non-undone checkpoint touching the same file invalidates Undo safely.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.turn_checkpoints
+                    .push(skarn_protocol::TurnCheckpointSummaryDto {
+                        session_id: sid.clone(),
+                        turn_id: TurnId::new("t_later").unwrap(),
+                        created_at_ms: 2000,
+                        files: vec![skarn_protocol::TurnCheckpointFileDto {
+                            path: "apps/skarn-gpui/src/composer.rs".into(),
+                            existed_before: true,
+                            existed_after: true,
+                        }],
+                        undone: false,
+                        conflicts: Vec::new(),
+                    });
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        flush_and_draw(&mut vcx);
+        assert!(
+            vcx.debug_bounds("turn-checkpoint-undo-t_mut").is_none(),
+            "Undo must be hidden once a later checkpoint modifies the same file"
+        );
     }
 }

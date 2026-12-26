@@ -18,15 +18,16 @@ use gpui::{
 use skarn_protocol::SessionId;
 
 use crate::runtime_bridge::{
-    AgentsSidebarTab, ProjectGroupView, RuntimeBridge, SessionRowView, SidebarStatus,
+    compute_sidebar_radar, AgentsSidebarTab, ProjectGroupView, RuntimeBridge, SessionRowView,
+    SidebarRadarSummary, SidebarStatus,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
     SIDEBAR_WIDTH_PX,
 };
 use crate::ui::{
-    icon, ContextMenuEntry, ContextMenuItem, StudioButton, StudioContextMenu, StudioIcon,
-    StudioPopover, StudioTextInput,
+    icon, ContextMenuEntry, ContextMenuItem, MonolithIndicator, MonolithState, StudioButton,
+    StudioContextMenu, StudioIcon, StudioPopover, StudioTextInput,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -209,7 +210,13 @@ impl SidebarView {
     }
 
     /// Fixed 14px leading status slot — strictly mutually exclusive glyphs, zero bordered pills.
-    fn render_status_slot(&self, status: SidebarStatus, t: StudioTheme) -> impl IntoElement {
+    /// Precedence: `NeedsApproval` > `Working` > `Error` > `Unread` > `Idle`.
+    fn render_status_slot(
+        &self,
+        sid: &SessionId,
+        status: SidebarStatus,
+        t: StudioTheme,
+    ) -> impl IntoElement {
         let slot = div()
             .w(px(14.0))
             .h(px(14.0))
@@ -219,16 +226,35 @@ impl SidebarView {
             .justify_center();
 
         match status {
-            SidebarStatus::NeedsApproval => slot.child(icon(StudioIcon::Warning, 11.5, t.warn)),
-            SidebarStatus::Working => slot.child(icon(StudioIcon::Spinner, 11.5, t.pyrite)),
-            SidebarStatus::Error => slot.child(icon(StudioIcon::Error, 11.5, t.err)),
-            SidebarStatus::Unread => slot.child(
-                div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(t.pyrite),
-            ),
+            SidebarStatus::NeedsApproval => slot
+                .debug_selector(|| "sidebar-status-needs-approval".to_string())
+                .child(
+                    div()
+                        .w(px(6.5))
+                        .h(px(6.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(t.pyrite),
+                ),
+            SidebarStatus::Working => slot
+                .debug_selector(|| "sidebar-status-working".to_string())
+                .child(MonolithIndicator::render(
+                    format!("sb-working-{}", sid.as_str()),
+                    t,
+                    12.0,
+                    MonolithState::Working,
+                )),
+            SidebarStatus::Error => slot
+                .debug_selector(|| "sidebar-status-error".to_string())
+                .child(icon(StudioIcon::Error, 11.0, t.err)),
+            SidebarStatus::Unread => slot
+                .debug_selector(|| "sidebar-status-unread".to_string())
+                .child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(t.ink_muted),
+                ),
             SidebarStatus::Idle => slot,
         }
     }
@@ -327,7 +353,7 @@ impl SidebarView {
                     .flex_shrink_0(),
             )
             // 14px mutually exclusive leading status slot
-            .child(self.render_status_slot(row.status, t))
+            .child(self.render_status_slot(&row.session_id, row.status, t))
             // Single-line truncated session title
             .child(
                 div()
@@ -347,6 +373,19 @@ impl SidebarView {
                     })
                     .child(row.title.clone()),
             )
+            // Quiet "Needs you" micro-label when waiting on approval (zero bordered pill).
+            .when(row.status == SidebarStatus::NeedsApproval, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "sidebar-needs-you".to_string())
+                        .flex_shrink_0()
+                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.pyrite)
+                        .child("Needs you"),
+                )
+            })
             // Attention badge when session has pending interactive question(s)
             .when(pending_q > 0, |el| {
                 el.child(
@@ -377,7 +416,7 @@ impl SidebarView {
                 )
             })
             // Subtle pin marker when pinned (hidden on hover when action cluster shows)
-            .when(pinned, |el| {
+            .when(pinned && row.status != SidebarStatus::NeedsApproval, |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
@@ -386,18 +425,23 @@ impl SidebarView {
                 )
             })
             // Muted tabular relative timestamp
-            .when_some(row.relative_time.clone(), |el, rel| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
-                        .font_family(FONT_MONO)
-                        .font_features(tabular_nums())
-                        .text_size(px(11.0))
-                        .text_color(t.ink_muted)
-                        .child(rel),
-                )
-            })
+            .when_some(
+                row.relative_time
+                    .clone()
+                    .filter(|_| row.status != SidebarStatus::NeedsApproval),
+                |el, rel| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(11.0))
+                            .text_color(t.ink_muted)
+                            .child(rel),
+                    )
+                },
+            )
             // Overlay hover/focus row actions (zero idle title shrinkage!)
             .child(
                 div()
@@ -469,6 +513,82 @@ impl SidebarView {
                         })),
                     ),
             )
+    }
+
+    fn render_active_radar(
+        &self,
+        radar: SidebarRadarSummary,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target = radar.target_session_id.clone();
+        let has_approval = radar.needs_approval_count > 0;
+        let label = radar.label();
+
+        div()
+            .id("sidebar-active-radar")
+            .debug_selector(|| "sidebar-active-radar".to_string())
+            .h(px(30.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .bg(t.faint)
+            .border_t_1()
+            .border_color(t.grid_minor)
+            .hover(|s| s.bg(t.surface_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let jump = target.clone();
+                this.bridge.update(cx, |b, cx| b.switch_session(jump, cx));
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(if has_approval {
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(t.pyrite)
+                            .into_any_element()
+                    } else {
+                        MonolithIndicator::render(
+                            "sidebar-radar-monolith",
+                            t,
+                            12.0,
+                            MonolithState::Working,
+                        )
+                        .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(10.5))
+                            .font_weight(if has_approval {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if has_approval {
+                                t.pyrite
+                            } else {
+                                t.ink_secondary
+                            })
+                            .child(label),
+                    ),
+            )
+            .child(icon(StudioIcon::ChevronRight, 11.0, t.ink_muted))
     }
 
     fn render_workspace_switcher(
@@ -835,6 +955,7 @@ impl Render for SidebarView {
         let (
             t,
             groups,
+            radar,
             active_session_id,
             workspace_name,
             search_query,
@@ -853,9 +974,12 @@ impl Render for SidebarView {
                 })
                 .count()
                 + b.workflow_approvals.len();
+            let all_groups = b.project_groups();
+            let radar = compute_sidebar_radar(&all_groups, b.active_session_id.as_ref());
             (
                 b.theme(),
                 b.filtered_project_groups(),
+                radar,
                 b.active_session_id.clone(),
                 b.workspace_display_name(),
                 b.sidebar_search.clone(),
@@ -967,6 +1091,7 @@ impl Render for SidebarView {
                         .w_full()
                         .child(self.workflows_pane.clone()),
                 )
+                .when_some(radar, |el, r| el.child(self.render_active_radar(r, t, cx)))
                 .into_any_element();
         }
 
@@ -1115,6 +1240,7 @@ impl Render for SidebarView {
                             })),
                     ),
             )
+            .when_some(radar, |el, r| el.child(self.render_active_radar(r, t, cx)))
             .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
             .into_any_element()
     }
@@ -1191,5 +1317,228 @@ mod tests {
             is_pinned,
             "Pin action from sidebar context menu must pin session"
         );
+    }
+
+    #[gpui::test]
+    async fn sidebar_status_precedence_and_active_radar_visibility(cx: &mut gpui::TestAppContext) {
+        use skarn_protocol::{
+            AgentPhase, AgentStateDto, ApprovalId, ApprovalNeededDto, CoreInstanceId,
+            EventEnvelope, FrontendEvent, RequestId, TurnId, PROTOCOL_VERSION,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(300.0), px(520.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                crate::ui::register_context_menu_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.new_session(cx);
+                            b.new_session(cx);
+                            b.new_session(cx);
+                            b.new_session(cx);
+                            let ids: Vec<SessionId> = b
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .map(|s| s.session_id.clone())
+                                .collect();
+                            b.rename_session(ids[0].clone(), "Active Idle Thread".into(), cx);
+                            b.rename_session(ids[1].clone(), "Approval Needed Thread".into(), cx);
+                            b.rename_session(
+                                ids[2].clone(),
+                                "Working Background Thread".into(),
+                                cx,
+                            );
+                            b.rename_session(ids[3].clone(), "Unread Background Thread".into(), cx);
+                            b.switch_session(ids[0].clone(), cx);
+                        });
+                        cx.new(|cx| SidebarView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open sidebar window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let sidebar = window.root(&mut vcx).expect("sidebar root");
+        let bridge = sidebar.read_with(&vcx, |s, _| s.bridge.clone());
+        let (s_active, s_approval, s_working, s_unread) = bridge.read_with(&vcx, |b, _| {
+            let find = |title: &str| {
+                b.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.title == title)
+                    .expect(title)
+                    .session_id
+                    .clone()
+            };
+            (
+                find("Active Idle Thread"),
+                find("Approval Needed Thread"),
+                find("Working Background Thread"),
+                find("Unread Background Thread"),
+            )
+        });
+
+        // 1. All idle -> radar MUST stay hidden.
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("sidebar-active-radar").is_none(),
+            "radar must stay hidden when all threads are idle"
+        );
+
+        // 2. Populate strict hierarchy via real `RuntimeEvent` projection:
+        //    NeedsApproval > Working > Unread > Idle.
+        let req_a = RequestId::new("req_a").unwrap();
+        let req_w = RequestId::new("req_w").unwrap();
+        let env_approval = EventEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: CoreInstanceId::new("core_test").unwrap(),
+            sequence: 1,
+            request_id: Some(req_a.clone()),
+            session_id: Some(s_approval.clone()),
+            payload: FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
+                request_id: req_a.clone(),
+                session_id: s_approval.clone(),
+                turn_id: TurnId::new("t_a").unwrap(),
+                approval_id: ApprovalId::new("app_1").unwrap(),
+                tool_name: "bash".into(),
+                path_or_command: "cargo test".into(),
+                diff_or_input: None,
+                workflow: None,
+                plan: None,
+                prompt: None,
+                subagent_id: None,
+                risk: None,
+                action_class: None,
+                question_timeout: None,
+            }),
+        };
+        let env_approval_working = EventEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: CoreInstanceId::new("core_test").unwrap(),
+            sequence: 2,
+            request_id: Some(req_a.clone()),
+            session_id: Some(s_approval.clone()),
+            payload: FrontendEvent::AgentStateChanged(AgentStateDto {
+                request_id: req_a,
+                session_id: s_approval.clone(),
+                turn_id: TurnId::new("t_a").unwrap(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+        };
+        let env_working = EventEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: CoreInstanceId::new("core_test").unwrap(),
+            sequence: 3,
+            request_id: Some(req_w.clone()),
+            session_id: Some(s_working.clone()),
+            payload: FrontendEvent::AgentStateChanged(AgentStateDto {
+                request_id: req_w,
+                session_id: s_working.clone(),
+                turn_id: TurnId::new("t_w").unwrap(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+        };
+        let sa_for_events = s_approval.clone();
+        let sw_for_events = s_working.clone();
+        let su_for_events = s_unread.clone();
+        let s_active_check = s_active.clone();
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![
+                        skarn_runtime::RuntimeEvent::from_envelope(env_approval),
+                        skarn_runtime::RuntimeEvent::from_envelope(env_approval_working),
+                        skarn_runtime::RuntimeEvent::from_envelope(env_working),
+                    ],
+                    cx,
+                );
+                b.unread_sessions.insert(sa_for_events);
+                b.unread_sessions.insert(sw_for_events);
+                b.unread_sessions.insert(su_for_events);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_session_id.clone()),
+            Some(s_active_check.clone())
+        );
+        let (st_active, st_approval, st_working, st_unread) = bridge.read_with(&vcx, |b, _| {
+            let groups = b.project_groups();
+            let status_of = |sid: &SessionId| {
+                groups
+                    .iter()
+                    .flat_map(|g| g.sessions.iter())
+                    .find(|r| &r.session_id == sid)
+                    .expect("row present")
+                    .status
+            };
+            (
+                status_of(&s_active_check),
+                status_of(&s_approval),
+                status_of(&s_working),
+                status_of(&s_unread),
+            )
+        });
+        assert_eq!(st_active, SidebarStatus::Idle);
+        assert_eq!(st_approval, SidebarStatus::NeedsApproval);
+        assert_eq!(st_working, SidebarStatus::Working);
+        assert_eq!(st_unread, SidebarStatus::Unread);
+        assert!(vcx.debug_bounds("sidebar-status-needs-approval").is_some());
+        assert!(vcx.debug_bounds("sidebar-needs-you").is_some());
+        assert!(vcx.debug_bounds("sidebar-status-working").is_some());
+        assert!(vcx.debug_bounds("sidebar-status-unread").is_some());
+        let radar_bounds = vcx
+            .debug_bounds("sidebar-active-radar")
+            .expect("radar must render when background threads are working or need approval");
+
+        // Verify pure summary text matches `1 needs approval · 1 running` and target is s_approval.
+        let radar = bridge.read_with(&vcx, |b, _| {
+            compute_sidebar_radar(&b.project_groups(), b.active_session_id.as_ref())
+                .expect("radar summary")
+        });
+        assert_eq!(radar.label(), "1 needs approval · 1 running");
+        assert_eq!(radar.target_session_id, s_approval);
+
+        // 3. Clicking the radar jumps directly to the Needs approval thread first.
+        vcx.simulate_click(radar_bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let active_after = bridge.read_with(&vcx, |b, _| b.active_session_id.clone());
+        assert_eq!(active_after, Some(s_approval.clone()));
+
+        // Selecting s_approval clears its unread marker immediately.
+        let approval_still_unread =
+            bridge.read_with(&vcx, |b, _| b.unread_sessions.contains(&s_approval));
+        assert!(!approval_still_unread);
+
+        // Now only s_working remains in the background, so radar updates to "1 running".
+        let radar_after = bridge.read_with(&vcx, |b, _| {
+            compute_sidebar_radar(&b.project_groups(), b.active_session_id.as_ref())
+                .expect("working radar")
+        });
+        assert_eq!(radar_after.label(), "1 running");
+        assert_eq!(radar_after.target_session_id, s_working);
     }
 }

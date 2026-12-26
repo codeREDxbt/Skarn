@@ -7297,6 +7297,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         }
     }
 
