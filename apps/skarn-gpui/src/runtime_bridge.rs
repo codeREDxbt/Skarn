@@ -321,7 +321,7 @@ pub enum AgentsSidebarTab {
     Automations,
 }
 
-/// Active tab inside the `AgentsWindow` right-side Inspector (`Agents` | `Tasks` | `Changes` | `Files`).
+/// Active tab inside the `AgentsWindow` right-side Inspector (`Agents` | `Tasks` | `Changes` | `Files` | `Terminal`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InspectorTab {
     #[default]
@@ -329,10 +329,18 @@ pub enum InspectorTab {
     Tasks,
     Changes,
     Files,
+    Terminal,
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 4] = [Self::Agents, Self::Tasks, Self::Changes, Self::Files];
+    #[allow(dead_code)]
+    pub const ALL: [Self; 5] = [
+        Self::Agents,
+        Self::Tasks,
+        Self::Changes,
+        Self::Files,
+        Self::Terminal,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -340,6 +348,7 @@ impl InspectorTab {
             Self::Tasks => "Tasks",
             Self::Changes => "Changes",
             Self::Files => "Files",
+            Self::Terminal => "Terminal",
         }
     }
 }
@@ -593,7 +602,7 @@ pub const MAX_DECISION_TRACES: usize = 200;
 pub const TERMINAL_SCROLLBACK_LINES: usize = 1000;
 
 /// Live terminal session mirrored inside `RuntimeBridge` so tabs persist cleanly
-/// across bottom-dock toggles and peer windows.
+/// across bottom-dock toggles, Inspector tab switches, and peer windows.
 pub struct TerminalSessionBuffer {
     pub terminal_id: String,
     pub shell: String,
@@ -604,6 +613,9 @@ pub struct TerminalSessionBuffer {
     pub rows: u16,
     pub parser: vt100::Parser,
     pub scroll_offset: usize,
+    /// Trailing partial CSI escape sequence retained across chunk boundaries so
+    /// PowerShell/ConPTY DSR (`ESC[6n`) handshakes never split and deadlock.
+    pending_csi: String,
 }
 
 impl TerminalSessionBuffer {
@@ -623,10 +635,11 @@ impl TerminalSessionBuffer {
             rows: safe_rows,
             parser: vt100::Parser::new(nz_rows, nz_cols, TERMINAL_SCROLLBACK_LINES),
             scroll_offset: 0,
+            pending_csi: String::new(),
         }
     }
 
-    pub fn push_output(&mut self, data: &str) {
+    pub fn push_output(&mut self, data: &str) -> Vec<String> {
         self.parser.process(data.as_bytes());
         if let Some(title) = extract_osc_title(data) {
             self.title = title;
@@ -635,6 +648,62 @@ impl TerminalSessionBuffer {
         if self.scroll_offset == 0 {
             self.parser.screen_mut().set_scrollback(0);
         }
+        self.take_terminal_queries(data)
+    }
+
+    /// Scan incoming PTY output for terminal handshake queries that `vt100` does not
+    /// answer automatically (notably `ESC[6n` / `ESC[?6n`, which PowerShell waits on
+    /// during ConPTY startup). Returns response sequences to write back to the PTY.
+    fn take_terminal_queries(&mut self, data: &str) -> Vec<String> {
+        let combined = if self.pending_csi.is_empty() {
+            data.to_string()
+        } else {
+            let mut s = std::mem::take(&mut self.pending_csi);
+            s.push_str(data);
+            s
+        };
+        let mut replies = Vec::new();
+        let bytes = combined.as_bytes();
+        let (cursor_row, cursor_col) = self.parser.screen().cursor_position();
+        let row_1 = cursor_row.saturating_add(1);
+        let col_1 = cursor_col.saturating_add(1);
+
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                if i + 1 >= bytes.len() {
+                    self.pending_csi = "\x1b".to_string();
+                    break;
+                }
+                if bytes[i + 1] == b'[' {
+                    // Collect CSI parameter bytes until a final byte (0x40..=0x7E).
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        // Incomplete CSI sequence; keep only reasonable bounded tail.
+                        if bytes.len() - i <= 32 {
+                            self.pending_csi = combined[i..].to_string();
+                        }
+                        break;
+                    }
+                    let params = &combined[i + 2..j];
+                    let final_byte = bytes[j];
+                    match (final_byte, params) {
+                        (b'n', "6") => replies.push(format!("\x1b[{row_1};{col_1}R")),
+                        (b'n', "?6") => replies.push(format!("\x1b[?{row_1};{col_1}R")),
+                        (b'n', "5") => replies.push("\x1b[0n".to_string()),
+                        (b'c', "") | (b'c', "0") => replies.push("\x1b[?1;2c".to_string()),
+                        _ => {}
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        replies
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -3709,12 +3778,27 @@ impl RuntimeBridge {
         let mut needs_bootstrap = false;
         let mut turn_activity_seen = false;
         let mut delta_only = !events.is_empty();
+        let mut terminal_only = !events.is_empty();
         let mut delta_session: Option<SessionId> = None;
         let mut starts_new_message = false;
 
         for event in &events {
             if !matches!(event, RuntimeEvent::TurnDelta { .. }) {
                 delta_only = false;
+            }
+            if !matches!(
+                event,
+                RuntimeEvent::Protocol {
+                    envelope: skarn_protocol::EventEnvelope {
+                        payload: FrontendEvent::TerminalCreated(_)
+                            | FrontendEvent::TerminalOutput(_)
+                            | FrontendEvent::TerminalExited(_),
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                terminal_only = false;
             }
             match event {
                 RuntimeEvent::TurnDelta { envelope } => {
@@ -3956,12 +4040,17 @@ impl RuntimeBridge {
                             }
                         }
                         FrontendEvent::TerminalOutput(out) => {
-                            if let Some(term) = self
+                            let replies = if let Some(term) = self
                                 .terminals
                                 .iter_mut()
                                 .find(|t| t.terminal_id == out.terminal_id)
                             {
-                                term.push_output(&out.data);
+                                term.push_output(&out.data)
+                            } else {
+                                Vec::new()
+                            };
+                            for reply in replies {
+                                self.send_terminal_input(&out.terminal_id, &reply);
                             }
                         }
                         FrontendEvent::TerminalExited(exited) => {
@@ -4321,6 +4410,9 @@ impl RuntimeBridge {
             }
         }
 
+        if terminal_only && !needs_bootstrap && !needs_snapshot {
+            return true;
+        }
         if delta_only && !needs_bootstrap && !needs_snapshot && !starts_new_message {
             if let Some(sid) = delta_session {
                 self.pending_delta_session = Some(sid);
@@ -4567,6 +4659,12 @@ impl RuntimeBridge {
                 (sa.elapsed_ms / 1000).hash(&mut h);
             }
         }
+        self.active_terminal_id.hash(&mut h);
+        self.terminals.len().hash(&mut h);
+        for term in &self.terminals {
+            term.terminal_id.hash(&mut h);
+            term.exit_code.hash(&mut h);
+        }
         self.git_op_in_flight.hash(&mut h);
         self.git_entries.len().hash(&mut h);
         for entry in &self.git_entries {
@@ -4748,6 +4846,7 @@ impl RuntimeBridge {
         (self.bottom_dock_tab as u8).hash(&mut h);
         self.bottom_dock_height_px.to_bits().hash(&mut h);
         self.settings_open.hash(&mut h);
+        self.quick_open_visible.hash(&mut h);
         self.command_palette_open.hash(&mut h);
         self.lightbox_image.is_some().hash(&mut h);
         self.active_session_id
@@ -7233,7 +7332,11 @@ impl RuntimeBridge {
             .unwrap_or((0, 0));
         self.inspector_open = true;
         self.agents_changes_open = true;
-        self.inspector_tab = InspectorTab::Changes;
+        self.inspector_tab = if staged || mode == FilePreviewMode::Diff {
+            InspectorTab::Changes
+        } else {
+            InspectorTab::Files
+        };
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
         }
@@ -7262,7 +7365,7 @@ impl RuntimeBridge {
     ) {
         self.inspector_open = true;
         self.agents_changes_open = true;
-        self.inspector_tab = InspectorTab::Changes;
+        self.inspector_tab = InspectorTab::Files;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
         }
@@ -7869,16 +7972,16 @@ impl RuntimeBridge {
         Some(rel_str)
     }
 
-    /// Open the integrated terminal drawer and execute `command` in the active shell PTY.
-    /// Creates a terminal session on demand if none exists yet.
+    /// Open the integrated terminal inside `Skarn — Agents`'s Right Inspector (`Terminal` tab)
+    /// and execute `command` in the active shell PTY. Creates a session on demand if none exists.
     pub fn run_command_in_terminal(&mut self, command: &str, cx: &mut Context<Self>) {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return;
         }
-        self.bottom_dock_tab = BottomDockTab::Terminal;
-        self.bottom_dock_open = true;
-        self.agents_bottom_drawer_open = true;
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Terminal;
+        self.pending_terminal_focus = true;
         let payload = if trimmed.ends_with('\n') || trimmed.ends_with('\r') {
             trimmed.to_string()
         } else {
@@ -7987,10 +8090,29 @@ impl RuntimeBridge {
     }
 
     pub fn open_agents_terminal_drawer(&mut self, cx: &mut Context<Self>) {
-        self.bottom_dock_tab = BottomDockTab::Terminal;
-        self.agents_bottom_drawer_open = true;
+        self.open_inspector_terminal(cx);
+    }
+
+    pub fn open_inspector_terminal(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Terminal;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
         self.pending_terminal_focus = true;
         cx.notify();
+    }
+
+    pub fn toggle_inspector_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_open && self.inspector_tab == InspectorTab::Terminal {
+            self.inspector_open = false;
+            if let Some(sid) = self.active_session_id.clone() {
+                self.inspector_pinned_closed_sessions.insert(sid);
+            }
+            cx.notify();
+        } else {
+            self.open_inspector_terminal(cx);
+        }
     }
 
     pub fn open_agents_workflows_drawer(&mut self, cx: &mut Context<Self>) {
@@ -8026,13 +8148,15 @@ impl RuntimeBridge {
     }
 
     pub fn send_terminal_input(&mut self, terminal_id: &str, data: &str) {
-        let _ = self.runtime.dispatch_result(self.envelope(
+        if let Err(err) = self.runtime.dispatch_result(self.envelope(
             FrontendCommand::TerminalInput {
                 terminal_id: terminal_id.to_string(),
                 data: data.to_string(),
             },
             None,
-        ));
+        )) {
+            self.last_error = Some(err.message);
+        }
     }
 
     pub fn resize_terminal(&mut self, terminal_id: &str, cols: u16, rows: u16) {

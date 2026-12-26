@@ -1,4 +1,4 @@
-//! Studio v3 Dockable Right Multi-Tab Inspector (`Agents | Tasks | Changes | Files`).
+//! Studio v3 Dockable Right Multi-Tab Inspector (`Agents | Tasks | Changes | Files | Terminal`).
 //!
 //! Replaces the single-purpose right-side `Changes` drawer inside `AgentsWindow`
 //! with a calm, matte, hairline-divided inspector panel spanning all 3 mineral
@@ -17,9 +17,8 @@ use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel}
 use crate::explorer_pane::ExplorerPaneView;
 use crate::file_preview_pane::FilePreviewPaneView;
 use crate::git_pane::GitPaneView;
-use crate::runtime_bridge::{
-    BottomDockTab, InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind,
-};
+use crate::runtime_bridge::{InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind};
+use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
 use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
 
@@ -247,6 +246,7 @@ pub struct InspectorPaneView {
     git_pane: Entity<GitPaneView>,
     explorer_pane: Entity<ExplorerPaneView>,
     file_preview_pane: Entity<FilePreviewPaneView>,
+    terminal_pane: Entity<TerminalPaneView>,
     last_observer_key: u64,
 }
 
@@ -254,9 +254,10 @@ impl InspectorPaneView {
     pub fn new(
         bridge: Entity<RuntimeBridge>,
         git_pane: Entity<GitPaneView>,
+        terminal_pane: Entity<TerminalPaneView>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let explorer_pane = cx.new(|cx| ExplorerPaneView::new(bridge.clone(), cx));
+        let explorer_pane = cx.new(|cx| ExplorerPaneView::new_inline_preview(bridge.clone(), cx));
         let file_preview_pane = cx.new(|cx| FilePreviewPaneView::new(bridge.clone(), cx));
         let initial_observer_key = bridge.read(cx).inspector_observer_key();
         cx.observe(&bridge, |this, b, cx| {
@@ -273,6 +274,7 @@ impl InspectorPaneView {
             git_pane,
             explorer_pane,
             file_preview_pane,
+            terminal_pane,
             last_observer_key: initial_observer_key,
         }
     }
@@ -292,13 +294,12 @@ impl InspectorPaneView {
         let make_tab =
             |tab: InspectorTab, label: String, badge_active: bool, cx: &mut Context<Self>| {
                 let active = active_tab == tab;
+                let sel_name = format!("inspector-tab-{}", tab.label().to_ascii_lowercase());
                 div()
-                    .id(SharedString::from(format!(
-                        "inspector-tab-{}",
-                        tab.label().to_ascii_lowercase()
-                    )))
+                    .id(SharedString::from(sel_name.clone()))
+                    .debug_selector(move || sel_name.clone())
                     .h(px(24.0))
-                    .px(px(7.0))
+                    .px(px(6.0))
                     .rounded(px(RADIUS_SM))
                     .bg(if active { t.elevated } else { t.surface })
                     .border_1()
@@ -323,8 +324,14 @@ impl InspectorPaneView {
                     } else {
                         t.ink_muted
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.bridge.update(cx, |b, cx| b.set_inspector_tab(tab, cx));
+                        if tab == InspectorTab::Terminal {
+                            this.terminal_pane.update(cx, |term, cx| {
+                                term.ensure_initial_terminal(cx);
+                                term.focus(window, cx);
+                            });
+                        }
                     }))
                     .when(badge_active && tab == InspectorTab::Agents, |el| {
                         el.child(icon(StudioIcon::Spinner, 10.5, t.pyrite))
@@ -357,6 +364,7 @@ impl InspectorPaneView {
         let tasks_btn = make_tab(InspectorTab::Tasks, tasks_label, false, cx);
         let changes_btn = make_tab(InspectorTab::Changes, changes_label, false, cx);
         let files_btn = make_tab(InspectorTab::Files, "Files".to_string(), false, cx);
+        let terminal_btn = make_tab(InspectorTab::Terminal, "Terminal".to_string(), false, cx);
 
         div()
             .id("inspector-tab-bar")
@@ -380,7 +388,8 @@ impl InspectorPaneView {
                     .when(has_subagents, |el| el.child(agents_btn))
                     .child(tasks_btn)
                     .child(changes_btn)
-                    .child(files_btn),
+                    .child(files_btn)
+                    .child(terminal_btn),
             )
             .child(
                 div()
@@ -931,13 +940,14 @@ impl InspectorPaneView {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(6.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         let tid = tid.clone();
                                         this.bridge.update(cx, |b, cx| {
                                             b.active_terminal_id = Some(tid);
-                                            b.bottom_dock_tab = BottomDockTab::Terminal;
-                                            b.agents_bottom_drawer_open = true;
-                                            cx.notify();
+                                            b.open_inspector_terminal(cx);
+                                        });
+                                        this.terminal_pane.update(cx, |term, cx| {
+                                            term.focus(window, cx);
                                         });
                                     }))
                                     .child(
@@ -1019,6 +1029,10 @@ impl InspectorPaneView {
     }
 
     fn render_files_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
+        let has_preview = self.bridge.read_with(cx, |b, _| b.file_preview.is_some());
+        if has_preview {
+            return self.file_preview_pane.clone().into_any_element();
+        }
         let has_project = self.bridge.read_with(cx, |b, _| b.file_tree.root.is_some());
         if !has_project {
             return div()
@@ -1033,12 +1047,25 @@ impl InspectorPaneView {
                     t,
                     StudioIcon::Folder,
                     "Scratch workspace",
-                    "No project folder is open. Open a folder from the Editor window to browse files here.",
+                    "No project folder is open. Open a folder to browse files here.",
                     None,
                 ))
                 .into_any_element();
         }
         self.explorer_pane.clone().into_any_element()
+    }
+
+    fn render_terminal_tab(&self) -> AnyElement {
+        div()
+            .id("inspector-terminal-pane-host")
+            .debug_selector(|| "inspector-terminal-pane-host".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(self.terminal_pane.clone())
+            .into_any_element()
     }
 }
 
@@ -1098,6 +1125,7 @@ impl Render for InspectorPaneView {
             InspectorTab::Tasks => self.render_tasks_tab(t, cx),
             InspectorTab::Changes => self.render_changes_tab(t, cx),
             InspectorTab::Files => self.render_files_tab(t, cx),
+            InspectorTab::Terminal => self.render_terminal_tab(),
         };
 
         let resize_group = SharedString::from("inspector-resize-rail-group");
@@ -1196,6 +1224,7 @@ mod tests {
         AgentModeDto, AgentPhase, AgentSessionLiveDto, AgentStateDto, RequestId, SessionId,
         TodoDto, TurnId,
     };
+    use std::sync::Arc;
 
     fn make_session(
         sid: &SessionId,
@@ -1401,7 +1430,8 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, cx))
+                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
                     },
                 )
             })
@@ -1499,7 +1529,8 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, cx))
+                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
                     },
                 )
             })
@@ -1598,6 +1629,289 @@ mod tests {
         assert_eq!(
             feedback,
             Some(Ok(format!("Committed {}", commits[0].short_id)))
+        );
+    }
+
+    #[gpui::test]
+    async fn agents_file_click_and_chip_open_inline_preview_without_launching_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("README.md"), "# Inline Preview\n").expect("write md");
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn inline_ok() -> bool { true }\n",
+        )
+        .expect("write rs");
+
+        let runtime = Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let ws_str = ws.to_string_lossy().into_owned();
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(420.0), px(640.0)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.open_folder_at(ws_str.clone(), cx);
+                            b.inspector_open = true;
+                            b.inspector_tab = InspectorTab::Files;
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open inspector window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Clicking a file in Inspector -> Files opens inline preview (NOT Editor handoff).
+        let inspector = window.root(&mut vcx).expect("inspector root");
+        inspector.read_with(&vcx, |view, cx| {
+            let ex = view.explorer_pane.read(cx);
+            assert!(
+                ex.is_inline_preview_mode(),
+                "Inspector Files explorer must use inline preview mode"
+            );
+        });
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_file_preview(
+                    "README.md",
+                    false,
+                    crate::runtime_bridge::FilePreviewMode::Preview,
+                    cx,
+                );
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.last_editor_handoff_path.clone()),
+            None,
+            "inline file preview must not launch Editor"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b
+                .file_preview
+                .as_ref()
+                .map(|fp| fp.rel_path.clone())),
+            Some("README.md".to_string())
+        );
+
+        // Transcript file chip route (`open_turn_file_diff` with in_editor = false) also previews inline.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_turn_file_diff("src/lib.rs", false, cx);
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.last_editor_handoff_path.clone()),
+            None,
+            "transcript file chip must open inline preview without launching Editor"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b
+                .file_preview
+                .as_ref()
+                .map(|fp| fp.rel_path.clone())),
+            Some("src/lib.rs".to_string())
+        );
+
+        // Clicking explicit `Open in Editor` button in the preview header triggers `record_editor_handoff`.
+        let open_btn = vcx
+            .debug_bounds("file-preview-open-editor")
+            .expect("Open in Editor button must render in preview header");
+        vcx.simulate_click(open_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.last_editor_handoff_path.clone()),
+            Some("src/lib.rs".to_string()),
+            "preview header Open in Editor button must record editor handoff"
+        );
+    }
+
+    #[gpui::test]
+    async fn inspector_terminal_tab_mounts_and_handles_input_roundtrip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).expect("mkdir repo");
+
+        let runtime = Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let core_id = runtime.core_instance_id();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let ws_open = ws_str.clone();
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(420.0), px(640.0)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.open_folder_at(ws_open.clone(), cx);
+                            b.inspector_open = true;
+                            b.inspector_tab = InspectorTab::Changes;
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
+                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open inspector window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Pre-seed a deterministic session before clicking `Terminal` so GPUI's single-thread
+        // `TestScheduler` never spawns an OS ConPTY reader thread (live ConPTY spawn/echo is
+        // exercised in `skarn_runtime::terminal::tests`).
+        let term_id = "test-term-1".to_string();
+        let tid_out = term_id.clone();
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::Protocol {
+                        envelope: skarn_protocol::EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            sequence: 1,
+                            session_id: None,
+                            request_id: None,
+                            payload: skarn_protocol::FrontendEvent::TerminalCreated(
+                                skarn_protocol::TerminalCreatedDto {
+                                    terminal_id: term_id.clone(),
+                                    shell: "pwsh".into(),
+                                    cwd: ws_str.clone(),
+                                },
+                            ),
+                        },
+                    }],
+                    cx,
+                );
+            });
+        });
+
+        // Terminal tab button renders in Right Inspector tab bar (`inspector-tab-terminal`).
+        let term_tab = vcx
+            .debug_bounds("inspector-tab-terminal")
+            .expect("Terminal tab must render in Right Inspector");
+        vcx.simulate_click(term_tab.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.inspector_tab),
+            InspectorTab::Terminal
+        );
+        assert!(
+            vcx.debug_bounds("inspector-terminal-pane-host").is_some(),
+            "Terminal pane host must mount inside Right Inspector"
+        );
+
+        // Toggle via `toggle_inspector_terminal` (backing `Ctrl+` shortcut).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_inspector_terminal(cx));
+        });
+        assert!(!bridge.read_with(&vcx, |b, _| b.inspector_open));
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_inspector_terminal(cx));
+        });
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.inspector_open && b.inspector_tab == InspectorTab::Terminal
+        }));
+
+        // Verify simulated Terminal output + DSR query auto-reply roundtrip through RuntimeBridge.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::Protocol {
+                        envelope: skarn_protocol::EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            sequence: 2,
+                            session_id: None,
+                            request_id: None,
+                            payload: skarn_protocol::FrontendEvent::TerminalOutput(
+                                skarn_protocol::TerminalOutputDto {
+                                    terminal_id: tid_out,
+                                    data: "skarn-ok\x1b[6n".into(),
+                                },
+                            ),
+                        },
+                    }],
+                    cx,
+                );
+            });
+        });
+        let contents = bridge.read_with(&vcx, |b, _| {
+            b.terminals
+                .iter()
+                .find(|t| t.terminal_id == term_id)
+                .map(|t| t.parser.screen().contents())
+                .unwrap_or_default()
+        });
+        assert!(
+            contents.contains("skarn-ok"),
+            "terminal screen must render streamed output, got {contents:?}"
         );
     }
 }

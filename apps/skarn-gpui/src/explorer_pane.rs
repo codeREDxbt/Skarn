@@ -315,9 +315,11 @@ enum ExplorerInlineOp {
     Rename { target_rel: String },
 }
 
-/// Virtualized Explorer panel shown inside the Editor window's left sidebar.
+/// Virtualized Explorer panel shown inside the Editor window's left sidebar or
+/// `Skarn — Agents`'s Right Inspector (`Files` tab).
 pub struct ExplorerPaneView {
     bridge: Entity<RuntimeBridge>,
+    inline_preview_mode: bool,
     expanded: HashSet<String>,
     switcher_open: bool,
     path_input: Entity<StudioTextInput>,
@@ -329,6 +331,23 @@ pub struct ExplorerPaneView {
 
 impl ExplorerPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(bridge, false, cx)
+    }
+
+    pub fn new_inline_preview(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(bridge, true, cx)
+    }
+
+    #[cfg(test)]
+    pub fn is_inline_preview_mode(&self) -> bool {
+        self.inline_preview_mode
+    }
+
+    fn new_inner(
+        bridge: Entity<RuntimeBridge>,
+        inline_preview_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let t = bridge.read(cx).theme();
         let bridge_for_submit = bridge.clone();
         let path_input = cx.new(|cx| {
@@ -390,6 +409,7 @@ impl ExplorerPaneView {
 
         Self {
             bridge,
+            inline_preview_mode,
             expanded,
             switcher_open: false,
             path_input,
@@ -1252,6 +1272,15 @@ impl Render for ExplorerPaneView {
                                         .on_click(_cx.listener(move |this, _, _, cx| {
                                             if is_dir {
                                                 this.toggle_dir(&path_for_click, cx);
+                                            } else if this.inline_preview_mode {
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.open_file_preview(
+                                                        &path_for_click,
+                                                        false,
+                                                        FilePreviewMode::Preview,
+                                                        cx,
+                                                    );
+                                                });
                                             } else {
                                                 this.bridge.update(cx, |b, cx| {
                                                     b.open_file_tab(&path_for_click, cx);
@@ -1335,6 +1364,7 @@ impl Render for ExplorerPaneView {
 /// Fuzzy Quick Open (`Ctrl+P`) modal powered by `skarn_fs::fuzzy::fuzzy_find`.
 pub struct QuickOpenModal {
     bridge: Entity<RuntimeBridge>,
+    inline_preview_mode: bool,
     input: Entity<StudioTextInput>,
     query: String,
     selected_idx: usize,
@@ -1343,6 +1373,18 @@ pub struct QuickOpenModal {
 
 impl QuickOpenModal {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(bridge, false, cx)
+    }
+
+    pub fn new_inline_preview(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(bridge, true, cx)
+    }
+
+    fn new_inner(
+        bridge: Entity<RuntimeBridge>,
+        inline_preview_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let t = bridge.read(cx).theme();
         let this_weak = cx.entity().downgrade();
         let input = cx.new(|cx| {
@@ -1385,6 +1427,7 @@ impl QuickOpenModal {
 
         Self {
             bridge,
+            inline_preview_mode,
             input,
             query: String::new(),
             selected_idx: 0,
@@ -1414,8 +1457,13 @@ impl QuickOpenModal {
         let matches = self.filtered_matches(cx);
         if let Some((path, _)) = matches.get(self.selected_idx).or_else(|| matches.first()) {
             let target = path.clone();
+            let inline_preview = self.inline_preview_mode;
             self.bridge.update(cx, |b, cx| {
-                b.open_file_tab(&target, cx);
+                if inline_preview {
+                    b.open_file_preview(&target, false, FilePreviewMode::Preview, cx);
+                } else {
+                    b.open_file_tab(&target, cx);
+                }
                 b.close_quick_open(cx);
             });
         } else {
@@ -1534,8 +1582,18 @@ impl Render for QuickOpenModal {
                                         .items_center()
                                         .gap(px(8.0))
                                         .on_click(_cx.listener(move |this, _, _, cx| {
+                                            let inline_preview = this.inline_preview_mode;
                                             this.bridge.update(cx, |b, cx| {
-                                                b.open_file_tab(&target, cx);
+                                                if inline_preview {
+                                                    b.open_file_preview(
+                                                        &target,
+                                                        false,
+                                                        FilePreviewMode::Preview,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    b.open_file_tab(&target, cx);
+                                                }
                                                 b.close_quick_open(cx);
                                             });
                                         }))

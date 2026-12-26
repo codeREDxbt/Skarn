@@ -271,10 +271,12 @@ actions!(
         OpenFolder,
         ToggleSidebar,
         ToggleInspector,
+        ToggleInspectorTerminal,
         ToggleBottomDrawer,
         CycleViewMode,
         OpenSettings,
         CloseSettings,
+        OpenQuickOpen,
         OpenCommandPalette,
         OpenTranscriptSearch,
         ToggleWorkModeGlobal
@@ -292,6 +294,7 @@ pub struct AgentsWindow {
     decisions_pane: Entity<DecisionsPaneView>,
     workflows_pane: Entity<WorkflowsPaneView>,
     settings_modal: Entity<SettingsModalView>,
+    quick_open: Entity<explorer_pane::QuickOpenModal>,
     command_palette: Entity<CommandPaletteModal>,
     was_settings_open: bool,
     last_observer_key: u64,
@@ -320,11 +323,14 @@ impl AgentsWindow {
             CommandPaletteModal::new(bridge.clone(), false, Some(on_palette_dismiss), cx)
         });
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-        let inspector_pane =
-            cx.new(|cx| InspectorPaneView::new(bridge.clone(), git_pane.clone(), cx));
         let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
+        let inspector_pane = cx.new(|cx| {
+            InspectorPaneView::new(bridge.clone(), git_pane.clone(), terminal_pane.clone(), cx)
+        });
         let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
         let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
+        let quick_open =
+            cx.new(|cx| explorer_pane::QuickOpenModal::new_inline_preview(bridge.clone(), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         let initial_observer_key = bridge.read(cx).agents_window_observer_key();
@@ -354,6 +360,7 @@ impl AgentsWindow {
             decisions_pane,
             workflows_pane,
             settings_modal,
+            quick_open,
             command_palette,
             was_settings_open: false,
             last_observer_key: initial_observer_key,
@@ -385,6 +392,38 @@ impl AgentsWindow {
         cx: &mut Context<Self>,
     ) {
         self.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
+    }
+
+    fn on_toggle_inspector_terminal(
+        &mut self,
+        _: &ToggleInspectorTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge
+            .update(cx, |b, cx| b.toggle_inspector_terminal(cx));
+        let open_term = self.bridge.read_with(cx, |b, _| {
+            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+        });
+        if open_term {
+            self.terminal_pane.update(cx, |t, cx| {
+                t.ensure_initial_terminal(cx);
+                t.focus(window, cx);
+            });
+        }
+    }
+
+    fn on_open_quick_open(
+        &mut self,
+        _: &OpenQuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
+        if self.bridge.read(cx).quick_open_visible {
+            self.quick_open
+                .update(cx, |q, cx| q.focus_input(window, cx));
+        }
     }
 
     fn on_toggle_bottom_drawer(
@@ -536,6 +575,9 @@ impl AgentsWindow {
     ) {
         let closed_overlay = if self.bridge.read(cx).command_palette_open {
             self.bridge.update(cx, |b, cx| b.close_command_palette(cx));
+            true
+        } else if self.bridge.read(cx).quick_open_visible {
+            self.bridge.update(cx, |b, cx| b.close_quick_open(cx));
             true
         } else if self.transcript.read(cx).is_search_open() {
             self.transcript
@@ -785,7 +827,10 @@ impl Render for AgentsWindow {
             self.bridge.update(cx, |b, _| {
                 b.pending_terminal_focus = false;
             });
-            self.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
+            self.terminal_pane.update(cx, |t, cx| {
+                t.ensure_initial_terminal(cx);
+                t.focus(window, cx);
+            });
         }
 
         let (
@@ -795,6 +840,7 @@ impl Render for AgentsWindow {
             inspector_resizing,
             drawer_open,
             settings_open,
+            quick_open_visible,
             command_palette_open,
             last_error,
             toast_items,
@@ -807,6 +853,7 @@ impl Render for AgentsWindow {
                 b.inspector_resizing,
                 b.agents_bottom_drawer_open,
                 b.settings_open,
+                b.quick_open_visible,
                 b.command_palette_open,
                 b.last_error.clone(),
                 b.toasts.items().to_vec(),
@@ -838,10 +885,12 @@ impl Render for AgentsWindow {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_inspector))
+            .on_action(cx.listener(Self::on_toggle_inspector_terminal))
             .on_action(cx.listener(Self::on_toggle_bottom_drawer))
             .on_action(cx.listener(Self::on_cycle_view_mode))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_settings))
+            .on_action(cx.listener(Self::on_open_quick_open))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_open_transcript_search))
             .on_action(cx.listener(Self::on_toggle_work_mode_global))
@@ -929,6 +978,9 @@ impl Render for AgentsWindow {
             .when_some(lightbox_image, |root, data| {
                 root.child(self.render_lightbox_overlay(data, t, cx))
             })
+            .when(quick_open_visible, |root| {
+                root.child(self.quick_open.clone())
+            })
             .when(command_palette_open, |root| {
                 root.child(self.command_palette.clone())
             })
@@ -943,7 +995,8 @@ fn register_global_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-shift-i", ToggleInspector, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-j", ToggleBottomDrawer, Some("AgentsWorkspace")),
-        KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-`", ToggleInspectorTerminal, Some("AgentsWorkspace")),
+        KeyBinding::new("ctrl-p", OpenQuickOpen, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-o", CycleViewMode, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-k", OpenCommandPalette, Some("AgentsWorkspace")),
