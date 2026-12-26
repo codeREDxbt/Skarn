@@ -34,6 +34,8 @@ pub enum StudioIcon {
     Close,
     Minimize,
     Maximize,
+    Maximize2,
+    Minimize2,
     Restore,
     Send,
     Stop,
@@ -61,7 +63,7 @@ pub enum StudioIcon {
 }
 
 impl StudioIcon {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 51] = [
         Self::Emblem,
         Self::Sidebar,
         Self::Search,
@@ -87,6 +89,8 @@ impl StudioIcon {
         Self::Close,
         Self::Minimize,
         Self::Maximize,
+        Self::Maximize2,
+        Self::Minimize2,
         Self::Restore,
         Self::Send,
         Self::Stop,
@@ -140,6 +144,8 @@ impl StudioIcon {
             Self::Close => "icons/close.svg",
             Self::Minimize => "icons/minimize.svg",
             Self::Maximize => "icons/maximize.svg",
+            Self::Maximize2 => "icons/maximize-2.svg",
+            Self::Minimize2 => "icons/minimize-2.svg",
             Self::Restore => "icons/restore.svg",
             Self::Send => "icons/send.svg",
             Self::Stop => "icons/stop.svg",
@@ -194,6 +200,8 @@ impl StudioIcon {
             Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 4 4 L 12 12 M 12 4 L 4 12"/></svg>"##,
             Self::Minimize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M 3.5 8 L 12.5 8"/></svg>"##,
             Self::Maximize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M 3.5 3.5 L 12.5 3.5 L 12.5 12.5 L 3.5 12.5 L 3.5 3.5 Z"/></svg>"##,
+            Self::Maximize2 => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 9.5 2.5 L 13.5 2.5 L 13.5 6.5"/><path d="M 13.5 2.5 L 9.2 6.8"/><path d="M 6.5 13.5 L 2.5 13.5 L 2.5 9.5"/><path d="M 2.5 13.5 L 6.8 9.2"/></svg>"##,
+            Self::Minimize2 => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M 10 2 L 10 6 L 14 6"/><path d="M 13.8 2.2 L 10 6"/><path d="M 6 14 L 6 10 L 2 10"/><path d="M 2.2 13.8 L 6 10"/></svg>"##,
             Self::Restore => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M 3 5.5 L 10.5 5.5 L 10.5 13 L 3 13 Z"/><path d="M 5.5 5.5 L 5.5 3 L 13 3 L 13 10.5 L 10.5 10.5"/></svg>"##,
             Self::Send => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 8 13 L 8 3 M 3.8 7.2 L 8 3 L 12.2 7.2"/></svg>"##,
             Self::Stop => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><rect x="4.5" y="4.5" width="7" height="7" rx="1"/></svg>"##,

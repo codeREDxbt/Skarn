@@ -2073,6 +2073,86 @@ fn collect_markdown_block_segments(blocks: &[MdBlock], out: &mut Vec<String>) {
     }
 }
 
+/// Minimum and maximum content-aware column floor widths for Markdown tables.
+pub const TABLE_MIN_COL_PX: f32 = 96.0;
+pub const TABLE_PROSE_MIN_COL_PX: f32 = 140.0;
+pub const TABLE_MAX_MIN_COL_PX: f32 = 220.0;
+
+/// Compute content-aware minimum widths for every column in a GFM table so
+/// narrow panes scroll horizontally instead of shattering headers or words.
+pub fn compute_table_column_min_widths(
+    headers: &[Vec<MdSpan>],
+    rows: &[Vec<Vec<MdSpan>>],
+) -> Vec<f32> {
+    let num_cols = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    if num_cols == 0 {
+        return Vec::new();
+    }
+
+    let longest_normal_word = |text: &str| -> usize {
+        text.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | '.' | ':' | ';'))
+            })
+            .filter(|w| w.chars().count() <= 24)
+            .map(|w| w.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut widths = Vec::with_capacity(num_cols);
+    for ci in 0..num_cols {
+        let mut header_len = 0usize;
+        let mut header_word_max = 0usize;
+        if let Some(cell) = headers.get(ci) {
+            let plain = collect_spans_plain_text(cell);
+            header_len = plain.chars().count();
+            header_word_max = longest_normal_word(&plain);
+        }
+
+        let mut max_cell_len = 0usize;
+        let mut body_word_max = 0usize;
+        let mut has_wide_code_or_path = false;
+        for row in rows {
+            if let Some(cell) = row.get(ci) {
+                let plain = collect_spans_plain_text(cell);
+                let len = plain.chars().count();
+                let code_bonus = cell
+                    .iter()
+                    .filter(|s| s.code)
+                    .map(|s| s.text.chars().count())
+                    .sum::<usize>();
+                max_cell_len = max_cell_len.max(len + usize::from(code_bonus > 0) * 2);
+                body_word_max = body_word_max.max(longest_normal_word(&plain));
+                if code_bonus >= 16 || looks_like_file_path(&plain) {
+                    has_wide_code_or_path = true;
+                }
+            }
+        }
+
+        let header_floor =
+            (header_word_max as f32 * 7.8 + 28.0).max(header_len.min(18) as f32 * 6.8 + 24.0);
+        let body_word_floor = body_word_max as f32 * 7.2 + 24.0;
+        let prose_floor = if max_cell_len > 28 || has_wide_code_or_path {
+            let extra = max_cell_len.saturating_sub(28).min(40) as f32 * 2.0;
+            TABLE_PROSE_MIN_COL_PX + extra
+        } else {
+            TABLE_MIN_COL_PX
+        };
+
+        let col_min = TABLE_MIN_COL_PX
+            .max(header_floor)
+            .max(body_word_floor)
+            .max(prose_floor)
+            .clamp(TABLE_MIN_COL_PX, TABLE_MAX_MIN_COL_PX);
+        widths.push(col_min);
+    }
+
+    widths
+}
+
 /// Options bundle for upgraded Markdown rendering (memoized highlight reuse, wrap toggle,
 /// shell `Run`, workspace file chips, context menus, and optional text selection).
 pub struct MarkdownRenderOptions<'a> {
@@ -2715,52 +2795,75 @@ fn render_block_slice(
                 container = container.child(list_col);
             }
             MdBlock::Table { headers, rows } => {
-                let mut table = div()
-                    .w_full()
-                    .rounded(px(RADIUS_SM))
-                    .border_1()
-                    .border_color(theme.grid_major)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col();
+                let col_widths = compute_table_column_min_widths(headers, rows);
+                let num_cols = col_widths.len();
+                let total_min_w: f32 = col_widths.iter().sum();
+                let table_scroll_id = format!("{scope_id}-table-scroll-{bi}");
+                let table_scroll_dbg = table_scroll_id.clone();
+
+                let mut inner_table = div().min_w(px(total_min_w)).w_full().flex().flex_col();
 
                 if !headers.is_empty() {
+                    let hdr_dbg = format!("{scope_id}-th-row-{bi}");
                     let mut hdr_row = div()
+                        .debug_selector(move || hdr_dbg.clone())
                         .w_full()
                         .bg(theme.elevated)
                         .border_b_1()
                         .border_color(theme.grid_major)
                         .flex()
-                        .flex_row();
-                    for (ci, cell) in headers.iter().enumerate() {
-                        let (full, runs) = build_inline_spans_runs(
-                            cell,
-                            theme,
-                            FontWeight::BOLD,
-                            theme.ink_bright,
-                        );
-                        hdr_row = hdr_row.child(
+                        .flex_row()
+                        .items_stretch();
+                    for (ci, &col_w) in col_widths.iter().enumerate() {
+                        let cell_dbg = format!("{scope_id}-th-{bi}-{ci}");
+                        let content: AnyElement = if let Some(cell) = headers.get(ci) {
+                            let (full, runs) = build_inline_spans_runs(
+                                cell,
+                                theme,
+                                FontWeight::BOLD,
+                                theme.ink_bright,
+                            );
                             div()
-                                .flex_1()
+                                .w_full()
                                 .min_w_0()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.ink_bright)
+                                .overflow_hidden()
                                 .child(SelectableText::styled(
                                     SharedString::from(format!("{scope_id}-th-{bi}-{ci}")),
                                     full,
                                     runs,
                                     opts.selection,
-                                )),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+                        hdr_row = hdr_row.child(
+                            div()
+                                .debug_selector(move || cell_dbg.clone())
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .flex_basis(px(col_w))
+                                .min_w(px(col_w))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .overflow_hidden()
+                                .when(ci + 1 < num_cols, |d| {
+                                    d.border_r_1().border_color(theme.grid_minor)
+                                })
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.ink_bright)
+                                .child(content),
                         );
                     }
-                    table = table.child(hdr_row);
+                    inner_table = inner_table.child(hdr_row);
                 }
 
                 for (ri, row) in rows.iter().enumerate() {
                     let is_last = ri + 1 == rows.len();
+                    let row_dbg = format!("{scope_id}-tr-{bi}-{ri}");
                     let mut r = div()
+                        .debug_selector(move || row_dbg.clone())
                         .w_full()
                         .bg(if ri % 2 == 0 {
                             theme.ground
@@ -2769,16 +2872,14 @@ fn render_block_slice(
                         })
                         .when(!is_last, |d| d.border_b_1().border_color(theme.grid_minor))
                         .flex()
-                        .flex_row();
-                    for (ci, cell) in row.iter().enumerate() {
-                        r = r.child(
+                        .flex_row()
+                        .items_stretch();
+                    for (ci, &col_w) in col_widths.iter().enumerate() {
+                        let content: AnyElement = if let Some(cell) = row.get(ci) {
                             div()
-                                .flex_1()
+                                .w_full()
                                 .min_w_0()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.ink_primary)
+                                .overflow_hidden()
                                 .child(render_inline_paragraph(
                                     &format!("{scope_id}-td-{bi}-{ri}-{ci}"),
                                     cell,
@@ -2786,12 +2887,53 @@ fn render_block_slice(
                                     FontWeight::NORMAL,
                                     theme.ink_primary,
                                     opts,
-                                )),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        };
+                        r = r.child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .flex_basis(px(col_w))
+                                .min_w(px(col_w))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .overflow_hidden()
+                                .when(ci + 1 < num_cols, |d| {
+                                    d.border_r_1().border_color(theme.grid_minor)
+                                })
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
+                                .text_color(theme.ink_primary)
+                                .child(content),
                         );
                     }
-                    table = table.child(r);
+                    inner_table = inner_table.child(r);
                 }
-                container = container.child(table);
+
+                let table_scroll = div()
+                    .id(SharedString::from(table_scroll_id))
+                    .debug_selector(move || table_scroll_dbg.clone())
+                    .w_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .rounded(px(RADIUS_SM))
+                    .border_1()
+                    .border_color(theme.grid_major)
+                    .bg(theme.ground)
+                    .on_scroll(|ev, window, cx| {
+                        let delta = ev.delta.pixel_delta(window.line_height());
+                        let is_horizontal = ev.modifiers.shift
+                            || (delta.x.abs() > px(0.0) && delta.x.abs() >= delta.y.abs());
+                        if is_horizontal {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(inner_table);
+
+                container = container.child(table_scroll);
             }
             MdBlock::Rule => {
                 container =
@@ -3188,6 +3330,161 @@ Hello **bold** *italic* ~~old~~ `code`!
         assert_eq!(
             apply_selection_highlight(&runs, full.len(), Some(3..3), sel_bg),
             runs
+        );
+    }
+
+    #[gpui::test]
+    async fn markdown_table_in_narrow_inspector_preserves_min_column_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let theme = ThemeVariant::BasaltDark.palette();
+        let md = "\
+| Gate | Status | Source File | Expected Outcome | Verification Command |
+| --- | --- | --- | --- | --- |
+| Format | Pass | `apps/skarn-gpui/src/inspector_pane.rs` | All files conform cleanly to rustfmt rules without diffs | `cargo fmt --all -- --check` |
+| Layout | Ready | `apps/skarn-gpui/src/markdown.rs` | Narrow 360px inspector scrolls horizontally without shattering words | `cargo test -p skarn-gpui` |
+";
+        let blocks = parse_markdown(md);
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(360.0), px(420.0)),
+        };
+
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let copy_cb: CopyCodeCallback = Arc::new(|_, _, _, _| {});
+                        struct NarrowTableView {
+                            blocks: Vec<MdBlock>,
+                            theme: StudioTheme,
+                            copy_cb: CopyCodeCallback,
+                        }
+                        impl gpui::Render for NarrowTableView {
+                            fn render(
+                                &mut self,
+                                _window: &mut gpui::Window,
+                                _cx: &mut gpui::Context<Self>,
+                            ) -> impl gpui::IntoElement {
+                                let opts = MarkdownRenderOptions {
+                                    copied_key: None,
+                                    wrapped_keys: None,
+                                    on_copy_code: &self.copy_cb,
+                                    on_run_code: None,
+                                    on_toggle_wrap: None,
+                                    on_code_context_menu: None,
+                                    resolve_file_path: None,
+                                    on_open_file: None,
+                                    selection: None,
+                                };
+                                let mut hl = 0usize;
+                                let mut cc = 0usize;
+                                div()
+                                    .id("narrow-inspector-preview")
+                                    .w(px(360.0))
+                                    .h(px(420.0))
+                                    .overflow_y_scroll()
+                                    .child(render_block_slice(
+                                        "narrow-tbl",
+                                        &self.blocks,
+                                        self.theme,
+                                        None,
+                                        &mut hl,
+                                        &mut cc,
+                                        &opts,
+                                    ))
+                            }
+                        }
+                        cx.new(|_| NarrowTableView {
+                            blocks,
+                            theme,
+                            copy_cb,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open narrow table window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let scroll_bounds = vcx
+            .debug_bounds("narrow-tbl-table-scroll-0")
+            .expect("table scroll container bounds");
+        assert!(
+            f32::from(scroll_bounds.size.width) <= 360.5,
+            "outer table scroll wrapper must fit inside 360px inspector, got {:?}",
+            scroll_bounds.size.width
+        );
+
+        const TH_KEYS: [&str; 5] = [
+            "narrow-tbl-th-0-0",
+            "narrow-tbl-th-0-1",
+            "narrow-tbl-th-0-2",
+            "narrow-tbl-th-0-3",
+            "narrow-tbl-th-0-4",
+        ];
+        let mut prev_right = None;
+        let mut total_header_w = 0.0f32;
+        for (ci, &key) in TH_KEYS.iter().enumerate() {
+            let b = vcx
+                .debug_bounds(key)
+                .unwrap_or_else(|| panic!("missing header bounds for {key}"));
+            let w = f32::from(b.size.width);
+            assert!(
+                w >= TABLE_MIN_COL_PX - 0.5,
+                "column {ci} crushed to {w}px (must be >= {TABLE_MIN_COL_PX}px, never <= 60px)"
+            );
+            if ci >= 2 {
+                assert!(
+                    w >= TABLE_PROSE_MIN_COL_PX - 0.5,
+                    "wide prose/path column {ci} expected >= {TABLE_PROSE_MIN_COL_PX}px, got {w}px"
+                );
+            }
+            if let Some(pr) = prev_right {
+                assert!(
+                    f32::from(b.left()) >= pr - 0.5,
+                    "column {ci} overlaps previous column: left={:?}, prev_right={pr}",
+                    b.left()
+                );
+            }
+            prev_right = Some(f32::from(b.right()));
+            total_header_w += w;
+        }
+        assert!(
+            total_header_w > 360.0,
+            "5-column table must overflow horizontally inside 360px scroll container, got {total_header_w}px"
+        );
+
+        let hdr_row = vcx
+            .debug_bounds("narrow-tbl-th-row-0")
+            .expect("header row bounds");
+        let row0 = vcx
+            .debug_bounds("narrow-tbl-tr-0-0")
+            .expect("body row 0 bounds");
+        let row1 = vcx
+            .debug_bounds("narrow-tbl-tr-0-1")
+            .expect("body row 1 bounds");
+        assert!(
+            f32::from(hdr_row.bottom()) <= f32::from(row0.top()) + 0.5,
+            "header overlaps row 0: hdr_bottom={:?}, row0_top={:?}",
+            hdr_row.bottom(),
+            row0.top()
+        );
+        assert!(
+            f32::from(row0.bottom()) <= f32::from(row1.top()) + 0.5,
+            "row 0 overlaps row 1: row0_bottom={:?}, row1_top={:?}",
+            row0.bottom(),
+            row1.top()
         );
     }
 }
