@@ -1688,6 +1688,165 @@ pub fn apply_selection_highlight(
     out
 }
 
+/// Per-block tail alpha fade context threaded strictly during active streaming.
+/// Tracks a sequential rendered-byte cursor across segments within a single block so
+/// multi-paragraph / multi-row streaming blocks map smoothly without shifting settled text.
+#[derive(Clone)]
+pub struct TailFadeContext<'a> {
+    pub spans: &'a [(Range<usize>, f32)],
+    byte_cursor: Rc<Cell<usize>>,
+}
+
+impl<'a> TailFadeContext<'a> {
+    pub fn new(spans: &'a [(Range<usize>, f32)]) -> Self {
+        Self {
+            spans,
+            byte_cursor: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Reserve a segment inside this block's rendered byte space and return its local fades.
+    pub fn next_segment_spans(&self, text_len: usize) -> Vec<(Range<usize>, f32)> {
+        let base = self.byte_cursor.get();
+        self.byte_cursor.set(base + text_len);
+        let seg_end = base + text_len;
+        let mut local = Vec::new();
+        for (range, alpha) in self.spans {
+            let s = range.start.max(base);
+            let e = range.end.min(seg_end);
+            if s < e && *alpha < 0.999 {
+                local.push(((s - base)..(e - base), *alpha));
+            }
+        }
+        local
+    }
+}
+
+/// Split `runs` at active fade boundaries and multiply foreground (and pill background) alpha
+/// smoothly while preserving exact font, weight, color RGB, underline, strikethrough, and byte length.
+pub fn apply_tail_alpha_fade(
+    runs: &[TextRun],
+    text_len: usize,
+    fade_spans: &[(Range<usize>, f32)],
+) -> Vec<TextRun> {
+    if fade_spans.is_empty() || text_len == 0 || runs.is_empty() {
+        return runs.to_vec();
+    }
+    let mut out = Vec::with_capacity(runs.len() + fade_spans.len());
+    let mut cursor = 0usize;
+
+    for run in runs {
+        if run.len == 0 {
+            continue;
+        }
+        let run_start = cursor;
+        let run_end = (cursor + run.len).min(text_len);
+        cursor += run.len;
+
+        // Collect all split boundaries strictly inside `(run_start, run_end)`.
+        let mut cuts = Vec::new();
+        for (range, _) in fade_spans {
+            if range.start > run_start && range.start < run_end {
+                cuts.push(range.start);
+            }
+            if range.end > run_start && range.end < run_end {
+                cuts.push(range.end);
+            }
+        }
+        if cuts.is_empty() {
+            let alpha = fade_spans
+                .iter()
+                .rev()
+                .find(|(r, _)| r.start <= run_start && r.end >= run_end)
+                .map_or(1.0, |(_, a)| a.clamp(0.0, 1.0));
+            let mut piece = run.clone();
+            if alpha < 0.999 {
+                piece.color.a *= alpha;
+                if let Some(bg) = piece.background_color.as_mut() {
+                    bg.a *= alpha;
+                }
+            }
+            out.push(piece);
+            continue;
+        }
+
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut sub_start = run_start;
+        for cut in cuts.into_iter().chain(std::iter::once(run_end)) {
+            if cut <= sub_start {
+                continue;
+            }
+            let alpha = fade_spans
+                .iter()
+                .rev()
+                .find(|(r, _)| r.start <= sub_start && r.end > sub_start)
+                .map_or(1.0, |(_, a)| a.clamp(0.0, 1.0));
+            let mut piece = run.clone();
+            piece.len = cut - sub_start;
+            if alpha < 0.999 {
+                piece.color.a *= alpha;
+                if let Some(bg) = piece.background_color.as_mut() {
+                    bg.a *= alpha;
+                }
+            }
+            out.push(piece);
+            sub_start = cut;
+        }
+    }
+
+    out
+}
+
+/// Sum plain-text byte length across parsed `MdBlock`s matching the rendered text layout.
+pub fn estimate_rendered_block_byte_len(blocks: &[MdBlock]) -> usize {
+    fn sum_spans(spans: &[MdSpan]) -> usize {
+        spans
+            .iter()
+            .filter(|s| !s.text.is_empty())
+            .map(|s| {
+                if s.code {
+                    // Matches `\u{00A0}{text}\u{00A0}` (2 bytes each).
+                    s.text.len() + 4
+                } else {
+                    s.text.len()
+                }
+            })
+            .sum()
+    }
+    let mut total = 0usize;
+    for b in blocks {
+        match b {
+            MdBlock::Heading { spans, .. } | MdBlock::Paragraph(spans) => {
+                total += sum_spans(spans);
+            }
+            MdBlock::BlockQuote(inner) => {
+                total += estimate_rendered_block_byte_len(inner);
+            }
+            MdBlock::CodeBlock { code, .. } => {
+                total += code.len();
+            }
+            MdBlock::List { items, .. } => {
+                for item in items {
+                    total += estimate_rendered_block_byte_len(&item.blocks);
+                }
+            }
+            MdBlock::Table { headers, rows } => {
+                for h in headers {
+                    total += sum_spans(h);
+                }
+                for row in rows {
+                    for cell in row {
+                        total += sum_spans(cell);
+                    }
+                }
+            }
+            MdBlock::Rule => {}
+        }
+    }
+    total
+}
+
 /// Geometry and layout handle for one rendered selectable text segment.
 #[derive(Clone)]
 pub struct SelectableBlockGeometry {
@@ -1812,19 +1971,41 @@ impl SelectableText {
         runs: Vec<TextRun>,
         selection: Option<&SelectionContext>,
     ) -> Self {
+        Self::styled_faded(id, text, runs, selection, None)
+    }
+
+    /// Build a selectable text element applying optional per-run streaming tail alpha fades
+    /// before overlaying selection highlights (zero extra allocation when `tail_fade` is `None`).
+    pub fn styled_faded(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        runs: Vec<TextRun>,
+        selection: Option<&SelectionContext>,
+        tail_fade: Option<&TailFadeContext<'_>>,
+    ) -> Self {
         let raw_text: SharedString = text.into();
+        let faded_runs = if let Some(ctx) = tail_fade {
+            let local = ctx.next_segment_spans(raw_text.len());
+            if local.is_empty() {
+                runs
+            } else {
+                apply_tail_alpha_fade(&runs, raw_text.len(), &local)
+            }
+        } else {
+            runs
+        };
         let (final_runs, selection_meta, is_dragging) = if let Some(ctx) = selection {
             let base = ctx.next_base_offset(raw_text.len());
             let local = ctx.local_range(base, raw_text.len());
             let highlighted =
-                apply_selection_highlight(&runs, raw_text.len(), local, ctx.selection_bg);
+                apply_selection_highlight(&faded_runs, raw_text.len(), local, ctx.selection_bg);
             (
                 highlighted,
                 Some((ctx.item_ix, base, ctx.registry.clone())),
                 Some(ctx.is_dragging.clone()),
             )
         } else {
-            (runs, None, None)
+            (faded_runs, None, None)
         };
         Self {
             element_id: id.into(),
@@ -2165,6 +2346,7 @@ pub struct MarkdownRenderOptions<'a> {
     pub resolve_file_path: Option<&'a ResolveFileChipCallback>,
     pub on_open_file: Option<&'a OpenFileChipCallback>,
     pub selection: Option<&'a SelectionContext>,
+    pub tail_fade: Option<TailFadeContext<'a>>,
 }
 
 /// Render parsed Markdown blocks into a vertical GPUI element tree.
@@ -2199,6 +2381,7 @@ pub fn render_markdown_blocks_with_menu(
         resolve_file_path: None,
         on_open_file: None,
         selection: None,
+        tail_fade: None,
     };
     let mut code_counter = 0usize;
     let mut hl_cursor = 0usize;
@@ -2272,11 +2455,12 @@ fn render_inline_paragraph(
         return div()
             .w_full()
             .min_w_0()
-            .child(SelectableText::styled(
+            .child(SelectableText::styled_faded(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
                 runs,
                 opts.selection,
+                opts.tail_fade.as_ref(),
             ))
             .into_any_element();
     }
@@ -2397,11 +2581,12 @@ fn render_inline_paragraph(
         return div()
             .w_full()
             .min_w_0()
-            .child(SelectableText::styled(
+            .child(SelectableText::styled_faded(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
                 runs,
                 opts.selection,
+                opts.tail_fade.as_ref(),
             ))
             .into_any_element();
     }
@@ -2413,8 +2598,14 @@ fn render_inline_paragraph(
         .w_full()
         .min_w_0()
         .child(
-            SelectableText::styled(interactive_id, full, runs, opts.selection)
-                .with_clickable_ranges(clickable_ranges, paths, opener),
+            SelectableText::styled_faded(
+                interactive_id,
+                full,
+                runs,
+                opts.selection,
+                opts.tail_fade.as_ref(),
+            )
+            .with_clickable_ranges(clickable_ranges, paths, opener),
         )
         .into_any_element()
 }
@@ -2448,11 +2639,12 @@ fn render_block_slice(
                         .text_size(px(font_size))
                         .line_height(px(lh))
                         .text_color(theme.ink_bright)
-                        .child(SelectableText::styled(
+                        .child(SelectableText::styled_faded(
                             SharedString::from(format!("{scope_id}-h-{bi}")),
                             full,
                             runs,
                             opts.selection,
+                            opts.tail_fade.as_ref(),
                         )),
                 );
             }
@@ -2509,11 +2701,12 @@ fn render_block_slice(
                     .cloned()
                     .unwrap_or_else(|| compute_highlighted_code_runs(code, lang.as_deref(), theme));
                 *hl_cursor += 1;
-                let highlighted = SelectableText::styled(
+                let highlighted = SelectableText::styled_faded(
                     SharedString::from(format!("code-text-{block_key}")),
                     code.clone(),
                     code_runs,
                     opts.selection,
+                    opts.tail_fade.as_ref(),
                 );
 
                 let is_copied = opts.copied_key == Some(block_key.as_str());
@@ -2827,11 +3020,12 @@ fn render_block_slice(
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .child(SelectableText::styled(
+                                .child(SelectableText::styled_faded(
                                     SharedString::from(format!("{scope_id}-th-{bi}-{ci}")),
                                     full,
                                     runs,
                                     opts.selection,
+                                    opts.tail_fade.as_ref(),
                                 ))
                                 .into_any_element()
                         } else {
@@ -3181,6 +3375,7 @@ Hello **bold** *italic* ~~old~~ `code`!
                                     resolve_file_path: Some(&self.resolve_cb),
                                     on_open_file: Some(&self.open_cb),
                                     selection: None,
+                                    tail_fade: None,
                                 };
                                 let mut hl = 0usize;
                                 let mut cc = 0usize;
@@ -3381,6 +3576,7 @@ Hello **bold** *italic* ~~old~~ `code`!
                                     resolve_file_path: None,
                                     on_open_file: None,
                                     selection: None,
+                                    tail_fade: None,
                                 };
                                 let mut hl = 0usize;
                                 let mut cc = 0usize;

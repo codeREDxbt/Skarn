@@ -40,6 +40,7 @@ pub struct SidebarView {
     collapsed_groups: HashSet<String>,
     workspace_menu_open: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
+    animated_width_px: Option<f32>,
     last_observer_key: u64,
     last_theme_variant: crate::theme::ThemeVariant,
 }
@@ -86,9 +87,16 @@ impl SidebarView {
             collapsed_groups: HashSet::new(),
             workspace_menu_open: false,
             context_menu: None,
+            animated_width_px: None,
             last_observer_key: initial_observer_key,
             last_theme_variant: initial_theme_variant,
         }
+    }
+
+    /// Override outer rendered clip width during panel open/close spring animation
+    /// while keeping inner rail content at full `SIDEBAR_WIDTH_PX` (zero text reflow).
+    pub fn set_animated_width(&mut self, width_px: Option<f32>) {
+        self.animated_width_px = width_px.map(|w| w.clamp(0.0, SIDEBAR_WIDTH_PX));
     }
 
     fn open_session_context_menu(
@@ -1055,47 +1063,58 @@ impl Render for SidebarView {
             cx,
         );
 
-        let root = div()
-            .id("agents-sidebar-rail")
-            .w(px(SIDEBAR_WIDTH_PX))
-            .h_full()
+        let outer_w = self.animated_width_px.unwrap_or(SIDEBAR_WIDTH_PX);
+        let tab_header = div()
+            .h(px(34.0))
             .flex_shrink_0()
-            .bg(t.surface)
-            .border_r_1()
-            .border_color(t.grid_major)
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(t.grid_minor)
             .flex()
-            .flex_col()
-            .overflow_hidden()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            // Top segmented rail switcher: Sessions | Automations
-            .child(
-                div()
-                    .h(px(34.0))
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .border_b_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(sessions_tab_el)
-                    .child(automations_tab_el),
-            );
+            .items_center()
+            .gap(px(4.0))
+            .child(sessions_tab_el)
+            .child(automations_tab_el);
 
         if sidebar_tab == AgentsSidebarTab::Automations {
-            return root
+            return div()
+                .id("agents-sidebar-rail")
+                .w(px(outer_w))
+                .h_full()
+                .flex_shrink_0()
+                .bg(t.surface)
+                .border_r_1()
+                .border_color(t.grid_major)
+                .overflow_hidden()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.workflows_pane.clone()),
+                        .w(px(SIDEBAR_WIDTH_PX))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(tab_header)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(self.workflows_pane.clone()),
+                        )
+                        .when_some(radar, |el, r| el.child(self.render_active_radar(r, t, cx))),
                 )
-                .when_some(radar, |el, r| el.child(self.render_active_radar(r, t, cx)))
                 .into_any_element();
         }
 
-        root.child(self.render_workspace_switcher(t, cx))
+        let inner = div()
+            .w(px(SIDEBAR_WIDTH_PX))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_header)
+            .child(self.render_workspace_switcher(t, cx))
             .child(
                 div()
                     .flex_1()
@@ -1241,7 +1260,19 @@ impl Render for SidebarView {
                     ),
             )
             .when_some(radar, |el, r| el.child(self.render_active_radar(r, t, cx)))
-            .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
+            .when_some(self.context_menu.clone(), |el, menu| el.child(menu));
+
+        div()
+            .id("agents-sidebar-rail")
+            .w(px(outer_w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(t.surface)
+            .border_r_1()
+            .border_color(t.grid_major)
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(inner)
             .into_any_element()
     }
 }

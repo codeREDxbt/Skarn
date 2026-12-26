@@ -2,6 +2,7 @@
 
 pub mod context_menu;
 pub mod icons;
+pub mod motion;
 pub mod primitives;
 
 #[cfg(test)]

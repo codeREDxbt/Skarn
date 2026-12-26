@@ -322,7 +322,7 @@ pub enum AgentsSidebarTab {
 }
 
 /// Active tab inside the `AgentsWindow` right-side Inspector (`Agents` | `Tasks` | `Changes` | `Files` | `Terminal`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum InspectorTab {
     #[default]
     Agents,
@@ -3258,6 +3258,9 @@ pub struct RuntimeBridge {
     // Stage G6: Native GPUI auto-updater preferences & state
     pub check_updates_on_startup: bool,
     pub update_status: UpdateStatus,
+    pub frame_timing_hud_visible: bool,
+    pub frame_telemetry: Arc<crate::ui::motion::FrameTelemetry>,
+    pub live_sidebar_width_bits: std::sync::atomic::AtomicU32,
     pub window_focused: bool,
     pub toasts: ToastQueue,
     pub agents_sidebar_tab: AgentsSidebarTab,
@@ -3662,6 +3665,9 @@ impl RuntimeBridge {
             auto_open_task_list,
             check_updates_on_startup,
             update_status: initial_update_status,
+            frame_timing_hud_visible: false,
+            frame_telemetry: Arc::new(crate::ui::motion::FrameTelemetry::new()),
+            live_sidebar_width_bits: std::sync::atomic::AtomicU32::new(SIDEBAR_WIDTH_PX.to_bits()),
             window_focused: true,
             toasts: ToastQueue::new(),
             agents_sidebar_tab: AgentsSidebarTab::Sessions,
@@ -4898,6 +4904,7 @@ impl RuntimeBridge {
         }
         self.trust_banner_dismissed_for.hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
+        self.frame_timing_hud_visible.hash(&mut h);
         h.finish()
     }
 
@@ -7209,6 +7216,25 @@ impl RuntimeBridge {
         } else {
             self.open_command_palette(cx);
         }
+    }
+
+    pub fn toggle_frame_timing_hud(&mut self, cx: &mut Context<Self>) {
+        self.frame_timing_hud_visible = !self.frame_timing_hud_visible;
+        cx.notify();
+    }
+
+    pub fn live_sidebar_width_px(&self) -> f32 {
+        f32::from_bits(
+            self.live_sidebar_width_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_live_sidebar_width_px(&self, width_px: f32) {
+        self.live_sidebar_width_bits.store(
+            width_px.max(0.0).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub fn close_folder(&mut self, cx: &mut Context<Self>) {

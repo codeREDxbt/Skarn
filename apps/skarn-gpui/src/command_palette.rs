@@ -102,6 +102,7 @@ pub enum PaletteAction {
     OpenWorkflows,
     ToggleLiveBrowser,
     ToggleAgentDock,
+    ToggleFrameTimingHud,
     OpenPeerWindow,
     OpenSettings,
     SelectWorkflow(String),
@@ -419,6 +420,15 @@ pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<Pal
     });
     items.push(PaletteItem {
         category: PaletteCategory::Panel,
+        title: "Toggle Frame Timing HUD".into(),
+        subtitle: Some("Show rolling avg/p99 frame time vs 8.33ms (120 FPS) budget".into()),
+        shortcut: None,
+        active: bridge.frame_timing_hud_visible,
+        action: PaletteAction::ToggleFrameTimingHud,
+        priority: 75,
+    });
+    items.push(PaletteItem {
+        category: PaletteCategory::Panel,
         title: "Open Settings".into(),
         subtitle: Some("Providers, appearance, privacy & updates".into()),
         shortcut: Some("Ctrl+,"),
@@ -662,6 +672,7 @@ impl CommandPaletteModal {
                 }
                 PaletteAction::ToggleLiveBrowser => b.toggle_live_browser(cx),
                 PaletteAction::ToggleAgentDock => b.toggle_editor_right_dock(cx),
+                PaletteAction::ToggleFrameTimingHud => b.toggle_frame_timing_hud(cx),
                 PaletteAction::OpenPeerWindow => {}
                 PaletteAction::OpenSettings => b.open_settings(SettingsTab::Providers, cx),
                 PaletteAction::SelectWorkflow(run_id) => {
@@ -984,5 +995,82 @@ mod tests {
         assert!(exact > prefix);
         assert!(prefix > subseq);
         assert!(fuzzy_score("zzz", "Theme: Basalt Dark").is_none());
+    }
+
+    #[gpui::test]
+    async fn frame_timing_hud_toggles_cleanly_and_stays_hidden_by_default(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(600.0)),
+        };
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_command_palette_keybindings(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| CommandPaletteModal::new(bridge, false, None, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open command palette window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+
+        // Hidden by default.
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.frame_timing_hud_visible),
+            "frame timing HUD must default to hidden"
+        );
+
+        // Search and accept "Toggle Frame Timing HUD" -> enables HUD.
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_query_for_test("Toggle Frame Timing HUD", cx);
+                let items = m.filtered_items(cx);
+                assert!(
+                    items
+                        .iter()
+                        .any(|i| i.action == PaletteAction::ToggleFrameTimingHud),
+                    "command palette must list Toggle Frame Timing HUD"
+                );
+                m.accept_selected(window, cx);
+            });
+        });
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.frame_timing_hud_visible),
+            "accepting Toggle Frame Timing HUD must turn HUD on"
+        );
+
+        // Accept again -> turns HUD back off.
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_query_for_test("Toggle Frame Timing HUD", cx);
+                m.accept_selected(window, cx);
+            });
+        });
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.frame_timing_hud_visible),
+            "accepting Toggle Frame Timing HUD a second time must turn HUD off"
+        );
     }
 }
