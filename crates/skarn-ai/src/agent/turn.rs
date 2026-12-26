@@ -1087,6 +1087,60 @@ fn emit_plan_changes(
 // The loop
 // ---------------------------------------------------------------------------
 
+/// Ensure every `Role::Assistant` message declaring `tool_calls` is
+/// immediately followed by matching `Role::Tool` results for all declared call
+/// IDs, dropping any incomplete `assistant(tool_calls)` batch (and its partial
+/// results) as well as any orphaned or duplicate `Role::Tool` messages.
+///
+/// Keeps OpenAI-compatible, Anthropic, and Gemini message serialization valid
+/// across iteration caps, mid-flight cancellations, and resumed transcripts.
+pub fn sanitize_tool_call_pairs(messages: &mut Vec<ChatMessage>) {
+    let original = std::mem::take(messages);
+    messages.reserve(original.len());
+    let mut i = 0;
+    while i < original.len() {
+        let msg = &original[i];
+        if msg.role == crate::types::Role::Tool {
+            // Stray Tool result with no owning Assistant(tool_calls).
+            i += 1;
+            continue;
+        }
+        if msg.role == crate::types::Role::Assistant {
+            if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                let declared: std::collections::HashSet<&str> =
+                    calls.iter().map(|c| c.id.as_str()).collect();
+                let mut j = i + 1;
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                while j < original.len() && original[j].role == crate::types::Role::Tool {
+                    if let Some(id) = original[j].tool_call_id.as_deref() {
+                        if declared.contains(id) {
+                            seen.insert(id);
+                        }
+                    }
+                    j += 1;
+                }
+                let all_answered = calls.iter().all(|c| seen.contains(c.id.as_str()));
+                if all_answered {
+                    messages.push(original[i].clone());
+                    let mut emitted: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for tool_msg in &original[i + 1..j] {
+                        if let Some(id) = tool_msg.tool_call_id.as_deref() {
+                            if declared.contains(id) && emitted.insert(id) {
+                                messages.push(tool_msg.clone());
+                            }
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        messages.push(original[i].clone());
+        i += 1;
+    }
+}
+
 /// Run one agent turn to its end (answer, cap, or user stop) and return
 /// the report. Also emits the full [`AgentEvent`] stream on `events` and
 /// ends with [`AgentEvent::TurnDone`].
@@ -1773,6 +1827,9 @@ where
     }
 
     // --- the report --------------------------------------------------------
+    // Never return an orphaned/in-flight `tool_call` without its matching
+    // `tool_result` (strict provider wire invariant across early exits).
+    sanitize_tool_call_pairs(&mut conversation);
     if let Some(manifest) = tools.commit_turn_checkpoint() {
         let _ = emit(&events, AgentEvent::TurnCheckpointRecorded(manifest));
     }
@@ -4286,5 +4343,146 @@ mod tests {
         assert_eq!(report.final_message, "Round 2 visible final answer.");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn iteration_cap_preserves_completed_tool_pairs_without_orphans() {
+        let (chat, requests) = ScriptedChat::new(vec![
+            tool_round(
+                &[("c1", "read_file", r#"{"path":"CHANGELOG.md"}"#)],
+                "Checking changelog.",
+                0.01,
+            ),
+            tool_round(
+                &[
+                    ("c2", "read_file", r#"{"path":"README.md"}"#),
+                    ("c3", "read_file", r#"{"path":"Cargo.toml"}"#),
+                ],
+                "Checking readme and manifest.",
+                0.01,
+            ),
+        ]);
+        let (runner, _) = MockRunner::new(vec![
+            ("c1", ready_result("c1", "changelog v0.1.1")),
+            ("c2", ready_result("c2", "readme content")),
+            ("c3", ready_result("c3", "manifest content")),
+        ]);
+        let mut turn_caps = caps();
+        turn_caps.max_tool_iterations = 2;
+        let input = TurnInput::new(model(), conversation())
+            .with_manifest(manifest())
+            .with_caps(turn_caps);
+
+        let (report, _rx) = run_turn(chat, runner, input).await;
+        assert_eq!(report.end, TurnEnd::IterationCap { limit: 2 });
+
+        // Validate strict wire pairing: every assistant tool_call ID has a matching Role::Tool.
+        let mut tool_call_ids = Vec::new();
+        let mut tool_result_ids = Vec::new();
+        for msg in &report.conversation {
+            if let Some(calls) = &msg.tool_calls {
+                for call in calls {
+                    tool_call_ids.push(call.id.clone());
+                }
+            }
+            if msg.role == Role::Tool {
+                tool_result_ids.push(msg.tool_call_id.clone().expect("tool_call_id"));
+            }
+        }
+        assert_eq!(tool_call_ids, vec!["c1", "c2", "c3"]);
+        assert_eq!(tool_result_ids, vec!["c1", "c2", "c3"]);
+        assert!(report
+            .conversation
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content == "changelog v0.1.1"));
+        assert!(report
+            .conversation
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content == "readme content"));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // Follow-up `continue` turn receives exact Turn 1 tool outputs in valid wire order.
+        let mut next_conv = report.conversation.clone();
+        next_conv.push(ChatMessage::user("continue"));
+        let (chat2, requests2) = ScriptedChat::new(vec![answer_round("Resumed cleanly.", 0.01)]);
+        let (runner2, _) = MockRunner::new(Vec::<(String, MockTool)>::new());
+        let input2 = TurnInput::new(model(), next_conv).with_manifest(manifest());
+        let (report2, _) = run_turn(chat2, runner2, input2).await;
+        assert_eq!(report2.end, TurnEnd::Completed);
+        let sent = &requests2.lock().unwrap()[0].messages;
+        assert!(sent
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c1") && m.content == "changelog v0.1.1"));
+        assert!(sent
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c2") && m.content == "readme content"));
+        assert_eq!(sent.last().unwrap().role, Role::User);
+        assert_eq!(sent.last().unwrap().content, "continue");
+    }
+
+    #[tokio::test]
+    async fn mid_flight_cancel_drops_orphaned_tool_call_and_keeps_prior_rounds() {
+        let (chat, _) = ScriptedChat::new(vec![
+            tool_round(
+                &[("c1", "read_file", r#"{"path":"a.rs"}"#)],
+                "Reading a.rs.",
+                0.01,
+            ),
+            tool_round(
+                &[("c2", "bash", r#"{"command":"sleep 60"}"#)],
+                "Running slow command.",
+                0.01,
+            ),
+        ]);
+        let (runner, _) = MockRunner::new(vec![
+            ("c1", ready_result("c1", "fn a() {}")),
+            (
+                "c2",
+                MockTool::Slow {
+                    card: ApprovalCard::Command {
+                        command: "sleep 60".into(),
+                    },
+                    approved: ToolResult::success("c2", "finished"),
+                },
+            ),
+        ]);
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let mut recorder = Recorder::new(events_rx);
+        let (decision_tx, decision_rx) = mpsc::unbounded_channel::<TurnDecision>();
+        let input = TurnInput::new(model(), conversation()).with_manifest(manifest());
+        let task = tokio::spawn(run_agent_turn(input, chat, runner, events_tx, decision_rx));
+
+        let approval_id = recorder.wait_for_approval().await;
+        decision_tx
+            .send((approval_id, AgentDecision::Approve))
+            .unwrap();
+        recorder.wait_for_running_tool().await;
+        decision_tx
+            .send((Uuid::nil(), AgentDecision::Stop))
+            .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("stop ends turn")
+            .expect("turn joins");
+        assert_eq!(report.end, TurnEnd::StoppedByUser);
+
+        // Prior completed round (c1) is preserved; in-flight c2 is NOT orphaned.
+        let mut sanitized_check = report.conversation.clone();
+        sanitize_tool_call_pairs(&mut sanitized_check);
+        assert_eq!(sanitized_check, report.conversation);
+        assert!(report
+            .conversation
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c1") && m.content == "fn a() {}"));
+        assert!(!report.conversation.iter().any(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|c| c.id == "c2"))
+        }));
+        assert!(!report
+            .conversation
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c2")));
     }
 }

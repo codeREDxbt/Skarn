@@ -1314,6 +1314,22 @@ pub fn split_thinking_blocks_for_turn(content: &str, is_streaming: bool) -> (Str
     (collected, rest.to_string())
 }
 
+/// Returns `true` when streaming visible text after `<think>` or a tool call
+/// is plausibly short transitional pre-tool narration rather than a substantial
+/// multi-block final answer. Keeping it inside the live work well prevents
+/// `live-thinking-tail-well` from collapsing and flashing transient prose
+/// before the next tool call or reasoning delta.
+pub(crate) fn is_transient_pre_tool_narration(visible_prose: &str) -> bool {
+    let trimmed = visible_prose.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("\n\n") || trimmed.contains("```") || trimmed.starts_with('#') {
+        return false;
+    }
+    trimmed.chars().count() <= 280 && trimmed.lines().count() <= 3
+}
+
 fn is_finalizing_or_non_mutating_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -2063,7 +2079,19 @@ pub fn build_transcript_items_with_timings(
                             && (has_later_tool
                                 || has_later_msg
                                 || completed_msg_id.as_deref() != Some(mid.as_str()));
-                        let is_interim = has_later_tool || has_later_msg || superseded_by_durable;
+                        // While a thinking or tool-calling turn is actively streaming,
+                        // keep transitional prose inside the live work stream instead of
+                        // flashing it as temporary final white body prose and collapsing
+                        // the thinking well before the next tool call or reasoning delta.
+                        // On turn end (`!is_streaming`), the Final-Answer Invariant below
+                        // promotes the last message cleanly to top-level prose.
+                        let is_tool_or_thinking_stream = is_streaming
+                            && (!combined_thought.trim().is_empty() || !tools.is_empty())
+                            && is_transient_pre_tool_narration(trimmed_prose);
+                        let is_interim = has_later_tool
+                            || has_later_msg
+                            || superseded_by_durable
+                            || is_tool_or_thinking_stream;
                         if is_interim {
                             interim_narrations.push(trimmed_prose.to_string());
                             timeline_steps

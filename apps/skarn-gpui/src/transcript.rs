@@ -666,7 +666,10 @@ impl TranscriptView {
             }
             TranscriptItem::AssistantWork { work, .. } => {
                 if work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty() {
-                    let lines = Self::live_thinking_tail_lines(&work.thought);
+                    let lines: Vec<String> = Self::live_thinking_tail_entries(work)
+                        .into_iter()
+                        .map(|(_, text)| text)
+                        .collect();
                     (!lines.is_empty()).then(|| lines.join("\n"))
                 } else if !work.steps.is_empty() {
                     Some(work.steps.join("\n"))
@@ -1386,10 +1389,18 @@ impl TranscriptView {
         })?;
 
         let (thought, visible, elapsed_s) = patched;
-        let has_visible_prose = !visible.is_empty();
+        let is_thinking_turn = !thought.trim().is_empty();
+        let hold_narration_in_well = is_thinking_turn
+            && (visible.is_empty()
+                || crate::runtime_bridge::is_transient_pre_tool_narration(&visible));
+        // Keep short transitional pre-tool narration inside the live work stream
+        // while `is_streaming` is true so `live-thinking-tail-well` never collapses
+        // and flashes transient prose before the next tool call / reasoning delta.
+        // Multi-block responses (paragraphs, headings, code fences) still stream live.
+        let has_visible_prose = !hold_narration_in_well && !visible.is_empty();
 
         // Transition from no work header to `<think>` reasoning needs a rebuild once.
-        if !thought.trim().is_empty() && work_idx.is_none() {
+        if hold_narration_in_well && work_idx.is_none() {
             return None;
         }
         // Transition out of live thinking (`ExpandedSteps` / `Collapsed`) into visible prose
@@ -1417,12 +1428,36 @@ impl TranscriptView {
                 self.cached_items.get_mut(wi)
             {
                 let trimmed_thought = thought.trim();
-                if !trimmed_thought.is_empty() && w.thought != trimmed_thought {
-                    w.thought = trimmed_thought.to_string();
-                    w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
-                    w.timeline_steps = w.steps.iter().cloned().map(WorkStep::Reasoning).collect();
+                let trimmed_narration = if hold_narration_in_well {
+                    visible.trim()
+                } else {
+                    ""
+                };
+                let thought_changed = !trimmed_thought.is_empty() && w.thought != trimmed_thought;
+                let next_narration = (!trimmed_narration.is_empty()).then_some(trimmed_narration);
+                let narration_changed = hold_narration_in_well
+                    && w.latest_interim_narration.as_deref() != next_narration;
+                if thought_changed || narration_changed {
+                    if !trimmed_thought.is_empty() {
+                        w.thought = trimmed_thought.to_string();
+                        w.steps = crate::runtime_bridge::extract_reasoning_steps(&w.thought);
+                    }
+                    let mut next_timeline: Vec<WorkStep> =
+                        w.steps.iter().cloned().map(WorkStep::Reasoning).collect();
+                    if let Some(narr) = next_narration {
+                        let narr_str = narr.to_string();
+                        w.interim_narrations = vec![narr_str.clone()];
+                        w.latest_interim_narration = Some(narr_str.clone());
+                        next_timeline.push(WorkStep::InterimNarration(narr_str));
+                    } else if hold_narration_in_well {
+                        w.interim_narrations.clear();
+                        w.latest_interim_narration = None;
+                    }
+                    w.timeline_steps = next_timeline;
                     w.active_tool_label = Some("thinking".to_string());
-                    updated_steps = Some(w.steps.clone());
+                    if thought_changed {
+                        updated_steps = Some(w.steps.clone());
+                    }
                     work_content_changed = true;
                 }
                 if w.has_visible_prose != has_visible_prose {
@@ -1506,6 +1541,10 @@ impl TranscriptView {
         }
 
         // 2. Surgically update/append `AssistantBlock`s (prefix blocks stay completely immutable!).
+        // During an active thinking turn, short transitional text stays inside the work well.
+        if hold_narration_in_well {
+            return Some(any_visual_change);
+        }
         let raw_blocks = if visible.is_empty() {
             Vec::new()
         } else {
@@ -2290,16 +2329,73 @@ impl TranscriptView {
         lines
     }
 
-    /// Render a non-scrolling live tail well while thinking tokens arrive before visible prose.
+    /// Tail reasoning and transitional narration entries for the live well.
+    /// Returns `(is_narration, text)` pairs capped to the trailing 8 lines /
+    /// ~480 chars so the well stays compact, non-scrolling, and strictly
+    /// non-collapsing across pre-tool narration and reasoning boundaries.
+    fn live_thinking_tail_entries(work: &TurnWorkSummaryData) -> Vec<(bool, String)> {
+        let mut entries: Vec<(bool, String)> = work
+            .timeline_steps
+            .iter()
+            .filter_map(|step| match step {
+                WorkStep::Reasoning(s) if !s.trim().is_empty() => Some((false, s.clone())),
+                WorkStep::InterimNarration(s) if !s.trim().is_empty() => Some((true, s.clone())),
+                _ => None,
+            })
+            .collect();
+        if entries.is_empty() {
+            entries = Self::live_thinking_tail_lines(&work.thought)
+                .into_iter()
+                .map(|line| (false, line))
+                .collect();
+        }
+        const MAX_LINES: usize = 8;
+        if entries.len() > MAX_LINES {
+            entries = entries.split_off(entries.len() - MAX_LINES);
+        }
+        const MAX_CHARS: usize = 480;
+        let total_chars: usize = entries.iter().map(|(_, l)| l.chars().count()).sum();
+        if total_chars > MAX_CHARS {
+            let mut keep: Vec<(bool, String)> = Vec::new();
+            let mut used = 0usize;
+            for (is_narration, line) in entries.into_iter().rev() {
+                let c = line.chars().count();
+                if used + c <= MAX_CHARS {
+                    used += c;
+                    keep.push((is_narration, line));
+                } else {
+                    let rem = MAX_CHARS.saturating_sub(used);
+                    if rem > 20 {
+                        let tail: String = line
+                            .chars()
+                            .rev()
+                            .take(rem)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        keep.push((is_narration, format!("…{tail}")));
+                    }
+                    break;
+                }
+            }
+            keep.reverse();
+            entries = keep;
+        }
+        entries
+    }
+
+    /// Render a non-scrolling live tail well while thinking tokens and
+    /// intermediate tool-loop narration arrive before the turn finishes.
     /// Zero `overflow_y_scroll()` so GPUI never collapses the box to 0px inside `list()` and
     /// mousewheel events flow straight to the outer transcript list.
     fn render_live_thinking_tail(
         &self,
-        raw_thought: &str,
+        work: &TurnWorkSummaryData,
         selection: Option<&SelectionContext>,
         t: StudioTheme,
     ) -> AnyElement {
-        let lines = Self::live_thinking_tail_lines(raw_thought);
+        let lines = Self::live_thinking_tail_entries(work);
         div()
             .id("live-thinking-tail-well")
             .debug_selector(|| "live-thinking-tail-well".to_string())
@@ -2314,25 +2410,35 @@ impl TranscriptView {
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .children(lines.into_iter().enumerate().map(|(li, line)| {
-                div()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
-                    .text_color(t.ink_secondary)
-                    .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
-                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
-                        SharedString::from(format!("live-think-line-{li}")),
-                        line,
-                        FONT_UI,
-                        FontWeight::NORMAL,
-                        t.ink_secondary,
-                        selection,
-                    )))
-            }))
+            .children(
+                lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(li, (is_narration, line))| {
+                        let (glyph, glyph_color) = if is_narration {
+                            ("›", t.pyrite.alpha(0.75))
+                        } else {
+                            ("•", t.pyrite)
+                        };
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(t.ink_secondary)
+                            .child(div().flex_shrink_0().text_color(glyph_color).child(glyph))
+                            .child(div().flex_1().min_w_0().child(SelectableText::plain(
+                                SharedString::from(format!("live-think-line-{li}")),
+                                line,
+                                FONT_UI,
+                                FontWeight::NORMAL,
+                                t.ink_secondary,
+                                selection,
+                            )))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -2511,7 +2617,7 @@ impl TranscriptView {
             );
             return match live_mode {
                 LiveThinkingMode::CompactTail => {
-                    let live_tail = self.render_live_thinking_tail(&work.thought, selection, t);
+                    let live_tail = self.render_live_thinking_tail(work, selection, t);
                     div()
                         .w_full()
                         .flex()
@@ -7537,5 +7643,361 @@ Final paragraph start";
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn pre_tool_narration_keeps_compact_tail_well_stable_without_prose_flash(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{
+            AgentStateDto, AgentTurnDoneDto, EventEnvelope, FrontendEvent, ToolCallStartedDto,
+            ToolResultDto,
+        };
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_narr_stable").expect("sid");
+        let req = RequestId::new("req_narr_stable").expect("req");
+        let turn = TurnId::new("t_narr_stable").expect("turn");
+        let msg1 = MessageId::new("m_narr_1").expect("msg1");
+        let msg2 = MessageId::new("m_narr_2").expect("msg2");
+        let core_id = runtime.core_instance_id();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Pre-tool narration stability".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_narr").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Check run_rg_source".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+        };
+
+        let make_delta =
+            |ev_seq: u64, msg: &MessageId, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+                envelope: EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    core_instance_id: core_id.clone(),
+                    workspace_id: None,
+                    session_id: Some(sid.clone()),
+                    request_id: Some(req.clone()),
+                    sequence: ev_seq,
+                    payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                        request_id: req.clone(),
+                        session_id: sid.clone(),
+                        turn_id: turn.clone(),
+                        message_id: msg.clone(),
+                        sequence: delta_seq,
+                        text: text.to_string(),
+                    }),
+                },
+            };
+
+        let sid_for_open = sid.clone();
+        let bridge_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(900.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_for_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_sink.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open narration window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+
+        let flush_and_draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.background_executor.advance_clock(Duration::from_millis(
+                crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+            ));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Initial reasoning in CompactTail mode.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        1,
+                        &msg1,
+                        1,
+                        "<think>Locating search helper.\nInspecting arguments.</think>",
+                    )],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        flush_and_draw(&mut vcx);
+        let well_h_1 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("well mounted during initial reasoning")
+            .size
+            .height;
+        assert!(well_h_1 > px(24.0));
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                    .count(),
+                0
+            );
+        });
+
+        // 2. Transitional pre-tool narration arrives BEFORE ToolCallStarted.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        2,
+                        &msg1,
+                        2,
+                        "Now let me check the run_rg_source function.",
+                    )],
+                    cx,
+                );
+            });
+        });
+        flush_and_draw(&mut vcx);
+        let well_h_2 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("well MUST remain mounted during pre-tool narration")
+            .size
+            .height;
+        assert!(
+            well_h_2 >= well_h_1,
+            "well height must NOT collapse on pre-tool narration ({well_h_1:?} -> {well_h_2:?})"
+        );
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                    .count(),
+                0,
+                "pre-tool narration must NOT flash as an AssistantBlock"
+            );
+        });
+
+        // 3. Tool call starts and completes.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![
+                        RuntimeEvent::Protocol {
+                            envelope: EventEnvelope {
+                                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                                core_instance_id: core_id.clone(),
+                                workspace_id: None,
+                                session_id: Some(sid.clone()),
+                                request_id: Some(req.clone()),
+                                sequence: 3,
+                                payload: FrontendEvent::ToolCallStarted(ToolCallStartedDto {
+                                    request_id: req.clone(),
+                                    session_id: sid.clone(),
+                                    turn_id: turn.clone(),
+                                    call_id: "c1".into(),
+                                    tool_name: "search_files".into(),
+                                    args_json: r#"{"pattern":"run_rg_source"}"#.into(),
+                                }),
+                            },
+                        },
+                        RuntimeEvent::Protocol {
+                            envelope: EventEnvelope {
+                                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                                core_instance_id: core_id.clone(),
+                                workspace_id: None,
+                                session_id: Some(sid.clone()),
+                                request_id: Some(req.clone()),
+                                sequence: 4,
+                                payload: FrontendEvent::ToolResult(ToolResultDto {
+                                    request_id: req.clone(),
+                                    session_id: sid.clone(),
+                                    turn_id: turn.clone(),
+                                    call_id: "c1".into(),
+                                    result_summary: "found at line 42".into(),
+                                    is_err: false,
+                                    policy_blocked: false,
+                                }),
+                            },
+                        },
+                    ],
+                    cx,
+                );
+            });
+        });
+        flush_and_draw(&mut vcx);
+        let well_h_3 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("well MUST remain mounted across tool call boundary")
+            .size
+            .height;
+        assert!(
+            well_h_3 >= well_h_2,
+            "well height must remain stable across tool call ({well_h_2:?} -> {well_h_3:?})"
+        );
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                    .count(),
+                0
+            );
+        });
+
+        // 4. Next round's reasoning resumes: still zero collapse/bounce and zero vanished blocks.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(
+                        5,
+                        &msg2,
+                        1,
+                        "<think>Reviewing match at line 42.</think>",
+                    )],
+                    cx,
+                );
+            });
+        });
+        flush_and_draw(&mut vcx);
+        let well_h_4 = vcx
+            .debug_bounds("live-thinking-tail-well")
+            .expect("well MUST remain mounted when reasoning resumes")
+            .size
+            .height;
+        assert!(
+            well_h_4 >= well_h_3,
+            "well height must NOT bounce when reasoning resumes ({well_h_3:?} -> {well_h_4:?})"
+        );
+        root.read_with(&vcx, |view, _| {
+            assert_eq!(
+                view.cached_items
+                    .iter()
+                    .filter(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                    .count(),
+                0
+            );
+        });
+
+        // 5. Final answer streams and turn completes -> promotes cleanly to AssistantBlock.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![make_delta(6, &msg2, 2, "Found `run_rg_source` at line 42.")],
+                    cx,
+                );
+            });
+        });
+        flush_and_draw(&mut vcx);
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                if let Some(s) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    s.timeline.push(AgentTimelineEntryDto {
+                        sequence: 7,
+                        event: AgentTimelineEventDto::AgentTurnDone(AgentTurnDoneDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: turn.clone(),
+                            total_tokens: 120,
+                            cost_usd: 0.01,
+                            num_tools: 1,
+                            approved: 0,
+                            denied: 0,
+                            completed: true,
+                            end_message: "agent turn complete".into(),
+                            model_id: Some("test/model".into()),
+                            error: None,
+                            context_usage: None,
+                        }),
+                    });
+                    s.active_request_id = None;
+                    s.active_turn_id = None;
+                    if let Some(st) = s.state.as_mut() {
+                        st.state = skarn_protocol::AgentPhase::Done;
+                    }
+                }
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        flush_and_draw(&mut vcx);
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        root.read_with(&vcx, |view, _| {
+            let final_blocks: Vec<&str> = view
+                .cached_items
+                .iter()
+                .filter_map(|it| match it {
+                    TranscriptItem::AssistantBlock { raw_markdown, .. } => {
+                        Some(raw_markdown.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(final_blocks, vec!["Found `run_rg_source` at line 42."]);
+        });
     }
 }
