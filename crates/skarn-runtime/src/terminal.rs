@@ -1480,6 +1480,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(windows)]
     fn wait_for_output(
         events: &Mutex<Vec<FrontendEvent>>,
         needle: &str,
@@ -1642,6 +1643,7 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
     fn ps_literal(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "''"))
     }
