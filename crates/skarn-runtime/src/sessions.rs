@@ -782,6 +782,8 @@ struct ChatSession {
     handoff_bridge_after_len: usize,
     /// Latest provider token usage observed on the session's most recent turn.
     latest_usage: Option<skarn_ai::LatestRoundUsage>,
+    /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
+    title_is_custom: bool,
     /// Update 5: mid-flight steering notes queued while an agent turn is active.
     /// Drained cleanly before the agent's next LLM/tool round via `SteeringChatStream`.
     steering_queue: Arc<Mutex<Vec<QueuedSteeringNote>>>,
@@ -892,6 +894,7 @@ impl ChatSession {
             handoff_bridge_summary: None,
             handoff_bridge_after_len: 0,
             latest_usage: None,
+            title_is_custom: false,
             steering_queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -2029,6 +2032,7 @@ impl SessionEngine {
                     reasoning_effort: summary.reasoning_effort,
                     project_path: summary.project_path,
                     project_name: summary.project_name,
+                    title_is_custom: summary.title_is_custom,
                 })
             })
             .collect()
@@ -2678,6 +2682,7 @@ impl SessionEngine {
         session.project_name = loaded.state.project_name.clone();
         session.handoff_events = loaded.state.handoff_events.clone();
         session.latest_usage = loaded.state.latest_usage;
+        session.title_is_custom = loaded.state.title_is_custom;
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -2702,6 +2707,18 @@ impl SessionEngine {
             &loaded.transcript.entries,
         );
         session.durable_entries = session.messages.len();
+        if !session.title_is_custom && should_auto_retitle(&session.title, false) {
+            if let Some(first_user) = session
+                .messages
+                .iter()
+                .find(|m| m.role == MessageRole::User && !m.text.trim().is_empty())
+            {
+                let derived = derive_session_title(&first_user.text);
+                if !derived.is_empty() && !is_placeholder_session_title(&derived) {
+                    session.title = derived;
+                }
+            }
+        }
         let mut msg_count_seen = 0usize;
         for entry in &loaded.transcript.entries {
             match entry {
@@ -3857,6 +3874,7 @@ impl SessionEngine {
                         session,
                         rules_chars,
                     )),
+                    title_is_custom: session.title_is_custom,
                 }
             })
             .collect()
@@ -3926,6 +3944,7 @@ impl SessionEngine {
                     .ok_or_else(|| unknown_session(session_id))?
             };
             state.title = title.to_owned();
+            state.title_is_custom = true;
             state.updated_at = now;
             store
                 .save_state(&state)
@@ -3935,6 +3954,7 @@ impl SessionEngine {
         }
         if let Some(session) = inner.sessions.get_mut(session_id) {
             session.title = title.to_owned();
+            session.title_is_custom = true;
             session.updated_at = now;
         }
         let keys = self
@@ -4589,10 +4609,10 @@ impl SessionEngine {
                 preview_data_url: img.to_data_url(),
             })
             .collect();
-        let prior_title = inner
+        let prior_title_state = inner
             .sessions
             .get(&payload.session_id)
-            .map(|s| s.title.clone());
+            .map(|s| (s.title.clone(), s.title_is_custom));
         let session = begin_turn(
             &mut inner,
             &request_id,
@@ -4602,11 +4622,14 @@ impl SessionEngine {
             message_images,
             resolved_mentions.badges,
         )?;
-        let auto_renamed_state = if prior_title
-            .as_deref()
-            .is_some_and(is_placeholder_session_title)
-            && !is_placeholder_session_title(&session.title)
-        {
+        let auto_renamed_state = if prior_title_state
+            .as_ref()
+            .is_some_and(|(title, is_custom)| {
+                !is_custom
+                    && should_auto_retitle(title, false)
+                    && session.title != *title
+                    && !is_placeholder_session_title(&session.title)
+            }) {
             Some((
                 session.title.clone(),
                 session.updated_at,
@@ -7984,7 +8007,10 @@ fn begin_turn<'a>(
         .sessions
         .entry(session_id.clone())
         .or_insert_with(|| ChatSession::new(title_from(user_text), now));
-    if session.messages.is_empty() && is_placeholder_session_title(&session.title) {
+    if !session.title_is_custom
+        && session.messages.is_empty()
+        && should_auto_retitle(&session.title, false)
+    {
         let derived = derive_session_title(user_text);
         if !derived.is_empty() {
             session.title = derived;
@@ -8150,22 +8176,298 @@ pub fn is_placeholder_session_title(title: &str) -> bool {
         )
 }
 
-/// Deterministically derive a concise 4-6 word session title from the first user prompt,
-/// stripping leading conversational boilerplate while preserving code identifiers and paths.
+/// Returns `true` when a session title should be automatically replaced by a derived title.
+/// Manual user renames (`title_is_custom == true`) are NEVER overwritten.
+pub fn should_auto_retitle(title: &str, title_is_custom: bool) -> bool {
+    if title_is_custom {
+        return false;
+    }
+    if is_placeholder_session_title(title) {
+        return true;
+    }
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const RAW_NOISE_PREFIXES: &[&str] = &[
+        "do not ",
+        "don't ",
+        "branch:",
+        "branch ",
+        "goal:",
+        "context:",
+        "note:",
+        "important:",
+        "reminder:",
+        "constraint:",
+        "rules:",
+        "```",
+        "~~~",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "hey skarn",
+        "hi skarn",
+        "hello skarn",
+    ];
+    if RAW_NOISE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if trimmed.starts_with('/') && trimmed.contains(' ') {
+        return true;
+    }
+    if trimmed.contains("```") || trimmed.contains("~~~") {
+        return true;
+    }
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return true;
+    }
+    trimmed.split_whitespace().count() > 7 || trimmed.chars().count() > 60
+}
+
+fn is_directive_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("do not edit")
+        || lower.starts_with("don't edit")
+        || lower.starts_with("do not modify")
+        || lower.starts_with("don't modify")
+        || lower.starts_with("do not touch")
+        || lower.starts_with("don't touch")
+        || lower.starts_with("do not commit")
+        || lower.starts_with("don't commit")
+        || lower.starts_with("do not push")
+        || lower.starts_with("don't push")
+        || lower.starts_with("do not create")
+        || lower.starts_with("branch:")
+        || lower.starts_with("worktree:")
+        || lower.starts_with("rules:")
+        || lower.starts_with("constraints:")
+        || lower.starts_with("design rules:")
+        || lower.starts_with("note:")
+        || lower.starts_with("important:")
+}
+
+fn strip_leading_directive_clause(line: &str) -> String {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const CLAUSE_PREFIXES: &[&str] = &[
+        "do not edit ",
+        "don't edit ",
+        "do not modify ",
+        "don't modify ",
+        "do not touch ",
+        "don't touch ",
+        "do not commit ",
+        "don't commit ",
+        "do not push ",
+        "don't push ",
+        "branch:",
+        "worktree:",
+        "goal:",
+        "task:",
+        "objective:",
+        "context:",
+        "important:",
+        "note:",
+        "reminder:",
+    ];
+    for prefix in CLAUSE_PREFIXES {
+        if lower.starts_with(prefix) {
+            if matches!(*prefix, "goal:" | "task:" | "objective:") {
+                return trimmed[prefix.len()..].trim().to_string();
+            }
+            // If a sentence delimiter follows the directive, keep the actionable remainder.
+            if let Some(pos) = trimmed
+                .find(". ")
+                .or_else(|| trimmed.find("; "))
+                .or_else(|| trimmed.find(" — "))
+                .or_else(|| trimmed.find(" - "))
+            {
+                let sep_len = if trimmed[pos..].starts_with(" — ") {
+                    " — ".len()
+                } else if trimmed[pos..].starts_with(" - ") {
+                    " - ".len()
+                } else {
+                    2
+                };
+                let rest = trimmed[pos + sep_len..].trim();
+                if !rest.is_empty() {
+                    return rest.to_string();
+                }
+            }
+            return trimmed[prefix.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_path_like_token(tok: &str) -> bool {
+    if tok.contains('/') || tok.contains('\\') {
+        return true;
+    }
+    // Windows drive prefix (`C:` / `E:`)
+    if tok.len() >= 2 && tok.as_bytes()[1] == b':' && tok.as_bytes()[0].is_ascii_alphabetic() {
+        return true;
+    }
+    false
+}
+
+fn is_code_filename_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with('v') && lower[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return false;
+    }
+    const EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".json", ".jsonl", ".toml", ".md", ".css", ".html",
+        ".yml", ".yaml", ".sh", ".ps1", ".mjs", ".py", ".go", ".sql", ".iss",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn title_case_word(word: &str, is_first: bool) -> String {
+    let lower = word.to_ascii_lowercase();
+    if !is_first
+        && matches!(
+            lower.as_str(),
+            "a" | "an"
+                | "and"
+                | "as"
+                | "at"
+                | "by"
+                | "for"
+                | "from"
+                | "in"
+                | "of"
+                | "on"
+                | "or"
+                | "the"
+                | "to"
+                | "with"
+                | "vs"
+        )
+    {
+        return lower;
+    }
+    // Preserve code identifiers, filenames, and paths verbatim.
+    if word.contains('_') || word.contains('/') || word.contains('\\') || word.contains('.') {
+        // Keep hyphenated version prefixes like `pre-v0.2` crisp (`Pre-v0.2`).
+        if word.contains('-') {
+            let mut parts = word.split('-');
+            if let Some(head) = parts.next() {
+                let tail: Vec<&str> = parts.collect();
+                if tail.iter().all(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl.starts_with('v')
+                        && tl.len() > 1
+                        && tl[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+                }) {
+                    let mut chars = head.chars();
+                    if let Some(ch) = chars.next() {
+                        return format!(
+                            "{}{}-{}",
+                            ch.to_uppercase(),
+                            chars.as_str(),
+                            tail.join("-")
+                        );
+                    }
+                }
+            }
+        }
+        return word.to_string();
+    }
+    // Preserve existing uppercase acronyms (UI, UX, API, GPUI, CSS, IPC, etc.).
+    let alpha_chars: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if alpha_chars.len() >= 2 && alpha_chars.iter().all(|c| c.is_uppercase()) {
+        return word.to_string();
+    }
+    // Preserve mixed-case identifiers like `camelCase` or `GitHub`.
+    if word.chars().skip(1).any(|c| c.is_uppercase()) {
+        return word.to_string();
+    }
+    // Capitalize first letter of each hyphenated segment except version numbers like `v0.2`.
+    word.split('-')
+        .enumerate()
+        .map(|(i, seg)| {
+            if i > 0
+                && seg.starts_with(['v', 'V'])
+                && seg.len() > 1
+                && seg[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                return seg.to_ascii_lowercase();
+            }
+            let mut chars = seg.chars();
+            match chars.next() {
+                Some(ch) => format!("{}{}", ch.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Deterministically derive a concise 3-6 word Title Case session title from the first
+/// user prompt, stripping leading noise (`"DO NOT edit..."`, `"Branch: Create..."`,
+/// markdown fences/backticks, file paths, slash prefixes, and filler openings) without
+/// any extra LLM round-trip.
 pub fn derive_session_title(text: &str) -> String {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("```"))
-        .unwrap_or_default();
-    if first_line.is_empty() {
+    let mut in_fence = false;
+    let mut candidate_lines: Vec<&str> = Vec::new();
+    let mut fenced_fallback_lines: Vec<&str> = Vec::new();
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            fenced_fallback_lines.push(trimmed);
+            continue;
+        }
+        candidate_lines.push(trimmed);
+    }
+
+    // Prefer a line explicitly starting with `Goal:` / `Task:` / `Objective:` when earlier
+    // lines are branch/constraint directives.
+    let goal_line = candidate_lines.iter().copied().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("goal:") || low.starts_with("task:") || low.starts_with("objective:")
+    });
+
+    let picked_line = if let Some(goal) = goal_line {
+        goal
+    } else {
+        candidate_lines
+            .iter()
+            .copied()
+            .find(|l| {
+                let cleaned = l.trim_start_matches(['#', '>', '-', '*', '•']).trim();
+                !cleaned.is_empty() && !is_directive_line(cleaned)
+            })
+            .or_else(|| candidate_lines.first().copied())
+            .or_else(|| fenced_fallback_lines.first().copied())
+            .unwrap_or_default()
+    };
+
+    if picked_line.is_empty() {
         return "Image prompt".to_owned();
     }
 
-    let cleaned_line = first_line
+    let cleaned_line = picked_line
         .trim_start_matches(['#', '>', '-', '*', '•'])
         .trim();
-    let mut working = cleaned_line.to_string();
+    let mut working = strip_leading_directive_clause(cleaned_line);
+
+    // Strip leading slash command prefix (e.g. `/fix `, `/plan `, `/audit `).
+    if working.starts_with('/') {
+        if let Some((first, rest)) = working.split_once(char::is_whitespace) {
+            if !first.contains('.') && first.len() <= 24 && !rest.trim().is_empty() {
+                working = rest.trim().to_string();
+            }
+        }
+    }
 
     const BOILERPLATE_PREFIXES: &[&str] = &[
         "i would like you to ",
@@ -8204,6 +8506,11 @@ pub fn derive_session_title(text: &str) -> String {
         "let's ",
         "lets ",
         "try to ",
+        "just ",
+        "actually ",
+        "basically ",
+        "deliver the first half of the ",
+        "deliver the ",
     ];
 
     loop {
@@ -8221,27 +8528,69 @@ pub fn derive_session_title(text: &str) -> String {
         }
     }
 
+    // Remove inline backticks while keeping their inner word(s) so path stripping can inspect them.
     let source = if working.trim().is_empty() {
-        cleaned_line
+        cleaned_line.replace('`', "")
     } else {
-        working.as_str()
+        working.replace('`', "")
     };
 
-    let mut words = Vec::new();
+    let raw_tokens: Vec<String> = source
+        .split_whitespace()
+        .filter_map(|raw| {
+            let trimmed = raw
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
+                    )
+                })
+                .trim_end_matches(['.', '?', '!']);
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect();
+
+    // Strip path-like tokens (and file names when >= 2 non-path words remain).
+    let no_paths: Vec<String> = raw_tokens
+        .iter()
+        .filter(|t| !is_path_like_token(t))
+        .cloned()
+        .collect();
+    let base_tokens = if no_paths.len() >= 2 {
+        no_paths
+    } else {
+        raw_tokens.clone()
+    };
+
+    let no_files: Vec<String> = base_tokens
+        .iter()
+        .filter(|t| !is_code_filename_token(t))
+        .cloned()
+        .collect();
+    let chosen_tokens = if no_files.len() >= 2 {
+        no_files
+    } else {
+        base_tokens
+    };
+
+    let mut words: Vec<String> = Vec::new();
     let mut total_chars = 0usize;
-    for raw in source.split_whitespace() {
-        let trimmed = raw
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')'))
-            .trim_end_matches(['.', '?', '!']);
-        if trimmed.is_empty() {
+    for tok in chosen_tokens {
+        // Skip dangling leading/duplicate conjunctions introduced by stripping paths.
+        let tok_lower = tok.to_ascii_lowercase();
+        if words.is_empty()
+            && matches!(
+                tok_lower.as_str(),
+                "and" | "or" | "in" | "on" | "at" | "to" | "for" | "of" | "with" | "from" | "like"
+            )
+        {
             continue;
         }
-        if !words.is_empty() && (words.len() >= 6 || total_chars + 1 + trimmed.chars().count() > 56)
-        {
+        if !words.is_empty() && (words.len() >= 6 || total_chars + 1 + tok.chars().count() > 56) {
             break;
         }
-        total_chars += usize::from(!words.is_empty()) + trimmed.chars().count();
-        words.push(trimmed.to_string());
+        total_chars += usize::from(!words.is_empty()) + tok.chars().count();
+        words.push(tok);
     }
 
     while words.len() > 2 {
@@ -8251,7 +8600,19 @@ pub fn derive_session_title(text: &str) -> String {
             .unwrap_or_default();
         if matches!(
             last_lower.as_str(),
-            "in" | "on" | "at" | "to" | "for" | "of" | "and" | "or" | "the" | "a" | "an" | "with"
+            "in" | "on"
+                | "at"
+                | "to"
+                | "for"
+                | "of"
+                | "and"
+                | "or"
+                | "the"
+                | "a"
+                | "an"
+                | "with"
+                | "from"
+                | "like"
         ) {
             words.pop();
         } else {
@@ -8260,16 +8621,15 @@ pub fn derive_session_title(text: &str) -> String {
     }
 
     if words.is_empty() {
-        return first_line.chars().take(32).collect();
+        return picked_line.chars().take(32).collect();
     }
 
-    // Capitalize first character of the first word without disturbing camelCase/identifiers.
-    let mut first = words[0].chars();
-    if let Some(ch) = first.next() {
-        let rest = first.as_str();
-        words[0] = format!("{}{rest}", ch.to_uppercase());
-    }
-    words.join(" ")
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| title_case_word(&w, i == 0))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn title_from(text: &str) -> String {
@@ -8566,6 +8926,7 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
         project_name: session.project_name.clone(),
         handoff_events: session.handoff_events.clone(),
         latest_usage: session.latest_usage,
+        title_is_custom: session.title_is_custom,
     }
 }
 
@@ -10527,7 +10888,7 @@ mod tests {
         // The transcript: one session, auto-titled, user + assistant.
         let chat = state.bootstrap().chat;
         assert_eq!(chat.sessions.len(), 1);
-        assert_eq!(chat.sessions[0].title, "List 3 primes");
+        assert_eq!(chat.sessions[0].title, "List 3 Primes");
         assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].role, MessageRole::User);
         assert_eq!(chat.messages[0].text, "list 3 primes");
@@ -15956,13 +16317,94 @@ mod tests {
 
         assert_eq!(
             derive_session_title("Please can you fix the composer sliver artifact in composer.rs?"),
-            "Fix the composer sliver artifact"
+            "Fix the Composer Sliver Artifact"
         );
         assert_eq!(
             derive_session_title("Hey Skarn, help me refactor runtime_bridge.rs!"),
             "Refactor runtime_bridge.rs"
         );
         assert_eq!(derive_session_title("   "), "Image prompt");
+    }
+
+    #[test]
+    fn session_auto_title_strips_prompt_boilerplate_and_preserves_manual_rename() {
+        let t1 = derive_session_title(
+            "DO NOT edit any files like foo.rs. Audit pre-v0.2 craft in apps/skarn-gpui/src/composer.rs",
+        );
+        assert_eq!(t1, "Audit Pre-v0.2 Craft");
+        assert!((3..=6).contains(&t1.split_whitespace().count()));
+
+        let t2 = derive_session_title(
+            "Branch: Create `feat/ux-leap-transcript-and-sidebar` off `main`\n\nGoal: Fix inspector resize tables",
+        );
+        assert_eq!(t2, "Fix Inspector Resize Tables");
+        assert!((3..=6).contains(&t2.split_whitespace().count()));
+
+        let t3 = derive_session_title(
+            "```rust\nfn main() {}\n```\n/fix Tighten transcript scroll jitter in apps/skarn-gpui/src/transcript.rs",
+        );
+        assert_eq!(t3, "Tighten Transcript Scroll Jitter");
+        assert!((3..=6).contains(&t3.split_whitespace().count()));
+
+        // `should_auto_retitle` flags raw prompt noise, never flags manual custom titles.
+        assert!(should_auto_retitle(
+            "DO NOT edit any files like foo.rs",
+            false
+        ));
+        assert!(should_auto_retitle(
+            "Branch: Create feat/ux-leap off main",
+            false
+        ));
+        assert!(should_auto_retitle("```rust fn main() {}```", false));
+        assert!(!should_auto_retitle("DO NOT edit anything", true));
+        assert!(!should_auto_retitle("Branch: My Custom Name", true));
+        assert!(!should_auto_retitle("Fix Inspector Resize Tables", false));
+
+        // Verify rename_session sets `title_is_custom = true` and blocks subsequent auto-retitle.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let state = desktop_with_settings_path(settings_path);
+        let sess_id = match state
+            .dispatch_result(envelope(&state, FrontendCommand::NewSession))
+            .expect("new session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let _ = state
+            .dispatch_result(envelope(
+                &state,
+                FrontendCommand::RenameSession {
+                    session_id: sess_id.clone(),
+                    title: "My Custom Thread".into(),
+                },
+            ))
+            .expect("rename session");
+        let live = state
+            .sessions()
+            .live_sessions()
+            .into_iter()
+            .find(|s| s.session_id == sess_id)
+            .expect("session exists");
+        assert_eq!(live.title, "My Custom Thread");
+        assert!(live.title_is_custom);
+        assert!(!should_auto_retitle(&live.title, live.title_is_custom));
+
+        let sessions = state.sessions();
+        let mut inner = sessions.inner.lock().unwrap();
+        let _ = begin_turn(
+            &mut inner,
+            &RequestId::new("req-custom-title").unwrap(),
+            &sess_id,
+            "Branch: Create feat/other\n\nGoal: Overwrite custom title attempt",
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("begin turn");
+        let after = inner.sessions.get(&sess_id).expect("session after turn");
+        assert_eq!(after.title, "My Custom Thread");
+        assert!(after.title_is_custom);
     }
 
     #[test]

@@ -20,10 +20,12 @@ use skarn_protocol::{
     ModelDto, ProtocolErrorDto, ReasoningCapabilityDto, ReasoningKindDto, RequestEnvelope,
     RequestId, ScopedGrantDto, SessionId, SettingsPatchDto, SkillSourceDto, StartupMode,
     SubagentActivityDto, SubagentPolicyDto, SubagentTerminalStatus, TextChange, TextPosition,
-    WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto, WorkflowStatus, WorkspacePath,
-    PROTOCOL_VERSION,
+    TurnCheckpointSummaryDto, TurnId, WorkflowApprovalNeededDto, WorkflowRunDto, WorkflowSpecDto,
+    WorkflowStatus, WorkspacePath, PROTOCOL_VERSION,
 };
-pub use skarn_runtime::sessions::{derive_session_title, is_placeholder_session_title};
+pub use skarn_runtime::sessions::{
+    derive_session_title, is_placeholder_session_title, should_auto_retitle,
+};
 use skarn_runtime::{AgentsProjection, AppSurface, RuntimeEvent, SkarnRuntime};
 use uuid::Uuid;
 
@@ -1137,6 +1139,81 @@ pub fn derive_sidebar_status(
     }
 }
 
+/// Quiet bottom-left sidebar radar summary for background sessions needing attention or running.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SidebarRadarSummary {
+    pub needs_approval_count: usize,
+    pub working_count: usize,
+    pub target_session_id: SessionId,
+}
+
+impl SidebarRadarSummary {
+    pub fn label(&self) -> String {
+        match (self.needs_approval_count, self.working_count) {
+            (a, w) if a > 0 && w > 0 => format!(
+                "{a} {} · {w} running",
+                if a == 1 {
+                    "needs approval"
+                } else {
+                    "need approval"
+                }
+            ),
+            (a, 0) => format!(
+                "{a} {}",
+                if a == 1 {
+                    "needs approval"
+                } else {
+                    "need approval"
+                }
+            ),
+            (0, w) => format!("{w} running"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Compute the active-runs radar summary from **background** sessions only
+/// (excluding `active_session_id`). Priority target: `NeedsApproval` > `Working`.
+pub fn compute_sidebar_radar(
+    groups: &[ProjectGroupView],
+    active_session_id: Option<&SessionId>,
+) -> Option<SidebarRadarSummary> {
+    let mut needs_approval_count = 0usize;
+    let mut working_count = 0usize;
+    let mut first_approval: Option<SessionId> = None;
+    let mut first_working: Option<SessionId> = None;
+
+    for group in groups {
+        for row in &group.sessions {
+            if active_session_id == Some(&row.session_id) {
+                continue;
+            }
+            match row.status {
+                SidebarStatus::NeedsApproval => {
+                    needs_approval_count += 1;
+                    if first_approval.is_none() {
+                        first_approval = Some(row.session_id.clone());
+                    }
+                }
+                SidebarStatus::Working => {
+                    working_count += 1;
+                    if first_working.is_none() {
+                        first_working = Some(row.session_id.clone());
+                    }
+                }
+                SidebarStatus::Error | SidebarStatus::Unread | SidebarStatus::Idle => {}
+            }
+        }
+    }
+
+    let target_session_id = first_approval.or(first_working)?;
+    Some(SidebarRadarSummary {
+        needs_approval_count,
+        working_count,
+        target_session_id,
+    })
+}
+
 /// Format compact relative timestamps (`now`, `5m`, `2h`, `3d`, `2mo`, `1y`).
 pub fn format_compact_relative_time(timestamp_ms: u64, now_ms: u64) -> String {
     let diff_ms = now_ms.saturating_sub(timestamp_ms);
@@ -1251,15 +1328,21 @@ pub fn build_project_groups(
         let status = derive_sidebar_status(has_pending, false, false, has_unread);
         let updated = (summary.updated_at > 0).then_some(summary.updated_at);
         let relative_time = updated.map(|ts| format_compact_relative_time(ts, now_ms));
+        let title = if summary.title.trim().is_empty() {
+            "Untitled session".to_string()
+        } else if !summary.title_is_custom
+            && !is_placeholder_session_title(&summary.title)
+            && should_auto_retitle(&summary.title, false)
+        {
+            derive_session_title(&summary.title)
+        } else {
+            summary.title.clone()
+        };
         rows.insert(
             sid.as_str().to_string(),
             SessionRowView {
                 session_id: sid,
-                title: if summary.title.trim().is_empty() {
-                    "Untitled session".to_string()
-                } else {
-                    summary.title.clone()
-                },
+                title,
                 status,
                 updated_at: updated,
                 relative_time,
@@ -1297,6 +1380,18 @@ pub fn build_project_groups(
         let title = if session.title.trim().is_empty() {
             prev.map(|p| p.title.clone())
                 .unwrap_or_else(|| "New Session".to_string())
+        } else if !session.title_is_custom && should_auto_retitle(&session.title, false) {
+            session
+                .messages
+                .iter()
+                .find(|m| m.role == skarn_protocol::MessageRole::User && !m.text.trim().is_empty())
+                .map(|m| derive_session_title(&m.text))
+                .or_else(|| {
+                    (!is_placeholder_session_title(&session.title))
+                        .then(|| derive_session_title(&session.title))
+                })
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| session.title.clone())
         } else {
             session.title.clone()
         };
@@ -2985,6 +3080,7 @@ pub struct RuntimeBridge {
     pub workflow_logs: HashMap<String, Vec<String>>,
     pub active_workflow_run_id: Option<String>,
     pub scoped_grants: Vec<ScopedGrantDto>,
+    pub turn_checkpoints: Vec<TurnCheckpointSummaryDto>,
     pub decision_traces: Vec<DecisionTraceDto>,
     pub live_browser_open: bool,
     pub pending_composer_context: Option<String>,
@@ -3199,6 +3295,7 @@ impl RuntimeBridge {
         let (git_is_repo, git_entries, rich_branch, git_diff_stats) =
             read_git_repo_entries(bootstrap.workspace.root.as_deref());
         let initial_grants = bootstrap.scoped_grants.clone();
+        let initial_checkpoints = bootstrap.turn_checkpoints.clone();
         let initial_runs: Vec<WorkflowRunDto> = bootstrap
             .workflows
             .iter()
@@ -3382,6 +3479,7 @@ impl RuntimeBridge {
             workflow_logs: HashMap::new(),
             active_workflow_run_id: initial_wf_id,
             scoped_grants: initial_grants,
+            turn_checkpoints: initial_checkpoints,
             decision_traces: Vec::new(),
             live_browser_open: false,
             pending_composer_context: None,
@@ -3671,6 +3769,7 @@ impl RuntimeBridge {
                         }
                         FrontendEvent::BootstrapState(bs) => {
                             self.bootstrap = (**bs).clone();
+                            self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
                         }
@@ -3904,6 +4003,10 @@ impl RuntimeBridge {
                         }
                         FrontendEvent::ScopedGrantsChanged(changed) => {
                             self.scoped_grants = changed.grants.clone();
+                        }
+                        FrontendEvent::TurnCheckpointUpdated(summary) => {
+                            self.upsert_turn_checkpoint(summary.clone());
+                            needs_snapshot = true;
                         }
                         FrontendEvent::DecisionTrace(trace) => {
                             self.decision_traces.insert(0, trace.clone());
@@ -4157,12 +4260,9 @@ impl RuntimeBridge {
             } else if self.selected_model_id.is_none() {
                 self.selected_model_id = self.bootstrap.active_model_id.clone();
             }
-            if had_pending_deltas {
-                self.projection.hydrate(&mut self.snapshot.sessions);
-            }
-        } else {
-            self.projection.hydrate(&mut self.snapshot.sessions);
         }
+        let _ = had_pending_deltas;
+        self.projection.hydrate(&mut self.snapshot.sessions);
         self.prune_resolved_approvals();
         let _ = self.sync_auto_open_task_list();
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
@@ -4244,10 +4344,12 @@ impl RuntimeBridge {
 
     pub fn resync_from_runtime(&mut self) {
         self.bootstrap = self.runtime.bootstrap();
+        self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
         self.sync_workspace_from_bootstrap();
         self.snapshot = self.runtime.agents_snapshot();
+        self.projection.hydrate(&mut self.snapshot.sessions);
         self.active_session_id = self
             .snapshot
             .selected_session_id
@@ -5276,7 +5378,9 @@ impl RuntimeBridge {
             .sessions
             .iter()
             .find(|s| s.session_id == session_id)
-            .filter(|s| s.messages.is_empty() && is_placeholder_session_title(&s.title))
+            .filter(|s| {
+                !s.title_is_custom && s.messages.is_empty() && should_auto_retitle(&s.title, false)
+            })
             .map(|_| derive_session_title(trimmed));
         if let Some(ref title) = optimistic_title {
             self.apply_title_update(&session_id, title, Some(now_unix_ms()));
@@ -6413,6 +6517,119 @@ impl RuntimeBridge {
     /// Open a modified file from an inline turn file-change pill.
     /// In `AgentsWindow` opens the Right Inspector readable `FilePreviewPaneView` (`Preview | Diff`);
     /// in `EditorWindow` opens or focuses its diff tab in the center workbench.
+    fn upsert_turn_checkpoint(&mut self, summary: TurnCheckpointSummaryDto) {
+        self.turn_checkpoints
+            .retain(|cp| !(cp.session_id == summary.session_id && cp.turn_id == summary.turn_id));
+        self.turn_checkpoints.push(summary);
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
+    }
+
+    pub fn checkpoint_for_turn(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+    ) -> Option<&TurnCheckpointSummaryDto> {
+        self.turn_checkpoints
+            .iter()
+            .find(|cp| &cp.session_id == session_id && cp.turn_id.as_str() == turn_id)
+    }
+
+    /// Returns `true` iff `(session_id, turn_id)` has a valid, un-undone, conflict-free
+    /// checkpoint in `skarn-runtime` with no later non-undone checkpoint or dirty buffer
+    /// touching any of the same workspace files.
+    pub fn is_checkpoint_safely_undoable(&self, session_id: &SessionId, turn_id: &str) -> bool {
+        let Some((idx, cp)) = self
+            .turn_checkpoints
+            .iter()
+            .enumerate()
+            .find(|(_, cp)| &cp.session_id == session_id && cp.turn_id.as_str() == turn_id)
+        else {
+            return false;
+        };
+        if cp.undone || !cp.conflicts.is_empty() || cp.files.is_empty() {
+            return false;
+        }
+        let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
+        let touched: HashSet<String> = cp.files.iter().map(|f| norm(&f.path)).collect();
+        // Invalidate if any later non-undone checkpoint in the same session edited the same file.
+        for (other_idx, other) in self.turn_checkpoints.iter().enumerate() {
+            if other_idx == idx || &other.session_id != session_id || other.undone {
+                continue;
+            }
+            let is_later = other.created_at_ms > cp.created_at_ms
+                || (other.created_at_ms == cp.created_at_ms && other_idx > idx);
+            if is_later && other.files.iter().any(|f| touched.contains(&norm(&f.path))) {
+                return false;
+            }
+        }
+        // Also bail cleanly if an open editor buffer for any touched file has unsaved edits.
+        !self
+            .open_buffers
+            .iter()
+            .any(|b| b.dirty && touched.contains(&norm(b.path.as_str())))
+    }
+
+    /// Dispatch safe atomic `UndoAgentTurn` via `skarn-runtime` / `TurnCheckpointStore`.
+    pub fn undo_agent_turn(
+        &mut self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let file_count = self
+            .checkpoint_for_turn(&session_id, turn_id.as_str())
+            .map(|cp| cp.files.len())
+            .unwrap_or(0);
+        let env = self.envelope(
+            FrontendCommand::UndoAgentTurn {
+                session_id: session_id.clone(),
+                turn_id,
+            },
+            Some(session_id),
+        );
+        match self.runtime.dispatch_result(env) {
+            Ok(_) => {
+                self.resync_from_runtime();
+                self.reload_git_repo_entries();
+                self.push_toast(
+                    ToastTone::Ok,
+                    format!(
+                        "Undone {file_count} {}",
+                        if file_count == 1 {
+                            "file edit"
+                        } else {
+                            "file edits"
+                        }
+                    ),
+                    None,
+                    None,
+                    cx,
+                );
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                self.resync_from_runtime();
+                self.push_toast(
+                    ToastTone::Warn,
+                    "Undo unavailable",
+                    Some(err.message.clone()),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                Err(err.message)
+            }
+        }
+    }
+
+    /// Open and focus the docked Right Inspector directly on the `Changes` tab list.
+    pub fn open_changes_inspector(&mut self, cx: &mut Context<Self>) {
+        self.file_preview = None;
+        self.agents_selected_diff = None;
+        self.set_inspector_tab(InspectorTab::Changes, cx);
+    }
+
     pub fn open_turn_file_diff(&mut self, rel_path: &str, in_editor: bool, cx: &mut Context<Self>) {
         let normalized = rel_path.replace('\\', "/");
         if in_editor {
@@ -7859,6 +8076,7 @@ mod tests {
             project_name: None,
             handoff_events: Vec::new(),
             context_usage: None,
+            title_is_custom: false,
         }
     }
 

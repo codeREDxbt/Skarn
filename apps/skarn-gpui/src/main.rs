@@ -1862,14 +1862,14 @@ mod tests {
                     "Please can you fix the composer sliver artifact in composer.rs?".into(),
                     cx,
                 );
-                assert_eq!(b.active_session_title(), "Fix the composer sliver artifact");
+                assert_eq!(b.active_session_title(), "Fix the Composer Sliver Artifact");
                 let groups = b.project_groups();
                 let row = groups
                     .iter()
                     .flat_map(|g| &g.sessions)
                     .find(|r| r.session_id == sid)
                     .expect("sidebar row for session");
-                assert_eq!(row.title, "Fix the composer sliver artifact");
+                assert_eq!(row.title, "Fix the Composer Sliver Artifact");
             });
             bridge_ref = Some(bridge);
         });

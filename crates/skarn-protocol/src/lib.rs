@@ -1530,6 +1530,9 @@ pub struct AgentSessionLiveDto {
     /// Projected active context window usage telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextWindowUsageDto>,
+    /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
+    #[serde(default)]
+    pub title_is_custom: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1639,6 +1642,9 @@ pub struct AgentSessionSummaryDto {
     /// Pass H1: Owning project folder basename (`None` = No Project / Scratch chat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// `true` once the user explicitly renamed this session.
+    #[serde(default)]
+    pub title_is_custom: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3984,6 +3990,7 @@ mod tests {
             reasoning_effort: None,
             project_path: None,
             project_name: None,
+            title_is_custom: false,
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
