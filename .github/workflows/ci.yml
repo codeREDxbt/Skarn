@@ -56,6 +56,7 @@ jobs:
             gates:
               - '.agents/skills/**'
               - 'installer/**'
+              - 'packaging/**'
               - 'scripts/check-release-metadata.ps1'
               - 'CHANGELOG.md'
               - 'Cargo.toml'
@@ -72,6 +73,7 @@ jobs:
             rust_gpui:
               - 'apps/skarn-gpui/**'
               - 'crates/**'
+              - 'packaging/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -276,6 +278,34 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Linux Packaging Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n packaging/linux/*.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck packaging/linux/*.sh
+          fi
+          if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate packaging/linux/skarn.desktop
+          else
+            grep -Fxq '[Desktop Entry]' packaging/linux/skarn.desktop
+            grep -Eq '^Name=.+' packaging/linux/skarn.desktop
+            grep -Eq '^Exec=.+' packaging/linux/skarn.desktop
+            grep -Eq '^Icon=.+' packaging/linux/skarn.desktop
+            grep -Eq '^Type=Application$' packaging/linux/skarn.desktop
+            grep -Eq '^StartupWMClass=app\.skarn\.gpui$' packaging/linux/skarn.desktop
+          fi
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          printf '#!/bin/sh\nexit 0\n' > "$tmp_dir/skarn-gpui"
+          chmod 0755 "$tmp_dir/skarn-gpui"
+          version="$(awk '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = "/{gsub(/^version = "|"$/,"");print;exit}' Cargo.toml)"
+          bash packaging/linux/package-linux.sh \
+            --version "$version" \
+            --binary "$tmp_dir/skarn-gpui" \
+            --out-dir "$tmp_dir/out"
 
       - name: Install Linux system libraries (GPUI Wayland/X11 + keyring)
         run: |

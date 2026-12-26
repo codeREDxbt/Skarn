@@ -1,9 +1,9 @@
 # Skarn - pure-Rust GPUI release pipeline.
 #
-# Trigger: push a tag matching v*.*.*. Produces a DRAFT GitHub Release with
-# Skarn-Setup-<version>.exe (packaging skarn-gpui.exe as Skarn.exe) and its
-# SHA-256 checksum attached; the owner smoke-tests the installer and publishes
-# manually.
+# Trigger: push a tag matching v*.*.*. Builds Windows (Inno Setup) and Linux
+# (x86_64 .tar.gz + .deb on ubuntu-22.04) in parallel, then produces a DRAFT
+# GitHub Release with all assets, the Windows .sha256 sidecar, and a unified
+# SHA256SUMS.txt; the owner smoke-tests and publishes manually.
 
 name: Release
 
@@ -23,10 +23,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  build-windows:
     name: Build Windows GPUI installer
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
     env:
       CARGO_INCREMENTAL: '0'
       SCCACHE_GHA_ENABLED: 'true'
@@ -413,196 +415,350 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Refuse to update a published release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
+  build-linux:
+    name: Build Linux GPUI packages
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag commit is on main
+        shell: bash
         run: |
-          $selector = '.[] | select(.tag_name == "' + $env:GITHUB_REF_NAME + '") | {isDraft: .draft, name: .name}'
-          $existing = & gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq $selector
-          if ($LASTEXITCODE -ne 0) {
-            throw "Release lookup failed with $LASTEXITCODE."
-          }
-          if (-not [string]::IsNullOrWhiteSpace(($existing -join "`n"))) {
-            $release = $existing | ConvertFrom-Json
-            if (-not $release.isDraft) {
-              throw "Release $env:GITHUB_REF_NAME is already published."
-            }
-          }
+          set -euo pipefail
+          if ! git rev-parse --verify --quiet origin/main > /dev/null; then
+            echo "::error::origin/main is not present in this checkout; the merge gate cannot run."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not an ancestor of origin/main."
+            echo "::error::Release tags must point at a commit that is already merged to main and passed CI."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME ($GITHUB_SHA) is contained in origin/main."
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Resolve and validate the version
+        id: version
         shell: pwsh
-        env:
-          TAG_NAME: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:TAG_NAME)) {
-            throw 'TAG_NAME is empty.'
-          }
-
-          $tag = $env:TAG_NAME.Trim()
-          $version = $tag -replace '^v', ''
-          if ($version -notmatch '^\d+\.\d+\.\d+$') {
-            throw "TAG_NAME '$tag' does not match vX.Y.Z."
-          }
-
-          $changelogPath = 'CHANGELOG.md'
-          if (-not (Test-Path -LiteralPath $changelogPath -PathType Leaf)) {
-            throw "CHANGELOG.md not found at $changelogPath."
-          }
-
-          $lines = (Get-Content -LiteralPath $changelogPath -Raw -Encoding utf8) -split '\r?\n'
-          $headingPattern = '^##\s+\[' + [regex]::Escape($version) + '\](\s|$)'
-          $inSection = $false
-          $sectionLines = [System.Collections.Generic.List[string]]::new()
-
-          foreach ($line in $lines) {
-            if (-not $inSection) {
-              if ($line -match $headingPattern) {
-                $inSection = $true
-              }
-              continue
-            }
-            if ($line -match '^##\s' -or $line -match '^---\s*$') {
-              break
-            }
-            $sectionLines.Add($line)
-          }
-
-          if (-not $inSection) {
-            throw "CHANGELOG.md has no '## [$version]' section."
-          }
-
-          $section = ($sectionLines -join "`n").Trim()
-          if ([string]::IsNullOrWhiteSpace($section)) {
-            throw "CHANGELOG.md section '## [$version]' is empty."
-          }
-
-          $rawTags = & git tag --sort=-v:refname
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          & ./scripts/check-release-metadata.ps1 -Tag $env:GITHUB_REF_NAME
           if ($LASTEXITCODE -ne 0) {
-            throw "git tag --sort=-v:refname failed with exit code $LASTEXITCODE."
+            throw "Release metadata is not taggable; see the failures above."
           }
-          $prevTag = $rawTags |
-            Where-Object { $_ -match '^v0\.' -and $_ -ne $tag } |
-            Select-Object -First 1
+          "VERSION=$version" >> $env:GITHUB_OUTPUT
+          "Validated version $version against Cargo.toml, installer/skarn.iss, and CHANGELOG.md."
 
-          $installerName = "Skarn-Setup-$version.exe"
-          $parts = [System.Collections.Generic.List[string]]::new()
-          $parts.Add($section)
-          $parts.Add('---')
-          $parts.Add(@"
-          ### Installation (Windows x64)
+      - name: Install Linux system libraries (GPUI Wayland/X11 + keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan1
 
-          Download ``$installerName`` and its ``$installerName.sha256`` sidecar from the assets below, then verify the checksum before running the installer:
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
 
-          ``````powershell
-          Get-FileHash .\$installerName -Algorithm SHA256
-          ``````
+      - name: Set up sccache
+        id: sccache
+        timeout-minutes: 3
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
 
-          > **Note:** Release binaries are not yet Authenticode-signed, so Windows SmartScreen may display an "Unknown publisher" prompt. In-app auto-updates remain disabled until release signing is enabled.
-          "@.Replace("`r`n", "`n"))
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
-          if (-not [string]::IsNullOrWhiteSpace($prevTag)) {
-            $parts.Add("**Full Changelog**: https://github.com/codeREDxbt/skarn/compare/$prevTag...$tag")
-          }
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-gpui-linux
+          cache-on-failure: true
 
-          $notes = ($parts -join "`n`n") + "`n"
-          $notesPath = Join-Path (Get-Location).Path 'release-notes.md'
-          [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
-          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf) -or (Get-Item -LiteralPath $notesPath).Length -eq 0) {
-            throw "Failed to write non-empty release-notes.md at $notesPath."
-          }
-          "Wrote release-notes.md for $tag (previous tag: $(if ($prevTag) { $prevTag } else { 'none' }))."
+      - name: Build release binary (skarn-gpui)
+        run: cargo build --release -p skarn-gpui --locked
 
-      - name: Draft GitHub release
-        shell: pwsh
+      - name: Inspect release binary and dynamic libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin='target/release/skarn-gpui'
+          if [[ ! -f "$bin" ]]; then
+            echo "::error::Release binary not found at $bin."
+            exit 1
+          fi
+          ls -lh "$bin"
+          echo "==> ldd $bin"
+          ldd "$bin"
+          if command -v objdump >/dev/null 2>&1; then
+            max_glibc="$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+            echo "Highest referenced GLIBC symbol: ${max_glibc:-unknown}"
+          fi
+
+      - name: Package Linux artifacts (.tar.gz and .deb)
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          if ($null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)) {
-            $PSNativeCommandUseErrorActionPreference = $false
-          }
+          set -euo pipefail
+          bash packaging/linux/package-linux.sh \
+            --version "$VERSION" \
+            --binary target/release/skarn-gpui \
+            --out-dir dist/linux
 
-          $tag = $env:GITHUB_REF_NAME
-          $title = "Skarn $tag"
-          $notesPath = Join-Path $env:GITHUB_WORKSPACE 'release-notes.md'
-          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
-            throw "Release notes file not found at $notesPath."
-          }
-          $outputDir = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
-          $assets = @(
-            (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe"),
-            (Join-Path $outputDir "Skarn-Setup-$env:VERSION.exe.sha256")
-          )
-
-          $ErrorActionPreference = 'Continue'
-          $viewOut = (& gh release view $tag --json isDraft,name 2>&1 | Out-String).Trim()
-          $viewExit = $LASTEXITCODE
-          $ErrorActionPreference = 'Stop'
-
-          if ($viewExit -eq 0) {
-            $existing = $viewOut | ConvertFrom-Json
-            if (-not $existing.isDraft) {
-              throw "Release $tag is already published."
-            }
-            & gh release edit $tag --title $title --notes-file $notesPath
-            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with $LASTEXITCODE." }
-          }
-          elseif ($viewOut -match 'release not found') {
-            & gh release create $tag --draft --title $title --target $env:GITHUB_SHA --notes-file $notesPath
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with $LASTEXITCODE." }
-          }
-          else {
-            throw "gh release view failed with exit code ${viewExit}: $viewOut"
-          }
-
-          & gh release upload $tag @assets --clobber
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with $LASTEXITCODE." }
-
-      - name: Verify draft release assets
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.VERSION }}
-        run: |
-          $json = & gh release view $env:GITHUB_REF_NAME --json isDraft,name,assets
-          if ($LASTEXITCODE -ne 0) { throw "gh release view failed with $LASTEXITCODE." }
-          $release = $json | ConvertFrom-Json
-          if (-not $release.isDraft) {
-            throw "Release $env:GITHUB_REF_NAME is not a draft."
-          }
-
-          $installerName = "Skarn-Setup-$env:VERSION.exe"
-          $checksumName = "$installerName.sha256"
-          $names = @($release.assets | ForEach-Object { $_.name })
-          foreach ($expected in @($installerName, $checksumName)) {
-            if ($names -notcontains $expected) {
-              throw "Draft release is missing '$expected' (assets: $($names -join ', '))."
-            }
-          }
-
-          $localInstaller = Join-Path $env:GITHUB_WORKSPACE "installer\output\$installerName"
-          $localSize = (Get-Item -LiteralPath $localInstaller).Length
-          $installerAsset = $release.assets | Where-Object { $_.name -eq $installerName }
-          if ($installerAsset.size -ne $localSize) {
-            throw "Uploaded installer size mismatch."
-          }
-
-          $verifyDir = Join-Path $env:RUNNER_TEMP 'skarn-draft-verify'
-          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
-          & gh release download $env:GITHUB_REF_NAME --pattern $installerName --dir $verifyDir --clobber
-          if ($LASTEXITCODE -ne 0) { throw "gh release download failed with $LASTEXITCODE" }
-          $downloaded = Join-Path $verifyDir $installerName
-          $localHash = (Get-FileHash -LiteralPath $localInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
-          $remoteHash = (Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($localHash -ne $remoteHash) {
-            throw "Draft asset hash $remoteHash does not match local installer hash $localHash."
-          }
-
-          "Verified draft '$($release.name)': draft=true, $installerName ($([math]::Round($localSize / 1MB, 1)) MiB, sha256 $localHash), $checksumName."
+      - name: Upload Linux build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: skarn-linux-${{ steps.version.outputs.VERSION }}
+          path: |
+            dist/linux/skarn-${{ steps.version.outputs.VERSION }}-x86_64-linux.tar.gz
+            dist/linux/skarn_${{ steps.version.outputs.VERSION }}_amd64.deb
+          if-no-files-found: error
+          retention-days: 14
 
       - name: sccache stats
         if: always() && steps.sccache.outcome == 'success'
         run: sccache --show-stats
+
+  publish-release:
+    name: Publish draft GitHub release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.build-linux.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' does not match vX.Y.Z."
+            exit 1
+          fi
+          if [[ "$WIN_VERSION" != "$version" || "$LINUX_VERSION" != "$version" ]]; then
+            echo "::error::Build version mismatch (tag=$version, win=$WIN_VERSION, linux=$LINUX_VERSION)."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows and Linux artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify unified SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          win_exe="Skarn-Setup-${VERSION}.exe"
+          win_sha="${win_exe}.sha256"
+          linux_tar="skarn-${VERSION}-x86_64-linux.tar.gz"
+          linux_deb="skarn_${VERSION}_amd64.deb"
+
+          cd release-assets
+          for f in "$win_exe" "$win_sha" "$linux_tar" "$linux_deb"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing downloaded release asset: $f"
+              exit 1
+            fi
+          done
+
+          tr -d '\r' < "$win_sha" | sha256sum -c -
+          sha256sum "$win_exe" "$linux_tar" "$linux_deb" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "==> SHA256SUMS.txt"
+          cat SHA256SUMS.txt
+
+      - name: Refuse to update a published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .draft")"
+          if [[ -n "$existing" && "$existing" != "true" ]]; then
+            echo "::error::Release $GITHUB_REF_NAME is already published."
+            exit 1
+          fi
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          section="$(awk -v ver="$VERSION" '
+            BEGIN {
+              in_sec = 0
+              pat = "^##[[:space:]]+\\[" ver "\\]([[:space:]]|$)"
+            }
+            !in_sec && $0 ~ pat { in_sec = 1; next }
+            in_sec && ($0 ~ "^##[[:space:]]" || $0 ~ "^---[[:space:]]*$") { exit }
+            in_sec { print }
+          ' CHANGELOG.md | sed -e :a -e '/^\n*$/{$d;N;ba}')"
+
+          if [[ -z "${section//[$' \t\r\n']/}" ]]; then
+            echo "::error::CHANGELOG.md has no non-empty '## [$VERSION]' section."
+            exit 1
+          fi
+
+          prev_tag="$(git tag --sort=-v:refname | grep -E '^v0\.' | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+          win_exe="Skarn-Setup-${VERSION}.exe"
+          linux_tar="skarn-${VERSION}-x86_64-linux.tar.gz"
+          linux_deb="skarn_${VERSION}_amd64.deb"
+
+          {
+            printf '%s\n\n---\n\n' "$section"
+            cat <<EOF
+          ### Installation (Windows x64)
+
+          Download \`${win_exe}\` and its \`${win_exe}.sha256\` sidecar from the assets below, then verify the checksum before running the installer:
+
+          \`\`\`powershell
+          Get-FileHash .\\${win_exe} -Algorithm SHA256
+          \`\`\`
+
+          ### Installation (Linux x86_64)
+
+          Download \`${linux_tar}\` or \`${linux_deb}\` along with \`SHA256SUMS.txt\`, verify with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`, and install:
+
+          \`\`\`bash
+          # Tarball (user-local, no root required)
+          tar -xzf ${linux_tar} && ./skarn-${VERSION}-x86_64-linux/install.sh
+
+          # Debian / Ubuntu
+          sudo apt install ./${linux_deb}
+          \`\`\`
+
+          Requires a Wayland or X11 display server, Vulkan driver (\`libvulkan1\`), and glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch).
+
+          > **Note:** Release binaries are not yet Authenticode-signed, so Windows SmartScreen may display an "Unknown publisher" prompt. In-app auto-updates remain disabled until release signing is enabled.
+          > See [CODE_SIGNING.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING.md) for the SignPath Foundation code-signing policy and status.
+          EOF
+            if [[ -n "$prev_tag" ]]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$prev_tag" "$TAG_NAME"
+            fi
+          } > release-notes.md
+          echo "Wrote release-notes.md for $TAG_NAME (previous tag: ${prev_tag:-none})."
+
+      - name: Draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          title="Skarn $tag"
+          assets=(
+            "release-assets/Skarn-Setup-${VERSION}.exe"
+            "release-assets/Skarn-Setup-${VERSION}.exe.sha256"
+            "release-assets/skarn-${VERSION}-x86_64-linux.tar.gz"
+            "release-assets/skarn_${VERSION}_amd64.deb"
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          if view_out="$(gh release view "$tag" --json isDraft,name 2>&1)"; then
+            is_draft="$(printf '%s' "$view_out" | jq -r '.isDraft')"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release $tag is already published."
+              exit 1
+            fi
+            gh release edit "$tag" --title "$title" --notes-file release-notes.md
+          elif printf '%s' "$view_out" | grep -qi 'release not found'; then
+            gh release create "$tag" --draft --title "$title" --target "$GITHUB_SHA" --notes-file release-notes.md
+          else
+            echo "::error::gh release view failed: $view_out"
+            exit 1
+          fi
+
+          gh release upload "$tag" "${assets[@]}" --clobber
+
+      - name: Verify draft release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          json="$(gh release view "$tag" --json isDraft,name,assets)"
+          is_draft="$(printf '%s' "$json" | jq -r '.isDraft')"
+          if [[ "$is_draft" != "true" ]]; then
+            echo "::error::Release $tag is not a draft."
+            exit 1
+          fi
+
+          win_exe="Skarn-Setup-${VERSION}.exe"
+          win_sha="${win_exe}.sha256"
+          linux_tar="skarn-${VERSION}-x86_64-linux.tar.gz"
+          linux_deb="skarn_${VERSION}_amd64.deb"
+          sums="SHA256SUMS.txt"
+
+          for expected in "$win_exe" "$win_sha" "$linux_tar" "$linux_deb" "$sums"; do
+            remote_size="$(printf '%s' "$json" | jq -r --arg n "$expected" '.assets[] | select(.name == $n) | .size')"
+            if [[ -z "$remote_size" ]]; then
+              echo "::error::Draft release is missing '$expected'."
+              exit 1
+            fi
+            local_size="$(stat -c%s "release-assets/$expected")"
+            if [[ "$remote_size" != "$local_size" ]]; then
+              echo "::error::Uploaded asset '$expected' size mismatch (remote=$remote_size, local=$local_size)."
+              exit 1
+            fi
+          done
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$verify_dir"' EXIT
+          gh release download "$tag" --dir "$verify_dir" --clobber \
+            --pattern "$win_exe" \
+            --pattern "$win_sha" \
+            --pattern "$linux_tar" \
+            --pattern "$linux_deb" \
+            --pattern "$sums"
+          (
+            cd "$verify_dir"
+            tr -d '\r' < "$win_sha" | sha256sum -c -
+            sha256sum -c "$sums"
+          )
+          echo "Verified draft release '$tag': all 5 assets present, sizes and SHA-256 checksums match."

@@ -5,10 +5,10 @@
     <img src="assets/brand/skarn-wordmark-dark.svg" alt="Skarn" width="264" />
   </picture>
   <p>
-    <strong>Pure-Rust native GPUI desktop coding-agent workstation for Windows</strong>
+    <strong>Pure-Rust native GPUI desktop coding-agent workstation for Windows &amp; Linux</strong>
   </p>
   <p>
-    Rust · GPUI (native) · Windows 10 / 11 (x64) · MIT
+    Rust · GPUI (native) · Windows 10 / 11 (x64) &amp; Linux (x86_64) · MIT
   </p>
 </div>
 
@@ -60,6 +60,27 @@ Write-Host "SHA-256 verified: $actual" -ForegroundColor Green
 
 ---
 
+## Linux Installation & Verification (`x86_64`)
+
+Download `skarn-<version>-x86_64-linux.tar.gz` or `skarn_<version>_amd64.deb` along with `SHA256SUMS.txt` from the [Releases](https://github.com/codeREDxbt/Skarn/releases) page, then verify the checksum before installing:
+
+```bash
+# Verify downloaded Linux package(s)
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Option 1: Tarball (user-local under ~/.local, no root required)
+tar -xzf skarn-0.1.2-x86_64-linux.tar.gz && ./skarn-0.1.2-x86_64-linux/install.sh
+
+# Option 2: Debian / Ubuntu package
+sudo apt install ./skarn_0.1.2_amd64.deb
+```
+
+To uninstall a tarball install, run `./skarn-0.1.2-x86_64-linux/install.sh --uninstall`.
+
+> **Runtime note:** Requires a Wayland or X11 display server, a Vulkan driver (`libvulkan1`), and glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch).
+
+---
+
 ## Workspace Architecture
 
 11 workspace members: 1 native GPUI desktop application + 10 pure-Rust library crates.
@@ -82,6 +103,7 @@ assets/
   brand/               Master Split Hexagonal Mineral Monolith SVGs and wordmarks
   icons/               Generated multi-resolution skarn.ico and Inno Setup wizard BMPs
 installer/             Inno Setup script (skarn.iss) and CRT staging batch scripts
+packaging/linux/       Linux .tar.gz / .deb packaging scripts and XDG desktop entry
 scripts/               Release metadata and CI validation helpers
 ```
 
