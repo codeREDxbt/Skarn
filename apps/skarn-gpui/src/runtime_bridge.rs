@@ -2752,6 +2752,81 @@ pub struct PendingUntrustedRecovery {
     pub workspace_key: String,
 }
 
+pub const REPLY_EXCERPT_MAX_CHARS: usize = 120;
+pub const REPLY_QUOTE_MAX_CHARS: usize = 1200;
+
+/// UTF-8-safe single-line excerpt for the composer reply pill.
+pub fn make_reply_excerpt(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= REPLY_EXCERPT_MAX_CHARS {
+        return collapsed;
+    }
+    let cutoff = REPLY_EXCERPT_MAX_CHARS.saturating_sub(1);
+    let end_byte = collapsed
+        .char_indices()
+        .nth(cutoff)
+        .map(|(idx, _)| idx)
+        .unwrap_or(collapsed.len());
+    let prefix = &collapsed[..end_byte];
+    let safe_cut = prefix
+        .rfind(char::is_whitespace)
+        .filter(|&pos| end_byte.saturating_sub(pos) <= 24 && pos > 0)
+        .unwrap_or(end_byte);
+    format!("{}…", prefix[..safe_cut].trim_end())
+}
+
+/// Format a bounded Markdown quote block prepended when submitting a reply to a prior response.
+pub fn format_reply_quote_block(full_text: &str) -> String {
+    let trimmed = full_text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bounded = if trimmed.chars().count() > REPLY_QUOTE_MAX_CHARS {
+        let cutoff = REPLY_QUOTE_MAX_CHARS.saturating_sub(1);
+        let end_byte = trimmed
+            .char_indices()
+            .nth(cutoff)
+            .map(|(idx, _)| idx)
+            .unwrap_or(trimmed.len());
+        format!("{}…", trimmed[..end_byte].trim_end())
+    } else {
+        trimmed.to_string()
+    };
+    let mut out = String::from("> Replying to previous response:\n");
+    for line in bounded.lines() {
+        let line_trimmed = line.trim_end();
+        if line_trimmed.is_empty() {
+            out.push_str(">\n");
+        } else {
+            out.push_str("> ");
+            out.push_str(line_trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Quoted assistant response attached above the composer textarea while drafting a reply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComposerReplyTarget {
+    pub session_id: Option<SessionId>,
+    pub turn_id: String,
+    pub excerpt: String,
+    pub full_text: String,
+}
+
+impl ComposerReplyTarget {
+    pub fn new(session_id: Option<SessionId>, turn_id: String, full_text: String) -> Self {
+        let excerpt = make_reply_excerpt(&full_text);
+        Self {
+            session_id,
+            turn_id,
+            excerpt,
+            full_text,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ComposerRecoveryState {
     FolderMissing {
@@ -3284,6 +3359,10 @@ pub struct RuntimeBridge {
     pub decision_traces: Vec<DecisionTraceDto>,
     pub live_browser_open: bool,
     pub pending_composer_context: Option<String>,
+    pub reply_target: Option<ComposerReplyTarget>,
+    pub pending_composer_focus: bool,
+    #[cfg(test)]
+    pub(crate) dispatched_prompts: Vec<String>,
     pub turn_timings: HashMap<SessionId, HashMap<String, TurnTiming>>,
     active_turn_anchor: HashMap<SessionId, (String, u64)>,
     pending_turn_start_ms: HashMap<SessionId, u64>,
@@ -3691,6 +3770,10 @@ impl RuntimeBridge {
             decision_traces: Vec::new(),
             live_browser_open: false,
             pending_composer_context: None,
+            reply_target: None,
+            pending_composer_focus: false,
+            #[cfg(test)]
+            dispatched_prompts: Vec::new(),
             turn_timings: HashMap::new(),
             active_turn_anchor: HashMap::new(),
             pending_turn_start_ms: HashMap::new(),
@@ -4482,6 +4565,7 @@ impl RuntimeBridge {
             self.sync_workspace_from_bootstrap();
         }
         if needs_snapshot {
+            let prev_sid = self.active_session_id.clone();
             self.snapshot = self.runtime.agents_snapshot();
             self.active_session_id = self
                 .snapshot
@@ -4490,6 +4574,9 @@ impl RuntimeBridge {
                 .or_else(|| self.active_session_id.clone())
                 .filter(|sid| self.snapshot.sessions.iter().any(|s| &s.session_id == sid))
                 .or_else(|| self.snapshot.sessions.first().map(|s| s.session_id.clone()));
+            if self.active_session_id != prev_sid {
+                self.clear_reply_state();
+            }
             if let Some(active) = self.active_session() {
                 if let Some(model_id) = &active.model_id {
                     self.selected_model_id = Some(model_id.clone());
@@ -4587,11 +4674,15 @@ impl RuntimeBridge {
         self.sync_workspace_from_bootstrap();
         self.snapshot = self.runtime.agents_snapshot();
         self.projection.hydrate(&mut self.snapshot.sessions);
+        let prev_sid = self.active_session_id.clone();
         self.active_session_id = self
             .snapshot
             .selected_session_id
             .clone()
             .or_else(|| self.snapshot.sessions.first().map(|s| s.session_id.clone()));
+        if self.active_session_id != prev_sid {
+            self.clear_reply_state();
+        }
         if let Some(active) = self.active_session() {
             if let Some(model_id) = &active.model_id {
                 self.selected_model_id = Some(model_id.clone());
@@ -4753,6 +4844,14 @@ impl RuntimeBridge {
         self.has_configured_provider().hash(&mut h);
         self.active_model_supports_vision().hash(&mut h);
         self.pending_composer_context.is_some().hash(&mut h);
+        self.pending_composer_focus.hash(&mut h);
+        if let Some(reply) = self.active_reply_target() {
+            1u8.hash(&mut h);
+            reply.turn_id.hash(&mut h);
+            reply.excerpt.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
         self.bootstrap.models.len().hash(&mut h);
         self.bootstrap.discovered_models.len().hash(&mut h);
         self.bootstrap.available_skills.len().hash(&mut h);
@@ -5312,6 +5411,7 @@ impl RuntimeBridge {
                 .iter()
                 .find(|s| s.session_id != session_id)
                 .map(|s| s.session_id.clone());
+            self.clear_reply_state();
         }
         cx.notify();
     }
@@ -5631,6 +5731,7 @@ impl RuntimeBridge {
     }
 
     pub fn new_session(&mut self, cx: &mut Context<Self>) {
+        self.clear_reply_state();
         let env = self.envelope(FrontendCommand::NewSession, None);
         let res = self.runtime.dispatch_result(env);
         self.record_result(res);
@@ -5639,6 +5740,7 @@ impl RuntimeBridge {
     }
 
     pub fn switch_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.clear_reply_state();
         self.unread_sessions.remove(&session_id);
         self.active_session_id = Some(session_id.clone());
         let env = self.envelope(
@@ -5720,6 +5822,8 @@ impl RuntimeBridge {
         } else {
             (self.permission_mode, None)
         };
+        #[cfg(test)]
+        self.dispatched_prompts.push(trimmed.to_string());
         let env = self.envelope(
             FrontendCommand::SendAgent {
                 request_id: req_id,
@@ -7071,6 +7175,15 @@ impl RuntimeBridge {
                 false
             }
         }
+    }
+
+    pub fn retry_prompt_for_turn(&mut self, prompt: String, cx: &mut Context<Self>) -> bool {
+        if self.is_active_turn_running() || prompt.trim().is_empty() {
+            return false;
+        }
+        self.dismissed_turn_error_for = None;
+        self.send_prompt(prompt, cx);
+        true
     }
 
     pub fn retry_last_failed_turn(&mut self, cx: &mut Context<Self>) {
@@ -8441,6 +8554,45 @@ impl RuntimeBridge {
 
     pub fn take_composer_context(&mut self) -> Option<String> {
         self.pending_composer_context.take()
+    }
+
+    fn clear_reply_state(&mut self) {
+        self.reply_target = None;
+        self.pending_composer_focus = false;
+    }
+
+    pub fn active_reply_target(&self) -> Option<&ComposerReplyTarget> {
+        self.reply_target
+            .as_ref()
+            .filter(|r| r.session_id == self.active_session_id)
+    }
+
+    pub fn set_reply_target(&mut self, turn_id: String, full_text: String, cx: &mut Context<Self>) {
+        if full_text.trim().is_empty() {
+            return;
+        }
+        self.reply_target = Some(ComposerReplyTarget::new(
+            self.active_session_id.clone(),
+            turn_id,
+            full_text,
+        ));
+        self.pending_composer_focus = true;
+        cx.notify();
+    }
+
+    pub fn clear_reply_target(&mut self, cx: &mut Context<Self>) {
+        let cleared_target = self.reply_target.take().is_some();
+        let cleared_focus = std::mem::take(&mut self.pending_composer_focus);
+        if cleared_target || cleared_focus {
+            cx.notify();
+        }
+    }
+
+    pub fn take_reply_target(&mut self) -> Option<ComposerReplyTarget> {
+        self.pending_composer_focus = false;
+        self.reply_target
+            .take()
+            .filter(|r| r.session_id == self.active_session_id)
     }
 
     // -----------------------------------------------------------------------

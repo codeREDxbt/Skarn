@@ -39,8 +39,8 @@ use crate::image_preview_window::open_image_preview_window;
 use crate::inspector_pane::render_todo_row;
 use crate::markdown::{syntax_color, tokenize_code_line};
 use crate::runtime_bridge::{
-    format_compact_tokens, visible_reasoning_levels, ComposerRecoveryState, ComposerWorkMode,
-    ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
+    format_compact_tokens, format_reply_quote_block, visible_reasoning_levels,
+    ComposerRecoveryState, ComposerWorkMode, ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
 };
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
@@ -2130,6 +2130,16 @@ impl ComposerView {
             cx.notify();
             return;
         }
+        if let Some(reply) = self.bridge.update(cx, |b, _| b.take_reply_target()) {
+            let quoted = format_reply_quote_block(&reply.full_text);
+            if !quoted.is_empty() {
+                if prompt.trim().is_empty() {
+                    prompt = quoted;
+                } else {
+                    prompt = format!("{quoted}\n\n{prompt}");
+                }
+            }
+        }
         if has_snippets {
             let snippets = std::mem::take(&mut self.pending_snippets);
             let mut appendix = String::new();
@@ -2198,6 +2208,13 @@ impl ComposerView {
             self.workspace_launch_menu_open = false;
             self.pending_trust_prompt_mode = None;
             cx.notify();
+            return;
+        }
+        if !self.workspace_launch_menu_open
+            && self.pending_trust_prompt_mode.is_none()
+            && self.bridge.read(cx).active_reply_target().is_some()
+        {
+            self.bridge.update(cx, |b, cx| b.clear_reply_target(cx));
             return;
         }
         self.bridge.update(cx, |b, cx| b.stop_active_turn(cx));
@@ -6275,10 +6292,77 @@ impl ComposerView {
                     .child(value),
             )
     }
+
+    fn render_reply_pill(
+        &self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let target = self.bridge.read(cx).active_reply_target()?.clone();
+        Some(
+            div()
+                .id("composer-reply-pill")
+                .debug_selector(|| "composer-reply-pill".to_string())
+                .w_full()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(RADIUS_2))
+                .bg(t.surface)
+                .border_l_1()
+                .border_color(t.pyrite.alpha(0.75))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon(StudioIcon::Undo, 11.0, t.ink_muted))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.ink_secondary)
+                        .child("Replying to"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(t.ink_muted)
+                        .child(target.excerpt),
+                )
+                .child(
+                    div()
+                        .id("composer-reply-dismiss")
+                        .debug_selector(|| "composer-reply-dismiss".to_string())
+                        .flex_shrink_0()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(RADIUS_1))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| b.clear_reply_target(cx));
+                        }))
+                        .child(icon(StudioIcon::Close, 10.0, t.ink_muted)),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bridge.read(cx).pending_composer_focus {
+            self.bridge.update(cx, |b, _| {
+                b.pending_composer_focus = false;
+            });
+            window.focus(&self.focus_handle, cx);
+        }
         let t = self.theme(cx);
         let is_focused = self.focus_handle.is_focused(window);
         let (is_running, has_text, vision_supported, work_mode, steering_notes) =
@@ -6293,6 +6377,7 @@ impl Render for ComposerView {
             });
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let recovery_bar = self.render_recovery_bar(t, cx);
+        let reply_pill = self.render_reply_pill(t, cx);
         let has_images = !self.pending_images.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
         let vision_blocked = has_images && !vision_supported;
@@ -6573,6 +6658,7 @@ impl Render for ComposerView {
                         )
                     })
                     .when_some(recovery_bar, |card, bar| card.child(bar))
+                    .when_some(reply_pill, |card, pill| card.child(pill))
                     // Multi-line input trough (auto-grow 44px..=180px, wheel-scrollable, clipped)
                     .child(
                         div()
@@ -8507,5 +8593,262 @@ mod tests {
         assert!(src.contains("\"composer-context-popover\""));
         assert!(src.contains(".occlude()"));
         assert!(src.contains(".on_scroll(|_, _, cx| cx.stop_propagation())"));
+    }
+
+    #[gpui::test]
+    async fn reply_to_response_populates_pill_dismisses_and_formats_quoted_prompt(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct ReplyTestShell {
+            transcript: Entity<crate::transcript::TranscriptView>,
+            composer: Entity<ComposerView>,
+        }
+        impl Render for ReplyTestShell {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.transcript.clone()),
+                    )
+                    .child(self.composer.clone())
+            }
+        }
+
+        // UTF-8 safe excerpt and bounded quote block helpers.
+        let long_utf8 = format!("Café — {}", "token_é🌍 ".repeat(200));
+        let excerpt = crate::runtime_bridge::make_reply_excerpt(&long_utf8);
+        assert!(excerpt.ends_with('…'));
+        assert!(excerpt.chars().count() <= crate::runtime_bridge::REPLY_EXCERPT_MAX_CHARS);
+        assert!(!excerpt.contains('\n'));
+        let quoted = format_reply_quote_block(&long_utf8);
+        assert!(quoted.starts_with("> Replying to previous response:\n> "));
+        assert!(quoted.ends_with('…'));
+
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let sid_1 = skarn_protocol::SessionId::new("sess_reply_1").expect("sid_1");
+        let sid_2 = skarn_protocol::SessionId::new("sess_reply_2").expect("sid_2");
+        let turn_id = skarn_protocol::TurnId::new("t_reply_1").expect("turn_id");
+        let msg_id = skarn_protocol::MessageId::new("m_reply_asst").expect("msg_id");
+        let req_id = skarn_protocol::RequestId::new("req_reply_1").expect("req_id");
+        let response_text = "First line with café\n\nSecond line explaining `composer.rs` — 🌍";
+
+        let session_1 = skarn_protocol::AgentSessionLiveDto {
+            session_id: sid_1.clone(),
+            title: "Reply session 1".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                skarn_protocol::MessageDto {
+                    message_id: skarn_protocol::MessageId::new("m_reply_user").expect("m_user"),
+                    session_id: sid_1.clone(),
+                    role: skarn_protocol::MessageRole::User,
+                    text: "Explain composer reply flow".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                skarn_protocol::MessageDto {
+                    message_id: msg_id.clone(),
+                    session_id: sid_1.clone(),
+                    role: skarn_protocol::MessageRole::Assistant,
+                    text: response_text.into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![skarn_protocol::AgentTimelineEntryDto {
+                sequence: 1,
+                event: skarn_protocol::AgentTimelineEventDto::ChatCompleted(
+                    skarn_protocol::ChatCompletedDto {
+                        request_id: req_id,
+                        session_id: sid_1.clone(),
+                        turn_id: turn_id.clone(),
+                        message_id: msg_id,
+                        model_id: Some("test/model".into()),
+                        text: response_text.into(),
+                        total_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ),
+            }],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+        let session_2 = skarn_protocol::AgentSessionLiveDto {
+            session_id: sid_2.clone(),
+            title: "Reply session 2".into(),
+            messages: Vec::new(),
+            timeline: Vec::new(),
+            ..session_1.clone()
+        };
+        let session_1_for_submit = session_1.clone();
+
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let composer_cell_clone = composer_cell.clone();
+        let sid_open = sid_1.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session_1, session_2];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        let transcript =
+                            cx.new(|cx| crate::transcript::TranscriptView::new(bridge.clone(), cx));
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bridge_cell_clone.borrow_mut() = Some(bridge);
+                        *composer_cell_clone.borrow_mut() = Some(composer.clone());
+                        cx.new(|_| ReplyTestShell {
+                            transcript,
+                            composer,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open reply test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let composer = composer_cell.borrow().clone().expect("composer");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // 1. Clicking Reply populates ComposerReplyTarget, shows pill, and focuses composer.
+        let reply_btn = vcx
+            .debug_bounds("transcript-action-reply")
+            .expect("reply button bounds");
+        vcx.simulate_click(reply_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        let target = bridge
+            .read_with(&vcx, |b, _| b.active_reply_target().cloned())
+            .expect("reply target set");
+        assert_eq!(target.turn_id, "t_reply_1");
+        assert_eq!(target.full_text, response_text);
+        assert!(!target.excerpt.contains('\n'));
+        assert!(vcx.debug_bounds("composer-reply-pill").is_some());
+        assert!(vcx.update(|window, cx| composer.read(cx).focus_handle.is_focused(window)));
+
+        // 2. Clicking × dismisses the pill cleanly.
+        let dismiss_btn = vcx
+            .debug_bounds("composer-reply-dismiss")
+            .expect("dismiss button bounds");
+        vcx.simulate_click(dismiss_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.active_reply_target().is_none()));
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+
+        // 3. Pressing Escape in composer dismisses the pill when no popover is open.
+        let reply_btn = vcx
+            .debug_bounds("transcript-action-reply")
+            .expect("reply button bounds");
+        vcx.simulate_click(reply_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("composer-reply-pill").is_some());
+        vcx.simulate_keystrokes("escape");
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.active_reply_target().is_none()));
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+
+        // 4. Switching sessions clears the reply pill automatically.
+        let reply_btn = vcx
+            .debug_bounds("transcript-action-reply")
+            .expect("reply button bounds");
+        vcx.simulate_click(reply_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("composer-reply-pill").is_some());
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.switch_session(sid_2.clone(), cx));
+        });
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.reply_target.is_none()));
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+
+        // 5. Submitting a reply prepends the quoted Markdown reference block and clears the pill.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.snapshot.sessions = vec![session_1_for_submit];
+                b.active_session_id = Some(sid_1.clone());
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                b.set_reply_target("t_reply_1".into(), response_text.into(), cx);
+            });
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("composer-reply-pill").is_some());
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.focus(window, cx);
+                c.content = "Can you expand on line two?".into();
+                c.submit_current_prompt(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.active_reply_target().is_none()));
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+        let dispatched = bridge.read_with(&vcx, |b, _| b.dispatched_prompts.clone());
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0],
+            "> Replying to previous response:\n> First line with café\n>\n> Second line explaining `composer.rs` — 🌍\n\nCan you expand on line two?"
+        );
     }
 }
