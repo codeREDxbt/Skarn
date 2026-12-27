@@ -11,6 +11,16 @@ yanked = "deny"
 # ab_glyph) is unmaintained but not vulnerable, and we can't swap egui's
 # text stack. Vulnerability + yanked advisories still deny.
 unmaintained = "none"
+ignore = [
+    # Transitive Linux-only D-Bus dependency via gpui_platform_linux 0.3.0
+    # (accesskit_unix / ashpd 0.13 / atspi / oo7 / notify-rust). Not compiled
+    # on Windows. Local D-Bus unknown-header-field DoS (no RCE or secret
+    # exposure; modern dbus-daemon >= 1.13 ignores/filters unknown header fields).
+    # zbus 5.x has no patched release and upgrading zbus 6.6.0 -> 6.9.0 pulls in
+    # a new transitive crate (zoter 0.3.0). Remove once gpui_platform_linux
+    # moves off zbus 5.x.
+    { id = "RUSTSEC-2026-0724", reason = "Transitive Linux-only zbus via gpui_platform_linux 0.3.0; no patched 5.x release available" },
+]
 
 [licenses]
 version = 2
