@@ -11,6 +11,7 @@ use url::Url;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ID_LENGTH: usize = 128;
+pub const NATIVE_SKARN_PLANE_ID: &str = "native_skarn";
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -87,6 +88,94 @@ stable_id!(RequestId);
 stable_id!(TurnId);
 stable_id!(ApprovalId);
 stable_id!(MessageId);
+stable_id!(PlaneId);
+
+impl PlaneId {
+    pub fn native_skarn() -> Self {
+        Self(NATIVE_SKARN_PLANE_ID.to_owned())
+    }
+
+    pub fn is_native_skarn(&self) -> bool {
+        self.0 == NATIVE_SKARN_PLANE_ID
+    }
+}
+
+impl Default for PlaneId {
+    fn default() -> Self {
+        Self::native_skarn()
+    }
+}
+
+impl fmt::Display for PlaneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Extensible execution plane kind. Future external CLI / ACP planes can add
+/// variants here without breaking deserialization of older or newer payloads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PlaneKind {
+    #[default]
+    NativeSkarn,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Feature flags advertised by an execution plane so the shell and composer
+/// can gate capabilities truthfully without hardcoding plane identities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneCapabilities {
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub checkpoints: bool,
+    #[serde(default)]
+    pub approvals: bool,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub worktrees: bool,
+}
+
+impl PlaneCapabilities {
+    pub const fn native_skarn() -> Self {
+        Self {
+            streaming: true,
+            checkpoints: true,
+            approvals: true,
+            vision: true,
+            worktrees: false,
+        }
+    }
+}
+
+/// Shell-safe description of a registered execution plane.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneDescriptor {
+    pub id: PlaneId,
+    #[serde(default)]
+    pub kind: PlaneKind,
+    pub display_name: String,
+    #[serde(default)]
+    pub capabilities: PlaneCapabilities,
+    #[serde(default)]
+    pub available: bool,
+}
+
+impl PlaneDescriptor {
+    pub fn native_skarn() -> Self {
+        Self {
+            id: PlaneId::native_skarn(),
+            kind: PlaneKind::NativeSkarn,
+            display_name: "Native Skarn".to_owned(),
+            capabilities: PlaneCapabilities::native_skarn(),
+            available: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProtocolValidationError {
@@ -1544,6 +1633,9 @@ pub struct AgentSessionLiveDto {
     /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
     #[serde(default)]
     pub title_is_custom: bool,
+    /// Execution plane assigned to this session (defaults to `native_skarn`).
+    #[serde(default)]
+    pub plane_id: PlaneId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1656,6 +1748,9 @@ pub struct AgentSessionSummaryDto {
     /// `true` once the user explicitly renamed this session.
     #[serde(default)]
     pub title_is_custom: bool,
+    /// Execution plane assigned to this session (defaults to `native_skarn`).
+    #[serde(default)]
+    pub plane_id: PlaneId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -4002,6 +4097,7 @@ mod tests {
             project_path: None,
             project_name: None,
             title_is_custom: false,
+            plane_id: PlaneId::native_skarn(),
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
@@ -6269,5 +6365,58 @@ mod tests {
         let encoded = serde_json::to_string(&full).unwrap();
         let decoded: ContextWindowUsageDto = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn legacy_v013_session_dtos_default_plane_id_to_native_skarn() {
+        let legacy_summary_json = r#"{
+            "session_id": "sess-v013",
+            "title": "Legacy Session",
+            "updated_at": 1700000000000,
+            "mode": "ask_before_changes",
+            "compacted": false,
+            "message_count": 2
+        }"#;
+        let summary: AgentSessionSummaryDto = serde_json::from_str(legacy_summary_json).unwrap();
+        assert_eq!(summary.plane_id, PlaneId::native_skarn());
+        assert!(summary.plane_id.is_native_skarn());
+
+        let legacy_live_json = r#"{
+            "session_id": "sess-v013",
+            "title": "Legacy Live Session",
+            "created_at": 1700000000000,
+            "updated_at": 1700000001000,
+            "model_id": "gpt-4o",
+            "mode": "ask_before_changes",
+            "durable": true,
+            "active_request_id": null,
+            "active_turn_id": null,
+            "state": null,
+            "messages": [],
+            "timeline": [],
+            "approvals": [],
+            "plan_phase": "executing",
+            "plan": null,
+            "todos": [],
+            "queue": [],
+            "subagents": []
+        }"#;
+        let live: AgentSessionLiveDto = serde_json::from_str(legacy_live_json).unwrap();
+        assert_eq!(live.plane_id, PlaneId::native_skarn());
+
+        let unknown_kind: PlaneKind = serde_json::from_str(r#""future_acp_plane""#).unwrap();
+        assert_eq!(unknown_kind, PlaneKind::Unknown);
+
+        let desc = PlaneDescriptor::native_skarn();
+        let encoded = serde_json::to_string(&desc).unwrap();
+        let decoded: PlaneDescriptor = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, desc);
+        assert_eq!(decoded.kind, PlaneKind::NativeSkarn);
+        assert!(decoded.available);
+        assert!(decoded.capabilities.streaming);
+        assert!(decoded.capabilities.checkpoints);
+        assert!(decoded.capabilities.approvals);
+        assert!(decoded.capabilities.vision);
+        assert!(!decoded.capabilities.worktrees);
     }
 }

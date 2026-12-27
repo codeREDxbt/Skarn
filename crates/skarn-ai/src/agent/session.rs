@@ -390,6 +390,12 @@ pub struct SessionErrorInfo {
     pub http_status: Option<u16>,
 }
 
+pub const DEFAULT_NATIVE_PLANE_ID: &str = "native_skarn";
+
+fn default_native_plane_id() -> String {
+    DEFAULT_NATIVE_PLANE_ID.to_owned()
+}
+
 /// The persisted session metadata (never trust: no auto-approve field).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSessionState {
@@ -433,6 +439,9 @@ pub struct AgentSessionState {
     /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
     #[serde(default)]
     pub title_is_custom: bool,
+    /// Execution plane assigned to this session (defaults to `"native_skarn"`).
+    #[serde(default = "default_native_plane_id")]
+    pub plane_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -485,6 +494,9 @@ pub struct AgentSessionSummary {
     /// `true` once the user explicitly renamed this session.
     #[serde(default)]
     pub title_is_custom: bool,
+    /// Execution plane assigned to this session (defaults to `"native_skarn"`).
+    #[serde(default = "default_native_plane_id")]
+    pub plane_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +723,7 @@ impl AgentSessionStore {
             handoff_events: Vec::new(),
             latest_usage: None,
             title_is_custom: false,
+            plane_id: default_native_plane_id(),
         };
         self.save_state(&state)?;
         self.save_todos(session_id, &[])?;
@@ -978,6 +991,7 @@ impl AgentSessionStore {
                 project_path: state.project_path,
                 project_name: state.project_name,
                 title_is_custom: state.title_is_custom,
+                plane_id: state.plane_id,
             });
         }
         summaries.sort_by(|a, b| {
@@ -2534,5 +2548,20 @@ mod tests {
             format_local_date_line(morning_utc, 0),
             "Current local date: 2026-12-11 (Friday), UTC+00:00"
         );
+    }
+
+    #[test]
+    fn legacy_v013_durable_session_state_defaults_plane_id_to_native_skarn() {
+        let legacy_json = r#"{
+            "schema": 1,
+            "session_id": "sess-legacy-013",
+            "title": "Legacy Durable Session",
+            "created_at": 1700000000000,
+            "updated_at": 1700000001000,
+            "model": "gpt-4o",
+            "mode": "execute"
+        }"#;
+        let state: AgentSessionState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(state.plane_id, DEFAULT_NATIVE_PLANE_ID);
     }
 }

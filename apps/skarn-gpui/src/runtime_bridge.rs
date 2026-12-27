@@ -5107,6 +5107,31 @@ impl RuntimeBridge {
             .is_some_and(|id| skarn_ai::reasoning::infer_vision_support(&id))
     }
 
+    /// Read-only list of execution planes registered on the runtime
+    /// (`NativeSkarn` first, then sorted by plane id). Ready for PR 4's
+    /// Composer Workspace HUD popover.
+    pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
+        self.runtime.available_planes()
+    }
+
+    /// Read-only descriptor for the active session's execution plane, falling
+    /// back cleanly to `NativeSkarn` when no session is selected or its plane
+    /// is unavailable.
+    pub fn active_session_plane(&self) -> skarn_protocol::PlaneDescriptor {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return skarn_protocol::PlaneDescriptor::native_skarn();
+        };
+        if let Some(session) = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| &s.session_id == session_id)
+        {
+            return self.runtime.resolve_plane(&session.plane_id);
+        }
+        self.runtime.session_plane(session_id)
+    }
+
     pub fn open_lightbox(
         &mut self,
         data: crate::image_preview_window::PreviewImageData,
@@ -9003,6 +9028,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         }
     }
 

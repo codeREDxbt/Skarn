@@ -1474,6 +1474,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         }
     }
 
