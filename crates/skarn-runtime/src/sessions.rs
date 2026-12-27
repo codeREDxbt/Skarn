@@ -69,19 +69,22 @@ use skarn_protocol::{
     DecisionValidationErrorDto, ExecutionTierDto, FrontendEvent, GrantDecisionDto, MessageDto,
     MessageId, MessageImageAttachmentDto, MessageRole, ModelCategoryDto, ModelDto,
     ModelHandoffEventDto, ModelHandoffModeDto, ModelsDto, PlanApprovalDto, PlanPhaseDto,
-    PlanStateDto, ProtocolErrorDto, QuestionCountdownUpdatedDto, QuestionPromptOptionDto,
-    QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto, RequestId, RiskLevelDto,
-    RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto, ScopedGrantsChangedDto,
-    SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto, SubagentActivityDto,
-    SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto, SubagentPolicyDto,
-    SubagentRunState, SubagentTerminalStatus, TaskMutationOp, ToastDto, ToastSeverity, TodoDto,
-    TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto, ToolResultDto,
-    ToolSupportStatusDto, TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId, UndoConflictDto,
-    WorkflowApprovalDto,
+    PlanStateDto, PlaneDescriptor, PlaneId, ProtocolErrorDto, QuestionCountdownUpdatedDto,
+    QuestionPromptOptionDto, QuestionTimeoutDto, ReasoningCapabilityDto, ReasoningKindDto,
+    RequestId, RiskLevelDto, RuleScopeDto, RuleSourceDto, RulesLoadedDto, ScopedGrantDto,
+    ScopedGrantsChangedDto, SessionDto, SessionId, SessionModelHandedOffDto, SkarnStatusDto,
+    SubagentActivityDto, SubagentArtifactDto, SubagentCancelledDto, SubagentCompletedDto,
+    SubagentPolicyDto, SubagentRunState, SubagentTerminalStatus, TaskMutationOp, ToastDto,
+    ToastSeverity, TodoDto, TodoStatusDto, TodosDto, ToolCallStartedDto, ToolCapabilityDto,
+    ToolResultDto, ToolSupportStatusDto, TurnCheckpointFileDto, TurnCheckpointSummaryDto, TurnId,
+    UndoConflictDto, WorkflowApprovalDto,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
+use crate::plane::{
+    PlaneApprovalRequest, PlaneCancelRequest, PlaneRegistry, PlaneResolution, PlaneTurnRequest,
+};
 use crate::state::{workspace_id_for, EventLog};
 use crate::workspace::{DesktopWorkspaceReader, LiveTrustState, Workspace};
 use skarn_protocol::{
@@ -714,7 +717,7 @@ enum RetrySpec {
 /// the tail and register the new turn under one engine lock, so a concurrent
 /// send cannot slip between the truncation and the dispatch.
 #[derive(Clone)]
-struct RetryTarget {
+pub(crate) struct RetryTarget {
     session_id: SessionId,
     message_id: MessageId,
 }
@@ -784,6 +787,8 @@ struct ChatSession {
     latest_usage: Option<skarn_ai::LatestRoundUsage>,
     /// `true` once the user explicitly renamed this session (auto-titling must never overwrite it).
     title_is_custom: bool,
+    /// Execution plane assigned to this session (defaults to `native_skarn`).
+    plane_id: PlaneId,
     /// Update 5: mid-flight steering notes queued while an agent turn is active.
     /// Drained cleanly before the agent's next LLM/tool round via `SteeringChatStream`.
     steering_queue: Arc<Mutex<Vec<QueuedSteeringNote>>>,
@@ -895,6 +900,7 @@ impl ChatSession {
             handoff_bridge_after_len: 0,
             latest_usage: None,
             title_is_custom: false,
+            plane_id: PlaneId::native_skarn(),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -987,6 +993,8 @@ pub struct SessionEngine {
     workspace_provider_order: Mutex<Option<Vec<String>>>,
     decision_keys: DecisionKeyStore,
     telemetry_sink: Mutex<Arc<DecisionTelemetrySink>>,
+    /// Registry of pluggable execution planes (`NativeSkarnPlane` + any future CLI/ACP planes).
+    planes: PlaneRegistry,
 }
 
 impl SessionEngine {
@@ -1077,6 +1085,7 @@ impl SessionEngine {
             subagent_cards: Mutex::new(BTreeMap::new()),
             subagent_redaction_keys: Mutex::new(initial_key.into_iter().collect()),
             pending_transcript: Mutex::new(Vec::new()),
+            planes: PlaneRegistry::with_native_skarn(),
         }
     }
 
@@ -2004,6 +2013,49 @@ impl SessionEngine {
         self.drain_pending_transcript(&store).map_err(|_| ())
     }
 
+    /// Access the execution plane registry for registering adapters or inspecting routing state.
+    pub fn planes(&self) -> &PlaneRegistry {
+        &self.planes
+    }
+
+    /// List descriptors for all registered execution planes.
+    pub fn available_planes(&self) -> Vec<PlaneDescriptor> {
+        self.planes.list_planes()
+    }
+
+    /// Resolve the active execution plane for `session_id`, falling back to
+    /// `NativeSkarn` if the session's saved plane is missing or unavailable.
+    pub fn resolve_session_plane(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<PlaneResolution, ProtocolErrorDto> {
+        let requested = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(session_id)
+            .map(|s| s.plane_id.clone())
+            .unwrap_or_else(PlaneId::native_skarn);
+        self.planes.resolve_for_session(&requested)
+    }
+
+    /// Assign a session's preferred execution plane (in memory immediately;
+    /// persists to durable session state on next flush).
+    pub fn set_session_plane(
+        &self,
+        session_id: &SessionId,
+        plane_id: PlaneId,
+    ) -> Result<(), ProtocolErrorDto> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session = inner
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| unknown_session(session_id))?;
+        session.plane_id = plane_id;
+        Ok(())
+    }
+
     /// The resume picker's list (read-only; newest first).
     pub(crate) fn agent_sessions(&self) -> Vec<AgentSessionSummaryDto> {
         let Some(store) = self.store() else {
@@ -2033,6 +2085,8 @@ impl SessionEngine {
                     project_path: summary.project_path,
                     project_name: summary.project_name,
                     title_is_custom: summary.title_is_custom,
+                    plane_id: PlaneId::new(summary.plane_id)
+                        .unwrap_or_else(|_| PlaneId::native_skarn()),
                 })
             })
             .collect()
@@ -2727,6 +2781,8 @@ impl SessionEngine {
         session.handoff_events = loaded.state.handoff_events.clone();
         session.latest_usage = loaded.state.latest_usage;
         session.title_is_custom = loaded.state.title_is_custom;
+        session.plane_id =
+            PlaneId::new(loaded.state.plane_id.clone()).unwrap_or_else(|_| PlaneId::native_skarn());
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -3933,6 +3989,7 @@ impl SessionEngine {
                         rules_chars,
                     )),
                     title_is_custom: session.title_is_custom,
+                    plane_id: session.plane_id.clone(),
                 }
             })
             .collect()
@@ -4555,6 +4612,48 @@ impl SessionEngine {
         payload: skarn_protocol::AgentRequestDto,
         retry: Option<RetryTarget>,
     ) -> Result<(), ProtocolErrorDto> {
+        if envelope_session
+            .as_ref()
+            .is_some_and(|session| session != &payload.session_id)
+        {
+            return Err(stale_session());
+        }
+        let requested_plane_id = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(&payload.session_id)
+            .map(|session| session.plane_id.clone())
+            .unwrap_or_else(PlaneId::native_skarn);
+        let resolution = self.planes.resolve_for_session(&requested_plane_id)?;
+        let resolved_plane_id = resolution.resolved_id.clone();
+        resolution.plane.start_turn(
+            self,
+            PlaneTurnRequest {
+                log,
+                envelope_session,
+                request_id: request_id.clone(),
+                payload,
+                retry,
+            },
+        )?;
+        self.planes
+            .record_active_request(request_id, resolved_plane_id);
+        Ok(())
+    }
+
+    pub(crate) fn send_native_agent_turn(
+        self: &Arc<Self>,
+        request: PlaneTurnRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        let PlaneTurnRequest {
+            log,
+            envelope_session,
+            request_id,
+            payload,
+            retry,
+        } = request;
         if envelope_session.is_some_and(|session| session != payload.session_id) {
             return Err(stale_session());
         }
@@ -5033,6 +5132,33 @@ impl SessionEngine {
         request_id: &RequestId,
         envelope_session: Option<SessionId>,
     ) -> Result<(), ProtocolErrorDto> {
+        let plane_id = self
+            .planes
+            .plane_for_request(request_id)
+            .or_else(|| {
+                let inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let owner = inner.active.get(request_id)?.session_id();
+                inner.sessions.get(owner).map(|s| s.plane_id.clone())
+            })
+            .unwrap_or_else(PlaneId::native_skarn);
+        let resolution = self.planes.resolve_for_session(&plane_id)?;
+        resolution.plane.cancel_turn(
+            self,
+            PlaneCancelRequest {
+                request_id: request_id.clone(),
+                envelope_session,
+            },
+        )
+    }
+
+    pub(crate) fn stop_native_chat(
+        &self,
+        request_id: &RequestId,
+        envelope_session: Option<SessionId>,
+    ) -> Result<(), ProtocolErrorDto> {
         let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
         let mut inner = self
             .inner
@@ -5230,6 +5356,31 @@ impl SessionEngine {
     }
 
     fn agent_decision_once(
+        &self,
+        request_id: &RequestId,
+        approval_id: &ApprovalId,
+        decision: DecisionDto,
+        envelope_session: Option<SessionId>,
+        resolution: Option<skarn_protocol::AgentDecisionResolutionDto>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let plane_id = self
+            .planes
+            .plane_for_request(request_id)
+            .unwrap_or_else(PlaneId::native_skarn);
+        let resolved = self.planes.resolve_for_session(&plane_id)?;
+        resolved.plane.respond_approval(
+            self,
+            PlaneApprovalRequest {
+                request_id: request_id.clone(),
+                approval_id: approval_id.clone(),
+                decision,
+                envelope_session,
+                resolution,
+            },
+        )
+    }
+
+    pub(crate) fn native_agent_decision_once(
         &self,
         request_id: &RequestId,
         approval_id: &ApprovalId,
@@ -5972,6 +6123,7 @@ impl SessionEngine {
                 session.updated_at = skarn_ai::now_millis();
             }
         }
+        self.planes.clear_active_request(request_id);
         self.flush_session(session_id);
     }
 
@@ -6069,6 +6221,7 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(request_id);
+        self.planes.clear_active_request(request_id);
         self.flush_session(session_id);
     }
 
@@ -9028,6 +9181,7 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
         handoff_events: session.handoff_events.clone(),
         latest_usage: session.latest_usage,
         title_is_custom: session.title_is_custom,
+        plane_id: session.plane_id.as_str().to_owned(),
     }
 }
 

@@ -19,6 +19,7 @@ pub mod explorer;
 pub mod hot_exit;
 pub mod lsp_bridge;
 pub mod mentions;
+pub mod plane;
 pub mod security;
 pub mod sessions;
 pub mod state;
@@ -30,6 +31,10 @@ pub mod workflows_process;
 pub mod workspace;
 
 pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestionAnswer};
+pub use plane::{
+    ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneRegistry,
+    PlaneResolution, PlaneTurnRequest,
+};
 pub use sessions::QueuedSteeringNote;
 pub use state::{
     default_reveal_in_file_explorer, validate_provider_base_url, AppSurface, CloseChoice,

@@ -4062,6 +4062,31 @@ impl SkarnRuntime {
     pub fn sessions(&self) -> Arc<SessionEngine> {
         Arc::clone(&self.sessions)
     }
+    /// List all registered execution planes (`NativeSkarn` first, then sorted by id).
+    pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
+        self.sessions.available_planes()
+    }
+    /// Resolve a plane descriptor by id, falling back to `NativeSkarn` when unavailable.
+    pub fn resolve_plane(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> skarn_protocol::PlaneDescriptor {
+        self.sessions
+            .planes()
+            .resolve_for_session(plane_id)
+            .map(|r| r.plane.descriptor())
+            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn())
+    }
+    /// Resolve the active execution plane descriptor for `session_id`.
+    pub fn session_plane(
+        &self,
+        session_id: &skarn_protocol::SessionId,
+    ) -> skarn_protocol::PlaneDescriptor {
+        self.sessions
+            .resolve_session_plane(session_id)
+            .map(|r| r.plane.descriptor())
+            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn())
+    }
 
     /// Cancel a single running subagent by ID without killing its siblings or parent turn.
     pub fn cancel_subagent(&self, id: &str) -> bool {

@@ -7697,6 +7697,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         }
     }
 
@@ -8708,6 +8709,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
         let session_2 = skarn_protocol::AgentSessionLiveDto {
             session_id: sid_2.clone(),

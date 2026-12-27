@@ -6447,6 +6447,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let sid_for_open = sid.clone();
@@ -6657,6 +6658,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
         // Attach a pending interactive question to prove it NEVER becomes a binary ApprovalCard.
         session.approvals.push(ApprovalNeededDto {
@@ -6830,6 +6832,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7095,6 +7098,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7303,6 +7307,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7533,6 +7538,7 @@ mod tests {
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7713,6 +7719,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7917,6 +7924,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8225,6 +8233,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: true,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = move |seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8500,6 +8509,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: true,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
         let sid_for_open = sid.clone();
         let bounds = gpui::Bounds {
@@ -8650,6 +8660,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let sid_for_open = sid.clone();
@@ -8826,6 +8837,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let sid_for_open = sid.clone();
@@ -8984,6 +8996,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9170,6 +9183,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_approval_ev =
@@ -9459,6 +9473,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9658,6 +9673,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta =
@@ -10185,6 +10201,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10403,6 +10420,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10611,6 +10629,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -10806,6 +10825,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let sid_open = sid.clone();
@@ -11000,6 +11020,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
@@ -11250,6 +11271,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let sid_open = sid.clone();
@@ -11396,6 +11418,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -11636,6 +11659,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
         let other_session = AgentSessionLiveDto {
             session_id: sid_other.clone(),
@@ -11809,6 +11833,7 @@ Final paragraph start";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let make_tool_pair = |seq_start: u64, cid: &str, name: &str, arg: &str, is_err: bool| {
@@ -12122,6 +12147,7 @@ Final paragraph with café — 🌍.";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let turn_id = TurnId::new("t_copy_asst").expect("t_copy_asst");
@@ -12440,6 +12466,7 @@ Final paragraph with café — 🌍.";
             handoff_events: Vec::new(),
             context_usage: None,
             title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
         };
 
         let session_for_stream = session.clone();
