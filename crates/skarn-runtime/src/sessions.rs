@@ -789,6 +789,14 @@ struct ChatSession {
     title_is_custom: bool,
     /// Execution plane assigned to this session (defaults to `native_skarn`).
     plane_id: PlaneId,
+    /// Workspace isolation mode (`Direct` by default, `Worktree` when isolated).
+    workspace_isolation: skarn_protocol::WorkspaceIsolation,
+    /// Linked Git worktree path when `workspace_isolation == Worktree`.
+    worktree_path: Option<PathBuf>,
+    /// Branch checked out in the session's managed worktree.
+    worktree_branch: Option<String>,
+    /// Main repository root from which the session's worktree was branched.
+    base_repo_root: Option<PathBuf>,
     /// Update 5: mid-flight steering notes queued while an agent turn is active.
     /// Drained cleanly before the agent's next LLM/tool round via `SteeringChatStream`.
     steering_queue: Arc<Mutex<Vec<QueuedSteeringNote>>>,
@@ -901,6 +909,10 @@ impl ChatSession {
             latest_usage: None,
             title_is_custom: false,
             plane_id: PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
             steering_queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1666,10 +1678,7 @@ impl SessionEngine {
     ) -> Result<TurnCheckpointSummaryDto, (Option<TurnCheckpointSummaryDto>, ProtocolErrorDto)>
     {
         let root = self
-            .workspace_root
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .effective_workspace_root_for_session(session_id)
             .ok_or_else(|| (None, no_workspace()))?;
         let ws_id = workspace_id_for(&root);
         let store = self
@@ -2087,6 +2096,10 @@ impl SessionEngine {
                     title_is_custom: summary.title_is_custom,
                     plane_id: PlaneId::new(summary.plane_id)
                         .unwrap_or_else(|_| PlaneId::native_skarn()),
+                    workspace_isolation: workspace_isolation_to_dto(summary.workspace_isolation),
+                    worktree_path: summary.worktree_path,
+                    worktree_branch: summary.worktree_branch,
+                    base_repo_root: summary.base_repo_root,
                 })
             })
             .collect()
@@ -2256,6 +2269,278 @@ impl SessionEngine {
     #[cfg(test)]
     pub(crate) fn new_session(&self) -> Result<SessionId, ProtocolErrorDto> {
         self.new_session_with_effort(None)
+    }
+
+    pub(crate) fn worktree_manager(&self) -> skarn_git::WorktreeManager {
+        let base = self
+            .app_data_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        skarn_git::WorktreeManager::new(base.join("worktrees"))
+    }
+
+    /// Return the linked worktree path for `session_id` if it is isolated.
+    #[cfg(test)]
+    pub(crate) fn worktree_root_for_session(&self, session_id: &SessionId) -> Option<PathBuf> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = inner.sessions.get(session_id)?;
+        if session.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree {
+            session.worktree_path.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Return the linked worktree path for the active session if it is isolated.
+    pub(crate) fn active_worktree_root(&self) -> Option<PathBuf> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sid = inner.active_session.as_ref()?;
+        let session = inner.sessions.get(sid)?;
+        if session.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree {
+            session.worktree_path.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Canonical effective workspace root for a specific session: returns the
+    /// session's linked worktree path when isolated, else the open workspace root.
+    pub(crate) fn effective_workspace_root_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<PathBuf> {
+        let session_root = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.sessions.get(session_id).and_then(|s| {
+                if s.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree {
+                    s.worktree_path.clone()
+                } else {
+                    None
+                }
+            })
+        };
+        if session_root.is_some() {
+            return session_root;
+        }
+        self.workspace_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Canonical effective workspace root for the active session.
+    pub(crate) fn active_effective_workspace_root(&self) -> Option<PathBuf> {
+        if let Some(wt) = self.active_worktree_root() {
+            return Some(wt);
+        }
+        self.workspace_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn create_session_with_isolation(
+        &self,
+        default_effort: Option<String>,
+        isolation: skarn_protocol::WorkspaceIsolation,
+        base_ref: Option<String>,
+    ) -> Result<SessionId, ProtocolErrorDto> {
+        if isolation == skarn_protocol::WorkspaceIsolation::Direct {
+            return self.new_session_with_effort(default_effort);
+        }
+        let repo_root = self
+            .workspace_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(no_workspace)?;
+        let store = self.store().ok_or_else(no_workspace)?;
+        let session_id =
+            SessionId::new(format!("sess-{}", Uuid::new_v4())).expect("uuid session id is valid");
+        let manager = self.worktree_manager();
+        let managed = manager
+            .create_session_worktree(&repo_root, session_id.as_str(), base_ref.as_deref())
+            .map_err(|err| ProtocolErrorDto {
+                code: err.code().into(),
+                message: err.to_string(),
+                retryable: false,
+                ..Default::default()
+            })?;
+
+        let title = DEFAULT_SESSION_TITLE.to_owned();
+        let now = skarn_ai::now_millis();
+        let active_model = self.active_model_id();
+        let validated_effort =
+            self.validate_initial_effort(active_model.as_deref(), default_effort.as_deref());
+        let wt_path_str = skarn_fs::display_path(&managed.worktree_path);
+        let base_repo_str = skarn_fs::display_path(&managed.repo_root);
+        let create_res = (|| -> Result<skarn_ai::AgentSessionState, ProtocolErrorDto> {
+            let mut state = store
+                .create(
+                    session_id.as_str(),
+                    &title,
+                    active_model.as_deref(),
+                    skarn_ai::AgentSessionMode::Execute,
+                )
+                .map_err(|error| session_persistence_error(&error))?;
+            state.branch_name = Some(managed.branch_name.clone());
+            state.reasoning_effort = validated_effort.clone();
+            state.workspace_isolation = skarn_ai::WorkspaceIsolation::Worktree;
+            state.worktree_path = Some(wt_path_str.clone());
+            state.worktree_branch = Some(managed.branch_name.clone());
+            state.base_repo_root = Some(base_repo_str.clone());
+            store
+                .save_state(&state)
+                .map_err(|error| session_persistence_error(&error))?;
+            Ok(state)
+        })();
+        let state = match create_res {
+            Ok(state) => state,
+            Err(err) => {
+                let _ = manager.remove_session_worktree(
+                    &managed.repo_root,
+                    &managed.worktree_path,
+                    Some(&managed.branch_name),
+                    true,
+                );
+                return Err(err);
+            }
+        };
+
+        let mut session = ChatSession::new(title, now);
+        session.mode = AgentModeDto::AskBeforeChanges;
+        session.model = state.model.clone();
+        session.durable = true;
+        session.branch_name = Some(managed.branch_name.clone());
+        session.reasoning_effort = validated_effort;
+        session.project_path = state.project_path;
+        session.project_name = state.project_name;
+        session.workspace_isolation = skarn_protocol::WorkspaceIsolation::Worktree;
+        session.worktree_path = Some(managed.worktree_path);
+        session.worktree_branch = Some(managed.branch_name);
+        session.base_repo_root = Some(managed.repo_root);
+
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for existing in inner.sessions.values_mut() {
+            existing.auto_approve = false;
+        }
+        inner.activity_counter += 1;
+        session.last_activity = inner.activity_counter;
+        inner.sessions.insert(session_id.clone(), session);
+        inner.active_session = Some(session_id.clone());
+        Ok(session_id)
+    }
+
+    /// Safely clean up a session's managed Git worktree (refuses dirty
+    /// worktrees with `dirty_worktree` unless `force == true`).
+    pub(crate) fn cleanup_session_worktree(
+        &self,
+        session_id: &SessionId,
+        force: bool,
+    ) -> Result<(), ProtocolErrorDto> {
+        let worktree_info = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(session) = inner.sessions.get(session_id) {
+                if session.active_request.is_some()
+                    || inner
+                        .active
+                        .values()
+                        .any(|request| request.session_id() == session_id)
+                {
+                    return Err(session_busy());
+                }
+                if session.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree {
+                    session.worktree_path.clone().map(|wt_path| {
+                        let base_repo = session
+                            .base_repo_root
+                            .clone()
+                            .or_else(|| session.project_path.as_deref().map(PathBuf::from))
+                            .or_else(|| {
+                                self.workspace_root
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone()
+                            });
+                        (base_repo, wt_path, session.worktree_branch.clone())
+                    })
+                } else {
+                    None
+                }
+            } else {
+                drop(inner);
+                let store = self.store();
+                store
+                    .and_then(|s| s.load_state(session_id.as_str()).ok().flatten())
+                    .and_then(|state| {
+                        if state.workspace_isolation == skarn_ai::WorkspaceIsolation::Worktree {
+                            state.worktree_path.map(|wt| {
+                                let base_repo = state
+                                    .base_repo_root
+                                    .or(state.project_path)
+                                    .map(PathBuf::from);
+                                (base_repo, PathBuf::from(wt), state.worktree_branch)
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            }
+        };
+
+        let Some((Some(repo_root), wt_path, branch)) = worktree_info else {
+            return Ok(());
+        };
+        let manager = self.worktree_manager();
+        manager
+            .remove_session_worktree(&repo_root, &wt_path, branch.as_deref(), force)
+            .map_err(|err| ProtocolErrorDto {
+                code: err.code().into(),
+                message: err.to_string(),
+                retryable: false,
+                ..Default::default()
+            })?;
+
+        let mut needs_flush = false;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(session) = inner.sessions.get_mut(session_id) {
+                session.workspace_isolation = skarn_protocol::WorkspaceIsolation::Direct;
+                session.worktree_path = None;
+                session.worktree_branch = None;
+                session.updated_at = skarn_ai::now_millis();
+                needs_flush = session.durable;
+            }
+        }
+        if needs_flush {
+            self.flush_session(session_id);
+        } else if let Some(store) = self.store() {
+            if let Ok(Some(mut state)) = store.load_state(session_id.as_str()) {
+                state.workspace_isolation = skarn_ai::WorkspaceIsolation::Direct;
+                state.worktree_path = None;
+                state.worktree_branch = None;
+                let _ = store.save_state(&state);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn new_session_with_effort(
@@ -2647,7 +2932,22 @@ impl SessionEngine {
     /// deleting a background tab leaves the user's selection alone. The
     /// replacement is a real session the engine still owns (the most recently
     /// touched one), never a synthesized placeholder.
+    #[cfg(test)]
     pub(crate) fn delete_session(&self, session_id: &SessionId) -> Result<(), ProtocolErrorDto> {
+        self.delete_session_with_options(session_id, false, false)
+    }
+
+    pub(crate) fn delete_session_with_options(
+        &self,
+        session_id: &SessionId,
+        cleanup_worktree: bool,
+        force_worktree: bool,
+    ) -> Result<(), ProtocolErrorDto> {
+        if cleanup_worktree {
+            // Run the dirty-worktree guard BEFORE deleting durable session metadata
+            // so a refused cleanup leaves the session completely intact.
+            self.cleanup_session_worktree(session_id, force_worktree)?;
+        }
         let store = self.store();
         let mut inner = self
             .inner
@@ -2783,6 +3083,10 @@ impl SessionEngine {
         session.title_is_custom = loaded.state.title_is_custom;
         session.plane_id =
             PlaneId::new(loaded.state.plane_id.clone()).unwrap_or_else(|_| PlaneId::native_skarn());
+        session.workspace_isolation = workspace_isolation_to_dto(loaded.state.workspace_isolation);
+        session.worktree_path = loaded.state.worktree_path.as_deref().map(PathBuf::from);
+        session.worktree_branch = loaded.state.worktree_branch.clone();
+        session.base_repo_root = loaded.state.base_repo_root.as_deref().map(PathBuf::from);
         // Phase 9b's live store hydrates from the durable record: the
         // resume picker must reopen the same plan phase, draft and todos.
         {
@@ -3990,6 +4294,13 @@ impl SessionEngine {
                     )),
                     title_is_custom: session.title_is_custom,
                     plane_id: session.plane_id.clone(),
+                    workspace_isolation: session.workspace_isolation,
+                    worktree_path: session.worktree_path.as_deref().map(skarn_fs::display_path),
+                    worktree_branch: session.worktree_branch.clone(),
+                    base_repo_root: session
+                        .base_repo_root
+                        .as_deref()
+                        .map(skarn_fs::display_path),
                 }
             })
             .collect()
@@ -4628,6 +4939,8 @@ impl SessionEngine {
             .unwrap_or_else(PlaneId::native_skarn);
         let resolution = self.planes.resolve_for_session(&requested_plane_id)?;
         let resolved_plane_id = resolution.resolved_id.clone();
+        let effective_workspace_root =
+            self.effective_workspace_root_for_session(&payload.session_id);
         resolution.plane.start_turn(
             self,
             PlaneTurnRequest {
@@ -4635,6 +4948,7 @@ impl SessionEngine {
                 envelope_session,
                 request_id: request_id.clone(),
                 payload,
+                workspace_root: effective_workspace_root,
                 retry,
             },
         )?;
@@ -4652,6 +4966,7 @@ impl SessionEngine {
             envelope_session,
             request_id,
             payload,
+            workspace_root: request_workspace_root,
             retry,
         } = request;
         if envelope_session.is_some_and(|session| session != payload.session_id) {
@@ -4679,11 +4994,8 @@ impl SessionEngine {
                 });
             }
         }
-        let workspace_root_opt = self
-            .workspace_root
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let workspace_root_opt = request_workspace_root
+            .or_else(|| self.effective_workspace_root_for_session(&payload.session_id));
         let has_workspace = workspace_root_opt.is_some();
         let project_meta = self.current_project_metadata();
         let branch_name = workspace_root_opt
@@ -9182,6 +9494,31 @@ fn session_state(session_id: &SessionId, session: &ChatSession) -> AgentSessionS
         latest_usage: session.latest_usage,
         title_is_custom: session.title_is_custom,
         plane_id: session.plane_id.as_str().to_owned(),
+        workspace_isolation: workspace_isolation_to_disk(session.workspace_isolation),
+        worktree_path: session.worktree_path.as_deref().map(skarn_fs::display_path),
+        worktree_branch: session.worktree_branch.clone(),
+        base_repo_root: session
+            .base_repo_root
+            .as_deref()
+            .map(skarn_fs::display_path),
+    }
+}
+
+fn workspace_isolation_to_dto(
+    isolation: skarn_ai::WorkspaceIsolation,
+) -> skarn_protocol::WorkspaceIsolation {
+    match isolation {
+        skarn_ai::WorkspaceIsolation::Direct => skarn_protocol::WorkspaceIsolation::Direct,
+        skarn_ai::WorkspaceIsolation::Worktree => skarn_protocol::WorkspaceIsolation::Worktree,
+    }
+}
+
+fn workspace_isolation_to_disk(
+    isolation: skarn_protocol::WorkspaceIsolation,
+) -> skarn_ai::WorkspaceIsolation {
+    match isolation {
+        skarn_protocol::WorkspaceIsolation::Direct => skarn_ai::WorkspaceIsolation::Direct,
+        skarn_protocol::WorkspaceIsolation::Worktree => skarn_ai::WorkspaceIsolation::Worktree,
     }
 }
 
@@ -12027,6 +12364,8 @@ mod tests {
     fn delete_session_command(session: &str) -> FrontendCommand {
         FrontendCommand::DeleteSession {
             session_id: SessionId::new(session).expect("valid id"),
+            cleanup_worktree: false,
+            force_worktree: false,
         }
     }
 

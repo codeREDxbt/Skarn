@@ -265,7 +265,7 @@ impl FilePreviewPaneView {
     fn sync_from_bridge(&mut self, force: bool, cx: &mut Context<Self>) {
         let (preview, ws_root, rev, diff_rows) = self.bridge.read_with(cx, |b, _| {
             let preview = b.file_preview.clone();
-            let ws_root = b.workspace_root().map(|s| s.to_string());
+            let ws_root = b.active_effective_workspace_root().map(|s| s.to_string());
             let rev = b.file_preview_revision;
             let rows = preview
                 .as_ref()

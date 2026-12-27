@@ -1475,6 +1475,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         }
     }
 

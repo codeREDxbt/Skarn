@@ -5132,6 +5132,106 @@ impl RuntimeBridge {
         self.runtime.session_plane(session_id)
     }
 
+    /// Read-only: whether the active session runs inside a Skarn-managed Git worktree.
+    pub fn active_session_is_worktree(&self) -> bool {
+        self.active_session().is_some_and(|s| {
+            s.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree
+                && s.worktree_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+        })
+    }
+
+    /// Read-only: checked-out branch of the active session's managed worktree, if any.
+    pub fn active_session_worktree_branch(&self) -> Option<&str> {
+        let session = self.active_session()?;
+        if session.workspace_isolation != skarn_protocol::WorkspaceIsolation::Worktree {
+            return None;
+        }
+        session
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+    }
+
+    /// Read-only: effective workspace root for the active session (linked
+    /// worktree root when isolated, otherwise the open workspace root).
+    pub fn active_effective_workspace_root(&self) -> Option<&str> {
+        if let Some(session) = self.active_session() {
+            if session.workspace_isolation == skarn_protocol::WorkspaceIsolation::Worktree {
+                if let Some(wt) = session
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    return Some(wt);
+                }
+            }
+        }
+        self.bootstrap.workspace.root.as_deref()
+    }
+
+    /// Create a new session with opt-in workspace isolation (defaults to `Direct`).
+    pub fn create_session_with_isolation(
+        &mut self,
+        isolation: skarn_protocol::WorkspaceIsolation,
+        base_ref: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_root = self.active_effective_workspace_root().map(str::to_owned);
+        let env = self.envelope(
+            FrontendCommand::CreateSession {
+                isolation,
+                base_ref,
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        match res {
+            Ok(skarn_protocol::CommandResultDto::NewSession(created)) => {
+                self.active_session_id = Some(created.session_id);
+                self.clear_reply_state();
+                self.last_error = None;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.last_error = Some(err.message);
+            }
+        }
+        self.resync_from_runtime();
+        if self.active_effective_workspace_root() != prev_root.as_deref() {
+            self.reload_git_repo_entries();
+        }
+        cx.notify();
+    }
+
+    /// Safely remove a session's managed Git worktree (returns an error toast
+    /// on `dirty_worktree` when `force == false`).
+    pub fn cleanup_session_worktree(
+        &mut self,
+        session_id: SessionId,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_root = self.active_effective_workspace_root().map(str::to_owned);
+        let env = self.envelope(
+            FrontendCommand::CleanupWorktree {
+                session_id: session_id.clone(),
+                force,
+            },
+            Some(session_id),
+        );
+        let res = self.runtime.dispatch_result(env);
+        self.record_result(res);
+        self.resync_from_runtime();
+        if self.active_effective_workspace_root() != prev_root.as_deref() {
+            self.reload_git_repo_entries();
+        }
+        cx.notify();
+    }
+
     pub fn open_lightbox(
         &mut self,
         data: crate::image_preview_window::PreviewImageData,
@@ -5418,18 +5518,34 @@ impl RuntimeBridge {
     }
 
     pub fn delete_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.delete_session_with_options(session_id, false, false, cx);
+    }
+
+    pub fn delete_session_with_options(
+        &mut self,
+        session_id: SessionId,
+        cleanup_worktree: bool,
+        force_worktree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_root = self.active_effective_workspace_root().map(str::to_owned);
         let env = self.envelope(
             FrontendCommand::DeleteSession {
                 session_id: session_id.clone(),
+                cleanup_worktree,
+                force_worktree,
             },
             Some(session_id.clone()),
         );
         let res = self.runtime.dispatch_result(env);
+        let ok = res.is_ok();
         self.record_result(res);
-        self.unread_sessions.remove(&session_id);
+        if ok {
+            self.unread_sessions.remove(&session_id);
+        }
         self.resync_from_runtime();
         // Ensure safe fallback if active session was deleted
-        if self.active_session_id.as_ref() == Some(&session_id) {
+        if ok && self.active_session_id.as_ref() == Some(&session_id) {
             self.active_session_id = self
                 .snapshot
                 .sessions
@@ -5437,6 +5553,9 @@ impl RuntimeBridge {
                 .find(|s| s.session_id != session_id)
                 .map(|s| s.session_id.clone());
             self.clear_reply_state();
+        }
+        if self.active_effective_workspace_root() != prev_root.as_deref() {
+            self.reload_git_repo_entries();
         }
         cx.notify();
     }
@@ -5765,6 +5884,7 @@ impl RuntimeBridge {
     }
 
     pub fn switch_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let prev_root = self.active_effective_workspace_root().map(str::to_owned);
         self.clear_reply_state();
         self.unread_sessions.remove(&session_id);
         self.active_session_id = Some(session_id.clone());
@@ -5777,6 +5897,9 @@ impl RuntimeBridge {
         let res = self.runtime.dispatch_result(env);
         self.record_result(res);
         self.resync_from_runtime();
+        if self.active_effective_workspace_root() != prev_root.as_deref() {
+            self.reload_git_repo_entries();
+        }
         cx.notify();
     }
 
@@ -6317,7 +6440,7 @@ impl RuntimeBridge {
 
     pub fn reload_git_repo_entries(&mut self) {
         let (is_repo, entries, branch, diff_stats) =
-            read_git_repo_entries(self.bootstrap.workspace.root.as_deref());
+            read_git_repo_entries(self.active_effective_workspace_root());
         self.git_is_repo = is_repo;
         self.git_entries = entries;
         self.git_diff_stats = diff_stats;
@@ -7258,7 +7381,7 @@ impl RuntimeBridge {
 
     fn load_git_diff_into_cache(&mut self, path: &WorkspacePath, staged: bool) {
         let mut file_diff = skarn_git::FileDiff::default();
-        if let Some(root) = self.bootstrap.workspace.root.as_deref() {
+        if let Some(root) = self.active_effective_workspace_root() {
             if let Ok(repo) = skarn_git::GitRepo::open(Path::new(root)) {
                 let rel = Path::new(path.as_str());
                 let res = if staged {
@@ -9029,6 +9152,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         }
     }
 

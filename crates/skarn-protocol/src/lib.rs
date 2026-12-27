@@ -140,6 +140,17 @@ pub struct PlaneCapabilities {
     pub worktrees: bool,
 }
 
+/// Execution isolation mode for a session's workspace.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceIsolation {
+    /// Operate directly against the open repository / project root (default, v0.1.x behavior).
+    #[default]
+    Direct,
+    /// Operate inside an isolated, Skarn-managed linked Git worktree.
+    Worktree,
+}
+
 impl PlaneCapabilities {
     pub const fn native_skarn() -> Self {
         Self {
@@ -147,7 +158,7 @@ impl PlaneCapabilities {
             checkpoints: true,
             approvals: true,
             vision: true,
-            worktrees: false,
+            worktrees: true,
         }
     }
 }
@@ -834,10 +845,30 @@ pub enum FrontendCommand {
     },
     /// Delete a session: remove it from the dock and, for a durable agent
     /// session, remove its `.selora/agent-sessions/{id}` store. // skarn-v1-migration-compat
+    /// When `cleanup_worktree` is true, also removes the session's managed
+    /// Git worktree (refusing dirty worktrees unless `force_worktree` is true).
     DeleteSession {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cleanup_worktree: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_worktree: bool,
     },
     NewSession,
+    /// Opt-in session creation supporting Git worktree isolation (defaults to `Direct`).
+    CreateSession {
+        #[serde(default)]
+        isolation: WorkspaceIsolation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+    },
+    /// Safely remove a session's Skarn-managed Git worktree (returns
+    /// `dirty_worktree` when dirty and `force == false`).
+    CleanupWorktree {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
     RenameSession {
         session_id: SessionId,
         title: String,
@@ -1636,6 +1667,39 @@ pub struct AgentSessionLiveDto {
     /// Execution plane assigned to this session (defaults to `native_skarn`).
     #[serde(default)]
     pub plane_id: PlaneId,
+    /// Workspace isolation mode (`direct` by default, `worktree` when isolated).
+    #[serde(default)]
+    pub workspace_isolation: WorkspaceIsolation,
+    /// Linked Git worktree path when `workspace_isolation == Worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Branch checked out in the session's managed worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// Main repository root from which the session's worktree was branched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repo_root: Option<String>,
+}
+
+impl AgentSessionLiveDto {
+    /// Canonical effective workspace root for this session: returns the linked
+    /// worktree path when isolated, or `project_path` when running directly.
+    pub fn effective_workspace_root(&self) -> Option<&str> {
+        if self.workspace_isolation == WorkspaceIsolation::Worktree {
+            if let Some(wt) = self
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                return Some(wt);
+            }
+        }
+        self.project_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1751,6 +1815,38 @@ pub struct AgentSessionSummaryDto {
     /// Execution plane assigned to this session (defaults to `native_skarn`).
     #[serde(default)]
     pub plane_id: PlaneId,
+    /// Workspace isolation mode (`direct` by default, `worktree` when isolated).
+    #[serde(default)]
+    pub workspace_isolation: WorkspaceIsolation,
+    /// Linked Git worktree path when `workspace_isolation == Worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Branch checked out in the session's managed worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// Main repository root from which the session's worktree was branched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repo_root: Option<String>,
+}
+
+impl AgentSessionSummaryDto {
+    /// Canonical effective workspace root for this session summary.
+    pub fn effective_workspace_root(&self) -> Option<&str> {
+        if self.workspace_isolation == WorkspaceIsolation::Worktree {
+            if let Some(wt) = self
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                return Some(wt);
+            }
+        }
+        self.project_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -4098,6 +4194,10 @@ mod tests {
             project_name: None,
             title_is_custom: false,
             plane_id: PlaneId::native_skarn(),
+            workspace_isolation: WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert_eq!(
@@ -4121,6 +4221,8 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&FrontendCommand::DeleteSession {
                 session_id: sid("sess-disk"),
+                cleanup_worktree: false,
+                force_worktree: false,
             })
             .unwrap(),
             r#"{"type":"delete_session","payload":{"session_id":"sess-disk"}}"#
@@ -6417,6 +6519,63 @@ mod tests {
         assert!(decoded.capabilities.checkpoints);
         assert!(decoded.capabilities.approvals);
         assert!(decoded.capabilities.vision);
-        assert!(!decoded.capabilities.worktrees);
+        assert!(decoded.capabilities.worktrees);
+    }
+
+    #[test]
+    fn legacy_v013_session_dtos_default_to_direct_workspace_isolation() {
+        let legacy_summary_json = r#"{
+            "session_id": "sess-v013-wt",
+            "title": "Legacy Summary",
+            "updated_at": 1700000000000,
+            "mode": "ask_before_changes",
+            "compacted": false,
+            "message_count": 0,
+            "project_path": "E:/repo"
+        }"#;
+        let summary: AgentSessionSummaryDto = serde_json::from_str(legacy_summary_json).unwrap();
+        assert_eq!(summary.workspace_isolation, WorkspaceIsolation::Direct);
+        assert_eq!(summary.worktree_path, None);
+        assert_eq!(summary.worktree_branch, None);
+        assert_eq!(summary.base_repo_root, None);
+        assert_eq!(summary.effective_workspace_root(), Some("E:/repo"));
+
+        let legacy_live_json = r#"{
+            "session_id": "sess-v013-wt",
+            "title": "Legacy Live",
+            "created_at": 1700000000000,
+            "updated_at": 1700000001000,
+            "model_id": "gpt-4o",
+            "mode": "ask_before_changes",
+            "durable": true,
+            "active_request_id": null,
+            "active_turn_id": null,
+            "state": null,
+            "messages": [],
+            "timeline": [],
+            "approvals": [],
+            "plan_phase": "executing",
+            "plan": null,
+            "todos": [],
+            "queue": [],
+            "subagents": [],
+            "project_path": "E:/repo"
+        }"#;
+        let live: AgentSessionLiveDto = serde_json::from_str(legacy_live_json).unwrap();
+        assert_eq!(live.workspace_isolation, WorkspaceIsolation::Direct);
+        assert_eq!(live.worktree_path, None);
+        assert_eq!(live.worktree_branch, None);
+        assert_eq!(live.base_repo_root, None);
+        assert_eq!(live.effective_workspace_root(), Some("E:/repo"));
+
+        let mut isolated = live;
+        isolated.workspace_isolation = WorkspaceIsolation::Worktree;
+        isolated.worktree_path = Some("C:/data/worktrees/abc/s1".into());
+        isolated.worktree_branch = Some("skarn/s1".into());
+        isolated.base_repo_root = Some("E:/repo".into());
+        assert_eq!(
+            isolated.effective_workspace_root(),
+            Some("C:/data/worktrees/abc/s1")
+        );
     }
 }

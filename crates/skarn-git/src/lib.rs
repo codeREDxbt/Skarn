@@ -33,6 +33,7 @@ mod net;
 mod path;
 mod stash;
 mod status;
+mod worktree;
 
 pub use branch::BranchInfo;
 pub use commit::{ChangeKind, CommitDetail, CommitFileChange, CommitInfo};
@@ -43,6 +44,7 @@ pub use merge::{ConflictEntry, ConflictSide, MergeOutcome, MergeStatus};
 pub use net::{sanitize_remote_text, RemoteOperation, RemoteOutcome};
 pub use stash::StashEntry;
 pub use status::{FileStatus, GitStatus, Slot};
+pub use worktree::{ManagedWorktree, WorktreeManager, WorktreePruneReport, WorktreeStatus};
 
 use path::checked_relative;
 use std::path::{Path, PathBuf};

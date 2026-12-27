@@ -1726,6 +1726,9 @@ fn not_a_git_repo() -> WorkspaceError {
 fn git_error(err: skarn_git::GitError) -> WorkspaceError {
     let code = match &err {
         skarn_git::GitError::Timeout { .. } => "network_timeout",
+        skarn_git::GitError::DirtyWorktree { .. } => "dirty_worktree",
+        skarn_git::GitError::NotAGitRepo { .. } => "not_a_git_repo",
+        skarn_git::GitError::EmptyRepo { .. } => "empty_repo",
         _ => "git_error",
     };
     WorkspaceError::new(code, err.to_string())

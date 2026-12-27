@@ -6,6 +6,7 @@
 //! the seam ready for future external CLI / ACP execution planes.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use skarn_protocol::{
@@ -23,6 +24,9 @@ pub struct PlaneTurnRequest {
     pub envelope_session: Option<SessionId>,
     pub request_id: RequestId,
     pub payload: AgentRequestDto,
+    /// Effective workspace root for this turn (linked worktree root when the
+    /// session uses `WorkspaceIsolation::Worktree`, otherwise the open project root).
+    pub workspace_root: Option<PathBuf>,
     pub(crate) retry: Option<RetryTarget>,
 }
 
@@ -328,6 +332,7 @@ mod tests {
         started: AtomicBool,
         cancelled: AtomicBool,
         approval_seen: AtomicBool,
+        last_workspace_root: Mutex<Option<PathBuf>>,
         turn_started_notify: Arc<tokio::sync::Notify>,
     }
 
@@ -339,6 +344,7 @@ mod tests {
                 started: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
                 approval_seen: AtomicBool::new(false),
+                last_workspace_root: Mutex::new(None),
                 turn_started_notify: Arc::new(tokio::sync::Notify::new()),
             }
         }
@@ -367,6 +373,7 @@ mod tests {
             request: PlaneTurnRequest,
         ) -> Result<(), ProtocolErrorDto> {
             self.started.store(true, Ordering::SeqCst);
+            *self.last_workspace_root.lock().unwrap() = request.workspace_root.clone();
             let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
             self.cancel_tx_map
                 .lock()
@@ -662,5 +669,285 @@ mod tests {
             },
         };
         assert!(runtime.dispatch_result(stop_env).is_ok());
+    }
+
+    fn init_git_repo_with_commit(dir: &std::path::Path) {
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main").expect("initial_head");
+        let raw = git2::Repository::init_opts(dir, &init_opts).expect("init repo");
+        let mut cfg = raw.config().expect("cfg");
+        cfg.set_str("user.name", "Skarn Test").expect("user.name");
+        cfg.set_str("user.email", "skarn-test@example.com")
+            .expect("user.email");
+        drop(cfg);
+        std::fs::write(dir.join("hello.txt"), "base-content\n").expect("write hello");
+        let mut index = raw.index().expect("index");
+        index
+            .add_path(std::path::Path::new("hello.txt"))
+            .expect("add");
+        index.write().expect("write index");
+        let tree_id = index.write_tree().expect("write tree");
+        let tree = raw.find_tree(tree_id).expect("find tree");
+        let sig = raw.signature().expect("sig");
+        raw.commit(Some("HEAD"), &sig, &sig, "initial commit", &tree, &[])
+            .expect("commit");
+    }
+
+    #[test]
+    fn worktree_session_scopes_plane_turn_request_and_sha256_checkpoints_and_guards_delete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let app_data_dir = tmp.path().join("app-data");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        std::fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+        init_git_repo_with_commit(&repo_dir);
+
+        let runtime = SkarnRuntime::from_settings_path(app_data_dir.join("settings.json"));
+        runtime.sessions().set_app_data_dir(app_data_dir.clone());
+        let open_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(skarn_protocol::WorkspaceId::new("no-workspace").unwrap()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-open-wt-repo").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::OpenFolderAt {
+                root: repo_dir.to_string_lossy().into_owned(),
+            },
+        };
+        runtime.dispatch_result(open_env).expect("open folder");
+
+        let ws_id = crate::state::workspace_id_for(&std::fs::canonicalize(&repo_dir).unwrap());
+        let create_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id.clone()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-create-wt-session").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::CreateSession {
+                isolation: skarn_protocol::WorkspaceIsolation::Worktree,
+                base_ref: None,
+            },
+        };
+        let created = match runtime
+            .dispatch_result(create_env)
+            .expect("create worktree session")
+        {
+            skarn_protocol::CommandResultDto::NewSession(res) => res,
+            other => panic!("expected NewSession result, got {other:?}"),
+        };
+        let session_id = created.session_id;
+        let wt_root = runtime
+            .sessions()
+            .worktree_root_for_session(&session_id)
+            .expect("worktree root assigned");
+        assert_ne!(
+            skarn_fs::display_path(&wt_root),
+            skarn_fs::display_path(&std::fs::canonicalize(&repo_dir).unwrap())
+        );
+        assert!(
+            skarn_fs::display_path(&wt_root).starts_with(&skarn_fs::display_path(
+                &std::fs::canonicalize(app_data_dir.join("worktrees")).unwrap()
+            ))
+        );
+        assert_eq!(
+            runtime.active_effective_workspace_root().as_deref(),
+            Some(wt_root.as_path())
+        );
+
+        // Verify PlaneTurnRequest receives the isolated worktree root.
+        let mock = Arc::new(MockExecutionPlane::new("wt_mock_plane"));
+        runtime.sessions().planes().register(mock.clone());
+        runtime
+            .sessions()
+            .set_session_plane(&session_id, PlaneId::new("wt_mock_plane").unwrap())
+            .expect("set plane");
+        let req_id = RequestId::new("req-wt-1").unwrap();
+        let send_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id.clone()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-wt-send").unwrap(),
+            session_id: Some(session_id.clone()),
+            payload: FrontendCommand::SendAgent {
+                request_id: req_id.clone(),
+                request: AgentRequestDto {
+                    session_id: session_id.clone(),
+                    prompt: "edit in worktree".into(),
+                    model_id: None,
+                    mode: AgentModeDto::AutoEdit,
+                    reasoning_effort: None,
+                    system_instructions: None,
+                    temperature: None,
+                    editor_context: None,
+                    attachments: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            },
+        };
+        runtime.dispatch_result(send_env).expect("send agent");
+        assert_eq!(
+            mock.last_workspace_root.lock().unwrap().as_deref(),
+            Some(wt_root.as_path())
+        );
+        // Cancel the mock turn so the session is idle for checkpoint & delete checks.
+        let stop_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id.clone()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-wt-stop").unwrap(),
+            session_id: Some(session_id.clone()),
+            payload: FrontendCommand::StopChat { request_id: req_id },
+        };
+        runtime.dispatch_result(stop_env).expect("stop mock");
+
+        // Run a real SHA-256 checkpoint snapshot & undo strictly inside the worktree.
+        let cp_store = skarn_decision::TurnCheckpointStore::new(app_data_dir.join("checkpoints"));
+        let wt_ws_id = crate::state::workspace_id_for(&wt_root);
+        let turn_id = TurnId::new("turn-wt-cp-1").unwrap();
+        let target_file = wt_root.join("hello.txt");
+        let before_bytes = std::fs::read(&target_file).expect("read before");
+        let after_bytes = b"edited-in-worktree\n".to_vec();
+        std::fs::write(&target_file, &after_bytes).expect("write in worktree");
+        let manifest = cp_store
+            .record_turn(
+                wt_ws_id.as_str(),
+                session_id.as_str(),
+                turn_id.as_str(),
+                skarn_ai::now_millis(),
+                &[skarn_decision::TurnFileChange {
+                    rel_path: "hello.txt".into(),
+                    before_bytes: Some(before_bytes),
+                    after_bytes: Some(after_bytes),
+                }],
+            )
+            .expect("record turn checkpoint");
+        // Main checkout must remain completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+            "base-content\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "edited-in-worktree\n"
+        );
+        // Record manifest into session engine and test undo_or_reapply_turn.
+        runtime
+            .sessions()
+            .record_turn_checkpoint(&session_id, &manifest);
+        runtime
+            .sessions()
+            .undo_or_reapply_turn(&session_id, &turn_id, true)
+            .expect("undo turn inside worktree");
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "base-content\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+            "base-content\n"
+        );
+        // Reapply inside worktree; now the worktree is dirty again.
+        runtime
+            .sessions()
+            .undo_or_reapply_turn(&session_id, &turn_id, false)
+            .expect("reapply turn inside worktree");
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "edited-in-worktree\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+            "base-content\n"
+        );
+
+        // DeleteSession with cleanup_worktree: true, force_worktree: false MUST fail with
+        // dirty_worktree AND preserve the session intact.
+        let del_safe_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id.clone()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-del-safe").unwrap(),
+            session_id: Some(session_id.clone()),
+            payload: FrontendCommand::DeleteSession {
+                session_id: session_id.clone(),
+                cleanup_worktree: true,
+                force_worktree: false,
+            },
+        };
+        let err = runtime
+            .dispatch_result(del_safe_env)
+            .expect_err("dirty worktree must block safe delete");
+        assert_eq!(err.code, "dirty_worktree");
+        assert!(wt_root.exists());
+        assert!(runtime
+            .sessions()
+            .live_sessions()
+            .iter()
+            .any(|s| s.session_id == session_id));
+
+        // Force delete removes both worktree and durable session cleanly.
+        let del_force_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-del-force").unwrap(),
+            session_id: Some(session_id.clone()),
+            payload: FrontendCommand::DeleteSession {
+                session_id: session_id.clone(),
+                cleanup_worktree: true,
+                force_worktree: true,
+            },
+        };
+        runtime
+            .dispatch_result(del_force_env)
+            .expect("force delete worktree session");
+        assert!(!wt_root.exists());
+        assert!(!runtime
+            .sessions()
+            .live_sessions()
+            .iter()
+            .any(|s| s.session_id == session_id));
+    }
+
+    #[test]
+    fn create_worktree_session_on_non_git_folder_returns_clean_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let plain_dir = tmp.path().join("plain");
+        let app_data_dir = tmp.path().join("app-data");
+        std::fs::create_dir_all(&plain_dir).expect("mkdir plain");
+        std::fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+
+        let runtime = SkarnRuntime::from_settings_path(app_data_dir.join("settings.json"));
+        runtime.sessions().set_app_data_dir(app_data_dir.clone());
+        let open_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(skarn_protocol::WorkspaceId::new("no-workspace").unwrap()),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-open-plain").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::OpenFolderAt {
+                root: plain_dir.to_string_lossy().into_owned(),
+            },
+        };
+        runtime
+            .dispatch_result(open_env)
+            .expect("open plain folder");
+        let ws_id = crate::state::workspace_id_for(&std::fs::canonicalize(&plain_dir).unwrap());
+        let create_env = skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: Some(ws_id),
+            core_instance_id: Some(runtime.event_log().core_instance_id()),
+            request_id: RequestId::new("cmd-create-wt-plain").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::CreateSession {
+                isolation: skarn_protocol::WorkspaceIsolation::Worktree,
+                base_ref: None,
+            },
+        };
+        let err = runtime
+            .dispatch_result(create_env)
+            .expect_err("non-git folder must reject worktree isolation");
+        assert_eq!(err.code, "not_a_git_repo");
+        assert!(!app_data_dir.join("worktrees").exists());
     }
 }
