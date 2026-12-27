@@ -348,11 +348,12 @@ pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<Pal
         category: PaletteCategory::Panel,
         title: "Toggle Terminal".into(),
         subtitle: Some("Integrated PTY shell dock".into()),
-        shortcut: Some("Ctrl+J"),
+        shortcut: Some("Ctrl+`"),
         active: if in_editor {
             bridge.bottom_dock_open && bridge.bottom_dock_tab == BottomDockTab::Terminal
         } else {
-            bridge.agents_bottom_drawer_open && bridge.bottom_dock_tab == BottomDockTab::Terminal
+            bridge.inspector_open
+                && bridge.inspector_tab == crate::runtime_bridge::InspectorTab::Terminal
         },
         action: PaletteAction::ToggleTerminal,
         priority: 93,
