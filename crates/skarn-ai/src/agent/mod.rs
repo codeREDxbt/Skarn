@@ -47,9 +47,9 @@ pub use session::{
     CompactionError, CompactionOutcome, ContextWindowProjectionInput, ContextWindowUsage,
     LoadedAgentSession, ModelHandoffEvent, ModelHandoffMode, ParkSummary, ParkedCard, PlanState,
     PlanStatus, SessionErrorInfo, TranscriptContextMention, TranscriptEntry,
-    TranscriptImageAttachment, TranscriptLoad, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
-    COMPACTION_THRESHOLD, CONTEXT_COMPACTION_THRESHOLD_RATIO, MAX_SUMMARY_CHARS, SESSION_SCHEMA,
-    STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
+    TranscriptImageAttachment, TranscriptLoad, WorkspaceIsolation, AGENT_SESSIONS_DIR,
+    COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD, CONTEXT_COMPACTION_THRESHOLD_RATIO,
+    MAX_SUMMARY_CHARS, SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
 };
 #[allow(unused_imports)]
 pub use subagent::{

@@ -3795,6 +3795,31 @@ impl SkarnRuntime {
         }
     }
 
+    /// Run a Git command against the active session's effective workspace root
+    /// (its linked worktree when isolated, otherwise the open workspace).
+    fn with_effective_git_workspace<T>(
+        &self,
+        action: impl FnOnce(&Workspace) -> Result<T, WorkspaceError>,
+    ) -> Result<T, ProtocolErrorDto> {
+        if let Some(root) = self.sessions.active_worktree_root() {
+            let ws = Workspace::open(root).map_err(Self::workspace_error)?;
+            return action(&ws).map_err(Self::workspace_error);
+        }
+        self.with_workspace(action)
+    }
+
+    /// Canonical effective workspace root for the active session.
+    pub fn active_effective_workspace_root(&self) -> Option<PathBuf> {
+        self.sessions
+            .active_effective_workspace_root()
+            .or_else(|| self.workspace_root_path())
+    }
+
+    /// Access the Skarn-managed Git worktree manager rooted under `app_data_dir/worktrees`.
+    pub fn worktree_manager(&self) -> skarn_git::WorktreeManager {
+        self.sessions.worktree_manager()
+    }
+
     /// Prepare one interactive search: read the root without the workspace
     /// mutex, then cancel the search already running on that root.
     ///
@@ -4864,16 +4889,22 @@ impl SkarnRuntime {
                     })
                     .or_else(|| buffers.first().map(|buffer| buffer.buffer_id.clone()));
                 let tree = open.tree().unwrap_or(FileTreeDto { root: None });
-                let git = open.git_status().unwrap_or(skarn_protocol::GitStatusDto {
-                    branch: None,
-                    changed_paths: Vec::new(),
-                    staged_paths: Vec::new(),
-                    // A failed status read has no per-slot source either; the
-                    // additive P2 field stays empty (readers fall back to the
-                    // legacy paths, which are empty too).
-                    files: Vec::new(),
-                    conflicts: Vec::new(),
-                });
+                let git = self
+                    .sessions
+                    .active_worktree_root()
+                    .and_then(|wt_root| Workspace::open(wt_root).ok())
+                    .and_then(|wt_ws| wt_ws.git_status().ok())
+                    .or_else(|| open.git_status().ok())
+                    .unwrap_or(skarn_protocol::GitStatusDto {
+                        branch: None,
+                        changed_paths: Vec::new(),
+                        staged_paths: Vec::new(),
+                        // A failed status read has no per-slot source either; the
+                        // additive P2 field stays empty (readers fall back to the
+                        // legacy paths, which are empty too).
+                        files: Vec::new(),
+                        conflicts: Vec::new(),
+                    });
                 (
                     skarn_protocol::WorkspaceDto {
                         id: workspace_id_for(open.root()),
@@ -4997,8 +5028,10 @@ impl SkarnRuntime {
                 | FrontendCommand::StopChat { .. }
                 | FrontendCommand::AgentDecision { .. }
                 | FrontendCommand::NewSession
+                | FrontendCommand::CreateSession { .. }
                 | FrontendCommand::SwitchSession { .. }
                 | FrontendCommand::DeleteSession { .. }
+                | FrontendCommand::CleanupWorktree { .. }
                 | FrontendCommand::RetryMessage { .. }
                 | FrontendCommand::RenameSession { .. }
                 | FrontendCommand::QueueAgent { .. }
@@ -5084,7 +5117,9 @@ impl SkarnRuntime {
                 | FrontendCommand::RetryMessage { .. }
                 | FrontendCommand::SwitchSession { .. }
                 | FrontendCommand::DeleteSession { .. }
+                | FrontendCommand::CleanupWorktree { .. }
                 | FrontendCommand::NewSession
+                | FrontendCommand::CreateSession { .. }
                 | FrontendCommand::ListAgentSessions
                 | FrontendCommand::SetAgentAutoApprove { .. }
                 | FrontendCommand::RenameSession { .. }
@@ -5127,7 +5162,8 @@ impl SkarnRuntime {
         let request_id = envelope.request_id.clone();
         let target = match &envelope.payload {
             FrontendCommand::SwitchSession { session_id }
-            | FrontendCommand::DeleteSession { session_id }
+            | FrontendCommand::DeleteSession { session_id, .. }
+            | FrontendCommand::CleanupWorktree { session_id, .. }
             | FrontendCommand::RenameSession { session_id, .. }
             | FrontendCommand::SetAgentAutoApprove { session_id, .. }
             | FrontendCommand::UpdateQueuedAgent { session_id, .. }
@@ -5222,6 +5258,26 @@ impl SkarnRuntime {
                 Ok(CommandResultDto::NewSession(
                     skarn_protocol::NewSessionResultDto { session_id },
                 ))
+            }
+            FrontendCommand::CreateSession {
+                isolation,
+                base_ref,
+            } => {
+                let default_effort = self.agent_preferences.default_reasoning_effort();
+                let session_id = self.sessions.create_session_with_isolation(
+                    default_effort,
+                    isolation,
+                    base_ref,
+                )?;
+                self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::NewSession(
+                    skarn_protocol::NewSessionResultDto { session_id },
+                ))
+            }
+            FrontendCommand::CleanupWorktree { session_id, force } => {
+                self.sessions.cleanup_session_worktree(&session_id, force)?;
+                self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::SetSessionReasoningEffort { session_id, effort } => {
                 self.sessions
@@ -5344,8 +5400,16 @@ impl SkarnRuntime {
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
-            FrontendCommand::DeleteSession { session_id } => {
-                self.sessions.delete_session(&session_id)?;
+            FrontendCommand::DeleteSession {
+                session_id,
+                cleanup_worktree,
+                force_worktree,
+            } => {
+                self.sessions.delete_session_with_options(
+                    &session_id,
+                    cleanup_worktree,
+                    force_worktree,
+                )?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
@@ -5514,12 +5578,14 @@ impl SkarnRuntime {
                 cols,
                 rows,
             } => {
-                let root = self.workspace_root_path().ok_or_else(|| ProtocolErrorDto {
-                    code: "no_workspace".into(),
-                    message: "Open a folder first.".into(),
-                    retryable: false,
-                    ..Default::default()
-                })?;
+                let root =
+                    self.active_effective_workspace_root()
+                        .ok_or_else(|| ProtocolErrorDto {
+                            code: "no_workspace".into(),
+                            message: "Open a folder first.".into(),
+                            retryable: false,
+                            ..Default::default()
+                        })?;
                 let log = Arc::clone(&self.log);
                 let emit: crate::terminal::Emit = Arc::new(move |event| log.record(event, None));
                 self.terminals.create(&emit, &root, cols, rows)?;
@@ -5840,23 +5906,27 @@ impl SkarnRuntime {
             }
             FrontendCommand::Search { query } => self.run_search(request_id, &query),
             FrontendCommand::GitStage { path } => {
-                let status = self.with_workspace(|workspace| workspace.git_stage(path.as_str()))?;
+                let status = self
+                    .with_effective_git_workspace(|workspace| workspace.git_stage(path.as_str()))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitUnstage { path } => {
-                let status =
-                    self.with_workspace(|workspace| workspace.git_unstage(path.as_str()))?;
+                let status = self.with_effective_git_workspace(|workspace| {
+                    workspace.git_unstage(path.as_str())
+                })?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitCommit { message } => {
-                let status = self.with_workspace(|workspace| workspace.git_commit(&message))?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_commit(&message))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::OpenGitDiff { path } => {
-                let diff = self.with_workspace(|workspace| workspace.git_diff(path.as_str()))?;
+                let diff = self
+                    .with_effective_git_workspace(|workspace| workspace.git_diff(path.as_str()))?;
                 self.record_event(FrontendEvent::GitDiffReady(diff), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
@@ -5864,87 +5934,102 @@ impl SkarnRuntime {
             // reply); mutations answer an ack and publish the authoritative
             // `GitStatusChanged`, exactly like stage/unstage/commit above.
             FrontendCommand::GitBranches => {
-                let branches = self.with_workspace(|workspace| workspace.git_branches())?;
+                let branches =
+                    self.with_effective_git_workspace(|workspace| workspace.git_branches())?;
                 Ok(CommandResultDto::Git(GitCommandReplyDto::Branches(
                     branches,
                 )))
             }
             FrontendCommand::GitCreateBranch { name, checkout } => {
-                let status =
-                    self.with_workspace(|workspace| workspace.git_create_branch(&name, checkout))?;
+                let status = self.with_effective_git_workspace(|workspace| {
+                    workspace.git_create_branch(&name, checkout)
+                })?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitSwitchBranch { name } => {
-                let status = self.with_workspace(|workspace| workspace.git_switch_branch(&name))?;
+                let status = self
+                    .with_effective_git_workspace(|workspace| workspace.git_switch_branch(&name))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitDeleteBranch { name } => {
-                let status = self.with_workspace(|workspace| workspace.git_delete_branch(&name))?;
+                let status = self
+                    .with_effective_git_workspace(|workspace| workspace.git_delete_branch(&name))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitLog { count, path } => {
                 let path = path.map(|path| path.as_str().to_owned());
-                let log =
-                    self.with_workspace(|workspace| workspace.git_log(count, path.as_deref()))?;
+                let log = self.with_effective_git_workspace(|workspace| {
+                    workspace.git_log(count, path.as_deref())
+                })?;
                 Ok(CommandResultDto::Git(GitCommandReplyDto::Log(log)))
             }
             FrontendCommand::GitShowCommit { sha } => {
-                let detail = self.with_workspace(|workspace| workspace.git_show_commit(&sha))?;
+                let detail =
+                    self.with_effective_git_workspace(|workspace| workspace.git_show_commit(&sha))?;
                 Ok(CommandResultDto::Git(GitCommandReplyDto::Commit(Box::new(
                     detail,
                 ))))
             }
             FrontendCommand::GitDiscard { path } => {
-                let status =
-                    self.with_workspace(|workspace| workspace.git_discard(path.as_str()))?;
+                let status = self.with_effective_git_workspace(|workspace| {
+                    workspace.git_discard(path.as_str())
+                })?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitStageAll => {
-                let status = self.with_workspace(|workspace| workspace.git_stage_all())?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_stage_all())?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitUnstageAll => {
-                let status = self.with_workspace(|workspace| workspace.git_unstage_all())?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_unstage_all())?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitStashSave { message } => {
-                let status =
-                    self.with_workspace(|workspace| workspace.git_stash_save(message.as_deref()))?;
+                let status = self.with_effective_git_workspace(|workspace| {
+                    workspace.git_stash_save(message.as_deref())
+                })?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitStashList => {
-                let stashes = self.with_workspace(|workspace| workspace.git_stash_list())?;
+                let stashes =
+                    self.with_effective_git_workspace(|workspace| workspace.git_stash_list())?;
                 Ok(CommandResultDto::Git(GitCommandReplyDto::Stashes(stashes)))
             }
             FrontendCommand::GitStashApply { index } => {
-                let status = self.with_workspace(|workspace| workspace.git_stash_apply(index))?;
+                let status = self
+                    .with_effective_git_workspace(|workspace| workspace.git_stash_apply(index))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitStashPop { index } => {
-                let status = self.with_workspace(|workspace| workspace.git_stash_pop(index))?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_stash_pop(index))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitStashDrop { index } => {
-                let status = self.with_workspace(|workspace| workspace.git_stash_drop(index))?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_stash_drop(index))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitMerge { branch } => {
-                let status = self.with_workspace(|workspace| workspace.git_merge(&branch))?;
+                let status =
+                    self.with_effective_git_workspace(|workspace| workspace.git_merge(&branch))?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::GitResolveConflict { path, resolution } => {
-                let status = self.with_workspace(|workspace| {
+                let status = self.with_effective_git_workspace(|workspace| {
                     workspace.git_resolve_conflict(path.as_str(), resolution)
                 })?;
                 self.record_event(FrontendEvent::GitStatusChanged(status), Some(request_id));

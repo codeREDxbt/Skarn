@@ -46,6 +46,23 @@ pub enum GitError {
     /// explicit resolution…).
     #[error("{0}")]
     Other(String),
+    /// The target directory is not inside a Git repository.
+    #[error("`{path}` is not a git repository")]
+    NotAGitRepo { path: String },
+    /// The repository has no commits yet, so a linked worktree cannot branch
+    /// from HEAD or a revision.
+    #[error("git repository at `{path}` has no commits yet")]
+    EmptyRepo { path: String },
+    /// Refused to remove a managed worktree that still has uncommitted or
+    /// untracked changes (caller may prompt the user and retry with `force`).
+    #[error(
+        "worktree `{path}` has uncommitted changes ({dirty_count} modified, {untracked_count} untracked)"
+    )]
+    DirtyWorktree {
+        path: String,
+        dirty_count: usize,
+        untracked_count: usize,
+    },
 }
 
 impl GitError {
@@ -58,6 +75,9 @@ impl GitError {
             Self::Network { .. } => "network",
             Self::Timeout { .. } => "network_timeout",
             Self::Other(_) => "git",
+            Self::NotAGitRepo { .. } => "not_a_git_repo",
+            Self::EmptyRepo { .. } => "empty_repo",
+            Self::DirtyWorktree { .. } => "dirty_worktree",
         }
     }
 }

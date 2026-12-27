@@ -47,10 +47,11 @@ pub use agent::{
     SubagentRuntime, SubagentSession, SubagentTerminalStatus, TodoItem, TodoStatus, ToolContext,
     ToolDecisionTrace, ToolOutcome, ToolRunner, TranscriptContextMention, TranscriptEntry,
     TranscriptImageAttachment, TranscriptLoad, TurnCaps, TurnDecision, TurnEnd, TurnInput,
-    WaitError, WaitOutcome, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST, COMPACTION_THRESHOLD,
-    CONTEXT_COMPACTION_THRESHOLD_RATIO, DEFAULT_QUESTION_TIMEOUT_SECS, DEFAULT_WAIT_TIMEOUT,
-    DENIED_MESSAGE, MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT, QUESTION_AUTO_CONTINUE_MESSAGE,
-    SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE, WAIT_TOOL_NAME,
+    WaitError, WaitOutcome, WorkspaceIsolation, AGENT_SESSIONS_DIR, COMPACTION_KEEP_LAST,
+    COMPACTION_THRESHOLD, CONTEXT_COMPACTION_THRESHOLD_RATIO, DEFAULT_QUESTION_TIMEOUT_SECS,
+    DEFAULT_WAIT_TIMEOUT, DENIED_MESSAGE, MAX_SUMMARY_CHARS, MAX_WAIT_TIMEOUT,
+    QUESTION_AUTO_CONTINUE_MESSAGE, SESSION_SCHEMA, STATE_FILE, TODOS_FILE, TRANSCRIPT_FILE,
+    WAIT_TOOL_NAME,
 };
 pub use agent::{
     format_subagent_completion, format_tool_activity_ticker, question_answer_result,

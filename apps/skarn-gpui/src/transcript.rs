@@ -6448,6 +6448,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let sid_for_open = sid.clone();
@@ -6659,6 +6663,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
         // Attach a pending interactive question to prove it NEVER becomes a binary ApprovalCard.
         session.approvals.push(ApprovalNeededDto {
@@ -6833,6 +6841,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7099,6 +7111,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7308,6 +7324,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7539,6 +7559,10 @@ mod tests {
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7720,6 +7744,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7925,6 +7953,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8234,6 +8266,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: true,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = move |seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8510,6 +8546,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: true,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
         let sid_for_open = sid.clone();
         let bounds = gpui::Bounds {
@@ -8661,6 +8701,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let sid_for_open = sid.clone();
@@ -8838,6 +8882,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let sid_for_open = sid.clone();
@@ -8997,6 +9045,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9184,6 +9236,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_approval_ev =
@@ -9474,6 +9530,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9674,6 +9734,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta =
@@ -10202,6 +10266,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10421,6 +10489,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10630,6 +10702,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -10826,6 +10902,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let sid_open = sid.clone();
@@ -11021,6 +11101,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
@@ -11272,6 +11356,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let sid_open = sid.clone();
@@ -11419,6 +11507,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -11660,6 +11752,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
         let other_session = AgentSessionLiveDto {
             session_id: sid_other.clone(),
@@ -11834,6 +11930,10 @@ Final paragraph start";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let make_tool_pair = |seq_start: u64, cid: &str, name: &str, arg: &str, is_err: bool| {
@@ -12148,6 +12248,10 @@ Final paragraph with café — 🌍.";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let turn_id = TurnId::new("t_copy_asst").expect("t_copy_asst");
@@ -12467,6 +12571,10 @@ Final paragraph with café — 🌍.";
             context_usage: None,
             title_is_custom: false,
             plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
         };
 
         let session_for_stream = session.clone();

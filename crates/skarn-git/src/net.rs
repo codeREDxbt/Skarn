@@ -363,9 +363,54 @@ struct NetworkRun {
 /// The two readers are detached threads that send their bounded capture over a
 /// channel: a transport helper that inherited the pipes and outlived a timeout
 /// can therefore never make this function block on `join`.
+/// Execute a local non-network `git` subcommand with fixed argv (no shell),
+/// `GIT_TERMINAL_PROMPT=0`, `CREATE_NO_WINDOW` on Windows, bounded pipe
+/// capture, and a wall-clock timeout. Returns `(success, stdout, stderr)`.
+pub(crate) fn run_git_command(
+    workdir: &std::path::Path,
+    args: &[String],
+    label: &'static str,
+    timeout: Duration,
+) -> Result<(ExitStatus, String, String), GitError> {
+    let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 3);
+    full_args.push("--no-optional-locks".to_owned());
+    full_args.push("-C".to_owned());
+    full_args.push(workdir.to_string_lossy().into_owned());
+    full_args.extend_from_slice(args);
+
+    let mut command = Command::new("git");
+    command
+        .args(&full_args)
+        .current_dir(workdir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window_group(&mut command);
+
+    let child = command.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            GitError::Other("the `git` executable was not found on PATH".to_owned())
+        } else {
+            GitError::Other(sanitize_remote_text(&format!("cannot start git: {err}")))
+        }
+    })?;
+    let run = run_captured_labeled(child, label, timeout)?;
+    Ok((run.status, run.stdout, run.stderr))
+}
+
 fn run_captured(
-    mut child: Child,
+    child: Child,
     operation: RemoteOperation,
+    timeout: Duration,
+) -> Result<NetworkRun, GitError> {
+    run_captured_labeled(child, operation.as_str(), timeout)
+}
+
+fn run_captured_labeled(
+    mut child: Child,
+    operation: &'static str,
     timeout: Duration,
 ) -> Result<NetworkRun, GitError> {
     let stdout_pipe = child.stdout.take().map(capture_stream);
@@ -384,7 +429,7 @@ fn run_captured(
                 &stderr
             });
             return Err(GitError::Timeout {
-                operation: operation.as_str(),
+                operation,
                 seconds: timeout.as_secs().max(1),
                 detail: if detail.is_empty() {
                     TIMEOUT_HINT.to_owned()
@@ -396,7 +441,7 @@ fn run_captured(
         Err(err) => {
             terminate_tree(&mut child);
             return Err(GitError::Network {
-                operation: operation.as_str(),
+                operation,
                 message: sanitize_remote_text(&format!("cannot wait for git: {err}")),
             });
         }
