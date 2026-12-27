@@ -267,6 +267,129 @@ impl LiveThinkingMode {
     }
 }
 
+const USER_PROMPT_CLAMP_MAX_LINES: usize = 6;
+const USER_PROMPT_CLAMP_MAX_CHARS: usize = 460;
+const USER_PROMPT_PREVIEW_LINES: usize = 7;
+const STATUS_SWEEP_PERIOD_SECS: f32 = 1.8;
+
+/// Return `Some(clamped_preview)` when a user prompt exceeds `> 6` newlines or
+/// `> 460` characters, slicing strictly at UTF-8 char boundaries.
+fn clamp_user_prompt_preview(text: &str) -> Option<String> {
+    let newline_count = text.bytes().filter(|&b| b == b'\n').count();
+    let char_count = text.chars().count();
+    if newline_count <= USER_PROMPT_CLAMP_MAX_LINES && char_count <= USER_PROMPT_CLAMP_MAX_CHARS {
+        return None;
+    }
+
+    let mut end_byte = text.len();
+    if newline_count >= USER_PROMPT_PREVIEW_LINES {
+        let mut seen = 0usize;
+        for (bi, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                seen += 1;
+                if seen == USER_PROMPT_PREVIEW_LINES {
+                    end_byte = bi;
+                    break;
+                }
+            }
+        }
+    }
+    let line_clipped = &text[..end_byte];
+    let final_slice = if line_clipped.chars().count() > USER_PROMPT_CLAMP_MAX_CHARS {
+        let char_end = line_clipped
+            .char_indices()
+            .nth(USER_PROMPT_CLAMP_MAX_CHARS)
+            .map(|(bi, _)| bi)
+            .unwrap_or(line_clipped.len());
+        let prefix = &line_clipped[..char_end];
+        let safe_cut = prefix
+            .rfind(char::is_whitespace)
+            .filter(|&pos| char_end.saturating_sub(pos) <= 80 && pos > 0)
+            .unwrap_or(char_end);
+        prefix[..safe_cut].trim_end()
+    } else {
+        line_clipped.trim_end()
+    };
+
+    if final_slice.len() >= text.trim_end().len() {
+        return None;
+    }
+    Some(format!("{final_slice}…"))
+}
+
+/// Gentle sine luminance pulse between `ink_muted` and `ink_primary` (~1.8s period).
+fn status_sweep_color(t: StudioTheme, phase_secs: f32) -> gpui::Rgba {
+    let wave = 0.5 - 0.5 * (phase_secs * (std::f32::consts::TAU / STATUS_SWEEP_PERIOD_SECS)).cos();
+    gpui::Rgba {
+        r: t.ink_muted.r + (t.ink_primary.r - t.ink_muted.r) * wave,
+        g: t.ink_muted.g + (t.ink_primary.g - t.ink_muted.g) * wave,
+        b: t.ink_muted.b + (t.ink_primary.b - t.ink_muted.b) * wave,
+        a: t.ink_muted.a + (t.ink_primary.a - t.ink_muted.a) * wave,
+    }
+}
+
+/// Split `Working · Xs · <verb>` so only the single active working verb sweeps.
+fn split_active_status_label(label: &str) -> (&str, &str) {
+    if let Some(pos) = label.rfind(" · ") {
+        let split = pos + " · ".len();
+        (&label[..split], &label[split..])
+    } else {
+        ("", label)
+    }
+}
+
+fn tool_row_icon(tool: &ToolWorkItem) -> StudioIcon {
+    if tool.policy_blocked || tool.is_err {
+        return StudioIcon::Error;
+    }
+    match tool.tool_name.as_str() {
+        "edit_file" | "write_file" | "apply_patch" => StudioIcon::Edit,
+        "read_file" | "read" | "view_file" => StudioIcon::File,
+        "list_dir" | "list_directory" | "find_files" | "glob" | "read_dir" => StudioIcon::Files,
+        "search" | "grep" | "grep_search" | "search_files" | "ripgrep" | "web_search"
+        | "search_web" | "fetch_url" | "web_fetch" => StudioIcon::Search,
+        "bash" | "run_command" | "shell" | "execute" | "exec" | "terminal" => StudioIcon::Terminal,
+        _ => StudioIcon::Code,
+    }
+}
+
+fn tool_group_icon(tools: &[&ToolWorkItem], is_edit_group: bool) -> StudioIcon {
+    if is_edit_group {
+        return StudioIcon::Diff;
+    }
+    let mut saw_read = false;
+    let mut saw_search = false;
+    let mut saw_cmd = false;
+    let mut saw_other = false;
+    for tool in tools {
+        match classify_completed_tool(tool) {
+            Some(ToolActivityCategory::Read) => saw_read = true,
+            Some(ToolActivityCategory::Search) => saw_search = true,
+            Some(ToolActivityCategory::Command) => saw_cmd = true,
+            Some(ToolActivityCategory::Edit) | Some(ToolActivityCategory::Other) | None => {
+                saw_other = true;
+            }
+        }
+    }
+    let kinds = usize::from(saw_read)
+        + usize::from(saw_search)
+        + usize::from(saw_cmd)
+        + usize::from(saw_other);
+    if kinds == 1 {
+        if saw_cmd {
+            StudioIcon::Terminal
+        } else if saw_search {
+            StudioIcon::Search
+        } else if saw_read {
+            StudioIcon::File
+        } else {
+            StudioIcon::Files
+        }
+    } else {
+        StudioIcon::Files
+    }
+}
+
 pub struct TranscriptView {
     bridge: Entity<RuntimeBridge>,
     in_editor: bool,
@@ -287,10 +410,13 @@ pub struct TranscriptView {
     wrapped_code_blocks: HashSet<String>,
     expanded_turns: HashSet<String>,
     expanded_tool_groups: HashSet<String>,
+    expanded_user_prompts: HashSet<String>,
     confirming_undo_turn: Option<String>,
     live_thinking_modes: HashMap<String, LiveThinkingMode>,
     expanded_thinking_scroll: gpui::ScrollHandle,
     expanded_thinking_follow_tail: bool,
+    status_sweep_phase: f32,
+    status_sweep_active: bool,
     #[cfg(test)]
     pub(crate) splice_count: usize,
     #[cfg(test)]
@@ -484,10 +610,13 @@ impl TranscriptView {
             wrapped_code_blocks: HashSet::new(),
             expanded_turns: HashSet::new(),
             expanded_tool_groups: HashSet::new(),
+            expanded_user_prompts: HashSet::new(),
             confirming_undo_turn: None,
             live_thinking_modes: HashMap::new(),
             expanded_thinking_scroll: gpui::ScrollHandle::new(),
             expanded_thinking_follow_tail: true,
+            status_sweep_phase: 0.0,
+            status_sweep_active: false,
             #[cfg(test)]
             splice_count: 0,
             #[cfg(test)]
@@ -2062,11 +2191,45 @@ impl TranscriptView {
             });
         }
 
+        // 6. Advance quiet active-status luminance sweep strictly while a turn is working
+        //    and `!reduce_motion`. Drops immediately to 0 idle once work finishes.
+        let has_active_work = self.cached_items.iter().rev().any(|it| match it {
+            TranscriptItem::AssistantWork { work, .. } => work.is_streaming,
+            TranscriptItem::AssistantFooter {
+                is_streaming: true,
+                full_prose,
+                has_work: false,
+                ..
+            } => full_prose.is_empty(),
+            TranscriptItem::AssistantTurn {
+                is_streaming: true,
+                work,
+                prose,
+                ..
+            } => work.as_deref().is_some_and(|w| w.is_streaming) || prose.is_empty(),
+            _ => false,
+        });
+        let status_sweep_active = has_active_work && !reduce_motion;
+        if status_sweep_active {
+            if dt_secs > 0.0 {
+                let clamped_dt = dt_secs.clamp(
+                    crate::ui::motion::MIN_DT_SECS,
+                    crate::ui::motion::MAX_DT_SECS,
+                );
+                self.status_sweep_phase =
+                    (self.status_sweep_phase + clamped_dt).rem_euclid(STATUS_SWEEP_PERIOD_SECS);
+            }
+        } else {
+            self.status_sweep_phase = 0.0;
+        }
+        self.status_sweep_active = status_sweep_active;
+
         let active_count = usize::from(tail_active)
             + usize::from(think_active)
             + usize::from(wheel_active)
             + group_active_count
-            + self.block_entrance_ages.len();
+            + self.block_entrance_ages.len()
+            + usize::from(status_sweep_active);
         self.bridge
             .read(cx)
             .frame_telemetry
@@ -2076,6 +2239,55 @@ impl TranscriptView {
         } else {
             self.motion_clock.reset();
         }
+    }
+
+    fn active_status_color(&self, t: StudioTheme) -> gpui::Rgba {
+        if self.status_sweep_active && !self.motion_reduce {
+            status_sweep_color(t, self.status_sweep_phase)
+        } else {
+            t.ink_muted
+        }
+    }
+
+    fn render_active_status_label(&self, label: &str, t: StudioTheme) -> AnyElement {
+        let (prefix, verb) = split_active_status_label(label);
+        let active_color = self.active_status_color(t);
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .font_features(tabular_nums())
+            .text_size(px(12.0))
+            .when(!prefix.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.ink_muted)
+                        .child(prefix.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .truncate()
+                    .text_color(active_color)
+                    .child(verb.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_user_prompt_expanded(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_user_prompts.remove(&msg_id) {
+            self.expanded_user_prompts.insert(msg_id.clone());
+        }
+        if let Some(idx) = self
+            .cached_items
+            .iter()
+            .position(|it| matches!(it, TranscriptItem::UserMessage { id, .. } if id == &msg_id))
+        {
+            self.splice_preserving_scroll(idx..idx + 1, 1);
+        }
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -2089,6 +2301,12 @@ impl TranscriptView {
                 .filter(|s| !s.is_settled())
                 .count()
             + self.block_entrance_ages.len()
+            + usize::from(self.status_sweep_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_sweep_snapshot(&self) -> (bool, f32) {
+        (self.status_sweep_active, self.status_sweep_phase)
     }
 
     #[cfg(test)]
@@ -2275,6 +2493,9 @@ impl TranscriptView {
             self.last_wheel_applied = 0.0;
             self.wheel_pending_tail_reengage = false;
             self.tool_group_springs.clear();
+            self.expanded_user_prompts.clear();
+            self.status_sweep_phase = 0.0;
+            self.status_sweep_active = false;
             self.list_state.reset(new_count);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.last_session_id = sid;
@@ -2330,12 +2551,14 @@ impl TranscriptView {
         if tool.tool_name == "spawn_subagent" {
             return self.render_subagent_chip(tool, t, cx);
         }
-        let status_color = if tool.policy_blocked || tool.is_err {
+        let is_error = tool.policy_blocked || tool.is_err;
+        let is_running = !tool.finished && !is_error;
+        let status_color = if is_error {
             t.err
-        } else if tool.finished {
-            t.ok
+        } else if is_running {
+            self.active_status_color(t)
         } else {
-            t.pyrite
+            t.ink_muted
         };
         let status_label = if tool.policy_blocked {
             "blocked"
@@ -2346,6 +2569,8 @@ impl TranscriptView {
         } else {
             "running"
         };
+        let row_icon = tool_row_icon(tool);
+        let group_name = SharedString::from(format!("tool-row-grp-{}", tool.call_id));
 
         div()
             .id(SharedString::from(format!(
@@ -2356,20 +2581,18 @@ impl TranscriptView {
                 let cid = tool.call_id.clone();
                 move || format!("transcript-tool-row-{cid}")
             })
+            .group(group_name.clone())
             .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(px(6.0))
+            .py(px(3.5))
             .rounded(px(RADIUS_SM))
-            .bg(t.surface)
-            .border_1()
-            .border_color(if tool.is_err || tool.policy_blocked {
-                t.err.alpha(0.45)
-            } else {
-                t.grid_minor
+            .hover(|s| s.bg(t.surface.alpha(0.45)))
+            .when(is_error, |el| {
+                el.border_l_2().border_color(t.err.alpha(0.55)).pl(px(8.0))
             })
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(2.5))
             .child(
                 div()
                     .flex()
@@ -2380,15 +2603,33 @@ impl TranscriptView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .min_w_0()
                             .flex_1()
+                            .child(icon(
+                                row_icon,
+                                12.0,
+                                if is_error {
+                                    t.err
+                                } else if is_running {
+                                    status_color
+                                } else {
+                                    t.ink_muted
+                                },
+                            ))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_bright)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_error {
+                                        t.err
+                                    } else if is_running {
+                                        t.ink_primary
+                                    } else {
+                                        t.ink_secondary
+                                    })
                                     .child(tool.tool_name.clone()),
                             )
                             .child(
@@ -2402,9 +2643,13 @@ impl TranscriptView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .font_family(FONT_MONO)
                             .text_size(px(10.5))
                             .text_color(status_color)
+                            .when(tool.finished && !is_error, |el| {
+                                el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0))
+                            })
                             .child(status_label),
                     ),
             )
@@ -2422,9 +2667,14 @@ impl TranscriptView {
                     };
                     el.child(
                         div()
+                            .pl(px(18.0))
                             .font_family(FONT_MONO)
                             .text_size(px(11.0))
-                            .text_color(if tool.is_err { t.err } else { t.ink_secondary })
+                            .text_color(if is_error {
+                                t.err.alpha(0.9)
+                            } else {
+                                t.ink_muted
+                            })
                             .child(preview),
                     )
                 },
@@ -2481,38 +2731,20 @@ impl TranscriptView {
             None
         };
 
-        let (status_icon, status_label, status_color, status_bg, border_color) = match status_opt {
-            None => (
-                StudioIcon::Spinner,
-                "Running",
-                t.pyrite,
-                t.faint,
-                t.grid_major,
-            ),
+        let (status_icon, status_label, status_color, status_bg) = match status_opt {
+            None => (StudioIcon::Spinner, "Running", t.pyrite, t.faint),
             Some(SubagentTerminalStatus::Completed) => {
-                (StudioIcon::Check, "Done", t.ok, t.ok_well, t.grid_minor)
+                (StudioIcon::Check, "Done", t.ink_muted, t.surface.alpha(0.5))
             }
-            Some(SubagentTerminalStatus::IterationCapReached) => (
-                StudioIcon::Warning,
-                "Cap Reached",
-                t.warn,
-                t.warn_well,
-                t.warn.alpha(0.45),
-            ),
-            Some(SubagentTerminalStatus::Failed) => (
-                StudioIcon::Error,
-                "Failed",
-                t.err,
-                t.err_well,
-                t.err.alpha(0.45),
-            ),
-            Some(SubagentTerminalStatus::Cancelled) => (
-                StudioIcon::Minus,
-                "Cancelled",
-                t.ink_muted,
-                t.faint,
-                t.grid_minor,
-            ),
+            Some(SubagentTerminalStatus::IterationCapReached) => {
+                (StudioIcon::Warning, "Cap Reached", t.warn, t.warn_well)
+            }
+            Some(SubagentTerminalStatus::Failed) => {
+                (StudioIcon::Error, "Failed", t.err, t.err_well)
+            }
+            Some(SubagentTerminalStatus::Cancelled) => {
+                (StudioIcon::Minus, "Cancelled", t.ink_muted, t.faint)
+            }
         };
 
         let step_ratio = live
@@ -2527,13 +2759,10 @@ impl TranscriptView {
                 tool.call_id
             )))
             .w_full()
-            .px(px(10.0))
-            .py(px(7.0))
+            .px(px(6.0))
+            .py(px(4.5))
             .rounded(px(RADIUS_SM))
-            .bg(t.surface)
-            .border_1()
-            .border_color(border_color)
-            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+            .hover(|s| s.bg(t.surface.alpha(0.45)))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -2553,16 +2782,24 @@ impl TranscriptView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(6.0))
                     .min_w_0()
                     .flex_1()
-                    .child(icon(StudioIcon::Spark, 12.0, t.pyrite))
+                    .child(icon(
+                        StudioIcon::Spark,
+                        12.0,
+                        if status_opt.is_none() {
+                            t.pyrite
+                        } else {
+                            t.ink_muted
+                        },
+                    ))
                     .child(
                         div()
                             .truncate()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.ink_bright)
+                            .text_color(t.ink_secondary)
                             .child(mission),
                     )
                     .child(
@@ -2570,12 +2807,10 @@ impl TranscriptView {
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(RADIUS_PILL))
-                            .bg(t.faint)
-                            .border_1()
-                            .border_color(t.grid_minor)
+                            .bg(t.surface.alpha(0.55))
                             .flex_shrink_0()
                             .text_size(px(9.5))
-                            .text_color(t.ink_secondary)
+                            .text_color(t.ink_muted)
                             .child(policy_label),
                     ),
             )
@@ -2707,14 +2942,7 @@ impl TranscriptView {
                                 16.0,
                                 MonolithState::Working,
                             ))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_features(tabular_nums())
-                                    .text_size(px(12.0))
-                                    .text_color(t.ink_secondary)
-                                    .child(label),
-                            ),
+                            .child(self.render_active_status_label(&label, t)),
                     )
                     .child(
                         div()
@@ -2802,7 +3030,7 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    /// Render reasoning steps as flat, natural-height rows with ZERO nested `overflow_y_scroll()`.
+    /// Render reasoning steps as flat, borderless canvas rows with ZERO nested `overflow_y_scroll()`.
     #[allow(clippy::too_many_arguments)]
     fn render_reasoning_steps(
         &mut self,
@@ -2819,16 +3047,11 @@ impl TranscriptView {
                 "thinking-steps-{turn_id}-{batch_ix}"
             )))
             .w_full()
-            .min_h(px(28.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(RADIUS_SM))
-            .bg(t.faint)
-            .border_1()
-            .border_color(t.grid_minor)
+            .px(px(6.0))
+            .py(px(2.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .children(steps.iter().enumerate().map(|(si, step)| {
                 div()
                     .flex()
@@ -2836,14 +3059,14 @@ impl TranscriptView {
                     .gap(px(6.0))
                     .text_size(px(12.0))
                     .line_height(px(17.0))
-                    .text_color(t.ink_secondary)
-                    .child(div().flex_shrink_0().text_color(t.pyrite).child("•"))
+                    .text_color(t.ink_muted)
+                    .child(div().flex_shrink_0().text_color(t.ink_disabled).child("·"))
                     .child(div().flex_1().min_w_0().child(SelectableText::plain(
                         SharedString::from(format!("think-step-{turn_id}-{batch_ix}-{si}")),
                         step.clone(),
                         FONT_UI,
                         FontWeight::NORMAL,
-                        t.ink_secondary,
+                        t.ink_muted,
                         selection,
                     )))
             }))
@@ -2854,28 +3077,23 @@ impl TranscriptView {
         div()
             .w_full()
             .relative()
-            .overflow_hidden()
-            .rounded(px(RADIUS_SM))
-            .bg(t.faint)
-            .border_1()
-            .border_color(t.grid_minor)
             .pl(px(12.0))
-            .pr(px(10.0))
-            .py(px(6.0))
+            .pr(px(8.0))
+            .py(px(3.0))
             .child(
                 div()
                     .absolute()
                     .left_0()
-                    .top_0()
-                    .bottom_0()
+                    .top(px(2.0))
+                    .bottom(px(2.0))
                     .w(px(2.0))
-                    .bg(t.pyrite.alpha(0.6)),
+                    .bg(t.grid_major),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .line_height(px(17.0))
-                    .text_color(t.ink_secondary)
+                    .text_color(t.ink_muted)
                     .child(text.to_string()),
             )
             .into_any_element()
@@ -2906,6 +3124,7 @@ impl TranscriptView {
         } else {
             (summarize_completed_activity_group(tools), None)
         };
+        let group_icon = tool_group_icon(tools, is_edit_group);
 
         div()
             .id(SharedString::from(format!(
@@ -2913,14 +3132,6 @@ impl TranscriptView {
             )))
             .debug_selector(move || format!("transcript-tool-group-{selector_group_id}"))
             .w_full()
-            .rounded(px(RADIUS_SM))
-            .bg(t.surface)
-            .border_1()
-            .border_color(if is_expanded {
-                t.grid_major
-            } else {
-                t.grid_minor
-            })
             .flex()
             .flex_col()
             .child(
@@ -2928,9 +3139,10 @@ impl TranscriptView {
                     .id(SharedString::from(format!(
                         "transcript-tool-group-toggle-{group_id}"
                     )))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .hover(|s| s.bg(t.faint))
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(t.surface.alpha(0.45)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -2947,27 +3159,19 @@ impl TranscriptView {
                             .min_w_0()
                             .flex_1()
                             .child(
-                                icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)
+                                icon(StudioIcon::ChevronRight, 12.0, t.ink_muted)
                                     .with_transformation(Transformation::rotate(radians(
                                         group_progress * std::f32::consts::FRAC_PI_2,
                                     ))),
                             )
-                            .child(icon(
-                                if is_edit_group {
-                                    StudioIcon::Diff
-                                } else {
-                                    StudioIcon::Check
-                                },
-                                11.0,
-                                if is_edit_group { t.ink_secondary } else { t.ok },
-                            ))
+                            .child(icon(group_icon, 12.0, t.ink_muted))
                             .child(
                                 div()
                                     .truncate()
                                     .font_family(if is_edit_group { FONT_MONO } else { FONT_UI })
                                     .font_features(tabular_nums())
-                                    .text_size(px(11.5))
-                                    .text_color(t.ink_secondary)
+                                    .text_size(px(12.0))
+                                    .text_color(t.ink_muted)
                                     .child(summary_text),
                             ),
                     )
@@ -2994,7 +3198,7 @@ impl TranscriptView {
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
                                 .text_size(px(10.0))
-                                .text_color(t.ink_muted)
+                                .text_color(t.ink_disabled)
                                 .child(format!("{} steps", tools.len())),
                         )
                     }),
@@ -3005,12 +3209,14 @@ impl TranscriptView {
                         .relative()
                         .top(px(3.0 * (1.0 - group_progress)))
                         .opacity(group_progress)
-                        .p(px(6.0))
-                        .border_t_1()
+                        .ml(px(12.0))
+                        .pl(px(10.0))
+                        .py(px(2.0))
+                        .border_l_1()
                         .border_color(t.grid_minor)
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .children(tools.iter().map(|tool| self.render_tool_row(tool, t, cx))),
                 )
             })
@@ -3345,23 +3551,16 @@ impl TranscriptView {
 
         div()
             .w_full()
-            .rounded(px(RADIUS_SM))
-            .border_1()
-            .border_color(if is_expanded {
-                t.grid_major
-            } else {
-                t.grid_minor
-            })
-            .bg(t.surface)
             .flex()
             .flex_col()
             .child(
                 div()
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
                     .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .hover(|s| s.bg(t.faint))
+                    .h(px(28.0))
+                    .px(px(6.0))
+                    .rounded(px(RADIUS_SM))
+                    .hover(|s| s.bg(t.surface.alpha(0.45)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -3390,7 +3589,7 @@ impl TranscriptView {
                                 el.child(MonolithIndicator::render(
                                     format!("work-monolith-{turn_id}"),
                                     t,
-                                    16.0,
+                                    14.0,
                                     MonolithState::Working,
                                 ))
                             })
@@ -3398,18 +3597,21 @@ impl TranscriptView {
                                 let (ic, color) = if work.unresolved_issues > 0 {
                                     (StudioIcon::Warning, t.warn)
                                 } else {
-                                    (StudioIcon::Check, t.ok)
+                                    (StudioIcon::Check, t.ink_muted)
                                 };
                                 el.child(icon(ic, 12.0, color))
                             })
-                            .child(
+                            .child(if work.is_streaming {
+                                self.render_active_status_label(label, t)
+                            } else {
                                 div()
                                     .truncate()
                                     .font_features(tabular_nums())
                                     .text_size(px(12.0))
-                                    .text_color(t.ink_secondary)
-                                    .child(label.to_string()),
-                            ),
+                                    .text_color(t.ink_muted)
+                                    .child(label.to_string())
+                                    .into_any_element()
+                            }),
                     )
                     .when(!work.is_streaming && work.unresolved_issues > 0, |el| {
                         el.child(
@@ -3447,12 +3649,12 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
-                            .p(px(8.0))
-                            .border_t_1()
-                            .border_color(t.grid_minor)
+                            .ml(px(12.0))
+                            .pl(px(10.0))
+                            .pt(px(2.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(2.0))
                             .children(visible_tools),
                     )
                 }
@@ -3474,12 +3676,14 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
-                            .p(px(8.0))
-                            .border_t_1()
+                            .ml(px(12.0))
+                            .pl(px(10.0))
+                            .py(px(4.0))
+                            .border_l_1()
                             .border_color(t.grid_minor)
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(3.0))
                             .children(body_items),
                     )
                 }
@@ -4316,6 +4520,16 @@ impl TranscriptView {
                 let menu_reuse_text = text.clone();
                 let group_name = SharedString::from(format!("user-msg-{id}"));
                 let rendered_images = self.render_user_images(images, t, cx);
+                let clamped_preview = clamp_user_prompt_preview(text);
+                let is_clamped = clamped_preview.is_some();
+                let is_prompt_expanded = self.expanded_user_prompts.contains(id);
+                let display_text = if !is_prompt_expanded {
+                    clamped_preview.unwrap_or_else(|| text.clone())
+                } else {
+                    text.clone()
+                };
+                let toggle_prompt_id = id.clone();
+                let bubble_sel_id = id.clone();
 
                 div()
                     .w_full()
@@ -4324,7 +4538,7 @@ impl TranscriptView {
                     .child(
                         div()
                             .group(group_name.clone())
-                            .max_w(px(640.0))
+                            .max_w(px(560.0))
                             .flex()
                             .flex_col()
                             .items_end()
@@ -4333,6 +4547,9 @@ impl TranscriptView {
                             .when(!text.trim().is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .debug_selector(move || {
+                                            format!("user-prompt-bubble-{bubble_sel_id}")
+                                        })
                                         .px(px(14.0))
                                         .py(px(10.0))
                                         .rounded(px(RADIUS_MD))
@@ -4396,7 +4613,7 @@ impl TranscriptView {
                                         )
                                         .child(SelectableText::plain(
                                             SharedString::from(format!("user-text-{id}")),
-                                            text.clone(),
+                                            display_text,
                                             FONT_UI,
                                             FontWeight::NORMAL,
                                             t.ink_bright,
@@ -4406,36 +4623,87 @@ impl TranscriptView {
                             })
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("copy-user-{id}")))
-                                    .opacity(if is_copied { 1.0 } else { 0.0 })
-                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                    .h(px(20.0))
-                                    .px(px(6.0))
-                                    .rounded(px(RADIUS_2))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
+                                    .justify_end()
                                     .gap(px(4.0))
-                                    .text_size(px(10.5))
-                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            copy_key.clone(),
-                                            copy_text.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon(
-                                        if is_copied {
-                                            StudioIcon::Check
-                                        } else {
-                                            StudioIcon::Copy
-                                        },
-                                        10.5,
-                                        if is_copied { t.ok } else { t.ink_muted },
-                                    ))
-                                    .child(if is_copied { "Copied" } else { "Copy" }),
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("copy-user-{id}")))
+                                            .opacity(if is_copied { 1.0 } else { 0.0 })
+                                            .group_hover(group_name, |s| s.opacity(1.0))
+                                            .h(px(20.0))
+                                            .px(px(6.0))
+                                            .rounded(px(RADIUS_2))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(10.5))
+                                            .text_color(if is_copied { t.ok } else { t.ink_muted })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_with_feedback(
+                                                    copy_key.clone(),
+                                                    copy_text.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon(
+                                                if is_copied {
+                                                    StudioIcon::Check
+                                                } else {
+                                                    StudioIcon::Copy
+                                                },
+                                                10.5,
+                                                if is_copied { t.ok } else { t.ink_muted },
+                                            ))
+                                            .child(if is_copied { "Copied" } else { "Copy" }),
+                                    )
+                                    .when(is_clamped, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "user-prompt-toggle-{id}"
+                                                )))
+                                                .debug_selector(|| {
+                                                    "user-prompt-toggle-expand".to_string()
+                                                })
+                                                .h(px(20.0))
+                                                .px(px(6.0))
+                                                .rounded(px(RADIUS_2))
+                                                .hover(|s| {
+                                                    s.bg(t.surface.alpha(0.55))
+                                                        .text_color(t.ink_primary)
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(11.0))
+                                                .text_color(t.ink_muted)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_user_prompt_expanded(
+                                                        toggle_prompt_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon(
+                                                    if is_prompt_expanded {
+                                                        StudioIcon::ChevronUp
+                                                    } else {
+                                                        StudioIcon::ChevronDown
+                                                    },
+                                                    10.5,
+                                                    t.ink_muted,
+                                                ))
+                                                .child(if is_prompt_expanded {
+                                                    "Show less"
+                                                } else {
+                                                    "Show full message"
+                                                }),
+                                        )
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -4887,7 +5155,7 @@ impl TranscriptView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
-                                .text_color(t.ink_muted)
+                                .text_color(self.active_status_color(t))
                                 .child(MonolithIndicator::render(
                                     format!("footer-monolith-{id}"),
                                     t,
@@ -5236,7 +5504,7 @@ impl TranscriptView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
-                                .text_color(t.ink_muted)
+                                .text_color(self.active_status_color(t))
                                 .child(MonolithIndicator::render(
                                     format!("turn-monolith-{id}"),
                                     t,
@@ -11143,6 +11411,498 @@ Final paragraph start";
         assert!(
             dist_up > 10.0,
             "expected viewport to scroll upward from bottom sentinel, got dist={dist_up}"
+        );
+    }
+
+    #[gpui::test]
+    async fn long_user_prompt_auto_clamps_and_toggles_full_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_prompt_clamp").expect("sid");
+        let sid_other = SessionId::new("sess_prompt_other").expect("sid_other");
+
+        let short_text = "Short prompt with zero extra chrome.";
+        let long_text = (1..=14)
+            .map(|i| format!("Line {i}: Inspect calm-canvas spacing — token check 🌍"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_single_line = "café ".repeat(110);
+
+        // Pure UTF-8 heuristic checks.
+        assert!(clamp_user_prompt_preview(short_text).is_none());
+        let clamped_multi = clamp_user_prompt_preview(&long_text).expect("long multi-line clamps");
+        assert!(clamped_multi.ends_with('…'));
+        assert!(clamped_multi.len() < long_text.len());
+        let clamped_single =
+            clamp_user_prompt_preview(&long_single_line).expect("long single-line clamps");
+        assert!(clamped_single.ends_with('…'));
+        assert!(clamped_single.len() < long_single_line.len());
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Prompt clamp test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_short").expect("m_short"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: short_text.into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: MessageId::new("m_long").expect("m_long"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: long_text.clone(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+        let other_session = AgentSessionLiveDto {
+            session_id: sid_other.clone(),
+            title: "Other session".into(),
+            ..session.clone()
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session, other_session];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open prompt clamp window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // Short prompt has zero toggle chrome; long prompt clamps by default within ~560px.
+        let short_bounds = vcx
+            .debug_bounds("user-prompt-bubble-m_short")
+            .expect("short bubble bounds");
+        let long_collapsed_bounds = vcx
+            .debug_bounds("user-prompt-bubble-m_long")
+            .expect("long bubble bounds");
+        assert!(f32::from(short_bounds.size.width) <= 560.5);
+        assert!(f32::from(long_collapsed_bounds.size.width) <= 560.5);
+        let toggle_bounds = vcx
+            .debug_bounds("user-prompt-toggle-expand")
+            .expect("long prompt must show 'Show full message' toggle");
+        assert!(
+            toggle_bounds.origin.y >= long_collapsed_bounds.origin.y,
+            "only long prompt below short prompt should render toggle"
+        );
+        let h_collapsed = f32::from(long_collapsed_bounds.size.height);
+
+        // Expand -> full content renders cleanly and bubble height grows.
+        vcx.simulate_click(toggle_bounds.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(root.read_with(&vcx, |v, _| v.expanded_user_prompts.contains("m_long")));
+        let long_expanded_bounds = vcx
+            .debug_bounds("user-prompt-bubble-m_long")
+            .expect("expanded long bubble bounds");
+        let h_expanded = f32::from(long_expanded_bounds.size.height);
+        assert!(
+            h_expanded > h_collapsed + 40.0,
+            "expected expanded bubble to grow: collapsed={h_collapsed}, expanded={h_expanded}"
+        );
+
+        // Collapse -> returns cleanly to original clamped height with no ListState errors.
+        let toggle_collapse_bounds = vcx
+            .debug_bounds("user-prompt-toggle-expand")
+            .expect("Show less toggle bounds");
+        vcx.simulate_click(toggle_collapse_bounds.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(!root.read_with(&vcx, |v, _| v.expanded_user_prompts.contains("m_long")));
+        let long_recollapsed_bounds = vcx
+            .debug_bounds("user-prompt-bubble-m_long")
+            .expect("recollapsed long bubble bounds");
+        assert!(
+            (f32::from(long_recollapsed_bounds.size.height) - h_collapsed).abs() <= 1.0,
+            "recollapsed height must match initial collapsed height"
+        );
+
+        // Re-expand and switch session -> expanded_user_prompts clears cleanly.
+        let toggle_reexpand_bounds = vcx
+            .debug_bounds("user-prompt-toggle-expand")
+            .expect("toggle bounds");
+        vcx.simulate_click(toggle_reexpand_bounds.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(root.read_with(&vcx, |v, _| v.expanded_user_prompts.contains("m_long")));
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(sid_other);
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert!(root.read_with(&vcx, |v, _| v.expanded_user_prompts.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn borderless_work_rows_and_active_status_sweep_settle_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_sweep").expect("sid");
+        let req = RequestId::new("req_sweep").expect("req");
+        let turn = TurnId::new("t_sweep").expect("turn");
+        let msg = MessageId::new("m_sweep").expect("msg");
+        let core_id = runtime.agents_snapshot().core_instance_id;
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Sweep test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_sweep").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Audit transcript chrome".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let make_tool_pair = |seq_start: u64, cid: &str, name: &str, arg: &str, is_err: bool| {
+            let call = RuntimeEvent::Protocol {
+                envelope: EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    core_instance_id: core_id.clone(),
+                    workspace_id: None,
+                    session_id: Some(sid.clone()),
+                    request_id: Some(req.clone()),
+                    sequence: seq_start,
+                    payload: FrontendEvent::ToolCallStarted(ToolCallStartedDto {
+                        session_id: sid.clone(),
+                        request_id: req.clone(),
+                        turn_id: turn.clone(),
+                        call_id: cid.into(),
+                        tool_name: name.into(),
+                        args_json: arg.into(),
+                    }),
+                },
+            };
+            let res = RuntimeEvent::Protocol {
+                envelope: EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    core_instance_id: core_id.clone(),
+                    workspace_id: None,
+                    session_id: Some(sid.clone()),
+                    request_id: Some(req.clone()),
+                    sequence: seq_start + 1,
+                    payload: FrontendEvent::ToolResult(ToolResultDto {
+                        session_id: sid.clone(),
+                        request_id: req.clone(),
+                        turn_id: turn.clone(),
+                        call_id: cid.into(),
+                        result_summary: if is_err {
+                            "exit 1: permission denied".into()
+                        } else {
+                            "ok".into()
+                        },
+                        is_err,
+                        policy_blocked: false,
+                    }),
+                },
+            };
+            vec![call, res]
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(820.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.view_mode = TranscriptViewMode::Verbose;
+                            b.snapshot.sessions = vec![session];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open sweep test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Live thinking starts -> borderless collapsed header + active status luminance sweep.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![RuntimeEvent::TurnDelta {
+                        envelope: EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            session_id: Some(sid.clone()),
+                            request_id: Some(req.clone()),
+                            sequence: 1,
+                            payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                                session_id: sid.clone(),
+                                request_id: req.clone(),
+                                turn_id: turn.clone(),
+                                message_id: msg.clone(),
+                                sequence: 1,
+                                text: "<think>Inspecting canvas framing.".into(),
+                            }),
+                        },
+                    }],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert!(
+            vcx.debug_bounds("turn-work-trigger-t_sweep").is_some(),
+            "collapsed live thinking header must render"
+        );
+        let (active0, phase0) = root.read_with(&vcx, |v, _| v.status_sweep_snapshot());
+        assert!(active0, "status sweep must run while actively working");
+        assert!(root.read_with(&vcx, |v, _| v.active_animation_count()) > 0);
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations) > 0,
+            "frame telemetry must report active sweep while working"
+        );
+
+        for _ in 0..8 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            draw(&mut vcx);
+        }
+        let (active1, phase1) = root.read_with(&vcx, |v, _| v.status_sweep_snapshot());
+        assert!(active1);
+        assert_ne!(
+            phase0, phase1,
+            "status sweep phase must advance smoothly across active frames"
+        );
+        let t = StudioTheme::basalt_dark();
+        assert_ne!(status_sweep_color(t, 0.0), status_sweep_color(t, 0.9));
+
+        // 2. reduce_motion disables sweep immediately and reports 0 active animations.
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        draw(&mut vcx);
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.status_sweep_snapshot()),
+            (false, 0.0)
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        draw(&mut vcx);
+        assert!(root.read_with(&vcx, |v, _| v.status_sweep_snapshot().0));
+
+        // 3. Emit grouped read/command tools + 1 errored tool and finish turn -> settles to 0 idle.
+        let mut evs = Vec::new();
+        evs.extend(make_tool_pair(
+            2,
+            "r1",
+            "read_file",
+            r#"{"path":"a.rs"}"#,
+            false,
+        ));
+        evs.extend(make_tool_pair(
+            4,
+            "r2",
+            "read_file",
+            r#"{"path":"b.rs"}"#,
+            false,
+        ));
+        evs.extend(make_tool_pair(
+            6,
+            "cmd1",
+            "run_command",
+            r#"{"command":"git status"}"#,
+            false,
+        ));
+        evs.extend(make_tool_pair(
+            8,
+            "err1",
+            "run_command",
+            r#"{"command":"cat missing"}"#,
+            true,
+        ));
+        evs.push(RuntimeEvent::Protocol {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: 10,
+                payload: FrontendEvent::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    model_id: Some("test/model".into()),
+                    text: "Done auditing.".into(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                }),
+            },
+        });
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(evs, cx);
+                cx.notify();
+            });
+        });
+        for _ in 0..25 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            draw(&mut vcx);
+        }
+
+        // Borderless grouped row renders and expands cleanly; errored row remains visible.
+        let grp_bounds = vcx
+            .debug_bounds("transcript-tool-group-t_sweep-g0")
+            .expect("grouped tool row must render");
+        assert!(vcx.debug_bounds("transcript-tool-row-r1").is_none());
+        assert!(vcx.debug_bounds("transcript-tool-row-err1").is_some());
+        vcx.simulate_click(grp_bounds.center(), gpui::Modifiers::none());
+        for _ in 0..25 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            draw(&mut vcx);
+        }
+        assert!(vcx.debug_bounds("transcript-tool-row-r1").is_some());
+        assert!(vcx.debug_bounds("transcript-tool-row-cmd1").is_some());
+
+        // Strictly 0 idle once settled.
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.status_sweep_snapshot()),
+            (false, 0.0)
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "frame telemetry must settle strictly to 0 idle after turn completion"
         );
     }
 }

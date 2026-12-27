@@ -3304,4 +3304,168 @@ mod tests {
             "restoring inspector must re-open the auto-collapsed left sidebar"
         );
     }
+
+    #[gpui::test]
+    async fn agents_window_starts_with_right_inspector_closed_and_slides_open_on_intent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(800.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        cx.new(|cx| AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open fresh agents window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("agents root");
+        let (bridge, focus) =
+            root.read_with(&vcx, |w, _| (w.bridge.clone(), w.focus_handle.clone()));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..35 {
+                vcx.background_executor
+                    .advance_clock(std::time::Duration::from_millis(10));
+                draw(vcx);
+            }
+        };
+
+        // 1. Fresh launch: Right Inspector closed, unmounted, and 0 idle.
+        draw(&mut vcx);
+        assert!(
+            !bridge.read_with(&vcx, |b, _| b.inspector_open),
+            "fresh AgentsWindow must default inspector_open = false"
+        );
+        assert!(
+            vcx.debug_bounds("agents-right-inspector").is_none(),
+            "Right Inspector must be unmounted at rest on fresh launch"
+        );
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // 2. Intentional trigger: View changes (`open_changes_inspector`) slides open via PANEL spring.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.open_changes_inspector(cx));
+        });
+        draw(&mut vcx);
+        for _ in 0..3 {
+            vcx.background_executor
+                .advance_clock(std::time::Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let mid_w = f32::from(
+            vcx.debug_bounds("agents-right-inspector")
+                .expect("inspector mounted while sliding open")
+                .size
+                .width,
+        );
+        let (_, tgt_w, vel_w, settled_w) =
+            root.read_with(&vcx, |w, _| w.inspector_spring_snapshot());
+        assert!(
+            !settled_w && mid_w > 0.0 && mid_w < tgt_w && vel_w > 0.0,
+            "expected smooth PANEL spring opening: mid={mid_w}, tgt={tgt_w}, vel={vel_w}, settled={settled_w}"
+        );
+        settle(&mut vcx);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.inspector_tab),
+            runtime_bridge::InspectorTab::Changes
+        );
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+        assert!(
+            f32::from(
+                vcx.debug_bounds("agents-chat-drop-surface")
+                    .expect("center transcript bounds")
+                    .size
+                    .width
+            ) >= runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX - 0.5
+        );
+
+        // 3. Close back, then open via Ctrl+` (`ToggleInspectorTerminal`) -> Terminal tab.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_inspector(cx));
+        });
+        settle(&mut vcx);
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        vcx.update(|window, cx| {
+            focus.dispatch_action(&ToggleInspectorTerminal, window, cx);
+        });
+        settle(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+        }));
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+
+        // 4. File chip / Ctrl+P trigger (`open_file_preview`) -> Files tab, expanded keeps >=480px floor.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_file_preview(
+                    "README.md",
+                    false,
+                    runtime_bridge::FilePreviewMode::Preview,
+                    cx,
+                );
+                b.toggle_inspector_expanded_for_viewport(1280.0, cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.background_executor
+                .advance_clock(std::time::Duration::from_millis(10));
+            draw(&mut vcx);
+            let center_w = f32::from(
+                vcx.debug_bounds("agents-chat-drop-surface")
+                    .expect("center transcript bounds while expanding")
+                    .size
+                    .width,
+            );
+            assert!(
+                center_w >= runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX - 0.5,
+                "480px transcript floor violated while opening/expanding inspector: {center_w}px"
+            );
+        }
+        settle(&mut vcx);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.inspector_tab),
+            runtime_bridge::InspectorTab::Files
+        );
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+    }
 }
