@@ -1260,7 +1260,9 @@ impl TranscriptView {
         self.copied_key = Some(key.clone());
         cx.notify();
         self._copy_reset_task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
             let _ = this.update(cx, |view, cx| {
                 if view.copied_key.as_deref() == Some(key.as_str()) {
                     view.copied_key = None;
@@ -1420,6 +1422,185 @@ impl TranscriptView {
             }
         }
         parts.join("\n\n")
+    }
+
+    /// Return the nearest preceding non-empty user prompt for an assistant item at `item_idx`.
+    fn trigger_user_prompt_for_item(&self, item_idx: usize) -> Option<String> {
+        self.cached_items[..item_idx.min(self.cached_items.len())]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// Return the turn ID of the latest settled/failed assistant response when no newer turn is streaming.
+    fn latest_settled_assistant_turn_id(&self) -> Option<&str> {
+        for item in self.cached_items.iter().rev() {
+            match item {
+                TranscriptItem::AssistantWork { work, .. } if work.is_streaming => return None,
+                TranscriptItem::AssistantBlock { turn_finished, .. } if !*turn_finished => {
+                    return None;
+                }
+                TranscriptItem::AssistantFooter {
+                    turn_id,
+                    is_streaming,
+                    ..
+                }
+                | TranscriptItem::AssistantTurn {
+                    turn_id,
+                    is_streaming,
+                    ..
+                } => {
+                    return (!*is_streaming).then_some(turn_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_assistant_action_strip(
+        &self,
+        id: &str,
+        turn_id: &str,
+        full_markdown: String,
+        trigger_prompt: Option<String>,
+        is_latest: bool,
+        group_name: SharedString,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let has_text = !full_markdown.trim().is_empty();
+        let has_retry = trigger_prompt.is_some();
+        if !has_text && !has_retry {
+            return None;
+        }
+        let copy_key = format!("asst-{id}");
+        let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
+        let is_running = self.bridge.read(cx).is_active_turn_running();
+        let always_visible = is_latest || is_copied;
+        let copy_text = full_markdown.clone();
+        let reply_text = full_markdown;
+        let reply_turn_id = turn_id.to_string();
+
+        Some(
+            div()
+                .id(SharedString::from(format!("asst-actions-{id}")))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .opacity(if always_visible { 1.0 } else { 0.0 })
+                .when(!always_visible, |el| {
+                    el.group_hover(group_name, |s| s.opacity(1.0))
+                })
+                .when(has_text, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("copy-asst-{id}")))
+                            .debug_selector(|| "transcript-action-copy".to_string())
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(RADIUS_2))
+                            .hover(|s| s.bg(t.surface.alpha(0.55)).text_color(t.ink_primary))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(if is_copied { t.ok } else { t.ink_muted })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_with_feedback(copy_key.clone(), copy_text.clone(), cx);
+                            }))
+                            .child(icon(
+                                if is_copied {
+                                    StudioIcon::Check
+                                } else {
+                                    StudioIcon::Copy
+                                },
+                                12.0,
+                                if is_copied { t.ok } else { t.ink_muted },
+                            ))
+                            .child(if is_copied { "Copied" } else { "Copy" }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("reply-asst-{id}")))
+                            .debug_selector(|| "transcript-action-reply".to_string())
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(RADIUS_2))
+                            .hover(|s| s.bg(t.surface.alpha(0.55)).text_color(t.ink_primary))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(t.ink_muted)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.set_reply_target(
+                                        reply_turn_id.clone(),
+                                        reply_text.clone(),
+                                        cx,
+                                    );
+                                });
+                            }))
+                            .child(icon(StudioIcon::Undo, 12.0, t.ink_muted))
+                            .child("Reply"),
+                    )
+                })
+                .when_some(trigger_prompt, |row, retry_prompt| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("retry-asst-{id}")))
+                            .debug_selector(|| "transcript-action-retry".to_string())
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(RADIUS_2))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(if is_running {
+                                t.ink_disabled
+                            } else {
+                                t.ink_muted
+                            })
+                            .when(!is_running, |btn| {
+                                btn.hover(|s| s.bg(t.surface.alpha(0.55)).text_color(t.ink_primary))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let dispatched = this.bridge.update(cx, |b, cx| {
+                                            b.retry_prompt_for_turn(retry_prompt.clone(), cx)
+                                        });
+                                        if dispatched {
+                                            this.live_follow = true;
+                                            this.list_state.set_follow_mode(FollowMode::Tail);
+                                            this.list_state.scroll_to_end();
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(icon(
+                                StudioIcon::Refresh,
+                                12.0,
+                                if is_running {
+                                    t.ink_disabled
+                                } else {
+                                    t.ink_muted
+                                },
+                            ))
+                            .child("Retry"),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// O(1) tail-only streaming updater:
@@ -2494,6 +2675,8 @@ impl TranscriptView {
             self.wheel_pending_tail_reengage = false;
             self.tool_group_springs.clear();
             self.expanded_user_prompts.clear();
+            self.copied_key = None;
+            self._copy_reset_task = Task::ready(());
             self.status_sweep_phase = 0.0;
             self.status_sweep_active = false;
             self.list_state.reset(new_count);
@@ -4630,17 +4813,21 @@ impl TranscriptView {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("copy-user-{id}")))
+                                            .debug_selector(|| "transcript-action-copy".to_string())
                                             .opacity(if is_copied { 1.0 } else { 0.0 })
                                             .group_hover(group_name, |s| s.opacity(1.0))
-                                            .h(px(20.0))
+                                            .h(px(22.0))
                                             .px(px(6.0))
                                             .rounded(px(RADIUS_2))
-                                            .hover(|s| s.bg(t.surface_hover))
+                                            .hover(|s| {
+                                                s.bg(t.surface.alpha(0.55))
+                                                    .text_color(t.ink_primary)
+                                            })
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .text_color(if is_copied { t.ok } else { t.ink_muted })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.copy_with_feedback(
@@ -4655,7 +4842,7 @@ impl TranscriptView {
                                                 } else {
                                                     StudioIcon::Copy
                                                 },
-                                                10.5,
+                                                12.0,
                                                 if is_copied { t.ok } else { t.ink_muted },
                                             ))
                                             .child(if is_copied { "Copied" } else { "Copy" }),
@@ -5078,10 +5265,33 @@ impl TranscriptView {
                 error,
                 has_work,
             } => {
-                let copy_key = format!("asst-{id}");
-                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
-                let copy_prose = full_prose.to_string();
+                let copy_md = if !full_prose.is_empty() {
+                    full_prose.to_string()
+                } else {
+                    self.collect_turn_prose(turn_id)
+                };
                 let group_name = SharedString::from(format!("asst-footer-{id}"));
+                let is_latest = !*is_streaming
+                    && self.latest_settled_assistant_turn_id() == Some(turn_id.as_str());
+                let trigger_prompt = if !*is_streaming {
+                    self.trigger_user_prompt_for_item(idx)
+                } else {
+                    None
+                };
+                let action_strip = if !*is_streaming {
+                    self.render_assistant_action_strip(
+                        id,
+                        turn_id,
+                        copy_md,
+                        trigger_prompt,
+                        is_latest,
+                        group_name.clone(),
+                        t,
+                        cx,
+                    )
+                } else {
+                    None
+                };
                 let extracted_plan = if !*is_streaming && !full_prose.is_empty() {
                     extract_structured_plan(id, full_prose)
                 } else {
@@ -5098,7 +5308,7 @@ impl TranscriptView {
                     None
                 };
                 div()
-                    .group(group_name.clone())
+                    .group(group_name)
                     .w_full()
                     .flex()
                     .flex_col()
@@ -5107,47 +5317,6 @@ impl TranscriptView {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
                     .when_some(file_change_strip, |el, strip| el.child(strip))
-                    .when(!full_prose.is_empty() && !*is_streaming, |el| {
-                        el.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id(SharedString::from(format!("copy-asst-{id}")))
-                                    .opacity(if is_copied { 1.0 } else { 0.0 })
-                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .rounded(px(RADIUS_2))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            copy_key.clone(),
-                                            copy_prose.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon(
-                                        if is_copied {
-                                            StudioIcon::Check
-                                        } else {
-                                            StudioIcon::Copy
-                                        },
-                                        11.0,
-                                        if is_copied { t.ok } else { t.ink_muted },
-                                    ))
-                                    .child(if is_copied {
-                                        "Copied response"
-                                    } else {
-                                        "Copy response"
-                                    }),
-                            ),
-                        )
-                    })
                     .when(*is_streaming && full_prose.is_empty() && !*has_work, |el| {
                         el.child(
                             div()
@@ -5174,6 +5343,7 @@ impl TranscriptView {
                             None,
                         ))
                     })
+                    .when_some(action_strip, |el, strip| el.child(strip))
                     .into_any_element()
             }
             TranscriptItem::AssistantTurn {
@@ -5184,13 +5354,32 @@ impl TranscriptView {
                 is_streaming,
                 error,
             } => {
-                let copy_key = format!("asst-{id}");
-                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
                 let full_prose = prose.clone();
                 let menu_prose = prose.clone();
                 let menu_md = prose.clone();
                 let menu_preview = prose.clone();
                 let group_name = SharedString::from(format!("asst-msg-{id}"));
+                let is_latest = !*is_streaming
+                    && self.latest_settled_assistant_turn_id() == Some(turn_id.as_str());
+                let trigger_prompt = if !*is_streaming {
+                    self.trigger_user_prompt_for_item(idx)
+                } else {
+                    None
+                };
+                let action_strip = if !*is_streaming {
+                    self.render_assistant_action_strip(
+                        id,
+                        turn_id,
+                        full_prose,
+                        trigger_prompt,
+                        is_latest,
+                        group_name.clone(),
+                        t,
+                        cx,
+                    )
+                } else {
+                    None
+                };
                 let weak_self = cx.weak_entity();
                 let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
                     move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
@@ -5456,47 +5645,6 @@ impl TranscriptView {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
                     .when_some(file_change_strip, |el, strip| el.child(strip))
-                    .when(!prose.is_empty() && !*is_streaming, |el| {
-                        el.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id(SharedString::from(format!("copy-asst-{id}")))
-                                    .opacity(if is_copied { 1.0 } else { 0.0 })
-                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .rounded(px(RADIUS_2))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(if is_copied { t.ok } else { t.ink_muted })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            copy_key.clone(),
-                                            full_prose.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon(
-                                        if is_copied {
-                                            StudioIcon::Check
-                                        } else {
-                                            StudioIcon::Copy
-                                        },
-                                        11.0,
-                                        if is_copied { t.ok } else { t.ink_muted },
-                                    ))
-                                    .child(if is_copied {
-                                        "Copied response"
-                                    } else {
-                                        "Copy response"
-                                    }),
-                            ),
-                        )
-                    })
                     .when(*is_streaming && prose.is_empty() && work.is_none(), |el| {
                         el.child(
                             div()
@@ -5523,6 +5671,7 @@ impl TranscriptView {
                             None,
                         ))
                     })
+                    .when_some(action_strip, |el, strip| el.child(strip))
                     .into_any_element()
             }
             TranscriptItem::ApprovalCard { approval, .. } => {
@@ -11904,5 +12053,502 @@ Final paragraph start";
             0,
             "frame telemetry must settle strictly to 0 idle after turn completion"
         );
+    }
+
+    #[gpui::test]
+    async fn copy_message_copies_full_unclamped_user_prompt_and_full_assistant_response(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid_user = SessionId::new("sess_copy_user").expect("sid_user");
+        let sid_asst = SessionId::new("sess_copy_asst").expect("sid_asst");
+        let full_user_prompt = (1..=14)
+            .map(|i| format!("Line {i}: Inspect café tokens — multi-byte check 🌍"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clamped = clamp_user_prompt_preview(&full_user_prompt).expect("must clamp");
+        assert!(clamped.ends_with('…'));
+        assert_ne!(clamped, full_user_prompt);
+
+        let full_asst_markdown = "\
+## Summary
+
+First paragraph with **bold** details and `CommitMono`.
+
+```rust
+fn verify() -> usize {
+    42
+}
+```
+
+Final paragraph with café — 🌍.";
+
+        let user_only_session = AgentSessionLiveDto {
+            session_id: sid_user.clone(),
+            title: "Copy user test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_long").expect("m_u_long"),
+                session_id: sid_user.clone(),
+                role: MessageRole::User,
+                text: full_user_prompt.clone(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let turn_id = TurnId::new("t_copy_asst").expect("t_copy_asst");
+        let asst_msg_id = MessageId::new("m_a_multi").expect("m_a_multi");
+        let req_id = skarn_protocol::RequestId::new("req_copy_asst").expect("req_copy_asst");
+        let asst_session = AgentSessionLiveDto {
+            session_id: sid_asst.clone(),
+            title: "Copy assistant test".into(),
+            created_at: Some(1),
+            updated_at: Some(3),
+            messages: vec![MessageDto {
+                message_id: asst_msg_id.clone(),
+                session_id: sid_asst.clone(),
+                role: MessageRole::Assistant,
+                text: format!(
+                    "<think>Internal hidden working status label</think>\n{full_asst_markdown}"
+                ),
+                model_id: Some("test/model".into()),
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: vec![
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: skarn_protocol::AgentTimelineEventDto::ToolCallStarted(
+                        skarn_protocol::ToolCallStartedDto {
+                            request_id: req_id.clone(),
+                            session_id: sid_asst.clone(),
+                            turn_id: turn_id.clone(),
+                            call_id: "c_read".into(),
+                            tool_name: "read_file".into(),
+                            args_json: r#"{"path":"src/main.rs"}"#.into(),
+                        },
+                    ),
+                },
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: skarn_protocol::AgentTimelineEventDto::ToolResult(
+                        skarn_protocol::ToolResultDto {
+                            request_id: req_id.clone(),
+                            session_id: sid_asst.clone(),
+                            turn_id: turn_id.clone(),
+                            call_id: "c_read".into(),
+                            result_summary: "ok".into(),
+                            is_err: false,
+                            policy_blocked: false,
+                        },
+                    ),
+                },
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: skarn_protocol::AgentTimelineEventDto::ChatCompleted(
+                        skarn_protocol::ChatCompletedDto {
+                            request_id: req_id,
+                            session_id: sid_asst.clone(),
+                            turn_id: turn_id.clone(),
+                            message_id: asst_msg_id,
+                            model_id: Some("test/model".into()),
+                            text: format!(
+                                "<think>Internal hidden working status label</think>\n{full_asst_markdown}"
+                            ),
+                            total_tokens: 0,
+                            cost_usd: 0.0,
+                        },
+                    ),
+                },
+            ],
+            ..user_only_session.clone()
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let sid_open = sid_user.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![user_only_session, asst_session];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open copy test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // Clamped user prompt still copies the FULL un-clamped raw text.
+        assert!(vcx.debug_bounds("user-prompt-toggle-expand").is_some());
+        let user_copy_btn = vcx
+            .debug_bounds("transcript-action-copy")
+            .expect("user copy button");
+        vcx.simulate_click(user_copy_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        let copied_user = vcx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("clipboard text after user copy");
+        assert_eq!(copied_user, full_user_prompt);
+        assert!(copied_user.contains("Line 14:"));
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.copied_key.clone()),
+            Some("user-m_u_long".to_string())
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // Session switch cancels/clears active copy confirmation immediately.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(sid_asst.clone());
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert_eq!(root.read_with(&vcx, |v, _| v.copied_key.clone()), None);
+
+        // Assistant response spans multiple blocks; Copy writes full raw Markdown
+        // without internal thinking/working-status labels.
+        let block_count = root.read_with(&vcx, |v, _| {
+            v.cached_items
+                .iter()
+                .filter(|it| matches!(it, TranscriptItem::AssistantBlock { .. }))
+                .count()
+        });
+        assert!(
+            block_count >= 3,
+            "expected multi-block assistant turn, got {block_count}"
+        );
+        let asst_copy_btn = vcx
+            .debug_bounds("transcript-action-copy")
+            .expect("assistant copy button");
+        vcx.simulate_click(asst_copy_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        let copied_asst = vcx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("clipboard text after assistant copy");
+        assert_eq!(copied_asst, full_asst_markdown);
+        assert!(!copied_asst.contains("Internal hidden working status label"));
+        assert!(!copied_asst.contains("read_file"));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // After ~1.5s one-shot timer elapses, transient `Copied` resets with 0 idle frames.
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(1600));
+        vcx.run_until_parked();
+        draw(&mut vcx);
+        assert_eq!(root.read_with(&vcx, |v, _| v.copied_key.clone()), None);
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn retry_button_resubmits_triggering_prompt_and_blocks_during_active_stream(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_retry_test").expect("sid");
+        let req_1 = skarn_protocol::RequestId::new("req_retry_1").expect("req_1");
+        let req_2 = skarn_protocol::RequestId::new("req_retry_2").expect("req_2");
+        let turn_1 = TurnId::new("t_retry_1").expect("turn_1");
+        let turn_2 = TurnId::new("t_retry_2").expect("turn_2");
+        let msg_a1 = MessageId::new("m_a1").expect("m_a1");
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Retry test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                MessageDto {
+                    message_id: MessageId::new("m_u1").expect("m_u1"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Audit theme tokens".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: msg_a1.clone(),
+                    session_id: sid.clone(),
+                    role: MessageRole::Assistant,
+                    text: "Theme tokens audited.".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                MessageDto {
+                    message_id: MessageId::new("m_u2").expect("m_u2"),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Run verification suite".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: vec![
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 1,
+                    event: skarn_protocol::AgentTimelineEventDto::ToolCallStarted(
+                        skarn_protocol::ToolCallStartedDto {
+                            request_id: req_1.clone(),
+                            session_id: sid.clone(),
+                            turn_id: turn_1.clone(),
+                            call_id: "c_edit".into(),
+                            tool_name: "edit_file".into(),
+                            args_json:
+                                r#"{"path":"src/theme.rs","old_string":"a","new_string":"b"}"#
+                                    .into(),
+                        },
+                    ),
+                },
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 2,
+                    event: skarn_protocol::AgentTimelineEventDto::ToolResult(
+                        skarn_protocol::ToolResultDto {
+                            request_id: req_1.clone(),
+                            session_id: sid.clone(),
+                            turn_id: turn_1.clone(),
+                            call_id: "c_edit".into(),
+                            result_summary: "ok".into(),
+                            is_err: false,
+                            policy_blocked: false,
+                        },
+                    ),
+                },
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 3,
+                    event: skarn_protocol::AgentTimelineEventDto::ChatCompleted(
+                        skarn_protocol::ChatCompletedDto {
+                            request_id: req_1,
+                            session_id: sid.clone(),
+                            turn_id: turn_1,
+                            message_id: msg_a1,
+                            model_id: Some("test/model".into()),
+                            text: "Theme tokens audited.".into(),
+                            total_tokens: 0,
+                            cost_usd: 0.0,
+                        },
+                    ),
+                },
+                skarn_protocol::AgentTimelineEntryDto {
+                    sequence: 4,
+                    event: skarn_protocol::AgentTimelineEventDto::ChatFailed(
+                        skarn_protocol::ChatFailedDto {
+                            request_id: req_2,
+                            session_id: sid.clone(),
+                            turn_id: turn_2,
+                            error: skarn_protocol::ProtocolErrorDto {
+                                code: "provider_timeout".into(),
+                                message: "Upstream request timed out.".into(),
+                                retryable: true,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                },
+            ],
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let session_for_stream = session.clone();
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open retry test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // Latest item is a failed empty-prose turn: Retry is visible; Copy/Reply stay absent for empty prose.
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v
+                .latest_settled_assistant_turn_id()
+                .map(str::to_string)),
+            Some("t_retry_2".to_string())
+        );
+        let retry_btn = vcx
+            .debug_bounds("transcript-action-retry")
+            .expect("retry button on failed turn");
+        vcx.simulate_click(retry_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        draw(&mut vcx);
+
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.dispatched_prompts.clone()),
+            vec!["Run verification suite".to_string()]
+        );
+        assert!(root.read_with(&vcx, |v, _| v.live_follow));
+        assert!(root.read_with(&vcx, |v, _| v.list_state.is_following_tail()));
+
+        // While a turn is actively streaming, Retry is blocked at both UI and bridge layers.
+        let req_live = skarn_protocol::RequestId::new("req_retry_live").expect("req_live");
+        let turn_live = TurnId::new("t_retry_live").expect("turn_live");
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let mut live = session_for_stream.clone();
+                live.active_request_id = Some(req_live.clone());
+                live.state = Some(skarn_protocol::AgentStateDto {
+                    request_id: req_live.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn_live.clone(),
+                    state: skarn_protocol::AgentPhase::Thinking,
+                    tool_name: None,
+                });
+                b.snapshot.sessions = vec![live];
+                b.active_session_id = Some(sid.clone());
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.is_active_turn_running()),
+            "streaming session must report active turn running"
+        );
+
+        let blocked = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.retry_prompt_for_turn("Run verification suite".into(), cx)
+            })
+        });
+        assert!(!blocked, "bridge must block Retry while streaming");
+        if let Some(btn) = vcx.debug_bounds("transcript-action-retry") {
+            vcx.simulate_click(btn.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+            draw(&mut vcx);
+        }
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.dispatched_prompts.len()),
+            1,
+            "clicking Retry while streaming must not double-dispatch"
+        );
+        assert!(root.read_with(&vcx, |v, _| v.list_state.is_following_tail()));
     }
 }
