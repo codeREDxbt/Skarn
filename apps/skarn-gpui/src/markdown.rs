@@ -12,14 +12,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
-    Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString,
-    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window,
+    div, point, prelude::*, px, quad, size, AnyElement, App, BorderStyle, Bounds, Corners,
+    CursorStyle, DispatchPhase, Edges, Element, ElementId, Font, FontStyle, FontWeight,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, StrikethroughStyle, StyledText,
+    TextRun, UnderlineStyle, Window,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::theme::{StudioTheme, ThemeVariant, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_SM,
+};
 use crate::ui::icons::{icon, StudioIcon};
 
 /// Inline text span carrying semantic formatting flags.
@@ -1502,6 +1505,128 @@ pub fn render_highlighted_code(code: &str, lang: Option<&str>, theme: StudioThem
     StyledText::new(code.to_string()).with_runs(compute_highlighted_code_runs(code, lang, theme))
 }
 
+/// Rounded matte inline-code pill metadata painted behind `SelectableText` glyphs
+/// so borders and corner radii remain crisp without breaking continuous selection
+/// or `tail_fade` byte-offset alignment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodePillStyle {
+    pub range: Range<usize>,
+    pub bg: Hsla,
+    pub border: Hsla,
+}
+
+#[inline]
+fn inline_code_pill_colors(theme: StudioTheme) -> (Hsla, Hsla) {
+    if theme.variant.is_light() {
+        (theme.surface.into(), theme.grid_minor.into())
+    } else {
+        (theme.elevated.into(), theme.grid_major.alpha(0.85).into())
+    }
+}
+
+#[inline]
+fn prose_bold_color(theme: StudioTheme, base_color: gpui::Rgba) -> gpui::Rgba {
+    if base_color == theme.ink_primary {
+        theme.ink_bright
+    } else {
+        base_color
+    }
+}
+
+/// Build `(full_text, runs, code_pills)` for rich inline spans using rounded matte pill
+/// quads instead of sharp `TextRun.background_color` boxes.
+/// Inline-code padding uses non-breaking spaces (`\u{00A0}`) so GPUI never wraps between
+/// the leading pad space and the code token.
+pub fn build_inline_spans_runs_with_pills(
+    spans: &[MdSpan],
+    theme: StudioTheme,
+    base_weight: FontWeight,
+    base_color: gpui::Rgba,
+) -> (String, Vec<TextRun>, Vec<CodePillStyle>) {
+    let mut full = String::new();
+    let mut runs = Vec::new();
+    let mut pills = Vec::new();
+    let (pill_bg, pill_border) = inline_code_pill_colors(theme);
+
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let text = if span.code {
+            format!("\u{00A0}{}\u{00A0}", span.text)
+        } else {
+            span.text.clone()
+        };
+        let start = full.len();
+        let len = text.len();
+        full.push_str(&text);
+
+        if span.code {
+            pills.push(CodePillStyle {
+                range: start..start + len,
+                bg: pill_bg,
+                border: pill_border,
+            });
+        }
+
+        let font = if span.code {
+            Font {
+                family: FONT_MONO.into(),
+                weight: if theme.variant.is_light() {
+                    FontWeight(450.0)
+                } else {
+                    FontWeight::NORMAL
+                },
+                style: FontStyle::Normal,
+                ..Default::default()
+            }
+        } else {
+            Font {
+                family: FONT_UI.into(),
+                weight: if span.bold {
+                    FontWeight::SEMIBOLD
+                } else {
+                    base_weight
+                },
+                style: if span.italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                },
+                ..Default::default()
+            }
+        };
+
+        let color = if span.code {
+            theme.ink_bright
+        } else if span.link {
+            theme.info
+        } else if span.bold {
+            prose_bold_color(theme, base_color)
+        } else {
+            base_color
+        };
+
+        runs.push(TextRun {
+            len,
+            font,
+            color: color.into(),
+            background_color: None,
+            underline: span.link.then_some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(theme.info.alpha(0.65).into()),
+                wavy: false,
+            }),
+            strikethrough: span.strikethrough.then_some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(theme.ink_muted.into()),
+            }),
+        });
+    }
+
+    (full, runs, pills)
+}
+
 /// Build `(full_text, runs)` for rich inline spans (bold, italic, strike, inline `CommitMono` pill, links).
 /// Inline-code padding uses non-breaking spaces (`\u{00A0}`) so GPUI never wraps between the leading
 /// pad space and the code token.
@@ -1541,7 +1666,7 @@ pub fn build_inline_spans_runs(
             Font {
                 family: FONT_UI.into(),
                 weight: if span.bold {
-                    FontWeight::BOLD
+                    FontWeight::SEMIBOLD
                 } else {
                     base_weight
                 },
@@ -1558,6 +1683,8 @@ pub fn build_inline_spans_runs(
             theme.ink_bright
         } else if span.link {
             theme.info
+        } else if span.bold {
+            prose_bold_color(theme, base_color)
         } else {
             base_color
         };
@@ -1569,7 +1696,7 @@ pub fn build_inline_spans_runs(
             background_color: span.code.then_some(theme.surface_3.into()),
             underline: span.link.then_some(UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(theme.info.into()),
+                color: Some(theme.info.alpha(0.65).into()),
                 wavy: false,
             }),
             strikethrough: span.strikethrough.then_some(StrikethroughStyle {
@@ -1722,6 +1849,24 @@ impl<'a> TailFadeContext<'a> {
     }
 }
 
+/// Clamp every `(range, alpha)` span strictly onto valid UTF-8 character boundaries of `text`.
+/// Prevents `gpui::StyledText::with_runs` from panicking with `"invalid text run"` when
+/// streaming Markdown markers collapse or insert multi-byte `\u{00A0}` / punctuation bytes.
+pub fn clamp_fade_spans_utf8(
+    text: &str,
+    fade_spans: &[(Range<usize>, f32)],
+) -> Vec<(Range<usize>, f32)> {
+    let mut out = Vec::with_capacity(fade_spans.len());
+    for (range, alpha) in fade_spans {
+        let s = clamp_to_char_boundary(text, range.start);
+        let e = clamp_to_char_boundary(text, range.end);
+        if s < e && alpha.is_finite() {
+            out.push((s..e, alpha.clamp(0.0, 1.0)));
+        }
+    }
+    out
+}
+
 /// Split `runs` at active fade boundaries and multiply foreground (and pill background) alpha
 /// smoothly while preserving exact font, weight, color RGB, underline, strikethrough, and byte length.
 pub fn apply_tail_alpha_fade(
@@ -1796,6 +1941,24 @@ pub fn apply_tail_alpha_fade(
     }
 
     out
+}
+
+/// UTF-8-safe wrapper around [`apply_tail_alpha_fade`] that guarantees every split boundary
+/// lies strictly on a valid UTF-8 character boundary of `text`.
+#[cfg(test)]
+pub fn apply_tail_alpha_fade_utf8(
+    text: &str,
+    runs: &[TextRun],
+    fade_spans: &[(Range<usize>, f32)],
+) -> Vec<TextRun> {
+    if fade_spans.is_empty() || text.is_empty() || runs.is_empty() {
+        return runs.to_vec();
+    }
+    let safe_spans = clamp_fade_spans_utf8(text, fade_spans);
+    if safe_spans.is_empty() {
+        return runs.to_vec();
+    }
+    apply_tail_alpha_fade(runs, text.len(), &safe_spans)
 }
 
 /// Sum plain-text byte length across parsed `MdBlock`s matching the rendered text layout.
@@ -1937,7 +2100,7 @@ impl SelectionContext {
         let seg_end = base_offset + text_len;
         let start = sel.start.max(base_offset);
         let end = sel.end.min(seg_end);
-        (start < end).then_some((start - base_offset)..(end - base_offset))
+        (start < end).then(|| (start - base_offset)..(end - base_offset))
     }
 }
 
@@ -1958,6 +2121,7 @@ pub struct SelectableText {
     text: StyledText,
     selection_meta: Option<(usize, usize, SelectableBlockRegistry)>,
     is_dragging: Option<Rc<Cell<bool>>>,
+    code_pills: Vec<CodePillStyle>,
     clickable_ranges: Vec<Range<usize>>,
     clickable_paths: Arc<Vec<String>>,
     on_open_file: Option<OpenFileChipCallback>,
@@ -1971,7 +2135,7 @@ impl SelectableText {
         runs: Vec<TextRun>,
         selection: Option<&SelectionContext>,
     ) -> Self {
-        Self::styled_faded(id, text, runs, selection, None)
+        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, None)
     }
 
     /// Build a selectable text element applying optional per-run streaming tail alpha fades
@@ -1983,12 +2147,38 @@ impl SelectableText {
         selection: Option<&SelectionContext>,
         tail_fade: Option<&TailFadeContext<'_>>,
     ) -> Self {
+        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, tail_fade)
+    }
+
+    /// Build a selectable text element with rounded matte inline-code pill quads,
+    /// UTF-8-safe streaming tail alpha fades, and selection highlight overlay.
+    pub fn styled_faded_with_pills(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        runs: Vec<TextRun>,
+        mut code_pills: Vec<CodePillStyle>,
+        selection: Option<&SelectionContext>,
+        tail_fade: Option<&TailFadeContext<'_>>,
+    ) -> Self {
         let raw_text: SharedString = text.into();
         let faded_runs = if let Some(ctx) = tail_fade {
-            let local = ctx.next_segment_spans(raw_text.len());
+            let local = clamp_fade_spans_utf8(&raw_text, &ctx.next_segment_spans(raw_text.len()));
             if local.is_empty() {
                 runs
             } else {
+                for pill in &mut code_pills {
+                    if let Some((_, alpha)) = local
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.start <= pill.range.start && r.end > pill.range.start)
+                    {
+                        let a = alpha.clamp(0.0, 1.0);
+                        if a < 0.999 {
+                            pill.bg.a *= a;
+                            pill.border.a *= a;
+                        }
+                    }
+                }
                 apply_tail_alpha_fade(&runs, raw_text.len(), &local)
             }
         } else {
@@ -1996,7 +2186,11 @@ impl SelectableText {
         };
         let (final_runs, selection_meta, is_dragging) = if let Some(ctx) = selection {
             let base = ctx.next_base_offset(raw_text.len());
-            let local = ctx.local_range(base, raw_text.len());
+            let local = ctx.local_range(base, raw_text.len()).and_then(|r| {
+                let s = clamp_to_char_boundary(&raw_text, r.start);
+                let e = clamp_to_char_boundary(&raw_text, r.end);
+                (s < e).then_some(s..e)
+            });
             let highlighted =
                 apply_selection_highlight(&faded_runs, raw_text.len(), local, ctx.selection_bg);
             (
@@ -2007,12 +2201,48 @@ impl SelectableText {
         } else {
             (faded_runs, None, None)
         };
+        // Defensive guarantee against `gpui::StyledText::with_runs` panicking if any
+        // external run producer ever mismatches `raw_text.len()`.
+        let safe_runs = {
+            let mut valid = true;
+            let mut rem = raw_text.as_ref();
+            for run in &final_runs {
+                if let Some(next) = rem.get(run.len..) {
+                    rem = next;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && rem.is_empty() {
+                final_runs
+            } else if raw_text.is_empty() {
+                Vec::new()
+            } else {
+                let fallback = final_runs.first().cloned().unwrap_or_else(|| TextRun {
+                    len: raw_text.len(),
+                    font: Font {
+                        family: FONT_UI.into(),
+                        ..Default::default()
+                    },
+                    color: gpui::rgb(0xddd8ce).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+                vec![TextRun {
+                    len: raw_text.len(),
+                    ..fallback
+                }]
+            }
+        };
         Self {
             element_id: id.into(),
-            text: StyledText::new(raw_text.clone()).with_runs(final_runs),
+            text: StyledText::new(raw_text.clone()).with_runs(safe_runs),
             raw_text,
             selection_meta,
             is_dragging,
+            code_pills,
             clickable_ranges: Vec::new(),
             clickable_paths: Arc::new(Vec::new()),
             on_open_file: None,
@@ -2197,6 +2427,71 @@ impl Element for SelectableText {
 
                     ((), state)
                 });
+            }
+        }
+
+        if !self.code_pills.is_empty() {
+            let lh = text_layout.line_height();
+            let inset_y = px(2.0);
+            let pill_h = (lh - inset_y * 2.0).max(px(12.0));
+            let radii = Corners::all(px(RADIUS_2));
+            let border_w = Edges::all(px(1.0));
+            for pill in &self.code_pills {
+                let start = clamp_to_char_boundary(&self.raw_text, pill.range.start);
+                let end = clamp_to_char_boundary(&self.raw_text, pill.range.end);
+                if start >= end {
+                    continue;
+                }
+                let (Some(p_start), Some(p_end)) = (
+                    text_layout.position_for_index(start),
+                    text_layout.position_for_index(end),
+                ) else {
+                    continue;
+                };
+                if (f32::from(p_end.y) - f32::from(p_start.y)).abs() <= 1.0 {
+                    let w = (p_end.x - p_start.x).max(px(0.0));
+                    if w > px(0.5) {
+                        window.paint_quad(quad(
+                            Bounds::new(point(p_start.x, p_start.y + inset_y), size(w, pill_h)),
+                            radii,
+                            pill.bg,
+                            border_w,
+                            pill.border,
+                            BorderStyle::Solid,
+                        ));
+                    }
+                } else {
+                    // Wrapped multi-line inline code span: paint clean horizontal pill slices per line.
+                    let mut y = p_start.y;
+                    let step_y = lh.max(px(12.0));
+                    let max_y = p_end.y + px(0.5);
+                    let mut first_line = true;
+                    while y <= max_y {
+                        let is_last_line = (f32::from(p_end.y) - f32::from(y)).abs() <= 1.0;
+                        let seg_left = if first_line { p_start.x } else { bounds.left() };
+                        let seg_right = if is_last_line {
+                            p_end.x
+                        } else {
+                            bounds.right()
+                        };
+                        let w = (seg_right - seg_left).max(px(0.0));
+                        if w > px(0.5) {
+                            window.paint_quad(quad(
+                                Bounds::new(point(seg_left, y + inset_y), size(w, pill_h)),
+                                radii,
+                                pill.bg,
+                                border_w,
+                                pill.border,
+                                BorderStyle::Solid,
+                            ));
+                        }
+                        if is_last_line {
+                            break;
+                        }
+                        first_line = false;
+                        y += step_y;
+                    }
+                }
             }
         }
 
@@ -2451,14 +2746,16 @@ fn render_inline_paragraph(
 ) -> AnyElement {
     let can_resolve = opts.resolve_file_path.is_some() && opts.on_open_file.is_some();
     if !can_resolve {
-        let (full, runs) = build_inline_spans_runs(spans, theme, base_weight, base_color);
+        let (full, runs, pills) =
+            build_inline_spans_runs_with_pills(spans, theme, base_weight, base_color);
         return div()
             .w_full()
             .min_w_0()
-            .child(SelectableText::styled_faded(
+            .child(SelectableText::styled_faded_with_pills(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
                 runs,
+                pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
             ))
@@ -2470,6 +2767,8 @@ fn render_inline_paragraph(
 
     let mut full = String::new();
     let mut runs = Vec::new();
+    let mut pills = Vec::new();
+    let (pill_bg, pill_border) = inline_code_pill_colors(theme);
     let mut clickable_ranges: Vec<Range<usize>> = Vec::new();
     let mut clickable_paths: Vec<String> = Vec::new();
 
@@ -2497,6 +2796,14 @@ fn render_inline_paragraph(
         let len = text.len();
         full.push_str(&text);
 
+        if span.code {
+            pills.push(CodePillStyle {
+                range: start..start + len,
+                bg: pill_bg,
+                border: pill_border,
+            });
+        }
+
         if let Some(rel_path) = resolved {
             clickable_ranges.push(start..start + len);
             clickable_paths.push(rel_path);
@@ -2513,7 +2820,7 @@ fn render_inline_paragraph(
                     ..Default::default()
                 },
                 color: theme.pyrite.into(),
-                background_color: Some(theme.surface_3.into()),
+                background_color: None,
                 underline: Some(UnderlineStyle {
                     thickness: px(1.0),
                     color: Some(theme.pyrite.alpha(0.55).into()),
@@ -2540,7 +2847,7 @@ fn render_inline_paragraph(
                 Font {
                     family: FONT_UI.into(),
                     weight: if span.bold {
-                        FontWeight::BOLD
+                        FontWeight::SEMIBOLD
                     } else {
                         base_weight
                     },
@@ -2556,6 +2863,8 @@ fn render_inline_paragraph(
                 theme.ink_bright
             } else if span.link {
                 theme.info
+            } else if span.bold {
+                prose_bold_color(theme, base_color)
             } else {
                 base_color
             };
@@ -2563,10 +2872,10 @@ fn render_inline_paragraph(
                 len,
                 font,
                 color: color.into(),
-                background_color: span.code.then_some(theme.surface_3.into()),
+                background_color: None,
                 underline: span.link.then_some(UnderlineStyle {
                     thickness: px(1.0),
-                    color: Some(theme.info.into()),
+                    color: Some(theme.info.alpha(0.65).into()),
                     wavy: false,
                 }),
                 strikethrough: span.strikethrough.then_some(StrikethroughStyle {
@@ -2581,10 +2890,11 @@ fn render_inline_paragraph(
         return div()
             .w_full()
             .min_w_0()
-            .child(SelectableText::styled_faded(
+            .child(SelectableText::styled_faded_with_pills(
                 SharedString::from(format!("{scope_id}-sel")),
                 full,
                 runs,
+                pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
             ))
@@ -2598,10 +2908,11 @@ fn render_inline_paragraph(
         .w_full()
         .min_w_0()
         .child(
-            SelectableText::styled_faded(
+            SelectableText::styled_faded_with_pills(
                 interactive_id,
                 full,
                 runs,
+                pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
             )
@@ -2619,30 +2930,58 @@ fn render_block_slice(
     code_counter: &mut usize,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
-    let mut container = div().w_full().flex().flex_col().gap(px(10.0));
+    render_block_slice_with_color(
+        scope_id,
+        blocks,
+        theme,
+        theme.ink_primary,
+        prehighlighted,
+        hl_cursor,
+        code_counter,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_block_slice_with_color(
+    scope_id: &str,
+    blocks: &[MdBlock],
+    theme: StudioTheme,
+    prose_color: gpui::Rgba,
+    prehighlighted: Option<&[Vec<TextRun>]>,
+    hl_cursor: &mut usize,
+    code_counter: &mut usize,
+    opts: &MarkdownRenderOptions<'_>,
+) -> AnyElement {
+    let mut container = div().w_full().flex().flex_col();
+    let block_count = blocks.len();
 
     for (bi, block) in blocks.iter().enumerate() {
+        let is_last_block = bi + 1 == block_count;
         match block {
             MdBlock::Heading { level, spans } => {
-                let (font_size, lh, pt, pb, weight) = match level {
-                    1 => (20.0, 28.0, 10.0, 2.0, FontWeight::BOLD),
-                    2 => (16.5, 24.0, 8.0, 1.0, FontWeight::BOLD),
-                    3 => (14.5, 21.0, 6.0, 0.0, FontWeight::SEMIBOLD),
-                    _ => (13.5, 20.0, 4.0, 0.0, FontWeight::SEMIBOLD),
+                let (font_size, lh, mt_after, mb, weight) = match level {
+                    1 => (19.0, 25.0, 22.0, 8.0, FontWeight::SEMIBOLD),
+                    2 => (16.5, 22.0, 18.0, 6.0, FontWeight::SEMIBOLD),
+                    3 => (14.5, 19.5, 14.0, 4.0, FontWeight::SEMIBOLD),
+                    _ => (14.0, 19.5, 12.0, 3.0, FontWeight::SEMIBOLD),
                 };
-                let (full, runs) = build_inline_spans_runs(spans, theme, weight, theme.ink_bright);
+                let mt = if bi > 0 { mt_after } else { 2.0 };
+                let (full, runs, pills) =
+                    build_inline_spans_runs_with_pills(spans, theme, weight, theme.ink_bright);
                 container = container.child(
                     div()
                         .w_full()
-                        .pt(px(pt))
-                        .pb(px(pb))
+                        .pt(px(mt))
+                        .pb(px(if is_last_block { 0.0 } else { mb }))
                         .text_size(px(font_size))
                         .line_height(px(lh))
                         .text_color(theme.ink_bright)
-                        .child(SelectableText::styled_faded(
+                        .child(SelectableText::styled_faded_with_pills(
                             SharedString::from(format!("{scope_id}-h-{bi}")),
                             full,
                             runs,
+                            pills,
                             opts.selection,
                             opts.tail_fade.as_ref(),
                         )),
@@ -2653,24 +2992,26 @@ fn render_block_slice(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.5))
-                        .line_height(px(21.0))
-                        .text_color(theme.ink_primary)
+                        .pb(px(if is_last_block { 0.0 } else { 11.0 }))
+                        .text_size(px(14.5))
+                        .line_height(px(23.5))
+                        .text_color(prose_color)
                         .child(render_inline_paragraph(
                             &format!("{scope_id}-p-{bi}"),
                             spans,
                             theme,
                             FontWeight::NORMAL,
-                            theme.ink_primary,
+                            prose_color,
                             opts,
                         )),
                 );
             }
             MdBlock::BlockQuote(inner) => {
-                let inner_el = render_block_slice(
+                let inner_el = render_block_slice_with_color(
                     &format!("{scope_id}-bq-{bi}"),
                     inner,
                     theme,
+                    theme.ink_secondary,
                     prehighlighted,
                     hl_cursor,
                     code_counter,
@@ -2679,13 +3020,14 @@ fn render_block_slice(
                 container = container.child(
                     div()
                         .w_full()
-                        .pl(px(12.0))
-                        .pr(px(10.0))
-                        .py(px(7.0))
+                        .mb(px(if is_last_block { 0.0 } else { 11.0 }))
+                        .pl(px(14.0))
+                        .pr(px(12.0))
+                        .py(px(8.0))
                         .rounded_r(px(RADIUS_2))
-                        .bg(theme.faint)
+                        .bg(theme.faint.alpha(0.65))
                         .border_l_2()
-                        .border_color(theme.pyrite)
+                        .border_color(theme.grid_intersect)
                         .child(inner_el),
                 );
             }
@@ -2733,12 +3075,12 @@ fn render_block_slice(
                 let mut body = div()
                     .id(SharedString::from(format!("code-scroll-{block_key}")))
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(14.0))
+                    .py(px(12.0))
                     .bg(theme.well)
                     .font_family(FONT_MONO)
                     .text_size(px(12.5))
-                    .line_height(px(19.0))
+                    .line_height(px(19.5))
                     .child(highlighted);
                 if !is_wrapped {
                     body = body.overflow_x_scroll();
@@ -2747,13 +3089,14 @@ fn render_block_slice(
                 container = container.child(
                     div()
                         .w_full()
+                        .mb(px(if is_last_block { 0.0 } else { 11.0 }))
                         .rounded(px(RADIUS_SM))
                         .bg(theme.elevated)
                         .border_1()
                         .border_color(if *unclosed {
                             theme.pyrite.alpha(0.5)
                         } else {
-                            theme.grid_major
+                            theme.grid_minor
                         })
                         .overflow_hidden()
                         .flex()
@@ -2773,9 +3116,9 @@ fn render_block_slice(
                         // Language header strip + compact borderless actions (Run / Wrap / Copy)
                         .child(
                             div()
-                                .h(px(28.0))
+                                .h(px(30.0))
                                 .w_full()
-                                .px(px(10.0))
+                                .px(px(12.0))
                                 .bg(theme.surface)
                                 .border_b_1()
                                 .border_color(theme.grid_minor)
@@ -2925,13 +3268,19 @@ fn render_block_slice(
                 start,
                 items,
             } => {
-                let mut list_col = div().w_full().flex().flex_col().gap(px(5.0)).pl(px(4.0));
+                let mut list_col = div()
+                    .w_full()
+                    .mb(px(if is_last_block { 0.0 } else { 11.0 }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pl(px(2.0));
                 for (li, item) in items.iter().enumerate() {
                     let marker: AnyElement = if let Some(checked) = item.task_checked {
                         div()
                             .w(px(13.0))
                             .h(px(13.0))
-                            .mt(px(4.0))
+                            .mt(px(5.0))
                             .rounded(px(RADIUS_2))
                             .border_1()
                             .border_color(if checked {
@@ -2948,27 +3297,31 @@ fn render_block_slice(
                             .into_any_element()
                     } else if *ordered {
                         div()
-                            .w(px(20.0))
+                            .w(px(22.0))
                             .flex_shrink_0()
                             .font_family(FONT_MONO)
-                            .text_size(px(12.0))
+                            .font_features(tabular_nums())
+                            .text_size(px(13.0))
+                            .line_height(px(23.5))
                             .text_color(theme.ink_muted)
                             .child(format!("{}.", start + li as u64))
                             .into_any_element()
                     } else {
                         div()
-                            .w(px(14.0))
+                            .w(px(16.0))
                             .flex_shrink_0()
-                            .text_size(px(13.0))
-                            .text_color(theme.pyrite)
+                            .text_size(px(14.5))
+                            .line_height(px(23.5))
+                            .text_color(theme.ink_muted)
                             .child("•")
                             .into_any_element()
                     };
 
-                    let body = render_block_slice(
+                    let body = render_block_slice_with_color(
                         &format!("{scope_id}-li-{bi}-{li}"),
                         &item.blocks,
                         theme,
+                        prose_color,
                         prehighlighted,
                         hl_cursor,
                         code_counter,
@@ -2989,7 +3342,6 @@ fn render_block_slice(
             }
             MdBlock::Table { headers, rows } => {
                 let col_widths = compute_table_column_min_widths(headers, rows);
-                let num_cols = col_widths.len();
                 let total_min_w: f32 = col_widths.iter().sum();
                 let table_scroll_id = format!("{scope_id}-table-scroll-{bi}");
                 let table_scroll_dbg = table_scroll_id.clone();
@@ -3001,7 +3353,7 @@ fn render_block_slice(
                     let mut hdr_row = div()
                         .debug_selector(move || hdr_dbg.clone())
                         .w_full()
-                        .bg(theme.elevated)
+                        .bg(theme.surface)
                         .border_b_1()
                         .border_color(theme.grid_major)
                         .flex()
@@ -3010,20 +3362,21 @@ fn render_block_slice(
                     for (ci, &col_w) in col_widths.iter().enumerate() {
                         let cell_dbg = format!("{scope_id}-th-{bi}-{ci}");
                         let content: AnyElement = if let Some(cell) = headers.get(ci) {
-                            let (full, runs) = build_inline_spans_runs(
+                            let (full, runs, pills) = build_inline_spans_runs_with_pills(
                                 cell,
                                 theme,
-                                FontWeight::BOLD,
+                                FontWeight::SEMIBOLD,
                                 theme.ink_bright,
                             );
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .child(SelectableText::styled_faded(
+                                .child(SelectableText::styled_faded_with_pills(
                                     SharedString::from(format!("{scope_id}-th-{bi}-{ci}")),
                                     full,
                                     runs,
+                                    pills,
                                     opts.selection,
                                     opts.tail_fade.as_ref(),
                                 ))
@@ -3038,14 +3391,12 @@ fn render_block_slice(
                                 .flex_shrink_0()
                                 .flex_basis(px(col_w))
                                 .min_w(px(col_w))
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
                                 .overflow_hidden()
-                                .when(ci + 1 < num_cols, |d| {
-                                    d.border_r_1().border_color(theme.grid_minor)
-                                })
-                                .text_size(px(12.0))
-                                .line_height(px(17.0))
+                                .font_features(tabular_nums())
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
                                 .text_color(theme.ink_bright)
                                 .child(content),
                         );
@@ -3059,11 +3410,7 @@ fn render_block_slice(
                     let mut r = div()
                         .debug_selector(move || row_dbg.clone())
                         .w_full()
-                        .bg(if ri % 2 == 0 {
-                            theme.ground
-                        } else {
-                            theme.faint
-                        })
+                        .bg(theme.ground)
                         .when(!is_last, |d| d.border_b_1().border_color(theme.grid_minor))
                         .flex()
                         .flex_row()
@@ -3092,14 +3439,12 @@ fn render_block_slice(
                                 .flex_shrink_0()
                                 .flex_basis(px(col_w))
                                 .min_w(px(col_w))
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
                                 .overflow_hidden()
-                                .when(ci + 1 < num_cols, |d| {
-                                    d.border_r_1().border_color(theme.grid_minor)
-                                })
-                                .text_size(px(12.0))
-                                .line_height(px(17.5))
+                                .font_features(tabular_nums())
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
                                 .text_color(theme.ink_primary)
                                 .child(content),
                         );
@@ -3111,11 +3456,12 @@ fn render_block_slice(
                     .id(SharedString::from(table_scroll_id))
                     .debug_selector(move || table_scroll_dbg.clone())
                     .w_full()
+                    .mb(px(if is_last_block { 0.0 } else { 11.0 }))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .rounded(px(RADIUS_SM))
                     .border_1()
-                    .border_color(theme.grid_major)
+                    .border_color(theme.grid_minor)
                     .bg(theme.ground)
                     .on_scroll(|ev, window, cx| {
                         let delta = ev.delta.pixel_delta(window.line_height());
@@ -3130,8 +3476,13 @@ fn render_block_slice(
                 container = container.child(table_scroll);
             }
             MdBlock::Rule => {
-                container =
-                    container.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(theme.grid_minor));
+                container = container.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(if is_last_block { 0.0 } else { 6.0 }))
+                        .bg(theme.grid_minor),
+                );
             }
         }
     }
@@ -3495,9 +3846,9 @@ Hello **bold** *italic* ~~old~~ `code`!
                     "run {r_start}..{r_end} inside {start}..{end} MUST receive selection_bg"
                 );
                 selected_bytes.push_str(&full[r_start..r_end]);
-                if run.font.weight == FontWeight::BOLD {
+                if run.font.weight == FontWeight::SEMIBOLD {
                     saw_bold_selected = true;
-                    assert_eq!(run.color, theme.ink_primary.into());
+                    assert_eq!(run.color, theme.ink_bright.into());
                 }
                 if run.font.family.as_ref() == FONT_MONO {
                     saw_mono_selected = true;
@@ -3682,5 +4033,182 @@ Hello **bold** *italic* ~~old~~ `code`!
             row0.bottom(),
             row1.top()
         );
+    }
+
+    #[gpui::test]
+    async fn editorial_typography_preserves_selection_and_tail_fade_alignment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let md = "\
+# Heading One
+
+Paragraph with **bold term**, `inline_code()`, and an em-dash — plus emoji 🌍 and [link](https://example.com).
+
+## Heading Two
+
+- First item with `src/main.rs`
+- Second item with **emphasis**
+
+1. Step one
+2. Step two
+
+> Calm editorial quote with `token` inside.
+
+```rust
+pub fn render() -> bool { true }
+```
+
+| Metric | Value | Note |
+| :--- | :--- | :--- |
+| Frame | 8.33ms | `120Hz` |
+| Fade | 280ms | Ink bloom |
+";
+
+        let blocks = parse_markdown(md);
+        let expected_plain = extract_markdown_blocks_plain_text(&blocks);
+        let estimated_len = estimate_rendered_block_byte_len(&blocks);
+        assert!(expected_plain.contains("inline_code()"));
+        assert!(expected_plain.contains("em-dash — plus emoji 🌍"));
+        assert!(estimated_len > 0);
+
+        // Regression check for `gpui-0.3.0/src/elements/text.rs:509` ("invalid text run"):
+        // Misaligned stale fade offsets landing INSIDE multi-byte UTF-8 (`—`, `\u{00A0}`, `🌍`)
+        // must never panic or produce invalid runs for either Basalt Dark or Alabaster Daylight.
+        for variant in [ThemeVariant::BasaltDark, ThemeVariant::AlabasterDaylight] {
+            let t = variant.palette();
+            let MdBlock::Paragraph(spans) = &blocks[1] else {
+                panic!("expected paragraph at index 1");
+            };
+            let (full, runs, pills) =
+                build_inline_spans_runs_with_pills(spans, t, FontWeight::NORMAL, t.ink_primary);
+            assert!(!pills.is_empty(), "inline code must produce pill metadata");
+            assert!(
+                runs.iter().all(|r| r.background_color.is_none()),
+                "pill spans must not emit sharp unrounded TextRun.background_color"
+            );
+            // Bold term steps up to `ink_bright` + SemiBold for scannability.
+            let bold_run = runs
+                .iter()
+                .find(|r| r.font.weight == FontWeight::SEMIBOLD)
+                .expect("bold span must use SemiBold");
+            assert_eq!(bold_run.color, gpui::Hsla::from(t.ink_bright));
+
+            // Sweep every single byte offset (including mid-UTF-8 continuation bytes!)
+            // as stale fade boundaries and verify zero panic + exact byte coverage.
+            for cut in 0..full.len() {
+                let stale_fades = vec![(cut..(cut + 3).min(full.len()), 0.35)];
+                let faded = apply_tail_alpha_fade_utf8(&full, &runs, &stale_fades);
+                let mut cursor = &*full;
+                for r in &faded {
+                    cursor = cursor
+                        .get(r.len..)
+                        .expect("fade run must slice strictly on valid UTF-8 boundary");
+                }
+                assert!(cursor.is_empty(), "faded runs must cover full text");
+            }
+        }
+
+        // Render full editorial document headless with both active `tail_fade` and `selection`.
+        let theme = ThemeVariant::BasaltDark.palette();
+        let copy_cb: CopyCodeCallback = Arc::new(|_, _, _, _| {});
+        let registry = SelectableBlockRegistry::new();
+        let is_dragging = Rc::new(Cell::new(false));
+        let sel_ctx = SelectionContext::new(
+            0,
+            Some(5..28),
+            theme.editor_selection.into(),
+            registry.clone(),
+            is_dragging,
+        );
+        let fade_spans = vec![
+            (3..17, 0.25),
+            (estimated_len.saturating_sub(24)..estimated_len, 0.55),
+        ];
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(760.0), px(900.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        struct EditorialView {
+                            blocks: Vec<MdBlock>,
+                            theme: StudioTheme,
+                            copy_cb: CopyCodeCallback,
+                            sel_ctx: SelectionContext,
+                            fade_spans: Vec<(Range<usize>, f32)>,
+                        }
+                        impl gpui::Render for EditorialView {
+                            fn render(
+                                &mut self,
+                                _window: &mut gpui::Window,
+                                _cx: &mut gpui::Context<Self>,
+                            ) -> impl gpui::IntoElement {
+                                let opts = MarkdownRenderOptions {
+                                    copied_key: None,
+                                    wrapped_keys: None,
+                                    on_copy_code: &self.copy_cb,
+                                    on_run_code: None,
+                                    on_toggle_wrap: None,
+                                    on_code_context_menu: None,
+                                    resolve_file_path: None,
+                                    on_open_file: None,
+                                    selection: Some(&self.sel_ctx),
+                                    tail_fade: Some(TailFadeContext::new(&self.fade_spans)),
+                                };
+                                let mut hl = 0usize;
+                                let mut cc = 0usize;
+                                div().w(px(760.0)).child(render_block_slice(
+                                    "editorial-test",
+                                    &self.blocks,
+                                    self.theme,
+                                    None,
+                                    &mut hl,
+                                    &mut cc,
+                                    &opts,
+                                ))
+                            }
+                        }
+                        cx.new(|_| EditorialView {
+                            blocks,
+                            theme,
+                            copy_cb,
+                            sel_ctx,
+                            fade_spans,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open editorial markdown window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let geos = registry.snapshot();
+        assert!(
+            geos.len() >= 8,
+            "expected selectable geometries for heading, prose, list, quote, code, and table"
+        );
+        // Verify captured base offsets remain strictly monotonic and non-overlapping.
+        let mut sorted = geos;
+        sorted.sort_by_key(|g| g.base_offset);
+        for w in sorted.windows(2) {
+            assert!(
+                w[0].base_offset + w[0].text.len() <= w[1].base_offset,
+                "selectable segment offsets overlapped: {:?} vs {:?}",
+                w[0].base_offset,
+                w[1].base_offset
+            );
+        }
     }
 }

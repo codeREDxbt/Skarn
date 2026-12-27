@@ -302,6 +302,9 @@ pub struct AgentsWindow {
     last_observer_key: u64,
     sidebar_width_spring: SpringValue,
     sidebar_spring_initialized: bool,
+    inspector_width_spring: SpringValue,
+    inspector_spring_initialized: bool,
+    last_inspector_inner_w: f32,
     shell_motion_clock: FrameTickClock,
     focus_handle: FocusHandle,
 }
@@ -339,7 +342,10 @@ impl AgentsWindow {
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
         let initial_observer_key = bridge.read(cx).agents_window_observer_key();
-        let initial_sidebar_open = bridge.read(cx).sidebar_open;
+        let (initial_sidebar_open, initial_inspector_open, initial_inspector_w) = bridge
+            .read_with(cx, |b, _| {
+                (b.sidebar_open, b.inspector_open, b.inspector_width_px)
+            });
         cx.observe(&bridge, |this, bridge, cx| {
             let (key, settings_open) =
                 bridge.read_with(cx, |b, _| (b.agents_window_observer_key(), b.settings_open));
@@ -379,9 +385,40 @@ impl AgentsWindow {
                 SpringConfig::PANEL,
             ),
             sidebar_spring_initialized: false,
+            inspector_width_spring: SpringValue::new(
+                if initial_inspector_open {
+                    initial_inspector_w
+                } else {
+                    0.0
+                },
+                SpringConfig::PANEL,
+            ),
+            inspector_spring_initialized: false,
+            last_inspector_inner_w: initial_inspector_w.max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX),
             shell_motion_clock: FrameTickClock::new(),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspector_spring_snapshot(&self) -> (f32, f32, f32, bool) {
+        (
+            self.inspector_width_spring.value,
+            self.inspector_width_spring.target,
+            self.inspector_width_spring.velocity,
+            self.inspector_width_spring.is_settled(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspector_entity(&self) -> Entity<InspectorPaneView> {
+        self.inspector_pane.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shell_active_animation_count(&self) -> usize {
+        usize::from(!self.sidebar_width_spring.is_settled())
+            + usize::from(!self.inspector_width_spring.is_settled())
     }
 
     fn on_new_session(&mut self, _: &NewSession, _window: &mut Window, cx: &mut Context<Self>) {
@@ -853,7 +890,9 @@ impl Render for AgentsWindow {
             t,
             sidebar_open,
             inspector_open,
+            inspector_expanded,
             inspector_resizing,
+            target_inspector_open_w,
             drawer_open,
             settings_open,
             quick_open_visible,
@@ -868,7 +907,9 @@ impl Render for AgentsWindow {
                 b.theme(),
                 b.sidebar_open,
                 b.inspector_open,
+                b.inspector_expanded,
                 b.inspector_resizing,
+                b.effective_inspector_width(viewport_w),
                 b.agents_bottom_drawer_open,
                 b.settings_open,
                 b.quick_open_visible,
@@ -893,20 +934,42 @@ impl Render for AgentsWindow {
             self.sidebar_width_spring
                 .set_target(target_sidebar_w, false);
         }
-        let sidebar_dt = self.shell_motion_clock.tick(cx.background_executor());
-        let sidebar_anim_active = if sidebar_dt > 0.0 {
-            self.sidebar_width_spring.step_dt(sidebar_dt)
+        if inspector_open {
+            self.last_inspector_inner_w =
+                target_inspector_open_w.max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX);
+        }
+        let target_inspector_w = if inspector_open {
+            target_inspector_open_w
+        } else {
+            0.0
+        };
+        if !self.inspector_spring_initialized || inspector_resizing || reduce_motion {
+            self.inspector_width_spring.snap_to(target_inspector_w);
+            self.inspector_spring_initialized = true;
+        } else {
+            self.inspector_width_spring
+                .set_target(target_inspector_w, false);
+        }
+        let shell_dt = self.shell_motion_clock.tick(cx.background_executor());
+        let sidebar_anim_active = if shell_dt > 0.0 {
+            self.sidebar_width_spring.step_dt(shell_dt)
         } else {
             !self.sidebar_width_spring.is_settled()
+        };
+        let inspector_anim_active = if shell_dt > 0.0 {
+            self.inspector_width_spring.step_dt(shell_dt)
+        } else {
+            !self.inspector_width_spring.is_settled()
         };
         let sidebar_display_w = self
             .sidebar_width_spring
             .value
             .clamp(0.0, theme::SIDEBAR_WIDTH_PX);
         let show_sidebar = sidebar_open || sidebar_display_w > 0.5;
+        let live_sidebar_w = if show_sidebar { sidebar_display_w } else { 0.0 };
         self.bridge
             .read(cx)
-            .set_live_sidebar_width_px(if show_sidebar { sidebar_display_w } else { 0.0 });
+            .set_live_sidebar_width_px(live_sidebar_w);
         self.sidebar.update(cx, |s, _| {
             s.set_animated_width(if sidebar_anim_active || !sidebar_open {
                 Some(sidebar_display_w)
@@ -914,8 +977,41 @@ impl Render for AgentsWindow {
                 None
             });
         });
-        telemetry.set_shell_active(usize::from(sidebar_anim_active));
-        if sidebar_anim_active {
+
+        // Guarantee the 480px center transcript readability floor even mid-transition
+        // while the sidebar is auto-collapsing.
+        let inspector_display_w = if inspector_resizing || reduce_motion {
+            target_inspector_w
+        } else if inspector_open && inspector_expanded && viewport_w > 0.0 {
+            let live_max = (viewport_w - live_sidebar_w - runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX)
+                .max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX);
+            self.inspector_width_spring.value.max(0.0).min(live_max)
+        } else {
+            self.inspector_width_spring.value.max(0.0)
+        };
+        let show_inspector = inspector_open
+            || inspector_display_w > 0.5
+            || !self.inspector_width_spring.is_settled();
+        let inspector_inner_pin_w = if inspector_resizing || reduce_motion {
+            target_inspector_open_w.max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX)
+        } else {
+            self.last_inspector_inner_w
+                .max(runtime_bridge::INSPECTOR_MIN_WIDTH_PX)
+        };
+        self.inspector_pane.update(cx, |p, _| {
+            p.set_animated_clip(if show_inspector {
+                Some((inspector_display_w, inspector_inner_pin_w))
+            } else {
+                None
+            });
+        });
+        if !show_inspector {
+            telemetry.set_inspector_active(0);
+        }
+        telemetry.set_shell_active(
+            usize::from(sidebar_anim_active) + usize::from(inspector_anim_active),
+        );
+        if sidebar_anim_active || inspector_anim_active {
             window.request_animation_frame();
         } else {
             self.shell_motion_clock.reset();
@@ -1083,7 +1179,7 @@ impl Render for AgentsWindow {
                                 col.child(self.render_bottom_drawer(t, cx))
                             }),
                     )
-                    .when(inspector_open, |row| row.child(self.inspector_pane.clone())),
+                    .when(show_inspector, |row| row.child(self.inspector_pane.clone())),
             )
             .when(settings_open, |root| {
                 root.child(self.settings_modal.clone())
@@ -2728,8 +2824,7 @@ mod tests {
                 cx.notify();
             });
         });
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
         let inspector_pt = gpui::point(px(1160.0), px(380.0));
@@ -2793,8 +2888,7 @@ mod tests {
                 cx.notify();
             });
         });
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let initial_inspector = vcx
             .debug_bounds("agents-right-inspector")
@@ -2929,8 +3023,7 @@ mod tests {
                 cx.notify();
             });
         });
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle_animations(&mut vcx);
 
         let before_tx = transcript.read_with(&vcx, |t, _| t.scroll_state_snapshot());
         let (before_splices, before_notifies) =
@@ -3173,15 +3266,20 @@ mod tests {
                 let _ = window.draw(cx);
             });
         };
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..35 {
+                vcx.background_executor
+                    .advance_clock(std::time::Duration::from_millis(10));
+                draw_frame(vcx);
+            }
+        };
+        settle(&mut vcx);
 
         let expand_btn = vcx
             .debug_bounds("inspector-expand-btn")
             .expect("inspector-expand-btn bounds");
         vcx.simulate_click(expand_btn.center(), gpui::Modifiers::none());
-        draw_frame(&mut vcx);
-        draw_frame(&mut vcx);
+        settle(&mut vcx);
 
         let chat_bounds = vcx
             .debug_bounds("agents-chat-drop-surface")
@@ -3200,7 +3298,7 @@ mod tests {
             .debug_bounds("inspector-expand-btn")
             .expect("restore button bounds");
         vcx.simulate_click(restore_btn.center(), gpui::Modifiers::none());
-        draw_frame(&mut vcx);
+        settle(&mut vcx);
         assert!(
             bridge.read_with(&vcx, |b, _| b.sidebar_open),
             "restoring inspector must re-open the auto-collapsed left sidebar"
