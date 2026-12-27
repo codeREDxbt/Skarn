@@ -248,23 +248,21 @@ pub fn find_transcript_matches(items: &[TranscriptItem], query: &str) -> Vec<usi
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum LiveThinkingMode {
-    /// Default while thinking streams before visible prose: compact 8-line tail well.
+    /// Default: calm 1-line header (`Working · Xs` with active indicator + chevron
+    /// while streaming; settled summary header when done). Zero multi-line preview box.
     #[default]
-    CompactTail,
+    Collapsed,
     /// Expanded into a single height-bounded (`max_h(320px)`) matte card with a sticky
     /// non-scrolling header and an internal scrollable prose well (zero outer `ListState`
     /// row explosion or fake line numbers).
-    ExpandedSteps,
-    /// Collapsed to the single `Working · Xs` header row.
-    Collapsed,
+    Expanded,
 }
 
 impl LiveThinkingMode {
     const fn next(self) -> Self {
         match self {
-            Self::CompactTail => Self::ExpandedSteps,
-            Self::ExpandedSteps => Self::Collapsed,
-            Self::Collapsed => Self::CompactTail,
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Collapsed,
         }
     }
 }
@@ -704,13 +702,7 @@ impl TranscriptView {
                 (!plain.is_empty()).then_some(plain)
             }
             TranscriptItem::AssistantWork { work, .. } => {
-                if work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty() {
-                    let lines: Vec<String> = Self::live_thinking_tail_entries(work)
-                        .into_iter()
-                        .map(|(_, text)| text)
-                        .collect();
-                    (!lines.is_empty()).then(|| lines.join("\n"))
-                } else if !work.steps.is_empty() {
+                if !work.steps.is_empty() {
                     Some(work.steps.join("\n"))
                 } else {
                     None
@@ -1430,9 +1422,9 @@ impl TranscriptView {
         let hold_narration_in_well = is_thinking_turn
             && (visible.is_empty()
                 || crate::runtime_bridge::is_transient_pre_tool_narration(&visible));
-        // Keep short transitional pre-tool narration inside the live work stream
-        // while `is_streaming` is true so `live-thinking-tail-well` never collapses
-        // and flashes transient prose before the next tool call / reasoning delta.
+        // Keep short transitional pre-tool narration inside the live work state
+        // while `is_streaming` is true so it never flashes transient prose before
+        // the next tool call / reasoning delta.
         // Multi-block responses (paragraphs, headings, code fences) still stream live.
         let has_visible_prose = !hold_narration_in_well && !visible.is_empty();
 
@@ -1440,7 +1432,7 @@ impl TranscriptView {
         if hold_narration_in_well && work_idx.is_none() {
             return None;
         }
-        // Transition out of live thinking (`ExpandedSteps` / `Collapsed`) into visible prose
+        // Transition out of live thinking (`Expanded` / `Collapsed`) into visible prose
         // needs a clean full rebuild once.
         if has_visible_prose && !reasoning_indices.is_empty() {
             return None;
@@ -1836,12 +1828,15 @@ impl TranscriptView {
             self.wheel_pending_tail_reengage = true;
         }
 
-        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
-        let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
+        // Accumulate a residual delta instead of pre-clamping against a potentially
+        // stale `[0, max_y]` bound (virtualized `ListState` bounds can lag behind
+        // `FollowMode::Tail` or unmeasured items above the viewport).
+        if self.wheel_scroll_spring.is_settled() {
+            self.wheel_scroll_spring.snap_to(0.0);
+            self.last_wheel_applied = 0.0;
+        }
         let remaining = self.wheel_scroll_spring.target - self.last_wheel_applied;
-        let clamped_total = (cur_y + remaining + delta_down_px).clamp(0.0, max_y);
-        let next_remaining = clamped_total - cur_y;
-        self.wheel_scroll_spring.target = self.last_wheel_applied + next_remaining;
+        self.wheel_scroll_spring.target = self.last_wheel_applied + remaining + delta_down_px;
         let _ = self.motion_clock.tick(cx.background_executor());
         // Do NOT call `window.request_animation_frame()` inside a mouse event listener:
         // GPUI 0.3.0 requires `current_view()` during render/layout/prepaint/paint.
@@ -1897,7 +1892,7 @@ impl TranscriptView {
                         .get(turn_id)
                         .copied()
                         .unwrap_or_default()
-                        == LiveThinkingMode::ExpandedSteps =>
+                        == LiveThinkingMode::Expanded =>
             {
                 Some((turn_id.clone(), work.thought.clone()))
             }
@@ -1939,43 +1934,85 @@ impl TranscriptView {
             };
             let desired_delta = self.wheel_scroll_spring.value - self.last_wheel_applied;
             if desired_delta.abs() > 0.01 {
+                let viewport_h = f32::from(self.list_state.viewport_bounds().size.height);
                 let max_y = f32::from(self.list_state.max_offset_for_scrollbar().y).max(0.0);
-                let cur_y = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y).max(0.0);
-                let clamped_next = (cur_y + desired_delta).clamp(0.0, max_y);
-                let actual_delta = clamped_next - cur_y;
-                if actual_delta.abs() > 0.01 {
-                    self.list_state.scroll_by(px(actual_delta));
-                    self.last_wheel_applied += actual_delta;
-                }
-                if (clamped_next <= 0.01 && desired_delta < 0.0)
-                    || (max_y - clamped_next <= 0.5 && desired_delta > 0.0)
-                {
+                let logical_top = self.list_state.logical_scroll_top();
+                let is_bottom_sentinel = logical_top.item_ix >= self.list_state.item_count();
+                if viewport_h <= 0.0 || max_y <= 0.5 {
                     self.wheel_scroll_spring.snap_to(0.0);
                     self.last_wheel_applied = 0.0;
-                    if desired_delta > 0.0 && self.wheel_pending_tail_reengage && !self.live_follow
-                    {
-                        self.wheel_pending_tail_reengage = false;
-                        self.live_follow = true;
-                        self.list_state.set_follow_mode(FollowMode::Tail);
-                    }
-                    false
-                } else if !running {
-                    self.wheel_scroll_spring.snap_to(0.0);
-                    self.last_wheel_applied = 0.0;
-                    if self.wheel_pending_tail_reengage
-                        && !self.live_follow
-                        && self.distance_from_bottom() <= 24.0
-                    {
-                        self.wheel_pending_tail_reengage = false;
-                        self.live_follow = true;
-                        self.list_state.set_follow_mode(FollowMode::Tail);
-                    }
+                    self.wheel_pending_tail_reengage = false;
                     false
                 } else {
-                    true
+                    let cur_y = if is_bottom_sentinel {
+                        max_y
+                    } else {
+                        f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y)
+                            .clamp(0.0, max_y)
+                    };
+                    let clamped_next = (cur_y + desired_delta).clamp(0.0, max_y);
+                    let actual_delta = clamped_next - cur_y;
+                    if actual_delta.abs() > 0.01 {
+                        if is_bottom_sentinel && actual_delta < 0.0 {
+                            // `ListState::scroll_by` reads `logical_scroll_top()`, which
+                            // returns `(item_count, 0)` (offset = total_content_height)
+                            // when `scroll_anchor` is `None` in `ListAlignment::Bottom`.
+                            // Small negative steps get clamped back to `None` during layout.
+                            // Anchor relative to `max_y` via `set_offset_from_scrollbar`
+                            // so upward scrolling from the bottom detaches cleanly on frame 1.
+                            self.list_state
+                                .set_offset_from_scrollbar(gpui::point(px(0.0), px(-clamped_next)));
+                        } else {
+                            self.list_state.scroll_by(px(actual_delta));
+                        }
+                        self.last_wheel_applied += actual_delta;
+                    }
+                    let at_true_top =
+                        logical_top.item_ix == 0 && f32::from(logical_top.offset_in_item) <= 0.01;
+                    if (clamped_next <= 0.01 && desired_delta < 0.0 && at_true_top)
+                        || (max_y - clamped_next <= 0.5 && desired_delta > 0.0)
+                    {
+                        self.wheel_scroll_spring.snap_to(0.0);
+                        self.last_wheel_applied = 0.0;
+                        if desired_delta > 0.0
+                            && self.wheel_pending_tail_reengage
+                            && !self.live_follow
+                        {
+                            self.wheel_pending_tail_reengage = false;
+                            self.live_follow = true;
+                            self.list_state.set_follow_mode(FollowMode::Tail);
+                        }
+                        false
+                    } else if !running {
+                        self.wheel_scroll_spring.snap_to(0.0);
+                        self.last_wheel_applied = 0.0;
+                        if self.wheel_pending_tail_reengage
+                            && !self.live_follow
+                            && self.distance_from_bottom() <= 24.0
+                        {
+                            self.wheel_pending_tail_reengage = false;
+                            self.live_follow = true;
+                            self.list_state.set_follow_mode(FollowMode::Tail);
+                        }
+                        false
+                    } else {
+                        true
+                    }
                 }
+            } else if !running {
+                self.wheel_scroll_spring.snap_to(0.0);
+                self.last_wheel_applied = 0.0;
+                if self.wheel_pending_tail_reengage
+                    && !self.live_follow
+                    && self.distance_from_bottom() <= 24.0
+                {
+                    self.wheel_pending_tail_reengage = false;
+                    self.live_follow = true;
+                    self.list_state.set_follow_mode(FollowMode::Tail);
+                }
+                false
             } else {
-                running
+                true
             }
         } else {
             self.wheel_scroll_spring.snap_to(0.0);
@@ -2083,7 +2120,7 @@ impl TranscriptView {
                 .copied()
                 .unwrap_or_default();
             let next = current.next();
-            if next == LiveThinkingMode::ExpandedSteps {
+            if next == LiveThinkingMode::Expanded {
                 self.expanded_thinking_follow_tail = true;
             }
             self.live_thinking_modes.insert(turn_id, next);
@@ -2543,114 +2580,6 @@ impl TranscriptView {
             .into_any_element()
     }
 
-    /// Extract the trailing live thinking window (last 8 non-empty lines, softly capped at
-    /// ~480 trailing characters on a char boundary) so live thinking renders smoothly at a
-    /// guaranteed non-zero height with zero nested scrollbars and zero viewport wobble.
-    fn live_thinking_tail_lines(raw_thought: &str) -> Vec<String> {
-        let trimmed = raw_thought.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let mut lines: Vec<String> = crate::runtime_bridge::extract_reasoning_steps(trimmed);
-        if lines.is_empty() {
-            lines.push(trimmed.to_string());
-        }
-        const MAX_LINES: usize = 8;
-        if lines.len() > MAX_LINES {
-            lines = lines.split_off(lines.len() - MAX_LINES);
-        }
-        // Softly cap total characters from the tail so a single huge paragraph stays compact.
-        const MAX_CHARS: usize = 480;
-        let total_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
-        if total_chars > MAX_CHARS {
-            let mut keep: Vec<String> = Vec::new();
-            let mut used = 0usize;
-            for line in lines.into_iter().rev() {
-                let c = line.chars().count();
-                if used + c <= MAX_CHARS {
-                    used += c;
-                    keep.push(line);
-                } else {
-                    let rem = MAX_CHARS.saturating_sub(used);
-                    if rem > 20 {
-                        let tail: String = line
-                            .chars()
-                            .rev()
-                            .take(rem)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-                        keep.push(format!("…{tail}"));
-                    }
-                    break;
-                }
-            }
-            keep.reverse();
-            lines = keep;
-        }
-        lines
-    }
-
-    /// Tail reasoning and transitional narration entries for the live well.
-    /// Returns `(is_narration, text)` pairs capped to the trailing 8 lines /
-    /// ~480 chars so the well stays compact, non-scrolling, and strictly
-    /// non-collapsing across pre-tool narration and reasoning boundaries.
-    fn live_thinking_tail_entries(work: &TurnWorkSummaryData) -> Vec<(bool, String)> {
-        let mut entries: Vec<(bool, String)> = work
-            .timeline_steps
-            .iter()
-            .filter_map(|step| match step {
-                WorkStep::Reasoning(s) if !s.trim().is_empty() => Some((false, s.clone())),
-                WorkStep::InterimNarration(s) if !s.trim().is_empty() => Some((true, s.clone())),
-                _ => None,
-            })
-            .collect();
-        if entries.is_empty() {
-            entries = Self::live_thinking_tail_lines(&work.thought)
-                .into_iter()
-                .map(|line| (false, line))
-                .collect();
-        }
-        const MAX_LINES: usize = 8;
-        if entries.len() > MAX_LINES {
-            entries = entries.split_off(entries.len() - MAX_LINES);
-        }
-        const MAX_CHARS: usize = 480;
-        let total_chars: usize = entries.iter().map(|(_, l)| l.chars().count()).sum();
-        if total_chars > MAX_CHARS {
-            let mut keep: Vec<(bool, String)> = Vec::new();
-            let mut used = 0usize;
-            for (is_narration, line) in entries.into_iter().rev() {
-                let c = line.chars().count();
-                if used + c <= MAX_CHARS {
-                    used += c;
-                    keep.push((is_narration, line));
-                } else {
-                    let rem = MAX_CHARS.saturating_sub(used);
-                    if rem > 20 {
-                        let tail: String = line
-                            .chars()
-                            .rev()
-                            .take(rem)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-                        keep.push((is_narration, format!("…{tail}")));
-                    }
-                    break;
-                }
-            }
-            keep.reverse();
-            entries = keep;
-        }
-        entries
-    }
-
-    /// Render a non-scrolling live tail well while thinking tokens and
-    /// intermediate tool-loop narration arrive before the turn finishes.
-    /// Zero `overflow_y_scroll()` so GPUI never collapses the box to 0px inside `list()` and
     /// Render expanded live reasoning as a single height-bounded (`max_h(320px)`)
     /// matte card with a sticky non-scrolling header and an internal scrollable prose well.
     /// Keeps the outer transcript `ListState` at one stable item so streaming never
@@ -2835,61 +2764,6 @@ impl TranscriptView {
                                 selection,
                             ))
                     })),
-            )
-            .into_any_element()
-    }
-
-    /// Render the compact live thinking tail (up to 8 lines) with NO inner scroll container;
-    /// mousewheel events flow straight to the outer transcript list.
-    fn render_live_thinking_tail(
-        &self,
-        work: &TurnWorkSummaryData,
-        selection: Option<&SelectionContext>,
-        t: StudioTheme,
-    ) -> AnyElement {
-        let lines = Self::live_thinking_tail_entries(work);
-        div()
-            .id("live-thinking-tail-well")
-            .debug_selector(|| "live-thinking-tail-well".to_string())
-            .w_full()
-            .min_h(px(36.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(RADIUS_SM))
-            .bg(t.faint)
-            .border_1()
-            .border_color(t.grid_minor)
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .children(
-                lines
-                    .into_iter()
-                    .enumerate()
-                    .map(|(li, (is_narration, line))| {
-                        let (glyph, glyph_color) = if is_narration {
-                            ("›", t.pyrite.alpha(0.75))
-                        } else {
-                            ("•", t.pyrite)
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_start()
-                            .gap(px(6.0))
-                            .text_size(px(12.0))
-                            .line_height(px(17.0))
-                            .text_color(t.ink_secondary)
-                            .child(div().flex_shrink_0().text_color(glyph_color).child(glyph))
-                            .child(div().flex_1().min_w_0().child(SelectableText::plain(
-                                SharedString::from(format!("live-think-line-{li}")),
-                                line,
-                                FONT_UI,
-                                FontWeight::NORMAL,
-                                t.ink_secondary,
-                                selection,
-                            )))
-                    }),
             )
             .into_any_element()
     }
@@ -3273,10 +3147,9 @@ impl TranscriptView {
         let is_live_thinking =
             work.is_streaming && !work.has_visible_prose && !work.thought.trim().is_empty();
 
-        // Live thinking before visible prose cycles cleanly:
-        // CompactTail (8-line non-scrolling well) -> ExpandedSteps (single bounded
-        // matte card with sticky header + internal scrollable prose well)
-        // -> Collapsed (single header row) -> CompactTail.
+        // Live thinking before visible prose toggles strictly between 2 states:
+        // Collapsed (default 1-line header) <-> Expanded (single bounded matte card
+        // with sticky header + internal scrollable prose well).
         if is_live_thinking {
             let live_mode = self
                 .live_thinking_modes
@@ -3284,31 +3157,6 @@ impl TranscriptView {
                 .copied()
                 .unwrap_or_default();
             return match live_mode {
-                LiveThinkingMode::CompactTail => {
-                    let header = self.render_disclosure_drawer(
-                        &turn_id,
-                        &work.collapsed_label(),
-                        work,
-                        false,
-                        false,
-                        true,
-                        selection,
-                        t,
-                        cx,
-                    );
-                    let live_tail = self.render_live_thinking_tail(work, selection, t);
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(header)
-                        .child(live_tail)
-                        .into_any_element()
-                }
-                LiveThinkingMode::ExpandedSteps => {
-                    self.render_expanded_live_thinking_card(work, selection, t, cx)
-                }
                 LiveThinkingMode::Collapsed => self.render_disclosure_drawer(
                     &turn_id,
                     &work.collapsed_label(),
@@ -3320,6 +3168,9 @@ impl TranscriptView {
                     t,
                     cx,
                 ),
+                LiveThinkingMode::Expanded => {
+                    self.render_expanded_live_thinking_card(work, selection, t, cx)
+                }
             };
         }
 
@@ -5661,6 +5512,11 @@ impl Render for TranscriptView {
                     // (`FollowMode::Normal`) until they explicitly scroll back down,
                     // click Jump to latest, switch sessions, or send a new message.
                     this.last_scroll_was_down.set(false);
+                    this.wheel_pending_tail_reengage = false;
+                    if !this.wheel_scroll_spring.is_settled() {
+                        this.wheel_scroll_spring.snap_to(0.0);
+                        this.last_wheel_applied = 0.0;
+                    }
                     if this.live_follow {
                         this.live_follow = false;
                         this.list_state.set_follow_mode(FollowMode::Normal);
@@ -7056,9 +6912,13 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        let well_height_1 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("live-thinking-tail-well must be laid out in real window")
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well").is_none(),
+            "intermediate 8-line live-thinking-tail-well must not render"
+        );
+        let header_height_1 = vcx
+            .debug_bounds("turn-work-trigger-t_think_vis")
+            .expect("collapsed live thinking header must be laid out in real window")
             .size
             .height;
         let (thought_1, timeline_len_1) = root.read_with(&vcx, |view, _| {
@@ -7077,8 +6937,8 @@ mod tests {
             (work.thought.clone(), work.timeline_steps.len())
         });
         assert!(
-            well_height_1 > px(24.0),
-            "live thinking tail well itself must NEVER collapse to 0px inside list(); got {well_height_1:?}"
+            header_height_1 >= px(28.0),
+            "live thinking header must NEVER collapse to 0px inside list(); got {header_height_1:?}"
         );
         assert!(thought_1.contains("Inspecting layout constraints."));
         assert_eq!(timeline_len_1, 1);
@@ -7105,9 +6965,13 @@ mod tests {
             let _ = window.draw(cx);
         });
 
-        let well_height_2 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("live-thinking-tail-well must remain laid out after flush 2")
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well").is_none(),
+            "intermediate 8-line live-thinking-tail-well must remain absent after flush 2"
+        );
+        let header_height_2 = vcx
+            .debug_bounds("turn-work-trigger-t_think_vis")
+            .expect("collapsed live thinking header must remain laid out after flush 2")
             .size
             .height;
         let (thought_2, timeline_len_2) = root.read_with(&vcx, |view, _| {
@@ -7122,8 +6986,8 @@ mod tests {
             (work.thought.clone(), work.timeline_steps.len())
         });
         assert!(
-            well_height_2 > px(24.0) && well_height_2 > well_height_1,
-            "live thinking tail well must visibly grow as lines arrive ({well_height_1:?} -> {well_height_2:?})"
+            header_height_2 >= px(28.0),
+            "live thinking header must remain non-zero after flush 2 ({header_height_2:?})"
         );
         assert!(
             thought_2.contains("Drafting regression tests."),
@@ -7133,6 +6997,20 @@ mod tests {
             timeline_len_2, 3,
             "patch_streaming_tail MUST advance timeline_steps so thinking never appears stuck"
         );
+        // Expanding shows the bounded matte card with live content.
+        root.update(&mut vcx, |view, cx| {
+            view.toggle_turn_expanded("t_think_vis".into(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let card_h = vcx
+            .debug_bounds("live-thinking-expanded-card")
+            .expect("expanded live thinking card must render when toggled")
+            .size
+            .height;
+        assert!(card_h > header_height_2 && card_h <= px(320.5));
     }
 
     #[gpui::test]
@@ -7518,7 +7396,7 @@ Final paragraph start";
     }
 
     #[gpui::test]
-    async fn live_thinking_header_cycles_compact_expanded_and_collapsed_without_zero_height(
+    async fn live_thinking_header_toggles_collapsed_and_expanded_without_zero_height(
         cx: &mut gpui::TestAppContext,
     ) {
         use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
@@ -7652,13 +7530,24 @@ Final paragraph start";
             let _ = window.draw(cx);
         });
 
-        // 1. Default mode: CompactTail with live-thinking-tail-well laid out > 24px.
-        let compact_well_h = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("compact live thinking well must render by default")
+        // 1. Default mode: Collapsed (single calm 1-line header, NO 8-line preview well).
+        assert!(
+            vcx.debug_bounds("live-thinking-tail-well").is_none(),
+            "intermediate 8-line preview well must not render in Collapsed default"
+        );
+        assert!(
+            vcx.debug_bounds("live-thinking-expanded-card").is_none(),
+            "expanded card must not render in Collapsed default"
+        );
+        let default_header_h = vcx
+            .debug_bounds("turn-work-trigger-t_live_toggle")
+            .expect("collapsed header must render by default")
             .size
             .height;
-        assert!(compact_well_h > px(24.0));
+        assert!(
+            default_header_h >= px(28.0),
+            "expected default collapsed header height >= 28px, got {default_header_h:?}"
+        );
         root.read_with(&vcx, |view, _| {
             assert_eq!(
                 view.cached_items
@@ -7669,7 +7558,7 @@ Final paragraph start";
             );
         });
 
-        // 2. Click header once -> ExpandedSteps (single bounded card, zero outer row explosion).
+        // 2. Click header once -> Expanded (single bounded card, zero outer row explosion).
         root.update(&mut vcx, |view, cx| {
             view.toggle_turn_expanded("t_live_toggle".into(), cx);
         });
@@ -7679,7 +7568,7 @@ Final paragraph start";
         });
         assert!(
             vcx.debug_bounds("live-thinking-tail-well").is_none(),
-            "compact tail well must be replaced by bounded expanded card when expanded"
+            "intermediate 8-line preview well must never render when expanded"
         );
         let expanded_header_h = vcx
             .debug_bounds("turn-work-trigger-t_live_toggle")
@@ -7704,7 +7593,7 @@ Final paragraph start";
                 .count();
             assert_eq!(
                 reason_count, 0,
-                "live ExpandedSteps must not explode into outer AssistantReasoningStep rows"
+                "live Expanded must not explode into outer AssistantReasoningStep rows"
             );
         });
 
@@ -7742,7 +7631,7 @@ Final paragraph start";
             assert!(has_step_three, "expanded card must receive streamed delta");
         });
 
-        // 3. Click header again -> Collapsed (single non-zero Working header row).
+        // 3. Click header again -> straight back to Collapsed (single non-zero header row).
         root.update(&mut vcx, |view, cx| {
             view.toggle_turn_expanded("t_live_toggle".into(), cx);
         });
@@ -7751,6 +7640,7 @@ Final paragraph start";
             let _ = window.draw(cx);
         });
         assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        assert!(vcx.debug_bounds("live-thinking-expanded-card").is_none());
         let collapsed_header_h = vcx
             .debug_bounds("turn-work-trigger-t_live_toggle")
             .expect("collapsed header must never collapse to 0px")
@@ -7770,7 +7660,7 @@ Final paragraph start";
             );
         });
 
-        // 4. Click header a 3rd time -> back to CompactTail.
+        // 4. Click header a 3rd time -> Expanded again (strict 2-state cycle).
         root.update(&mut vcx, |view, cx| {
             view.toggle_turn_expanded("t_live_toggle".into(), cx);
         });
@@ -7778,12 +7668,13 @@ Final paragraph start";
             window.refresh();
             let _ = window.draw(cx);
         });
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
         assert!(
-            vcx.debug_bounds("live-thinking-tail-well")
-                .expect("compact live tail well must return on 3rd click")
+            vcx.debug_bounds("live-thinking-expanded-card")
+                .expect("bounded expanded card must return on 3rd click")
                 .size
                 .height
-                > px(24.0)
+                <= px(320.5)
         );
     }
 
@@ -7945,11 +7836,18 @@ Final paragraph start";
             let _ = window.draw(cx);
         });
         assert!(
-            vcx.debug_bounds("live-thinking-tail-well").is_some(),
-            "compact live thinking well must render before expanding"
+            vcx.debug_bounds("live-thinking-tail-well").is_none(),
+            "intermediate 8-line preview well must not render before expanding"
+        );
+        assert!(
+            vcx.debug_bounds("turn-work-trigger-t_bounded_think")
+                .expect("collapsed live thinking header must render before expanding")
+                .size
+                .height
+                >= px(28.0)
         );
 
-        // Open ExpandedSteps on the live thinking card.
+        // Open Expanded on the live thinking card.
         root.update(&mut vcx, |view, cx| {
             view.toggle_turn_expanded("t_bounded_think".into(), cx);
         });
@@ -9365,7 +9263,7 @@ Final paragraph start";
             });
         };
 
-        // 1. Initial reasoning in CompactTail mode.
+        // 1. Initial reasoning in default Collapsed mode (1-line header only, zero 8-line well).
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 let _ = b.apply_runtime_events(
@@ -9381,12 +9279,13 @@ Final paragraph start";
             });
         });
         flush_and_draw(&mut vcx);
-        let well_h_1 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("well mounted during initial reasoning")
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        let header_h_1 = vcx
+            .debug_bounds("turn-work-trigger-t_narr_stable")
+            .expect("header mounted during initial reasoning")
             .size
             .height;
-        assert!(well_h_1 > px(24.0));
+        assert!(header_h_1 >= px(28.0));
         root.read_with(&vcx, |view, _| {
             assert_eq!(
                 view.cached_items
@@ -9412,14 +9311,15 @@ Final paragraph start";
             });
         });
         flush_and_draw(&mut vcx);
-        let well_h_2 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("well MUST remain mounted during pre-tool narration")
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        let header_h_2 = vcx
+            .debug_bounds("turn-work-trigger-t_narr_stable")
+            .expect("header MUST remain mounted during pre-tool narration")
             .size
             .height;
         assert!(
-            well_h_2 >= well_h_1,
-            "well height must NOT collapse on pre-tool narration ({well_h_1:?} -> {well_h_2:?})"
+            header_h_2 >= header_h_1,
+            "header height must NOT collapse on pre-tool narration ({header_h_1:?} -> {header_h_2:?})"
         );
         root.read_with(&vcx, |view, _| {
             assert_eq!(
@@ -9480,14 +9380,15 @@ Final paragraph start";
             });
         });
         flush_and_draw(&mut vcx);
-        let well_h_3 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("well MUST remain mounted across tool call boundary")
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        let header_h_3 = vcx
+            .debug_bounds("turn-work-trigger-t_narr_stable")
+            .expect("header MUST remain mounted across tool call boundary")
             .size
             .height;
         assert!(
-            well_h_3 >= well_h_2,
-            "well height must remain stable across tool call ({well_h_2:?} -> {well_h_3:?})"
+            header_h_3 >= header_h_2,
+            "header height must remain stable across tool call ({header_h_2:?} -> {header_h_3:?})"
         );
         root.read_with(&vcx, |view, _| {
             assert_eq!(
@@ -9514,14 +9415,15 @@ Final paragraph start";
             });
         });
         flush_and_draw(&mut vcx);
-        let well_h_4 = vcx
-            .debug_bounds("live-thinking-tail-well")
-            .expect("well MUST remain mounted when reasoning resumes")
+        assert!(vcx.debug_bounds("live-thinking-tail-well").is_none());
+        let header_h_4 = vcx
+            .debug_bounds("turn-work-trigger-t_narr_stable")
+            .expect("header MUST remain mounted when reasoning resumes")
             .size
             .height;
         assert!(
-            well_h_4 >= well_h_3,
-            "well height must NOT bounce when reasoning resumes ({well_h_3:?} -> {well_h_4:?})"
+            header_h_4 >= header_h_3,
+            "header height must NOT bounce when reasoning resumes ({header_h_3:?} -> {header_h_4:?})"
         );
         root.read_with(&vcx, |view, _| {
             assert_eq!(
@@ -10561,6 +10463,393 @@ Final paragraph start";
             ((dist_end_ln - dist_before_ln) - 60.0).abs() <= 2.0,
             "expected ~60px total upward scroll after settle, got {}",
             dist_end_ln - dist_before_ln
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+    }
+
+    #[gpui::test]
+    async fn scrolling_up_with_mouse_wheel_from_bottom_after_stream_ends_detaches_tail_and_moves_viewport(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentStateDto, ChatDeltaDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let core_id = runtime.core_instance_id();
+        let sid = SessionId::new("sess_wheel_up_after_stream").expect("sid");
+        let req = RequestId::new("req_wheel_up_after_stream").expect("req");
+        let turn = TurnId::new("t_wheel_up_after_stream").expect("turn");
+        let msg = MessageId::new("m_wheel_up_after_stream").expect("msg");
+
+        let long_md = (0..24)
+            .map(|i| {
+                format!(
+                    "### Section {i}\n\n{}\n\nParagraph {i} closing line.",
+                    "Detailed multi-block response content ensuring the finished transcript extends well past the viewport. "
+                        .repeat(2)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Wheel up after stream test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u_wheel_up").expect("mu"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Write a long multi-block explanation.".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_capture = bridge_cell.clone();
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(540.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_capture.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open wheel up after stream window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // Stream the long multi-block response and finish the turn pinned at FollowMode::Tail.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![RuntimeEvent::TurnDelta {
+                        envelope: EventEnvelope {
+                            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                            core_instance_id: core_id.clone(),
+                            workspace_id: None,
+                            session_id: Some(sid.clone()),
+                            request_id: Some(req.clone()),
+                            sequence: 1,
+                            payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                                request_id: req.clone(),
+                                session_id: sid.clone(),
+                                turn_id: turn.clone(),
+                                message_id: msg.clone(),
+                                sequence: 1,
+                                text: long_md,
+                            }),
+                        },
+                    }],
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.background_executor.advance_clock(Duration::from_millis(
+            crate::runtime_bridge::STREAM_COALESCE_MS + 10,
+        ));
+        vcx.run_until_parked();
+        draw(&mut vcx);
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                if let Some(s) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    s.timeline.push(AgentTimelineEntryDto {
+                        sequence: 2,
+                        event: AgentTimelineEventDto::AgentTurnDone(AgentTurnDoneDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: turn.clone(),
+                            total_tokens: 400,
+                            cost_usd: 0.02,
+                            num_tools: 0,
+                            approved: 0,
+                            denied: 0,
+                            completed: true,
+                            end_message: "agent turn complete".into(),
+                            model_id: Some("test/model".into()),
+                            error: None,
+                            context_usage: None,
+                        }),
+                    });
+                    s.active_request_id = None;
+                    s.active_turn_id = None;
+                    if let Some(st) = s.state.as_mut() {
+                        st.state = skarn_protocol::AgentPhase::Done;
+                    }
+                }
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        // Settle streaming tail pacer so we are completely idle at the bottom.
+        for _ in 0..40 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            draw(&mut vcx);
+        }
+
+        let vp = root.read_with(&vcx, |v, _| v.list_state_for_test().viewport_bounds());
+        let max_y = root.read_with(&vcx, |v, _| {
+            f32::from(v.list_state_for_test().max_offset_for_scrollbar().y)
+        });
+        let top_before = root.read_with(&vcx, |v, _| v.list_state_for_test().logical_scroll_top());
+        let (_, dist_before, live_before, is_tail_before) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(
+            max_y > 300.0,
+            "expected scrollable transcript, got max_y={max_y}"
+        );
+        assert!(live_before && is_tail_before && dist_before <= 1.0);
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+
+        // Dispatch upward ScrollDelta::Lines wheel events directly from the settled bottom
+        // (NO preceding ScrollDelta::Pixels event!).
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        let (_, _, live_after_evt, is_tail_after_evt) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(
+            !live_after_evt && !is_tail_after_evt,
+            "upward ScrollDelta::Lines must immediately detach live_follow and FollowMode::Tail"
+        );
+
+        // Advance frames across the SCROLL spring settle window.
+        for _ in 0..30 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let top_after = root.read_with(&vcx, |v, _| v.list_state_for_test().logical_scroll_top());
+        let (_, dist_after, live_after, is_tail_after) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        let (sp_val, sp_tgt, sp_settled) = root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            !live_after && !is_tail_after,
+            "live_follow must remain detached after upward wheel scroll settles"
+        );
+        assert!(
+            (55.0..=65.0).contains(&dist_after),
+            "viewport must actually move up ~60px from bottom after stream ends, got dist_after={dist_after}"
+        );
+        assert!(
+            top_after.item_ix < top_before.item_ix
+                || (top_after.item_ix == top_before.item_ix
+                    && top_after.offset_in_item < top_before.offset_in_item),
+            "logical_scroll_top must move up: before={top_before:?}, after={top_after:?}"
+        );
+        assert!(
+            sp_settled && sp_val == 0.0 && sp_tgt == 0.0,
+            "wheel spring must settle to 0 idle, got ({sp_val}, {sp_tgt}, {sp_settled})"
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+
+        // Scroll back down to the bottom via ScrollDelta::Lines -> re-engages FollowMode::Tail cleanly.
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -10.0)),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        for _ in 0..30 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let (_, dist_bottom, live_bottom, is_tail_bottom) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(
+            live_bottom && is_tail_bottom && dist_bottom <= 2.0,
+            "scrolling back down must re-engage FollowMode::Tail cleanly (live={live_bottom}, tail={is_tail_bottom}, dist={dist_bottom})"
+        );
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+    }
+
+    #[gpui::test]
+    async fn scroll_delta_pixels_bypasses_wheel_spring(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_pixels_bypass").expect("sid");
+        let messages: Vec<MessageDto> = (0..18)
+            .map(|i| MessageDto {
+                message_id: MessageId::new(format!("m_px_{i}")).expect("mid"),
+                session_id: sid.clone(),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                text: format!(
+                    "Message {i}\n\n{}",
+                    "Trackpad pixel scroll bypass check content. ".repeat(6)
+                ),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            })
+            .collect();
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Pixels bypass test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages,
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(540.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open pixels bypass window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+        draw(&mut vcx);
+
+        let vp = root.read_with(&vcx, |v, _| v.list_state_for_test().viewport_bounds());
+        let (_, dist_before, _, _) = root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(90.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        let (sp_val, sp_tgt, sp_settled) = root.read_with(&vcx, |v, _| v.wheel_spring_snapshot());
+        assert!(
+            sp_settled && sp_val == 0.0 && sp_tgt == 0.0,
+            "ScrollDelta::Pixels must not enter wheel_scroll_spring, got ({sp_val}, {sp_tgt}, {sp_settled})"
+        );
+        draw(&mut vcx);
+        let (_, dist_after, live_after, is_tail_after) =
+            root.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(!live_after && !is_tail_after);
+        assert!(
+            (dist_after - dist_before - 90.0).abs() <= 2.0,
+            "ScrollDelta::Pixels must scroll immediately by ~90px, got {}",
+            dist_after - dist_before
         );
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
     }
