@@ -7,7 +7,7 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [0.1.3] - 2026-12-27
 
-First dual-OS Windows (`x86_64`) + Linux (`x86_64`) release covering PRs #10–#23
+First dual-OS Windows (`x86_64`) + Linux (`x86_64`) release covering PRs #10–#25
 (`Skarn-Setup-0.1.3.exe`, `skarn-0.1.3-x86_64-linux.tar.gz`, and
 `skarn_0.1.3_amd64.deb`). Auto-update checks remain disabled
 (`UPDATES_ENABLED = false`) pending SignPath Foundation code signing.
@@ -39,6 +39,13 @@ First dual-OS Windows (`x86_64`) + Linux (`x86_64`) release covering PRs #10–#
   auto-titled sidebar with active-runs radar, searchable models, quiet trust
   chrome, fresh-launch Right Inspector closed by default, and Right Inspector
   `Terminal` tab (``Ctrl+` `` + Command Palette sync).
+- **Unified Transcript Message Actions (`77583f6`, #25)**: Added a borderless
+  Studio v3 action strip on settled/failed assistant responses (`Copy`, `Reply`,
+  `Retry`) and unified user `Copy` (`1500ms` `Copied` feedback, full un-clamped
+  user prompts and multi-block assistant Markdown, `0 idle` frames), quoted
+  reply pill in the Composer with `×`/`Escape`/session-switch dismissal and
+  bounded Markdown quote formatting, and safe non-destructive `Retry` blocked
+  during active streams while preserving `FollowMode::Tail`.
 
 ### Fixed
 
