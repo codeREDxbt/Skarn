@@ -320,6 +320,8 @@ pub struct TranscriptView {
     active_tail_block_id: Option<String>,
     thinking_pacer: StreamPacer,
     active_thinking_turn_id: Option<String>,
+    block_entrance_ages: HashMap<String, f32>,
+    seen_block_ids: HashSet<String>,
     wheel_scroll_spring: SpringValue,
     last_wheel_applied: f32,
     wheel_pending_tail_reengage: bool,
@@ -515,6 +517,8 @@ impl TranscriptView {
             active_tail_block_id: None,
             thinking_pacer: StreamPacer::new_plain(),
             active_thinking_turn_id: None,
+            block_entrance_ages: HashMap::new(),
+            seen_block_ids: HashSet::new(),
             wheel_scroll_spring: SpringValue::new(0.0, SpringConfig::SCROLL),
             last_wheel_applied: 0.0,
             wheel_pending_tail_reengage: false,
@@ -1600,8 +1604,12 @@ impl TranscriptView {
                 let bi = prev_block_count + offset;
                 let is_last = bi + 1 == new_count;
                 let is_unclosed_fence = is_last && unclosed_code_fence_marker(raw).is_some();
+                let block_id = format!("turn-{tail_turn_id}-b{bi}");
+                if is_last && !self.motion_reduce && self.seen_block_ids.insert(block_id.clone()) {
+                    self.block_entrance_ages.insert(block_id.clone(), 0.0);
+                }
                 new_items.push(TranscriptItem::AssistantBlock {
-                    id: format!("turn-{tail_turn_id}-b{bi}"),
+                    id: block_id,
                     turn_id: tail_turn_id.clone(),
                     block_index: bi,
                     raw_markdown: (*raw).to_string(),
@@ -1878,6 +1886,7 @@ impl TranscriptView {
         } else {
             self.active_tail_block_id = None;
             self.tail_pacer.flush(0);
+            self.block_entrance_ages.clear();
             false
         };
 
@@ -2038,10 +2047,26 @@ impl TranscriptView {
             }
         }
 
+        // 5. Advance one-shot 160ms new-block entrance animations (never re-triggers).
+        const BLOCK_ENTRANCE_DURATION_SECS: f32 = 0.160;
+        if reduce_motion {
+            self.block_entrance_ages.clear();
+        } else if dt_secs > 0.0 && !self.block_entrance_ages.is_empty() {
+            let clamped_dt = dt_secs.clamp(
+                crate::ui::motion::MIN_DT_SECS,
+                crate::ui::motion::MAX_DT_SECS,
+            );
+            self.block_entrance_ages.retain(|_, age| {
+                *age += clamped_dt;
+                *age < BLOCK_ENTRANCE_DURATION_SECS
+            });
+        }
+
         let active_count = usize::from(tail_active)
             + usize::from(think_active)
             + usize::from(wheel_active)
-            + group_active_count;
+            + group_active_count
+            + self.block_entrance_ages.len();
         self.bridge
             .read(cx)
             .frame_telemetry
@@ -2063,6 +2088,7 @@ impl TranscriptView {
                 .values()
                 .filter(|s| !s.is_settled())
                 .count()
+            + self.block_entrance_ages.len()
     }
 
     #[cfg(test)]
@@ -2237,6 +2263,14 @@ impl TranscriptView {
             self.tail_pacer.flush(0);
             self.active_thinking_turn_id = None;
             self.thinking_pacer.flush(0);
+            self.block_entrance_ages.clear();
+            self.seen_block_ids.clear();
+            // Seed historic/settled block ids so switching sessions never animates prior blocks.
+            for it in &self.cached_items {
+                if let TranscriptItem::AssistantBlock { id, .. } = it {
+                    self.seen_block_ids.insert(id.clone());
+                }
+            }
             self.wheel_scroll_spring.snap_to(0.0);
             self.last_wheel_applied = 0.0;
             self.wheel_pending_tail_reengage = false;
@@ -4305,8 +4339,8 @@ impl TranscriptView {
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(t.grid_minor)
-                                        .text_size(px(13.5))
-                                        .line_height(px(20.0))
+                                        .text_size(px(14.0))
+                                        .line_height(px(22.0))
                                         .text_color(t.ink_bright)
                                         .on_mouse_down(
                                             MouseButton::Right,
@@ -4672,8 +4706,19 @@ impl TranscriptView {
                 };
                 let clicked_block_md = raw_markdown.clone();
                 let scope_id = format!("{id}-blk-{block_index}");
+                let entrance_style = if !self.motion_reduce {
+                    self.block_entrance_ages.get(id).map(|&age| {
+                        let p = crate::ui::motion::ease_out_cubic((age / 0.160).clamp(0.0, 1.0));
+                        (p, 3.0 * (1.0 - p))
+                    })
+                } else {
+                    None
+                };
                 div()
                     .w_full()
+                    .when_some(entrance_style, |el, (opacity, y_off)| {
+                        el.relative().top(px(y_off)).opacity(opacity)
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -5241,17 +5286,18 @@ impl TranscriptView {
 
         let is_last_item = idx + 1 == self.cached_items.len();
         let (pt_px, pb_px) = match item {
+            TranscriptItem::UserMessage { .. } => (16.0, if is_last_item { 28.0 } else { 10.0 }),
             TranscriptItem::AssistantBlock {
                 is_first_in_turn, ..
             } => (
-                if *is_first_in_turn { 8.0 } else { 5.0 },
-                if is_last_item { 28.0 } else { 5.0 },
+                if *is_first_in_turn { 10.0 } else { 5.5 },
+                if is_last_item { 28.0 } else { 5.5 },
             ),
             TranscriptItem::AssistantWork { .. } => (8.0, if is_last_item { 28.0 } else { 4.0 }),
             TranscriptItem::AssistantReasoningStep { .. } => {
                 (2.0, if is_last_item { 28.0 } else { 2.0 })
             }
-            TranscriptItem::AssistantFooter { .. } => (4.0, if is_last_item { 28.0 } else { 8.0 }),
+            TranscriptItem::AssistantFooter { .. } => (4.0, if is_last_item { 28.0 } else { 10.0 }),
             _ => (8.0, if is_last_item { 28.0 } else { 8.0 }),
         };
         div()
@@ -10852,5 +10898,251 @@ Final paragraph start";
             dist_after - dist_before
         );
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+    }
+
+    #[gpui::test]
+    async fn ink_streaming_and_right_inspector_motion_preserve_tail_follow_and_bottom_scroll_up(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::{AgentStateDto, EventEnvelope, FrontendEvent};
+        use skarn_runtime::RuntimeEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_ink_motion").expect("sid");
+        let req = RequestId::new("req_ink_motion").expect("req");
+        let turn = TurnId::new("t_ink_motion").expect("turn");
+        let msg = MessageId::new("m_ink_motion").expect("msg");
+        let core_id = runtime.core_instance_id();
+
+        let mut messages: Vec<MessageDto> = (0..12)
+            .map(|i| MessageDto {
+                message_id: MessageId::new(format!("m_hist_{i}")).expect("mh"),
+                session_id: sid.clone(),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                text: format!(
+                    "Historical turn {i}\n\n{}",
+                    "Calm editorial prose with `src/main.rs` and **bold** terms. ".repeat(5)
+                ),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            })
+            .collect();
+        messages.push(MessageDto {
+            message_id: MessageId::new("m_u_live").expect("mu"),
+            session_id: sid.clone(),
+            role: MessageRole::User,
+            text: "Stream editorial ink output".into(),
+            model_id: None,
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        });
+
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Ink motion test".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: Some(turn.clone()),
+            state: Some(AgentStateDto {
+                request_id: req.clone(),
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                state: skarn_protocol::AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            messages,
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+        };
+
+        let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    sequence: ev_seq,
+                    text: text.to_string(),
+                }),
+            },
+        };
+        let make_done = |ev_seq: u64, full_text: &str| RuntimeEvent::Protocol {
+            envelope: EventEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: core_id.clone(),
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                request_id: Some(req.clone()),
+                sequence: ev_seq,
+                payload: FrontendEvent::ChatCompleted(skarn_protocol::ChatCompletedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: msg.clone(),
+                    model_id: Some("test/model".into()),
+                    text: full_text.to_string(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                }),
+            },
+        };
+
+        let sid_open = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::register_global_keybindings(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(1280.0), px(760.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.active_session_id = Some(sid_open.clone());
+                            b.snapshot.sessions = vec![session];
+                            b.sidebar_open = true;
+                            b.inspector_open = false;
+                            b.inspector_width_px = 380.0;
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        cx.new(|cx| crate::AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open agents ink motion window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("agents root");
+        let (bridge, transcript) =
+            root.read_with(&vcx, |w, _| (w.bridge.clone(), w.transcript.clone()));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut vcx);
+
+        // Stream a response containing inline code, em-dash, emoji, and bold prose.
+        let chunk = "## Summary\n\nUpdated `apps/skarn-gpui/src/markdown.rs` — **smooth** ink 🌍 flows cleanly.";
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_delta(1, chunk)], cx);
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        let (_, _, live0, tail0) = transcript.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(live0 && tail0, "streaming must stay in FollowMode::Tail");
+
+        // Open and expand Right Inspector mid-stream -> verify 480px transcript floor holds.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.toggle_inspector(cx);
+                b.toggle_inspector_expanded_for_viewport(1280.0, cx);
+            });
+        });
+        for _ in 0..8 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+            let center_w = f32::from(
+                vcx.debug_bounds("agents-chat-drop-surface")
+                    .expect("center transcript bounds")
+                    .size
+                    .width,
+            );
+            assert!(
+                center_w >= crate::runtime_bridge::TRANSCRIPT_MIN_WIDTH_PX - 1.0,
+                "480px transcript floor violated during inspector motion: {center_w}px"
+            );
+        }
+
+        // Complete stream and let inspector settle -> 0 active animations (0 idle).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(vec![make_done(2, chunk)], cx);
+                cx.notify();
+            });
+        });
+        for _ in 0..35 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        assert_eq!(
+            transcript.read_with(&vcx, |v, _| v.active_animation_count()),
+            0
+        );
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+
+        // From bottom sentinel after stream ends, discrete upward wheel detaches cleanly.
+        let vp = transcript.read_with(&vcx, |v, _| v.list_state_for_test().viewport_bounds());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: vp.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::default(),
+        });
+        for _ in 0..25 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let (_, dist_up, live_after, tail_after) =
+            transcript.read_with(&vcx, |v, _| v.scroll_state_snapshot());
+        assert!(
+            !live_after && !tail_after,
+            "upward wheel scroll at bottom sentinel must detach from tail"
+        );
+        assert!(
+            dist_up > 10.0,
+            "expected viewport to scroll upward from bottom sentinel, got dist={dist_up}"
+        );
     }
 }

@@ -1,5 +1,6 @@
-//! 120 Hz adaptive stream reveal pacer with safe UTF-8 / Markdown edge snapping
-//! and per-run tail alpha fade (`0.15 -> 1.0` over `110ms` ease-out cubic).
+//! 120 Hz adaptive editorial ink-reveal stream pacer with word-boundary commits,
+//! EMA-smoothed reveal velocity, safe UTF-8 / Markdown edge snapping, and a
+//! multi-word feathered alpha fade (`0.0 -> 1.0` over `280ms` ease-out cubic).
 //!
 //! Strictly decouples bursty 40–150ms SSE delta arrival from visual text reveal on
 //! the **active streaming tail block** (and the bounded expanded live thinking card).
@@ -10,20 +11,26 @@ use std::ops::Range;
 
 use crate::ui::motion::{ease_out_cubic, MAX_DT_SECS, MIN_DT_SECS};
 
-/// Base smooth typing speed (chars/sec) when backlog is small.
-pub const BASE_CPS: f32 = 55.0;
+/// Base calm editorial reveal speed (chars/sec) when backlog is small.
+pub const BASE_CPS: f32 = 75.0;
 /// Catch-up velocity multiplier per unrevealed backlog char (`cps = base + backlog * gain`).
-pub const CATCHUP_GAIN: f32 = 9.0;
+pub const CATCHUP_GAIN: f32 = 6.5;
 /// Lower bound on reveal rate (chars/sec).
-pub const MIN_CPS: f32 = 55.0;
+pub const MIN_CPS: f32 = 75.0;
 /// Upper bound on reveal rate (chars/sec) so huge pasted chunks never stall or overshoot abruptly.
-pub const MAX_CPS: f32 = 2400.0;
+pub const MAX_CPS: f32 = 2600.0;
+/// EMA smoothing time constant (seconds) for liquid cadence across bursty 40–150ms SSE packets.
+pub const CPS_EMA_TAU_SECS: f32 = 0.050;
+/// Maximum unbroken token length (chars) before falling back to safe UTF-8 char slicing
+/// (e.g. long URLs, SHA hashes, base64 blobs).
+pub const MAX_WORD_CHARS: usize = 18;
 /// Duration of per-run tail alpha fade (seconds).
-pub const FADE_DURATION_SECS: f32 = 0.110;
-/// Initial foreground alpha for newly revealed spans (`0.15 -> 1.0`).
-pub const FADE_MIN_ALPHA: f32 = 0.15;
-/// Maximum retained recently-revealed spans in the active tail ring buffer.
-pub const MAX_FADE_SPANS: usize = 14;
+pub const FADE_DURATION_SECS: f32 = 0.280;
+/// Initial foreground alpha for newly revealed spans (`0.0 -> 1.0`).
+pub const FADE_MIN_ALPHA: f32 = 0.0;
+/// Maximum retained recently-revealed spans in the active tail ring buffer
+/// (deep enough for ~15–25+ trailing words to form one seamless gradient).
+pub const MAX_FADE_SPANS: usize = 64;
 /// Maximum inline Markdown marker lookback (chars) before flushing a stray unclosed token.
 const MAX_EDGE_HOLD_CHARS: usize = 96;
 
@@ -245,12 +252,77 @@ fn find_unclosed_double_marker(line: &str, marker: &str) -> Option<usize> {
     open_pos
 }
 
+/// Return `true` when `ch` cleanly separates prose commit units.
+#[inline]
+fn is_commit_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';' | ':' | '!' | '?' | '.' | ')' | ']' | '}' | '—' | '–'
+        )
+}
+
+/// Choose a word / whitespace / punctuation commit boundary from `prev_rev` up to `desired`.
+/// - Always commits straight to `full_text.len()` once `desired >= full_text.len()`.
+/// - Falls back to safe UTF-8 char slicing at `desired` only when the current unbroken
+///   whitespace-delimited token exceeds [`MAX_WORD_CHARS`] (e.g. long URLs or hashes).
+/// - Otherwise never slices mid-word; holds back at `prev_rev` until a boundary fits.
+fn word_boundary_commit_edge(full_text: &str, prev_rev: usize, desired: usize) -> usize {
+    let start = floor_char_boundary(full_text, prev_rev);
+    let end = floor_char_boundary(full_text, desired);
+    if end >= full_text.len() || end <= start {
+        return end;
+    }
+
+    let tail = &full_text[start..];
+    let mut non_ws_off = 0usize;
+    for (i, ch) in tail.char_indices() {
+        if !ch.is_whitespace() {
+            non_ws_off = i;
+            break;
+        }
+        non_ws_off = i + ch.len_utf8();
+    }
+    let token_chars = tail[non_ws_off..]
+        .chars()
+        .take_while(|c| !c.is_whitespace())
+        .count();
+    if token_chars > MAX_WORD_CHARS {
+        return end;
+    }
+
+    let slice = &full_text[start..end];
+    let mut last_boundary: Option<usize> = None;
+    let mut iter = slice.char_indices().peekable();
+    while let Some((rel_i, ch)) = iter.next() {
+        let after_ch = start + rel_i + ch.len_utf8();
+        if is_commit_boundary(ch) {
+            last_boundary = Some(after_ch);
+        } else if let Some(&(_, next_ch)) = iter.peek() {
+            if is_commit_boundary(next_ch) {
+                last_boundary = Some(after_ch);
+            }
+        }
+    }
+
+    if last_boundary != Some(end) {
+        if let Some(next_after_end) = full_text[end..].chars().next() {
+            if is_commit_boundary(next_after_end) {
+                last_boundary = Some(end);
+            }
+        }
+    }
+
+    floor_char_boundary(full_text, last_boundary.unwrap_or(start))
+}
+
 /// Adaptive 120 Hz reveal cursor + ring-buffer alpha fade state for one streaming block.
 #[derive(Clone, Debug)]
 pub struct StreamPacer {
     target_byte_len: usize,
     revealed_byte_len: usize,
     pending_char_frac: f32,
+    smoothed_cps: f32,
     last_rendered_len: usize,
     fade_spans: VecDeque<FadeSpan>,
     rendered_fade_spans: VecDeque<FadeSpan>,
@@ -270,6 +342,7 @@ impl StreamPacer {
             target_byte_len: 0,
             revealed_byte_len: 0,
             pending_char_frac: 0.0,
+            smoothed_cps: BASE_CPS,
             last_rendered_len: 0,
             fade_spans: VecDeque::with_capacity(MAX_FADE_SPANS),
             rendered_fade_spans: VecDeque::with_capacity(MAX_FADE_SPANS),
@@ -295,11 +368,17 @@ impl StreamPacer {
         self.target_byte_len
     }
 
-    /// Adaptive reveal velocity in characters/sec based on unrevealed backlog.
+    /// Target adaptive reveal velocity in characters/sec based on unrevealed backlog.
     pub fn current_cps(&self, full_text: &str) -> f32 {
         let rev = floor_char_boundary(full_text, self.revealed_byte_len);
         let backlog_chars = full_text[rev..].chars().count() as f32;
         (BASE_CPS + backlog_chars * CATCHUP_GAIN).clamp(MIN_CPS, MAX_CPS)
+    }
+
+    /// EMA-smoothed reveal velocity (chars/sec) currently pacing the stream.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn smoothed_cps(&self) -> f32 {
+        self.smoothed_cps
     }
 
     /// Immediately expose all bytes up to `byte_len` and clear all in-flight fades.
@@ -307,6 +386,7 @@ impl StreamPacer {
         self.target_byte_len = byte_len;
         self.revealed_byte_len = byte_len;
         self.pending_char_frac = 0.0;
+        self.smoothed_cps = BASE_CPS;
         self.fade_spans.clear();
         self.rendered_fade_spans.clear();
     }
@@ -328,7 +408,7 @@ impl StreamPacer {
     }
 
     /// Advance the reveal cursor and fade ring buffers by `dt_secs` (clamped to `0.001..=0.050` s).
-    /// Returns `true` strictly while text remains unrevealed or any fade span is still `< 110ms`.
+    /// Returns `true` strictly while text remains unrevealed or any fade span is still `< 280ms`.
     pub fn step_dt(&mut self, full_text: &str, dt_secs: f32) -> bool {
         self.target_byte_len = full_text.len();
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
@@ -344,33 +424,44 @@ impl StreamPacer {
         self.revealed_byte_len = prev_rev;
 
         if prev_rev < full_text.len() {
-            let cps = self.current_cps(full_text);
-            self.pending_char_frac += cps * dt;
+            let target_cps = self.current_cps(full_text);
+            let ema_alpha = (1.0 - (-dt / CPS_EMA_TAU_SECS).exp()).clamp(0.0, 1.0);
+            self.smoothed_cps = (self.smoothed_cps + (target_cps - self.smoothed_cps) * ema_alpha)
+                .clamp(MIN_CPS, MAX_CPS);
+            self.pending_char_frac += self.smoothed_cps * dt;
             let whole_chars = self.pending_char_frac.floor() as usize;
             if whole_chars > 0 {
-                self.pending_char_frac -= whole_chars as f32;
                 let desired = advance_chars(full_text, prev_rev, whole_chars);
-                let next_rev = if self.preserve_markdown_edges && desired < full_text.len() {
-                    let safe = safe_markdown_reveal_edge(full_text, desired);
+                let word_candidate = word_boundary_commit_edge(full_text, prev_rev, desired);
+                let next_rev = if self.preserve_markdown_edges
+                    && word_candidate > prev_rev
+                    && word_candidate < full_text.len()
+                {
+                    let safe = safe_markdown_reveal_edge(full_text, word_candidate);
                     // Avoid stalling forever if the backlog is already larger than MAX_EDGE_HOLD_CHARS.
                     if safe <= prev_rev
                         && full_text[prev_rev..].chars().count() > MAX_EDGE_HOLD_CHARS
                     {
-                        desired
+                        word_candidate
                     } else {
                         safe.max(prev_rev)
                     }
                 } else {
-                    desired
+                    word_candidate
                 };
 
                 if next_rev > prev_rev {
+                    let consumed_chars = full_text[prev_rev..next_rev].chars().count() as f32;
+                    self.pending_char_frac = (self.pending_char_frac - consumed_chars).max(0.0);
                     self.revealed_byte_len = next_rev;
-                    Self::push_fade_span(&mut self.fade_spans, prev_rev..next_rev);
+                    if !full_text[prev_rev..next_rev].trim().is_empty() {
+                        Self::push_fade_span(&mut self.fade_spans, prev_rev..next_rev);
+                    }
                 }
             }
         } else {
             self.pending_char_frac = 0.0;
+            self.smoothed_cps = BASE_CPS;
         }
 
         !self.is_settled()
@@ -397,6 +488,7 @@ impl StreamPacer {
         reduce_motion: bool,
     ) {
         self.pending_char_frac = 0.0;
+        self.smoothed_cps = BASE_CPS;
         self.last_rendered_len = 0;
         self.fade_spans.clear();
         self.rendered_fade_spans.clear();
@@ -510,12 +602,22 @@ mod tests {
         );
         assert!(fast_cps <= MAX_CPS);
 
-        // 3. Smooth pacing reveals progressively and alpha fades ramp 0.15 -> 1.0 over 110ms.
+        // 3. Smooth pacing reveals progressively and alpha fades ramp 0.0 -> 1.0 over 280ms.
         let mut pacer = StreamPacer::new_markdown();
         let text = "Smooth liquid streaming 🌍 test.";
         pacer.sync_target(text, true, false);
-        assert!(pacer.step_dt(text, 1.0 / 120.0));
-        assert!(pacer.revealed_byte_len() > 0 && pacer.revealed_byte_len() < text.len());
+        let mut saw_progress = false;
+        for _ in 0..20 {
+            assert!(pacer.step_dt(text, 1.0 / 120.0));
+            if pacer.revealed_byte_len() > 0 && pacer.revealed_byte_len() < text.len() {
+                saw_progress = true;
+                break;
+            }
+        }
+        assert!(
+            saw_progress,
+            "expected pacer to reveal first word progressively"
+        );
         let first_fades = pacer.active_fade_alphas();
         assert!(
             !first_fades.is_empty(),
@@ -523,14 +625,14 @@ mod tests {
         );
         let a0 = first_fades[0].1;
         assert!(
-            (FADE_MIN_ALPHA..=0.55).contains(&a0),
-            "initial fade alpha should start near 0.15, got {a0}"
+            (FADE_MIN_ALPHA..=0.25).contains(&a0),
+            "initial fade alpha should bloom from 0.0, got {a0}"
         );
 
         // Advance until all text is revealed and all fades expire -> idle settled state.
         let mut prev_len = pacer.revealed_byte_len();
         let mut settled = false;
-        for _ in 0..200 {
+        for _ in 0..300 {
             let active = pacer.step_dt(text, 1.0 / 120.0);
             let cur_len = pacer.revealed_byte_len();
             assert!(text.is_char_boundary(cur_len));
@@ -562,5 +664,111 @@ mod tests {
         rm_pacer.sync_target("reduced motion instant", true, true);
         assert_eq!(rm_pacer.revealed_byte_len(), "reduced motion instant".len());
         assert!(rm_pacer.is_settled());
+    }
+
+    #[test]
+    fn word_boundary_ink_reveal_avoids_mid_word_slices_and_feathers_from_zero_alpha() {
+        assert_eq!(FADE_DURATION_SECS, 0.280);
+        assert_eq!(FADE_MIN_ALPHA, 0.0);
+        assert_eq!(MAX_FADE_SPANS, 64);
+        assert_eq!(BASE_CPS, 75.0);
+        assert_eq!(CATCHUP_GAIN, 6.5);
+        assert_eq!(MAX_CPS, 2600.0);
+
+        // 1. Prose words (<= 18 chars) never slice mid-word.
+        let prose = "Calm editorial ink flows across clean matte paper without harsh jumps.";
+        let mut pacer = StreamPacer::new_markdown();
+        pacer.sync_target(prose, true, false);
+        let mut prev_rev = 0usize;
+        let mut prev_cps = pacer.smoothed_cps();
+        let mut cps_ramped_smoothly = false;
+        while pacer.revealed_byte_len() < prose.len() {
+            let active = pacer.step_dt(prose, 1.0 / 120.0);
+            assert!(active);
+            let rev = pacer.revealed_byte_len();
+            assert!(prose.is_char_boundary(rev));
+            if pacer.smoothed_cps() > prev_cps && pacer.smoothed_cps() < pacer.current_cps(prose) {
+                cps_ramped_smoothly = true;
+            }
+            prev_cps = pacer.smoothed_cps();
+            if rev > prev_rev && rev < prose.len() {
+                let prev_ch = prose[..rev].chars().next_back().unwrap();
+                let next_ch = prose[rev..].chars().next().unwrap();
+                assert!(
+                    is_commit_boundary(prev_ch) || is_commit_boundary(next_ch),
+                    "mid-word slice at byte {rev}: {:?} | {:?}",
+                    &prose[..rev],
+                    &prose[rev..]
+                );
+                prev_rev = rev;
+            }
+        }
+        assert!(
+            cps_ramped_smoothly,
+            "EMA smoothed_cps should ramp smoothly toward target_cps"
+        );
+
+        // 2. Unbroken token > 18 chars (long URL/hash) safely falls back to UTF-8 char boundary.
+        let long_url = "https://example.com/ultra/long/unbroken/path/0123456789abcdef🌍end";
+        let mut url_pacer = StreamPacer::new_markdown();
+        url_pacer.sync_target(long_url, true, false);
+        let mut saw_mid_url_slice = false;
+        for _ in 0..40 {
+            let _ = url_pacer.step_dt(long_url, 1.0 / 120.0);
+            let rev = url_pacer.revealed_byte_len();
+            assert!(long_url.is_char_boundary(rev));
+            if rev > 0 && rev < long_url.len() {
+                saw_mid_url_slice = true;
+                break;
+            }
+        }
+        assert!(
+            saw_mid_url_slice,
+            "unbroken token > 18 chars must slice progressively on UTF-8 boundaries"
+        );
+
+        // 3. True 0.0 -> 1.0 alpha ramp over 280ms.
+        let fresh = FadeSpan {
+            byte_range: 0..4,
+            age_secs: 0.0,
+        };
+        assert_eq!(fresh.alpha(), 0.0);
+        let mid = FadeSpan {
+            byte_range: 0..4,
+            age_secs: FADE_DURATION_SECS * 0.5,
+        };
+        assert!(mid.alpha() > 0.7 && mid.alpha() < 0.99);
+        let done = FadeSpan {
+            byte_range: 0..4,
+            age_secs: FADE_DURATION_SECS,
+        };
+        assert_eq!(done.alpha(), 1.0);
+        assert!(done.is_complete());
+
+        // 4. >= 32 concurrent feathered spans during a brisk multi-word stream burst,
+        //    then clean settle to 0 idle.
+        let mut burst = StreamPacer::new_markdown();
+        let long_prose = (0..120)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        burst.sync_target(&long_prose, true, false);
+        let mut max_concurrent_spans = 0usize;
+        for _ in 0..40 {
+            let _ = burst.step_dt(&long_prose, 1.0 / 120.0);
+            max_concurrent_spans = max_concurrent_spans.max(burst.active_fade_alphas().len());
+        }
+        assert!(
+            max_concurrent_spans >= 32,
+            "expected >= 32 concurrent feathered spans during burst, got {max_concurrent_spans}"
+        );
+        let mut settled = false;
+        for _ in 0..400 {
+            if !burst.step_dt(&long_prose, 1.0 / 120.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && burst.is_settled() && burst.active_fade_alphas().is_empty());
     }
 }

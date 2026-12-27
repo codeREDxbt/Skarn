@@ -257,6 +257,10 @@ pub struct InspectorPaneView {
     last_observer_key: u64,
     width_spring: SpringValue,
     width_spring_initialized: bool,
+    /// Optional `(outer_clip_w, pinned_inner_w)` supplied by `AgentsWindow` so the
+    /// Right Inspector shares the exact zero-reflow clip-container architecture as
+    /// `SidebarView` without double-springing.
+    animated_clip_px: Option<(f32, f32)>,
     tab_indicator_x: SpringValue,
     tab_indicator_w: SpringValue,
     tab_indicator_initialized: bool,
@@ -295,6 +299,7 @@ impl InspectorPaneView {
             last_observer_key: initial_observer_key,
             width_spring: SpringValue::new(initial_width, SpringConfig::PANEL),
             width_spring_initialized: false,
+            animated_clip_px: None,
             tab_indicator_x: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
             tab_indicator_w: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
             tab_indicator_initialized: false,
@@ -303,6 +308,18 @@ impl InspectorPaneView {
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             motion_clock: FrameTickClock::new(),
         }
+    }
+
+    /// Override outer clip width and pinned inner content width during `AgentsWindow`'s
+    /// `PANEL` spring open/close transition (zero reflow on tabs, diffs, previews, or terminal).
+    pub fn set_animated_clip(&mut self, clip: Option<(f32, f32)>) {
+        self.animated_clip_px =
+            clip.map(|(outer_w, inner_w)| (outer_w.max(0.0), inner_w.max(INSPECTOR_MIN_WIDTH_PX)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn animated_clip_snapshot(&self) -> Option<(f32, f32)> {
+        self.animated_clip_px
     }
 
     #[cfg(test)]
@@ -1211,7 +1228,12 @@ impl Render for InspectorPaneView {
         let reduce_motion = cx.reduce_motion();
         let dt_secs = self.motion_clock.tick(cx.background_executor());
 
-        if !self.width_spring_initialized || resizing || reduce_motion {
+        let externally_driven = self.animated_clip_px.is_some();
+        if externally_driven {
+            let pinned_inner = self.animated_clip_px.unwrap().1;
+            self.width_spring.snap_to(pinned_inner);
+            self.width_spring_initialized = true;
+        } else if !self.width_spring_initialized || resizing || reduce_motion {
             self.width_spring.snap_to(target_width_px);
             self.width_spring_initialized = true;
         } else {
@@ -1245,7 +1267,9 @@ impl Render for InspectorPaneView {
             }
         }
 
-        let width_active = if dt_secs > 0.0 {
+        let width_active = if externally_driven {
+            false
+        } else if dt_secs > 0.0 {
             self.width_spring.step_dt(dt_secs)
         } else {
             !self.width_spring.is_settled()
@@ -1274,15 +1298,22 @@ impl Render for InspectorPaneView {
 
         // Guarantee the 480px center transcript readability floor even mid-transition
         // while the sidebar is auto-collapsing.
-        let width_px = if resizing || reduce_motion {
-            target_width_px
-        } else if is_expanded && viewport_w > 0.0 {
-            let live_max =
-                (viewport_w - live_sidebar_w - TRANSCRIPT_MIN_WIDTH_PX).max(INSPECTOR_MIN_WIDTH_PX);
-            self.width_spring.value.min(live_max)
-        } else {
-            self.width_spring.value
-        };
+        let (outer_width_px, inner_width_px) =
+            if let Some((outer_w, inner_w)) = self.animated_clip_px {
+                (outer_w, inner_w)
+            } else {
+                let w = if resizing || reduce_motion {
+                    target_width_px
+                } else if is_expanded && viewport_w > 0.0 {
+                    let live_max = (viewport_w - live_sidebar_w - TRANSCRIPT_MIN_WIDTH_PX)
+                        .max(INSPECTOR_MIN_WIDTH_PX);
+                    self.width_spring.value.min(live_max)
+                } else {
+                    self.width_spring.value
+                };
+                (w, w)
+            };
+        let drag_width_px = inner_width_px;
 
         let body = match effective_tab {
             InspectorTab::Agents => self.render_agents_tab(subagents, focused_id, t, cx),
@@ -1296,31 +1327,15 @@ impl Render for InspectorPaneView {
         let rail_color = if resizing { t.pyrite } else { t.grid_major };
         let rail_hover_color = t.pyrite;
 
-        div()
-            .id("agents-right-inspector")
-            .debug_selector(|| "agents-right-inspector".to_string())
-            .w(px(width_px))
+        let inner = div()
+            .id("agents-right-inspector-inner")
+            .debug_selector(|| "agents-right-inspector-inner".to_string())
+            .w(px(inner_width_px))
             .h_full()
             .flex_shrink_0()
-            .bg(t.surface)
             .flex()
             .flex_row()
             .overflow_hidden()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    let vp_w = f32::from(window.viewport_size().width);
-                    let cur_x = f32::from(ev.position.x);
-                    this.bridge
-                        .update(cx, |b, cx| b.update_inspector_resize(cur_x, vp_w, cx));
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.bridge.update(cx, |b, cx| b.end_inspector_resize(cx));
-                }),
-            )
             // Interactive 6px left resize rail with 1px matte hairline lighting up to pyrite
             .child(
                 div()
@@ -1343,7 +1358,7 @@ impl Render for InspectorPaneView {
                             } else {
                                 let start_x = f32::from(ev.position.x);
                                 this.bridge.update(cx, |b, cx| {
-                                    b.begin_inspector_resize(start_x, width_px, cx)
+                                    b.begin_inspector_resize(start_x, drag_width_px, cx)
                                 });
                             }
                         }),
@@ -1376,7 +1391,34 @@ impl Render for InspectorPaneView {
                         cx,
                     ))
                     .child(body),
+            );
+
+        div()
+            .id("agents-right-inspector")
+            .debug_selector(|| "agents-right-inspector".to_string())
+            .w(px(outer_width_px))
+            .h_full()
+            .flex_shrink_0()
+            .bg(t.surface)
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let cur_x = f32::from(ev.position.x);
+                    this.bridge
+                        .update(cx, |b, cx| b.update_inspector_resize(cur_x, vp_w, cx));
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.bridge.update(cx, |b, cx| b.end_inspector_resize(cx));
+                }),
             )
+            .child(inner)
     }
 }
 
@@ -2215,5 +2257,176 @@ mod tests {
         let (ws_val, ws_tgt) = root.read_with(&vcx, |v, _| v.width_spring_snapshot());
         assert_eq!(ws_val, ws_tgt);
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
+    }
+
+    #[gpui::test]
+    async fn right_inspector_open_and_close_animate_smoothly_without_reflow_and_unmount_at_rest(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(760.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::register_global_keybindings(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, _| {
+                            b.sidebar_open = true;
+                            b.inspector_open = false;
+                            b.inspector_width_px = 380.0;
+                            b.inspector_tab = InspectorTab::Changes;
+                        });
+                        cx.new(|cx| crate::AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open agents window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("agents root");
+        let bridge = root.read_with(&vcx, |w, _| w.bridge.clone());
+        let inspector = root.read_with(&vcx, |w, _| w.inspector_entity());
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Closed at rest -> unmounted cleanly with 0 idle animations.
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+
+        // 2. Open -> intermediate clip width slides smoothly while inner stays pinned at 380px.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.toggle_inspector(cx));
+        });
+        draw(&mut vcx);
+        for _ in 0..3 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        let outer_mid = f32::from(
+            vcx.debug_bounds("agents-right-inspector")
+                .expect("inspector mounted while opening")
+                .size
+                .width,
+        );
+        let inner_mid = f32::from(
+            vcx.debug_bounds("agents-right-inspector-inner")
+                .expect("inspector inner mounted")
+                .size
+                .width,
+        );
+        let (_, tgt_open, vel_open, settled_open) =
+            root.read_with(&vcx, |w, _| w.inspector_spring_snapshot());
+        assert_eq!(tgt_open, 380.0);
+        assert!(!settled_open);
+        assert!(
+            outer_mid > 10.0 && outer_mid < 370.0,
+            "expected intermediate animated width, got {outer_mid}"
+        );
+        assert!(
+            (inner_mid - 380.0).abs() < 0.5,
+            "inner content must stay pinned at 380px (zero reflow), got {inner_mid}"
+        );
+        assert!(
+            vel_open > 50.0,
+            "expected positive opening velocity, got {vel_open}"
+        );
+
+        // 3. Rapid mid-flight close reverses smoothly while preserving velocity (no snap).
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_inspector(cx));
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let (val_rev, tgt_rev, vel_rev, settled_rev) =
+            root.read_with(&vcx, |w, _| w.inspector_spring_snapshot());
+        assert_eq!(tgt_rev, 0.0);
+        assert!(!settled_rev);
+        assert!(
+            (val_rev - outer_mid).abs() < 15.0,
+            "mid-flight reverse must not snap from {outer_mid} to {val_rev}"
+        );
+        assert!(
+            vel_rev > 0.0,
+            "mid-flight reverse must preserve existing velocity, got {vel_rev}"
+        );
+        let inner_rev = f32::from(
+            vcx.debug_bounds("agents-right-inspector-inner")
+                .expect("inner stays mounted during close")
+                .size
+                .width,
+        );
+        assert!(
+            (inner_rev - 380.0).abs() < 0.5,
+            "inner content must stay pinned at 380px while closing, got {inner_rev}"
+        );
+
+        // 4. Advance until settled -> unmounts cleanly at 0.0 with 0 idle animations.
+        for _ in 0..40 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+            draw(&mut vcx);
+        }
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+        assert_eq!(
+            inspector.read_with(&vcx, |v, _| v.animated_clip_snapshot()),
+            None
+        );
+
+        // 5. Under reduce_motion, open and close snap instantaneously with 0 animations.
+        vcx.update(|_, cx| {
+            cx.set_reduce_motion(true);
+            bridge.update(cx, |b, cx| b.toggle_inspector(cx));
+        });
+        draw(&mut vcx);
+        let open_rm = f32::from(
+            vcx.debug_bounds("agents-right-inspector")
+                .expect("inspector mounted immediately under reduce_motion")
+                .size
+                .width,
+        );
+        assert!((open_rm - 380.0).abs() < 0.5);
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_inspector(cx));
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert_eq!(
+            root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
     }
 }
