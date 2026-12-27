@@ -5,6 +5,61 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-27
+
+First dual-OS Windows (`x86_64`) + Linux (`x86_64`) release covering PRs #10–#23
+(`Skarn-Setup-0.1.3.exe`, `skarn-0.1.3-x86_64-linux.tar.gz`, and
+`skarn_0.1.3_amd64.deb`). Auto-update checks remain disabled
+(`UPDATES_ENABLED = false`) pending SignPath Foundation code signing.
+
+### Added
+
+- **Linux (`x86_64`) Support & Packaging (`a6af2db`, `f16251c`, #18, #19)**:
+  Enabled native GPUI Wayland + X11 rendering, Unix PTY interactive terminal
+  (`$SHELL` fallback with clean process-group teardown), XDG Base Directory
+  paths, case-sensitive project keys, calm non-Windows localhost preview
+  (`xdg-open`), mandatory `Rust GPUI (Linux)` CI gate, and `ubuntu-22.04`
+  (glibc 2.35) `.tar.gz` (with rootless `install.sh` / `--uninstall`) and
+  `.deb` packages with unified `SHA256SUMS.txt`.
+- **120 FPS Motion Engine & Liquid Ink Streaming (`5c4204f`, `1b9e419`, #20, #22)**:
+  Added a zero-dependency critically damped spring motion engine
+  (`apps/skarn-gpui/src/ui/motion.rs`) honoring `reduce_motion` with `0 idle`
+  draw at rest, word-boundary adaptive stream pacing with `280ms` feathered
+  alpha reveal (`stream_pacer.rs`), symmetric zero-reflow Left Sidebar and
+  Right Inspector spring transitions, smooth discrete mouse-wheel scrolling,
+  and opt-in `Ctrl+K -> Toggle Frame Timing HUD`.
+- **Studio v3 Calm Canvas & Editorial Typography (`4b5876e`, `c1391ed`, `9920172`, `01b3b94`, `9165dc1`, `1b9e419`, `40c54f8`, #13–#16, #21–#23)**:
+  Borderless open-canvas work/tool rows, 2-state `Collapsed <-> Expanded`
+  thinking with a `320px` bounded expanded well, auto-clamped long user
+  prompts (`Show full message` / `Show less`), quiet active-status luminance
+  sweep, editorial `Schibsted Grotesk` + `CommitMono` reading scale with
+  rounded matte inline-code pills, grouped tool rows, turn checkpoint cards
+  with safe `Undo`, inline `FilePreviewPaneView`, inline composer recovery
+  bars, context budget popover, actionable `Changes` commit footer,
+  auto-titled sidebar with active-runs radar, searchable models, quiet trust
+  chrome, fresh-launch Right Inspector closed by default, and Right Inspector
+  `Terminal` tab (``Ctrl+` `` + Command Palette sync).
+
+### Fixed
+
+- **Windows ConPTY & Terminal Fallback (`01b3b94`, #16)**: Fixed Windows
+  ConPTY DSR/DA handshake and `cmd.exe` shell fallback so the embedded
+  terminal boots reliably.
+- **Scroll Re-Entrancy & Bottom-Sentinel Wheel Lockup (`ca9eb5d`, `9165dc1`, #17, #21)**:
+  Deferred `FollowMode::Tail` re-engage out of `ListState::set_scroll_handler`
+  to eliminate the `RefCell already borrowed` crash (`0xc0000409`), and
+  detached `ListAlignment::Bottom`'s bottom sentinel cleanly on upward wheel
+  scroll.
+- **Post-Stream UTF-8 Tail-Fade Safety (`1b9e419`, #22)**: Clamped tail-fade
+  spans strictly to valid UTF-8 char boundaries to prevent `invalid text run`
+  panics.
+
+### Documentation
+
+- **Signing Policy, Code of Conduct & Screenshots (`931ffd0`, `eac4195`, `7352e7e`, #10–#12)**:
+  Added Basalt Dark screenshots, updated release references, and published
+  `CODE_SIGNING.md` (SignPath Foundation policy) and `CODE_OF_CONDUCT.md`.
+
 ## [0.1.2] - 2026-12-26
 
 Native GPUI workstation polish release covering PRs #6, #7, and #8

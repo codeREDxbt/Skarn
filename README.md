@@ -23,7 +23,7 @@ Skarn is a **100% pure-Rust, native GPUI** desktop coding-agent workstation buil
 - **Multi-block native text selection** across streamed prose, diffs, and code blocks
 - **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY terminal and built-in `git2` workbench
 
-*Current release line: `v0.1.2` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
+*Current release line: `v0.1.3` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
 
 ---
 
@@ -46,7 +46,7 @@ Download `Skarn-Setup-<version>.exe` and its companion `.sha256` checksum from t
 Verify the downloaded installer with PowerShell before running it:
 
 ```powershell
-$installer = ".\Skarn-Setup-0.1.2.exe"
+$installer = ".\Skarn-Setup-0.1.3.exe"
 $expected  = (Get-Content "$installer.sha256" -Raw).Trim().Split()[0].ToUpper()
 $actual    = (Get-FileHash $installer -Algorithm SHA256).Hash.ToUpper()
 
@@ -69,13 +69,13 @@ Download `skarn-<version>-x86_64-linux.tar.gz` or `skarn_<version>_amd64.deb` al
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Option 1: Tarball (user-local under ~/.local, no root required)
-tar -xzf skarn-0.1.2-x86_64-linux.tar.gz && ./skarn-0.1.2-x86_64-linux/install.sh
+tar -xzf skarn-0.1.3-x86_64-linux.tar.gz && ./skarn-0.1.3-x86_64-linux/install.sh
 
 # Option 2: Debian / Ubuntu package
-sudo apt install ./skarn_0.1.2_amd64.deb
+sudo apt install ./skarn_0.1.3_amd64.deb
 ```
 
-To uninstall a tarball install, run `./skarn-0.1.2-x86_64-linux/install.sh --uninstall`.
+To uninstall a tarball install, run `./skarn-0.1.3-x86_64-linux/install.sh --uninstall`.
 
 > **Runtime note:** Requires a Wayland or X11 display server, a Vulkan driver (`libvulkan1`), and glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch).
 
