@@ -3117,6 +3117,7 @@ mod tests {
             other => panic!("run_workflow must park on a workflow card, got {other:?}"),
         }
         // Nothing ran and nothing was written: the card is the confirmation.
+        assert!(!root.join(".skarn").exists());
         assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
 
@@ -3295,6 +3296,7 @@ mod tests {
             execute_tool(&ctx(&root), c.clone()).await,
             ToolOutcome::NeedsApproval(ApprovalCard::Workflow { .. })
         ));
+        assert!(!root.join(".skarn").exists());
         assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
 
         // An approved call re-validates the payload and acknowledges confirmation.
@@ -3331,7 +3333,7 @@ mod tests {
         );
         assert_eq!(result.id, "call_1");
         assert!(
-            !root.join(".selora").exists(), // skarn-v1-migration-compat
+            !root.join(".skarn").exists() && !root.join(".selora").exists(), // skarn-v1-migration-compat
             "a confirmation acknowledgment must not create a run journal"
         );
         assert!(
@@ -3350,6 +3352,7 @@ mod tests {
             execute_approved(&ctx(&root), call("run_workflow", &oversized.to_string())).await;
         assert!(!result.ok);
         assert!(result.content.contains("caps it at"), "{}", result.content);
+        assert!(!root.join(".skarn").exists());
         assert!(!root.join(".selora").exists()); // skarn-v1-migration-compat
     }
 

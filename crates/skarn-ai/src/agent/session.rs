@@ -5,7 +5,7 @@
 //! module owns the on-disk half:
 //!
 //! ```text
-//! .selora/agent-sessions/{session_id}/ // skarn-v1-migration-compat
+//! .skarn/agent-sessions/{session_id}/
 //!   transcript.jsonl   user / assistant / tool / tool_calls records
 //!   todos.json         the todo list
 //!   state.json         title, model, mode, plan, open parks, compaction
@@ -23,6 +23,7 @@
 //!   [`AgentSessionStore::with_redaction_key`] additionally scrubs the key
 //!   from every string it writes (defence in depth for model-echoed text).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,7 +41,9 @@ use crate::chat_types::ToolCall;
 use crate::types::{ChatEvent, ChatMessage, ChatRequest, Role};
 
 /// Root of the durable session store, workspace-relative.
-pub const AGENT_SESSIONS_DIR: &str = ".selora/agent-sessions"; // skarn-v1-migration-compat
+pub const AGENT_SESSIONS_DIR: &str = ".skarn/agent-sessions";
+/// Legacy v1 durable session store root kept for non-destructive read fallback.
+pub const LEGACY_AGENT_SESSIONS_DIR: &str = ".selora/agent-sessions"; // skarn-v1-migration-compat
 /// The append-only transcript file.
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 /// The todo list file.
@@ -683,6 +686,8 @@ fn store_project_basename(path: &Path) -> String {
 #[derive(Clone)]
 pub struct AgentSessionStore {
     root: PathBuf,
+    /// Optional legacy `.selora/agent-sessions` root for non-destructive reads. // skarn-v1-migration-compat
+    legacy_root: Option<PathBuf>,
     redaction_keys: Vec<String>,
     project_path: Option<String>,
     project_name: Option<String>,
@@ -698,13 +703,15 @@ impl std::fmt::Debug for AgentSessionStore {
 }
 
 impl AgentSessionStore {
-    /// A store at `<workspace_root>/.selora/agent-sessions`. // skarn-v1-migration-compat
+    /// A store writing to `<workspace_root>/.skarn/agent-sessions`, with
+    /// non-destructive read fallback to `<workspace_root>/.selora/agent-sessions`. // skarn-v1-migration-compat
     pub fn new(workspace_root: impl AsRef<Path>) -> Self {
         let ws = workspace_root.as_ref();
         let project_path = Some(ws.to_string_lossy().into_owned());
         let project_name = Some(store_project_basename(ws));
         Self {
             root: ws.join(AGENT_SESSIONS_DIR),
+            legacy_root: Some(ws.join(LEGACY_AGENT_SESSIONS_DIR)),
             redaction_keys: Vec::new(),
             project_path,
             project_name,
@@ -716,6 +723,7 @@ impl AgentSessionStore {
     pub fn from_store_root(store_root: impl AsRef<Path>) -> Self {
         Self {
             root: store_root.as_ref().to_path_buf(),
+            legacy_root: None,
             redaction_keys: Vec::new(),
             project_path: None,
             project_name: None,
@@ -760,8 +768,25 @@ impl AgentSessionStore {
         Ok(self.root.join(session_id))
     }
 
+    /// Resolve the session directory for reads: primary `.skarn/agent-sessions`
+    /// wins, falling back non-destructively to legacy `.selora/agent-sessions` // skarn-v1-migration-compat
+    /// when the primary store has no `state.json` for `session_id`.
+    fn read_session_dir(&self, session_id: &str) -> Result<PathBuf, SkarnError> {
+        let primary = self.session_dir(session_id)?;
+        if primary.join(STATE_FILE).is_file() {
+            return Ok(primary);
+        }
+        if let Some(legacy_root) = &self.legacy_root {
+            let legacy = legacy_root.join(session_id);
+            if legacy.join(STATE_FILE).is_file() {
+                return Ok(legacy);
+            }
+        }
+        Ok(primary)
+    }
+
     pub fn exists(&self, session_id: &str) -> bool {
-        self.session_dir(session_id)
+        self.read_session_dir(session_id)
             .map(|dir| dir.join(STATE_FILE).is_file())
             .unwrap_or(false)
     }
@@ -826,7 +851,7 @@ impl AgentSessionStore {
     }
 
     pub fn load_state(&self, session_id: &str) -> Result<Option<AgentSessionState>, SkarnError> {
-        let dir = self.session_dir(session_id)?;
+        let dir = self.read_session_dir(session_id)?;
         let path = dir.join(STATE_FILE);
         if !path.is_file() {
             return Ok(None);
@@ -862,7 +887,7 @@ impl AgentSessionStore {
     }
 
     pub fn load_todos(&self, session_id: &str) -> Result<Vec<TodoItem>, SkarnError> {
-        let dir = self.session_dir(session_id)?;
+        let dir = self.read_session_dir(session_id)?;
         let path = dir.join(TODOS_FILE);
         if !path.is_file() {
             return Ok(Vec::new());
@@ -887,7 +912,7 @@ impl AgentSessionStore {
 
     /// Read the transcript, recovering a torn/corrupt tail.
     pub fn load_transcript(&self, session_id: &str) -> Result<TranscriptLoad, SkarnError> {
-        let dir = self.session_dir(session_id)?;
+        let dir = self.read_session_dir(session_id)?;
         let path = dir.join(TRANSCRIPT_FILE);
         if !path.is_file() {
             return Ok(TranscriptLoad {
@@ -973,7 +998,7 @@ impl AgentSessionStore {
     ) -> Option<String> {
         validate_safe_id("attachment", &meta.id).ok()?;
         let path = self
-            .session_dir(session_id)
+            .read_session_dir(session_id)
             .ok()?
             .join("attachments")
             .join(format!("{}.b64", meta.id));
@@ -1025,56 +1050,68 @@ impl AgentSessionStore {
     }
 
     /// The resume picker's list, newest first. Unreadable sessions are skipped
-    /// (a corrupt directory must not hide the rest).
+    /// (a corrupt directory must not hide the rest). Reads `.skarn/agent-sessions`
+    /// first and includes legacy `.selora/agent-sessions` entries read-only // skarn-v1-migration-compat
+    /// when no session with the same id exists in the primary store.
     pub fn list(&self) -> Result<Vec<AgentSessionSummary>, SkarnError> {
-        if !self.root.is_dir() {
-            return Ok(Vec::new());
-        }
         let mut summaries = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+        let mut seen = HashSet::new();
+        let mut roots = vec![self.root.as_path()];
+        if let Some(legacy_root) = &self.legacy_root {
+            roots.push(legacy_root.as_path());
+        }
+        for dir in roots {
+            if !dir.is_dir() {
                 continue;
             }
-            let Some(session_id) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(Some(state)) = self.load_state(&session_id) else {
-                continue;
-            };
-            let transcript = self.load_transcript(&session_id).unwrap_or(TranscriptLoad {
-                entries: Vec::new(),
-                valid_bytes: 0,
-                recovered_tail: true,
-            });
-            summaries.push(AgentSessionSummary {
-                session_id,
-                title: state.title,
-                created_at: (state.created_at != 0).then_some(state.created_at),
-                updated_at: state.updated_at,
-                model: state.model,
-                mode: state.mode,
-                pending: state.parks.first().map(|park| ParkSummary {
-                    kind: park.kind().to_owned(),
-                    summary: park.summary(),
-                }),
-                compacted: state.compaction.is_compacted(),
-                message_count: transcript.entries.len(),
-                branch_name: state.branch_name,
-                pinned: state.pinned,
-                reasoning_effort: state.reasoning_effort,
-                project_path: state.project_path,
-                project_name: state.project_name,
-                title_is_custom: state.title_is_custom,
-                plane_id: state.plane_id,
-                workspace_isolation: state.workspace_isolation,
-                worktree_path: state.worktree_path,
-                worktree_branch: state.worktree_branch,
-                base_repo_root: state.base_repo_root,
-            });
+            for entry in fs::read_dir(dir)? {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                };
+                if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(session_id) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !seen.insert(session_id.clone()) {
+                    continue;
+                }
+                let Ok(Some(state)) = self.load_state(&session_id) else {
+                    continue;
+                };
+                let transcript = self.load_transcript(&session_id).unwrap_or(TranscriptLoad {
+                    entries: Vec::new(),
+                    valid_bytes: 0,
+                    recovered_tail: true,
+                });
+                summaries.push(AgentSessionSummary {
+                    session_id,
+                    title: state.title,
+                    created_at: (state.created_at != 0).then_some(state.created_at),
+                    updated_at: state.updated_at,
+                    model: state.model,
+                    mode: state.mode,
+                    pending: state.parks.first().map(|park| ParkSummary {
+                        kind: park.kind().to_owned(),
+                        summary: park.summary(),
+                    }),
+                    compacted: state.compaction.is_compacted(),
+                    message_count: transcript.entries.len(),
+                    branch_name: state.branch_name,
+                    pinned: state.pinned,
+                    reasoning_effort: state.reasoning_effort,
+                    project_path: state.project_path,
+                    project_name: state.project_name,
+                    title_is_custom: state.title_is_custom,
+                    plane_id: state.plane_id,
+                    workspace_isolation: state.workspace_isolation,
+                    worktree_path: state.worktree_path,
+                    worktree_branch: state.worktree_branch,
+                    base_repo_root: state.base_repo_root,
+                });
+            }
         }
         summaries.sort_by(|a, b| {
             b.pinned
@@ -2675,5 +2712,114 @@ mod tests {
             isolated.effective_workspace_root(),
             Some("/tmp/skarn-data/worktrees/h/s")
         );
+    }
+
+    #[test]
+    fn fresh_writes_use_skarn_and_legacy_sessions_remain_readable() {
+        let root = temp_root();
+        let legacy_dir = root.join(LEGACY_AGENT_SESSIONS_DIR).join("sess-legacy");
+        let legacy_shadow_dir = root.join(LEGACY_AGENT_SESSIONS_DIR).join("sess-shared");
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        fs::create_dir_all(&legacy_shadow_dir).expect("mkdir legacy shadow");
+
+        let legacy_state = serde_json::json!({
+            "schema": SESSION_SCHEMA,
+            "session_id": "sess-legacy",
+            "title": "Legacy Session",
+            "created_at": 1700000000000_u64,
+            "updated_at": 1700000001000_u64,
+            "model": "gpt-4o",
+            "mode": "execute"
+        });
+        let legacy_shadow_state = serde_json::json!({
+            "schema": SESSION_SCHEMA,
+            "session_id": "sess-shared",
+            "title": "Old Shadow Title",
+            "created_at": 1700000000000_u64,
+            "updated_at": 1700000001000_u64,
+            "model": "gpt-4o",
+            "mode": "execute"
+        });
+        fs::write(legacy_dir.join(STATE_FILE), legacy_state.to_string()).expect("write state");
+        fs::write(
+            legacy_dir.join(TODOS_FILE),
+            serde_json::to_string(&vec![TodoItem {
+                id: "t1".into(),
+                title: "Verify fallback".into(),
+                status: TodoStatus::Pending,
+                active_form: None,
+                updated_at: 0,
+            }])
+            .expect("todos json"),
+        )
+        .expect("write todos");
+        let user_entry = TranscriptEntry::User {
+            id: "u1".into(),
+            timestamp: 1,
+            content: "hello from legacy".into(),
+            images: Vec::new(),
+            context_mentions: Vec::new(),
+        };
+        fs::write(
+            legacy_dir.join(TRANSCRIPT_FILE),
+            format!("{}\n", serde_json::to_string(&user_entry).unwrap()),
+        )
+        .expect("write transcript");
+        fs::write(
+            legacy_shadow_dir.join(STATE_FILE),
+            legacy_shadow_state.to_string(),
+        )
+        .expect("write shadow state");
+
+        let store = AgentSessionStore::new(&root);
+        // Fresh writes strictly target `.skarn/agent-sessions`.
+        store
+            .create(
+                "sess-fresh",
+                "Fresh Skarn Session",
+                Some("model-a"),
+                AgentSessionMode::Execute,
+            )
+            .expect("create fresh");
+        store
+            .create(
+                "sess-shared",
+                "New Primary Title",
+                Some("model-a"),
+                AgentSessionMode::Execute,
+            )
+            .expect("create shared");
+        assert!(root
+            .join(".skarn/agent-sessions/sess-fresh/state.json")
+            .is_file());
+        assert!(root
+            .join(".skarn/agent-sessions/sess-shared/state.json")
+            .is_file());
+        assert!(!root.join(".selora/agent-sessions/sess-fresh").exists()); // skarn-v1-migration-compat
+
+        // Legacy sessions load non-destructively, and `.skarn` shadows duplicates.
+        assert!(store.exists("sess-legacy"));
+        let loaded = store.load("sess-legacy").expect("load").expect("present");
+        assert_eq!(loaded.state.title, "Legacy Session");
+        assert_eq!(loaded.todos.len(), 1);
+        assert_eq!(loaded.transcript.entries.len(), 1);
+
+        let listed = store.list().expect("list");
+        let ids: Vec<&str> = listed.iter().map(|s| s.session_id.as_str()).collect();
+        assert!(ids.contains(&"sess-fresh"));
+        assert!(ids.contains(&"sess-legacy"));
+        assert_eq!(ids.iter().filter(|id| **id == "sess-shared").count(), 1);
+        let shared = listed
+            .iter()
+            .find(|s| s.session_id == "sess-shared")
+            .expect("shared summary");
+        assert_eq!(shared.title, "New Primary Title");
+
+        // Delete is scoped strictly to `.skarn` and never deletes legacy files.
+        store.delete("sess-legacy").expect("delete no-op");
+        assert!(legacy_dir.join(STATE_FILE).is_file());
+        assert!(legacy_shadow_dir.join(STATE_FILE).is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

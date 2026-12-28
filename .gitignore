@@ -25,6 +25,7 @@ nul
 # Scratch files that must never be published
 /New Text Document.txt
 service.json
+/.skarn/
 /.selora/
 
 # Local secrets and generated state
@@ -38,5 +39,6 @@ service.json
 .vite/
 promo/
 # Per-run workflow ledger (journal + tool-effect evidence) is local state.
+**/.skarn/workflow-runs/
 **/.selora/workflow-runs/
 crates/selora-workflow/target/

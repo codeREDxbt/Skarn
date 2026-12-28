@@ -1055,7 +1055,7 @@ mod tests {
         let (handler, cards) = cards();
         let ledger_path = root
             .path()
-            .join(".selora/workflow-runs/run-1/tool-effects.jsonl"); // skarn-v1-migration-compat
+            .join(".skarn/workflow-runs/run-1/tool-effects.jsonl");
         let config = script
             .config()
             .with_approval_handler(handler)
@@ -1095,7 +1095,7 @@ mod tests {
         let (handler, cards) = cards();
         let ledger_path = root
             .path()
-            .join(".selora/workflow-runs/run-1/tool-effects.jsonl"); // skarn-v1-migration-compat
+            .join(".skarn/workflow-runs/run-1/tool-effects.jsonl");
         let ledger =
             skarn_workflow::ToolEffectLedger::open_path(ledger_path.clone(), "run-1".into())
                 .expect("ledger");

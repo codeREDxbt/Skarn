@@ -5,6 +5,51 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+Multi-plane coding-agent release covering PRs #27–#32 (`Skarn-Setup-0.2.0.exe`,
+`skarn-0.2.0-x86_64-linux.tar.gz`, and `skarn_0.2.0_amd64.deb`). Separate
+`Skarn — Agents` and `Skarn — Editor` windows are preserved, and auto-update
+checks remain disabled (`UPDATES_ENABLED = false`) pending SignPath Foundation
+code signing.
+
+### Added
+
+- **Execution Plane Architecture (`d11cf57`, `34c0e51`, #26, #27)**: Introduced the
+  `ExecutionPlane` trait, `PlaneRegistry`, and `NativeSkarnPlane` in
+  `crates/skarn-runtime/src/plane.rs`, persisting `plane_id` on durable
+  sessions with backward-compatible defaulting to the native Skarn plane.
+- **Opt-In Per-Session Git Worktrees (`4f1048f`, #28)**: Added
+  `WorktreeManager` (`crates/skarn-git/src/worktree.rs`) and effective
+  workspace routing so sessions can opt into isolated Git worktrees without
+  disturbing the primary checkout. Legacy sessions default cleanly to direct
+  workspace mode.
+- **External CLI, Codex App-Server & ACP Planes (`47f9357`, #29)**: Added
+  `ExternalCliPlane` for `Claude Agent`, `CodexAppServerPlane` for
+  `codex app-server`, and `AcpPlane` for `Antigravity` (`agy acp`),
+  `Gemini CLI` (`gemini --acp`), and custom ACP planes in `skarn-runtime` with
+  ToS-compliant stdio harnesses and end-to-end tests. All external planes rely
+  on native CLI authentication with zero credential proxying.
+- **Composer Workspace HUD & Active Task Peak (`d7d500d`, #30)**: Added the
+  Composer Workspace HUD plane/worktree switcher and Active Task Peak popover
+  in `apps/skarn-gpui`, preserving `0 idle` draw at rest.
+
+### Fixed
+
+- **Claude Agent Piped `stdin` Prompt Delivery (`39f0ca8`, #31)**: Delivered
+  `Claude Agent` prompts over piped `stdin` instead of command-line `argv` so
+  multiline and large prompts and Windows `.cmd` shims work reliably.
+
+### Changed
+
+- **`.selora` → `.skarn` Workspace Path Migration (#32)**: Routed all new
+  workspace writes for durable agent sessions and workflow runs strictly to
+  `.skarn/agent-sessions`, `.skarn/workflow-runs`, and `.skarn/.gitignore`,
+  while retaining non-destructive read-only fallback for existing legacy
+  `.selora/` workspace directories (with primary `.skarn/` shadowing and unit
+  tests covering both paths). Added `/.skarn/` and `**/.skarn/workflow-runs/`
+  to `.gitignore` alongside existing legacy ignores.
+
 ## [0.1.3] - 2026-12-27
 
 First dual-OS Windows (`x86_64`) + Linux (`x86_64`) release covering PRs #10–#25
