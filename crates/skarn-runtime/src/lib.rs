@@ -24,6 +24,7 @@ pub mod hot_exit;
 pub mod lsp_bridge;
 pub mod mentions;
 pub mod plane;
+pub mod plane_updater;
 pub mod plane_usage;
 pub mod security;
 pub mod sessions;
@@ -42,6 +43,11 @@ pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestio
 pub use plane::{
     ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneRegistry,
     PlaneResolution, PlaneTurnRequest,
+};
+pub use plane_updater::{
+    extract_semver_string, is_newer_version, is_npm_managed_gemini_binary,
+    parse_github_release_version, parse_npm_registry_version, parse_plain_text_version,
+    parse_semver_triple, PlaneCliOverride, PlaneUpdater, PlaneUpdaterConfig,
 };
 pub use sessions::QueuedSteeringNote;
 pub use state::{

@@ -26,8 +26,9 @@ use gpui::{
 };
 use skarn_protocol::{
     AgentModeDto, MentionCandidateDto, MentionEntryKindDto, PlaneCapabilities, PlaneDescriptor,
-    PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ReasoningKindDto, SessionId,
-    SkillSourceDto, TodoDto, TodoStatusDto, UsageWindowDto, UsageWindowKind, WorkspaceIsolation,
+    PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState, PlaneUsageSnapshotDto, PlaneUsageStatus,
+    ReasoningKindDto, SessionId, SkillSourceDto, TodoDto, TodoStatusDto, UsageWindowDto,
+    UsageWindowKind, WorkspaceIsolation,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -863,6 +864,36 @@ fn usage_pill_low_quota_token(snapshot: &PlaneUsageSnapshotDto) -> Option<(Strin
         return Some(("Limit reached".to_owned(), true));
     }
     Some((format!("{} {}%", lowest.label, rounded), false))
+}
+
+/// Quiet muted Pyrite update indicator for the Composer Workspace HUD pill.
+/// Returns `None` when zero installed external planes report `UpdateAvailable`.
+fn plane_update_pill_token(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 update".to_owned()),
+        n => Some(format!("{n} updates")),
+    }
+}
+
+/// Compact `CommitMono` version delta string for a plane row inside the HUD popover.
+fn format_plane_version_delta(info: &PlaneUpdateInfoDto) -> Option<String> {
+    match (
+        info.installed_version.as_deref(),
+        info.latest_version.as_deref(),
+    ) {
+        (Some(cur), Some(lat)) if cur != lat => Some(format!("{cur} → {lat}")),
+        (None, Some(lat))
+            if matches!(
+                info.state,
+                PlaneUpdateState::UpdateAvailable | PlaneUpdateState::ManualRequired
+            ) =>
+        {
+            Some(format!("→ {lat}"))
+        }
+        (Some(cur), _) => Some(format!("v{cur}")),
+        _ => None,
+    }
 }
 
 /// Convert Unix epoch seconds to `(year, month, day, weekday_0_sun, hour, minute)` in UTC.
@@ -3365,6 +3396,10 @@ impl ComposerView {
             active_plane,
             active_plane_usage,
             active_usage_refreshing,
+            plane_updates,
+            plane_updates_checking,
+            plane_updates_available,
+            streaming_planes,
             is_worktree,
             worktree_branch,
             effective_root,
@@ -3376,6 +3411,13 @@ impl ComposerView {
             let active_plane = b.active_session_plane();
             let active_plane_usage = b.plane_usage(&active_plane.id);
             let active_usage_refreshing = b.is_plane_usage_refreshing(&active_plane.id);
+            let available_planes = b.available_planes();
+            let streaming_planes: std::collections::BTreeSet<skarn_protocol::PlaneId> =
+                available_planes
+                    .iter()
+                    .filter(|p| b.is_plane_streaming(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
             (
                 b.active_session_id.clone(),
                 b.active_project(),
@@ -3385,10 +3427,14 @@ impl ComposerView {
                 b.active_session_launch_state(),
                 b.inspector_open,
                 b.inspector_tab,
-                b.available_planes(),
+                available_planes,
                 active_plane,
                 active_plane_usage,
                 active_usage_refreshing,
+                b.plane_updates.clone(),
+                b.is_plane_updates_checking(),
+                b.plane_updates_available_count(),
+                streaming_planes,
                 b.active_session_is_worktree(),
                 b.active_session_worktree_branch().map(str::to_owned),
                 b.active_effective_workspace_root().map(str::to_owned),
@@ -3422,6 +3468,7 @@ impl ComposerView {
             active_project.as_ref().and_then(|p| p.branch.as_deref()),
         );
         let low_quota_token = usage_pill_low_quota_token(&active_plane_usage);
+        let plane_update_token = plane_update_pill_token(plane_updates_available);
 
         let ws_pill_sink = self.ws_pill_bounds.clone();
         let ws_pill_out_check = self.ws_pill_bounds.clone();
@@ -3627,6 +3674,16 @@ impl ComposerView {
                                         .text_size(px(10.0))
                                         .text_color(if is_limit { t.err } else { t.warn })
                                         .child(format!("· {tok}")),
+                                )
+                            })
+                            .when_some(plane_update_token, |pill, tok| {
+                                pill.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(t.pyrite.alpha(0.85))
+                                        .child(format!("· ↑ {tok}")),
                                 )
                             })
                             .child(icon(
@@ -3896,15 +3953,54 @@ impl ComposerView {
                                     .text_color(t.ink_muted)
                                     .child("EXECUTION PLANE"),
                             )
-                            .when(is_streaming, |hdr| {
-                                hdr.child(
-                                    div()
-                                        .text_size(px(9.5))
-                                        .text_color(t.warn)
-                                        .child("Wait for turn to finish"),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .id("composer-plane-check-updates")
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .rounded(px(RADIUS_2))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .flex_shrink_0()
+                                    .when(!plane_updates_checking, |btn| {
+                                        btn.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                                    })
+                                    .when(plane_updates_checking, |btn| btn.opacity(0.6))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if plane_updates_checking {
+                                            return;
+                                        }
+                                        let _ = this.bridge.update(cx, |b, cx| {
+                                            b.check_plane_updates_with_cx(cx)
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(StudioIcon::Refresh, 9.5, t.ink_muted))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.0))
+                                            .text_color(t.ink_muted)
+                                            .child(if plane_updates_checking {
+                                                "Checking…"
+                                            } else {
+                                                "Check updates"
+                                            }),
+                                    ),
+                            ),
                     )
+                    .when(is_streaming, |col| {
+                        col.child(
+                            div()
+                                .px(px(8.0))
+                                .pb(px(2.0))
+                                .text_size(px(9.5))
+                                .text_color(t.warn)
+                                .child("Wait for turn to finish"),
+                        )
+                    })
                     .children(
                         available_planes
                             .into_iter()
@@ -3917,6 +4013,19 @@ impl ComposerView {
                                 let cap_pills = plane_capability_pills(plane.capabilities);
                                 let plane_label = plane_display_label(&plane).to_string();
                                 let target_id = plane.id.clone();
+                                let update_id = plane.id.clone();
+                                let update_info = plane_updates.get(&plane.id).cloned();
+                                let plane_busy_streaming = streaming_planes.contains(&plane.id);
+                                let inline_installed_tag = update_info.as_ref().and_then(|u| {
+                                    if matches!(
+                                        u.state,
+                                        PlaneUpdateState::UpToDate | PlaneUpdateState::Updated
+                                    ) {
+                                        u.installed_version.as_ref().map(|v| format!("v{v}"))
+                                    } else {
+                                        None
+                                    }
+                                });
 
                                 div()
                                     .id(("composer-plane-row", idx))
@@ -4012,6 +4121,19 @@ impl ComposerView {
                                                                 t.ink_muted
                                                             })
                                                             .child(plane_label),
+                                                    )
+                                                    .when_some(
+                                                        inline_installed_tag,
+                                                        |name_row, ver| {
+                                                            name_row.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(t.ink_disabled)
+                                                                    .child(ver),
+                                                            )
+                                                        },
                                                     ),
                                             )
                                             .when(!cap_pills.is_empty(), |row| {
@@ -4054,6 +4176,286 @@ impl ComposerView {
                                                 })
                                                 .child(reason),
                                         )
+                                    })
+                                    .when_some(update_info, |row, info| {
+                                        let delta = format_plane_version_delta(&info);
+                                        match info.state {
+                                            PlaneUpdateState::UpdateAvailable => {
+                                                let note = info.message.clone();
+                                                let show_btn = info.can_self_update;
+                                                let btn_disabled = plane_busy_streaming;
+                                                let pid_for_btn = update_id.clone();
+                                                row.child(
+                                                    div()
+                                                        .pl(px(18.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .font_family(FONT_MONO)
+                                                                .text_size(px(9.5))
+                                                                .text_color(t.pyrite.alpha(0.9))
+                                                                .child(match (delta, btn_disabled) {
+                                                                    (Some(d), true) => format!(
+                                                                        "{d} · Wait for turn to finish"
+                                                                    ),
+                                                                    (Some(d), false) => d,
+                                                                    (None, true) => {
+                                                                        "Wait for turn to finish"
+                                                                            .to_owned()
+                                                                    }
+                                                                    (None, false) => {
+                                                                        "Update available".to_owned()
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .when(show_btn, |line| {
+                                                            line.child(
+                                                                div()
+                                                                    .id((
+                                                                        "composer-plane-update-btn",
+                                                                        idx,
+                                                                    ))
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(RADIUS_2))
+                                                                    .bg(t.surface)
+                                                                    .border_1()
+                                                                    .border_color(if btn_disabled {
+                                                                        t.grid_minor
+                                                                    } else {
+                                                                        t.pyrite.alpha(0.65)
+                                                                    })
+                                                                    .flex_shrink_0()
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(9.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if btn_disabled {
+                                                                        t.ink_disabled
+                                                                    } else {
+                                                                        t.pyrite
+                                                                    })
+                                                                    .when(!btn_disabled, |btn| {
+                                                                        btn.cursor_pointer().hover(
+                                                                            |s| {
+                                                                                s.bg(
+                                                                                    t.surface_hover,
+                                                                                )
+                                                                                .border_color(
+                                                                                    t.pyrite,
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    })
+                                                                    .when(btn_disabled, |btn| {
+                                                                        btn.opacity(0.55)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if btn_disabled {
+                                                                                return;
+                                                                            }
+                                                                            let res = this
+                                                                                .bridge
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        b.update_plane_cli_with_cx(
+                                                                                            pid_for_btn.clone(),
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                            if let Err(err) = res {
+                                                                                this.plane_switch_error =
+                                                                                    Some(
+                                                                                        err.message,
+                                                                                    );
+                                                                            } else {
+                                                                                this.plane_switch_error =
+                                                                                    None;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Update"),
+                                                            )
+                                                        }),
+                                                )
+                                                .when_some(note, |r, msg| {
+                                                    r.child(
+                                                        div()
+                                                            .pl(px(18.0))
+                                                            .min_w_0()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.0))
+                                                            .text_color(t.ink_muted)
+                                                            .child(msg),
+                                                    )
+                                                })
+                                            }
+                                            PlaneUpdateState::Updating => row.child(
+                                                div()
+                                                    .pl(px(18.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.pyrite.alpha(0.9))
+                                                    .child(delta.unwrap_or_default())
+                                                    .child("Updating…"),
+                                            ),
+                                            PlaneUpdateState::Updated => row.child(
+                                                div()
+                                                    .pl(px(18.0))
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.ok)
+                                                    .child(
+                                                        info.message
+                                                            .clone()
+                                                            .unwrap_or_else(|| "Updated".to_owned()),
+                                                    ),
+                                            ),
+                                            PlaneUpdateState::ManualRequired => {
+                                                let hint = info.message.clone();
+                                                let cmd = info.manual_command.clone();
+                                                row.when_some(delta, |r, d| {
+                                                    r.child(
+                                                        div()
+                                                            .pl(px(18.0))
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.5))
+                                                            .text_color(t.pyrite.alpha(0.85))
+                                                            .child(d),
+                                                    )
+                                                })
+                                                .when_some(hint, |r, msg| {
+                                                    r.child(
+                                                        div()
+                                                            .pl(px(18.0))
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.0))
+                                                            .text_color(t.ink_muted)
+                                                            .child(msg),
+                                                    )
+                                                })
+                                                .when_some(cmd, |r, c| {
+                                                    r.child(
+                                                        div()
+                                                            .pl(px(18.0))
+                                                            .min_w_0()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.0))
+                                                            .text_color(t.ink_secondary)
+                                                            .child(c),
+                                                    )
+                                                })
+                                            }
+                                            PlaneUpdateState::Failed => {
+                                                let msg = info.message.clone().unwrap_or_else(|| {
+                                                    "Update failed".to_owned()
+                                                });
+                                                let can_retry = info.can_self_update;
+                                                let btn_disabled = plane_busy_streaming;
+                                                let pid_for_btn = update_id.clone();
+                                                row.child(
+                                                    div()
+                                                        .pl(px(18.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .font_family(FONT_MONO)
+                                                                .text_size(px(9.0))
+                                                                .text_color(t.err)
+                                                                .child(msg),
+                                                        )
+                                                        .when(can_retry, |line| {
+                                                            line.child(
+                                                                div()
+                                                                    .id((
+                                                                        "composer-plane-retry-update-btn",
+                                                                        idx,
+                                                                    ))
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(RADIUS_2))
+                                                                    .bg(t.surface)
+                                                                    .border_1()
+                                                                    .border_color(t.grid_minor)
+                                                                    .flex_shrink_0()
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(if btn_disabled {
+                                                                        t.ink_disabled
+                                                                    } else {
+                                                                        t.ink_secondary
+                                                                    })
+                                                                    .when(!btn_disabled, |btn| {
+                                                                        btn.cursor_pointer().hover(
+                                                                            |s| {
+                                                                                s.bg(
+                                                                                    t.surface_hover,
+                                                                                )
+                                                                                .border_color(
+                                                                                    t.grid_major,
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    })
+                                                                    .when(btn_disabled, |btn| {
+                                                                        btn.opacity(0.55)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if btn_disabled {
+                                                                                return;
+                                                                            }
+                                                                            let res = this
+                                                                                .bridge
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        b.update_plane_cli_with_cx(
+                                                                                            pid_for_btn.clone(),
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                            if let Err(err) = res {
+                                                                                this.plane_switch_error =
+                                                                                    Some(
+                                                                                        err.message,
+                                                                                    );
+                                                                            } else {
+                                                                                this.plane_switch_error =
+                                                                                    None;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Retry"),
+                                                            )
+                                                        }),
+                                                )
+                                            }
+                                            PlaneUpdateState::Unknown
+                                            | PlaneUpdateState::Checking
+                                            | PlaneUpdateState::UpToDate => row,
+                                        }
                                     })
                             }),
                     )
@@ -9701,6 +10103,155 @@ mod tests {
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0,
             "usage HUD must settle to 0 idle animations"
+        );
+    }
+
+    #[test]
+    fn plane_update_pill_badge_and_version_delta_match_spec() {
+        assert_eq!(plane_update_pill_token(0), None);
+        assert_eq!(plane_update_pill_token(1), Some("1 update".to_owned()));
+        assert_eq!(plane_update_pill_token(3), Some("3 updates".to_owned()));
+
+        let avail = PlaneUpdateInfoDto {
+            plane_id: skarn_protocol::PlaneId::antigravity_acp(),
+            installed_version: Some("1.6.3".into()),
+            latest_version: Some("1.6.4".into()),
+            state: PlaneUpdateState::UpdateAvailable,
+            can_self_update: true,
+            manual_command: None,
+            message: None,
+            checked_at_epoch_secs: None,
+        };
+        assert_eq!(
+            format_plane_version_delta(&avail),
+            Some("1.6.3 → 1.6.4".to_owned())
+        );
+
+        let current = PlaneUpdateInfoDto {
+            state: PlaneUpdateState::UpToDate,
+            latest_version: Some("1.6.3".into()),
+            ..avail.clone()
+        };
+        assert_eq!(
+            format_plane_version_delta(&current),
+            Some("v1.6.3".to_owned())
+        );
+
+        let claude_desc = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::claude_agent_cli(),
+            kind: PlaneKind::ClaudeAgentCli,
+            display_name: "Claude Agent".into(),
+            capabilities: PlaneCapabilities::default(),
+            available: true,
+        };
+        assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
+    }
+
+    #[gpui::test]
+    async fn workspace_hud_plane_updates_observer_busy_state_and_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.plane_updates_available_count()),
+            0
+        );
+        let key_before = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+
+        let mut updates = std::collections::BTreeMap::new();
+        updates.insert(
+            skarn_protocol::PlaneId::antigravity_acp(),
+            PlaneUpdateInfoDto {
+                plane_id: skarn_protocol::PlaneId::antigravity_acp(),
+                installed_version: Some("1.6.3".into()),
+                latest_version: Some("1.6.4".into()),
+                state: PlaneUpdateState::UpdateAvailable,
+                can_self_update: true,
+                manual_command: None,
+                message: None,
+                checked_at_epoch_secs: Some(60_000),
+            },
+        );
+        updates.insert(
+            skarn_protocol::PlaneId::claude_agent_cli(),
+            PlaneUpdateInfoDto {
+                plane_id: skarn_protocol::PlaneId::claude_agent_cli(),
+                installed_version: Some("2.1.358".into()),
+                latest_version: Some("2.1.359".into()),
+                state: PlaneUpdateState::UpdateAvailable,
+                can_self_update: true,
+                manual_command: None,
+                message: None,
+                checked_at_epoch_secs: Some(60_000),
+            },
+        );
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.plane_updates_available_count()),
+            2
+        );
+        let key_after = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(
+            key_before, key_after,
+            "composer_observer_key must change when plane_updates change"
+        );
+
+        // Create a real session, mark it streaming on Claude Agent, and verify busy detection.
+        bridge.update(&mut vcx, |b, cx| {
+            b.new_session(cx);
+            let sid = b.active_session_id.clone().expect("active session");
+            let sess = b
+                .snapshot
+                .sessions
+                .iter_mut()
+                .find(|s| s.session_id == sid)
+                .expect("session present in snapshot");
+            sess.plane_id = skarn_protocol::PlaneId::claude_agent_cli();
+            sess.active_request_id = Some(skarn_protocol::RequestId::new("req-busy-ui").unwrap());
+        });
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.is_plane_streaming(&skarn_protocol::PlaneId::claude_agent_cli())
+        }));
+        assert!(!bridge.read_with(&vcx, |b, _| {
+            b.is_plane_streaming(&skarn_protocol::PlaneId::antigravity_acp())
+        }));
+        let key_busy = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(
+            key_after, key_busy,
+            "composer_observer_key must change when a plane with an update enters streaming"
+        );
+
+        // Open Workspace HUD popover with updates + busy state, draw, close, assert 0 idle.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_popover)
+            .is_some());
+
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(None, true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "plane updater HUD must settle to 0 idle animations"
         );
     }
 }

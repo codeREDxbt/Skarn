@@ -96,6 +96,14 @@ pub trait ExecutionPlane: Send + Sync {
     /// persistent subprocesses can close cleanly.
     fn close_session(&self, _session_id: &SessionId) {}
 
+    /// Close all persistent subprocesses owned by this plane and wait for exit
+    /// so executable file locks are released on Windows before CLI self-updates.
+    fn close_all_sessions(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        Box::pin(async {})
+    }
+
     /// Return the latest cached, secret-free usage snapshot without spawning a subprocess.
     fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
         PlaneUsageSnapshotDto::unsupported(self.descriptor().id, "API key / external quota")
@@ -171,6 +179,16 @@ impl ExecutionPlane for NativeSkarnPlane {
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_id);
     }
+
+    fn close_all_sessions(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        self.warm_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        Box::pin(async {})
+    }
 }
 
 /// Helper to emit a cold-start launch phase transition (`None` clears atomically).
@@ -198,10 +216,16 @@ pub(crate) fn emit_launch_state(
     );
 }
 
+#[derive(Default)]
+struct PlaneActivity {
+    active_requests: BTreeMap<RequestId, PlaneId>,
+    updating_planes: BTreeSet<PlaneId>,
+}
+
 /// Registry of available [`ExecutionPlane`] adapters plus active request ownership.
 pub struct PlaneRegistry {
     planes: Mutex<BTreeMap<PlaneId, Arc<dyn ExecutionPlane>>>,
-    active_requests: Mutex<BTreeMap<RequestId, PlaneId>>,
+    activity: Mutex<PlaneActivity>,
 }
 
 impl Default for PlaneRegistry {
@@ -220,7 +244,7 @@ impl PlaneRegistry {
         );
         Self {
             planes: Mutex::new(map),
-            active_requests: Mutex::new(BTreeMap::new()),
+            activity: Mutex::new(PlaneActivity::default()),
         }
     }
 
@@ -241,7 +265,7 @@ impl PlaneRegistry {
     pub(crate) fn empty() -> Self {
         Self {
             planes: Mutex::new(BTreeMap::new()),
-            active_requests: Mutex::new(BTreeMap::new()),
+            activity: Mutex::new(PlaneActivity::default()),
         }
     }
 
@@ -325,29 +349,112 @@ impl PlaneRegistry {
         })
     }
 
+    /// Atomically record an accepted active request unless the plane is currently updating.
+    pub fn try_record_active_request(
+        &self,
+        request_id: RequestId,
+        plane_id: PlaneId,
+    ) -> Result<(), ProtocolErrorDto> {
+        let mut activity = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        if activity.updating_planes.contains(&plane_id) {
+            return Err(ProtocolErrorDto::new(
+                "plane_updating",
+                "This execution plane is currently updating. Wait for it to finish and retry.",
+                true,
+            ));
+        }
+        activity.active_requests.insert(request_id, plane_id);
+        Ok(())
+    }
+
     /// Record which execution plane owns an accepted active request id.
     pub fn record_active_request(&self, request_id: RequestId, plane_id: PlaneId) {
-        self.active_requests
+        self.activity
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .active_requests
             .insert(request_id, plane_id);
     }
 
     /// Remove an active request mapping once its turn completes or is torn down.
     pub fn clear_active_request(&self, request_id: &RequestId) {
-        self.active_requests
+        self.activity
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .active_requests
             .remove(request_id);
     }
 
     /// Look up the plane that accepted `request_id`, if still active.
     pub fn plane_for_request(&self, request_id: &RequestId) -> Option<PlaneId> {
-        self.active_requests
+        self.activity
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .active_requests
             .get(request_id)
             .cloned()
+    }
+
+    /// Return `true` if any active request is currently running on `plane_id`.
+    pub fn has_active_request_for_plane(&self, plane_id: &PlaneId) -> bool {
+        self.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_requests
+            .values()
+            .any(|active_id| active_id == plane_id)
+    }
+
+    /// Return `true` if an in-place CLI update is currently running for `plane_id`.
+    pub fn is_plane_updating(&self, plane_id: &PlaneId) -> bool {
+        self.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .updating_planes
+            .contains(plane_id)
+    }
+
+    /// Atomically claim an exclusive CLI update slot for `plane_id`.
+    ///
+    /// Returns:
+    /// - `Err(session_busy)` if any active request is running on `plane_id`.
+    /// - `Ok(false)` if an update is already running on `plane_id` (deduplicated).
+    /// - `Ok(true)` if the caller now owns the update slot and must call
+    ///   [`Self::finish_plane_update`] when done.
+    pub fn try_claim_plane_update(&self, plane_id: &PlaneId) -> Result<bool, ProtocolErrorDto> {
+        let mut activity = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        if activity
+            .active_requests
+            .values()
+            .any(|active_id| active_id == plane_id)
+        {
+            return Err(ProtocolErrorDto::new(
+                "session_busy",
+                "A turn is currently running on this plane. Wait for it to finish before updating.",
+                true,
+            ));
+        }
+        Ok(activity.updating_planes.insert(plane_id.clone()))
+    }
+
+    /// Release an exclusive CLI update slot previously claimed for `plane_id`.
+    pub fn finish_plane_update(&self, plane_id: &PlaneId) {
+        self.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .updating_planes
+            .remove(plane_id);
+    }
+
+    /// Close all persistent subprocesses owned by `plane_id` and wait for exit.
+    pub fn close_all_sessions_for(
+        &self,
+        plane_id: &PlaneId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        match self.get(plane_id) {
+            Some(plane) => plane.close_all_sessions(),
+            None => Box::pin(async {}),
+        }
     }
 
     /// Configure Skarn's local app-data directory across all registered planes.
@@ -571,6 +678,7 @@ mod tests {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => false,
                 };
 
+                engine_clone.planes().clear_active_request(&request_id);
                 log.record_session(
                     FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
                         turn_id,
@@ -594,7 +702,6 @@ mod tests {
                     Some(request_id.clone()),
                     session_id,
                 );
-                engine_clone.planes().clear_active_request(&request_id);
             });
             Ok(())
         }

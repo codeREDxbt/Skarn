@@ -794,6 +794,24 @@ impl ExecutionPlane for AcpPlane {
         }
     }
 
+    fn close_all_sessions(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let conns: Vec<AcpSessionConn> = {
+            let mut guard = self
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        Box::pin(async move {
+            for conn in conns {
+                conn.close_gracefully().await;
+            }
+        })
+    }
+
     fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
         if self.spec.kind != PlaneKind::AntigravityAcp {
             return PlaneUsageSnapshotDto::unsupported(

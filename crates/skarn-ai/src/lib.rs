@@ -18,6 +18,7 @@ mod agent;
 mod chat_types;
 mod client;
 pub mod decision_providers;
+pub mod metadata_http;
 pub mod model_catalog;
 pub mod reasoning;
 mod sse;
@@ -73,6 +74,7 @@ pub use decision_providers::{
     DEFAULT_GEMINI_DECISIONS_MODEL, DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL,
     GEMINI_DECISIONS_PAID_INPUT_USD_PER_M,
 };
+pub use metadata_http::fetch_bounded_metadata_text;
 pub use model_catalog::{
     apply_catalog_resolution, classify_model_category, infer_provider_id,
     is_known_tool_capable_family, known_context_window, resolve_catalog_capability,

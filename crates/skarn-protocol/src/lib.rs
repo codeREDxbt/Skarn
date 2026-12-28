@@ -362,6 +362,41 @@ impl PlaneUsageSnapshotDto {
     }
 }
 
+/// Lifecycle state of an installed external execution plane's CLI version check or upgrade.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneUpdateState {
+    #[default]
+    Unknown,
+    Checking,
+    UpToDate,
+    UpdateAvailable,
+    Updating,
+    Updated,
+    ManualRequired,
+    Failed,
+}
+
+/// Shell-safe, secret-free version check and in-place CLI update status for an external plane.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneUpdateInfoDto {
+    pub plane_id: PlaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub state: PlaneUpdateState,
+    #[serde(default)]
+    pub can_self_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_epoch_secs: Option<i64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProtocolValidationError {
     EmptyId,
@@ -1311,6 +1346,10 @@ pub enum FrontendCommand {
         plane_id: PlaneId,
     },
     RefreshPlaneUsage {
+        plane_id: PlaneId,
+    },
+    CheckPlaneUpdates,
+    UpdatePlaneCli {
         plane_id: PlaneId,
     },
     ToggleSessionTask {
@@ -2528,6 +2567,9 @@ pub struct BootstrapState {
     /// Structured per-plane subscription usage snapshots (additive; secret-free).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plane_usage: BTreeMap<PlaneId, PlaneUsageSnapshotDto>,
+    /// Cached per-plane external CLI version and update status (additive; secret-free).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plane_updates: BTreeMap<PlaneId, PlaneUpdateInfoDto>,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -3959,6 +4001,10 @@ pub enum FrontendEvent {
     PlaneUsageUpdated {
         snapshot: PlaneUsageSnapshotDto,
     },
+    // v0.2.0 — External execution plane CLI version check / update status change.
+    PlaneUpdatesChanged {
+        updates: BTreeMap<PlaneId, PlaneUpdateInfoDto>,
+    },
     // v0.2.0 — Cold-start execution plane launch phase transition (`None` clears atomically).
     PlaneLaunchStateChanged {
         session_id: SessionId,
@@ -4262,6 +4308,7 @@ mod tests {
             last_active_surface: default_last_active_surface(),
             keep_running_in_tray: false,
             plane_usage: BTreeMap::new(),
+            plane_updates: BTreeMap::new(),
         }
     }
     #[test]
@@ -6919,5 +6966,75 @@ mod tests {
             serde_json::from_str::<FrontendEvent>(&clear_json).unwrap(),
             clear
         );
+    }
+
+    #[test]
+    fn plane_update_dtos_commands_event_and_bootstrap_round_trip() {
+        let info = PlaneUpdateInfoDto {
+            plane_id: PlaneId::antigravity_acp(),
+            installed_version: Some("1.6.3".into()),
+            latest_version: Some("1.6.4".into()),
+            state: PlaneUpdateState::UpdateAvailable,
+            can_self_update: true,
+            manual_command: None,
+            message: None,
+            checked_at_epoch_secs: Some(1_766_910_000),
+        };
+        let info_json = serde_json::to_string(&info).unwrap();
+        assert!(info_json.contains("update_available"));
+        assert_eq!(
+            serde_json::from_str::<PlaneUpdateInfoDto>(&info_json).unwrap(),
+            info
+        );
+
+        let check_cmd = FrontendCommand::CheckPlaneUpdates;
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&check_cmd).unwrap())
+                .unwrap(),
+            check_cmd
+        );
+
+        let upd_cmd = FrontendCommand::UpdatePlaneCli {
+            plane_id: PlaneId::claude_agent_cli(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&upd_cmd).unwrap())
+                .unwrap(),
+            upd_cmd
+        );
+
+        let mut updates = BTreeMap::new();
+        updates.insert(info.plane_id.clone(), info.clone());
+        let ev = FrontendEvent::PlaneUpdatesChanged {
+            updates: updates.clone(),
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<FrontendEvent>(&ev_json).unwrap(), ev);
+
+        // Backward compat: omitting `plane_updates` from legacy bootstrap JSON defaults to empty map.
+        let mut bs = sample();
+        bs.plane_updates = updates;
+        let mut val = serde_json::to_value(&bs).unwrap();
+        assert!(val.get("plane_updates").is_some());
+        val.as_object_mut().unwrap().remove("plane_updates");
+        let decoded: BootstrapState = serde_json::from_value(val).unwrap();
+        assert!(decoded.plane_updates.is_empty());
+
+        for state in [
+            PlaneUpdateState::Unknown,
+            PlaneUpdateState::Checking,
+            PlaneUpdateState::UpToDate,
+            PlaneUpdateState::UpdateAvailable,
+            PlaneUpdateState::Updating,
+            PlaneUpdateState::Updated,
+            PlaneUpdateState::ManualRequired,
+            PlaneUpdateState::Failed,
+        ] {
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PlaneUpdateState>(&encoded).unwrap(),
+                state
+            );
+        }
     }
 }

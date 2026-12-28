@@ -3283,6 +3283,8 @@ pub struct RuntimeBridge {
     pub last_error: Option<String>,
     pub plane_usage: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUsageSnapshotDto>,
     pub plane_usage_refreshing: HashSet<skarn_protocol::PlaneId>,
+    pub plane_updates: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
+    pub plane_updates_checking: bool,
     pub git_op_in_flight: bool,
     pub last_editor_handoff_path: Option<String>,
 
@@ -3578,6 +3580,7 @@ impl RuntimeBridge {
         let initial_grants = bootstrap.scoped_grants.clone();
         let initial_checkpoints = bootstrap.turn_checkpoints.clone();
         let initial_plane_usage = bootstrap.plane_usage.clone();
+        let initial_plane_updates = bootstrap.plane_updates.clone();
         let initial_runs: Vec<WorkflowRunDto> = bootstrap
             .workflows
             .iter()
@@ -3642,6 +3645,24 @@ impl RuntimeBridge {
             Task::ready(())
         };
 
+        // Trigger exactly one non-blocking external CLI version check on startup
+        // (zero periodic background timers; skipped under tests and local-only mode).
+        #[cfg(not(test))]
+        if run_boot_probe && !local_only {
+            let rt = Arc::clone(&runtime);
+            let req_id = RequestId::new(format!("plane-upd-boot-{}", Uuid::new_v4()))
+                .expect("valid request id");
+            let env = RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                workspace_id: Some(bootstrap.workspace.id.clone()),
+                core_instance_id: Some(rt.event_log().core_instance_id()),
+                request_id: req_id,
+                session_id: None,
+                payload: FrontendCommand::CheckPlaneUpdates,
+            };
+            let _ = rt.dispatch_result(env);
+        }
+
         let permission_mode = runtime.effective_permission_mode();
 
         let mut last_auto_opened_task_turn_key = HashMap::new();
@@ -3694,6 +3715,8 @@ impl RuntimeBridge {
             last_error: None,
             plane_usage: initial_plane_usage,
             plane_usage_refreshing: HashSet::new(),
+            plane_updates: initial_plane_updates,
+            plane_updates_checking: false,
             git_op_in_flight: false,
             last_editor_handoff_path: None,
             file_tree,
@@ -4101,6 +4124,11 @@ impl RuntimeBridge {
                             for (pid, snap) in &self.bootstrap.plane_usage {
                                 self.plane_usage.insert(pid.clone(), snap.clone());
                             }
+                            self.plane_updates = self.bootstrap.plane_updates.clone();
+                            self.plane_updates_checking = self
+                                .plane_updates
+                                .values()
+                                .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
                         }
@@ -4108,6 +4136,12 @@ impl RuntimeBridge {
                             self.plane_usage_refreshing.remove(&snapshot.plane_id);
                             self.plane_usage
                                 .insert(snapshot.plane_id.clone(), snapshot.clone());
+                        }
+                        FrontendEvent::PlaneUpdatesChanged { updates } => {
+                            self.plane_updates = updates.clone();
+                            self.plane_updates_checking = updates
+                                .values()
+                                .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
                         }
                         FrontendEvent::FileTreeChanged(tree) => {
                             self.file_tree = tree.clone();
@@ -4696,6 +4730,11 @@ impl RuntimeBridge {
         for (pid, snap) in &self.bootstrap.plane_usage {
             self.plane_usage.insert(pid.clone(), snap.clone());
         }
+        self.plane_updates = self.bootstrap.plane_updates.clone();
+        self.plane_updates_checking = self
+            .plane_updates
+            .values()
+            .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
         self.sync_workspace_from_bootstrap();
@@ -4981,6 +5020,18 @@ impl RuntimeBridge {
         } else {
             0u8.hash(&mut h);
         }
+        self.plane_updates_checking.hash(&mut h);
+        self.plane_updates.len().hash(&mut h);
+        for (pid, info) in &self.plane_updates {
+            pid.as_str().hash(&mut h);
+            info.state.hash(&mut h);
+            info.installed_version.hash(&mut h);
+            info.latest_version.hash(&mut h);
+            info.can_self_update.hash(&mut h);
+            info.manual_command.hash(&mut h);
+            info.message.hash(&mut h);
+            self.is_plane_streaming(pid).hash(&mut h);
+        }
         if let Some(sid) = self.active_session_id.as_ref() {
             if let Some(notes) = self.steering_notes.get(sid) {
                 notes.len().hash(&mut h);
@@ -5228,6 +5279,73 @@ impl RuntimeBridge {
     ) {
         self.plane_usage_refreshing.remove(&snapshot.plane_id);
         self.plane_usage.insert(snapshot.plane_id.clone(), snapshot);
+        cx.notify();
+    }
+
+    /// Number of installed external planes currently reporting `UpdateAvailable`.
+    pub fn plane_updates_available_count(&self) -> usize {
+        self.plane_updates
+            .values()
+            .filter(|info| info.state == skarn_protocol::PlaneUpdateState::UpdateAvailable)
+            .count()
+    }
+
+    /// Whether an external plane version check is currently running.
+    pub fn is_plane_updates_checking(&self) -> bool {
+        self.plane_updates_checking
+    }
+
+    /// Whether any session currently has an active streaming turn on `plane_id`.
+    pub fn is_plane_streaming(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
+        self.snapshot
+            .sessions
+            .iter()
+            .any(|s| s.active_request_id.is_some() && &s.plane_id == plane_id)
+    }
+
+    /// Trigger a manual, non-blocking version check for installed external planes.
+    pub fn check_plane_updates_with_cx(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        if self.plane_updates_checking {
+            return Ok(());
+        }
+        if self.local_only {
+            return Ok(());
+        }
+        self.plane_updates_checking = true;
+        let env = self.envelope(FrontendCommand::CheckPlaneUpdates, None);
+        let res = self.runtime.dispatch_result(env);
+        if res.is_err() {
+            self.plane_updates_checking = false;
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Dispatch an explicit user-clicked CLI upgrade for `plane_id`.
+    pub fn update_plane_cli_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let env = self.envelope(FrontendCommand::UpdatePlaneCli { plane_id }, None);
+        let res = self.runtime.dispatch_result(env);
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plane_updates_for_test(
+        &mut self,
+        updates: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plane_updates_checking = updates
+            .values()
+            .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
+        self.plane_updates = updates;
         cx.notify();
     }
 
