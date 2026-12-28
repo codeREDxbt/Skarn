@@ -571,6 +571,7 @@ mod tests {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => false,
                 };
 
+                engine_clone.planes().clear_active_request(&request_id);
                 log.record_session(
                     FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
                         turn_id,
@@ -594,7 +595,6 @@ mod tests {
                     Some(request_id.clone()),
                     session_id,
                 );
-                engine_clone.planes().clear_active_request(&request_id);
             });
             Ok(())
         }
