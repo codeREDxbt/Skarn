@@ -21,10 +21,13 @@ use gpui::{
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::theme::{
-    tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_SM,
+    lh_prose, lh_tight, lh_ui, tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, FONT_UI,
+    RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_HALF, TYPE_BADGE,
+    TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::icons::{icon, StudioIcon};
 
+use crate::ui::{ICON_SM, ICON_XS};
 /// Inline text span carrying semantic formatting flags.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MdSpan {
@@ -2730,7 +2733,7 @@ pub fn render_cached_markdown_blocks(
     theme: StudioTheme,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
-    let mut container = div().w_full().flex().flex_col().gap(px(10.0));
+    let mut container = div().w_full().flex().flex_col().gap(px(SPACE_3));
     let mut code_counter = 0usize;
     for (ci, cached) in cached_blocks.iter().enumerate() {
         let mut hl_cursor = 0usize;
@@ -2975,12 +2978,36 @@ fn render_block_slice_with_color(
         match block {
             MdBlock::Heading { level, spans } => {
                 let (font_size, lh, mt_after, mb, weight) = match level {
-                    1 => (19.0, 25.0, 22.0, 8.0, FontWeight::SEMIBOLD),
-                    2 => (16.5, 22.0, 18.0, 6.0, FontWeight::SEMIBOLD),
-                    3 => (14.5, 19.5, 14.0, 4.0, FontWeight::SEMIBOLD),
-                    _ => (14.0, 19.5, 12.0, 3.0, FontWeight::SEMIBOLD),
+                    1 => (
+                        TYPE_HEADING,
+                        lh_tight(TYPE_HEADING),
+                        SPACE_5,
+                        SPACE_2,
+                        FontWeight::SEMIBOLD,
+                    ),
+                    2 => (
+                        TYPE_HEADING,
+                        lh_tight(TYPE_HEADING),
+                        SPACE_4,
+                        SPACE_2,
+                        FontWeight::SEMIBOLD,
+                    ),
+                    3 => (
+                        TYPE_BODY,
+                        lh_tight(TYPE_BODY),
+                        SPACE_3,
+                        SPACE_1,
+                        FontWeight::SEMIBOLD,
+                    ),
+                    _ => (
+                        TYPE_BODY,
+                        lh_tight(TYPE_BODY),
+                        SPACE_3,
+                        SPACE_1,
+                        FontWeight::SEMIBOLD,
+                    ),
                 };
-                let mt = if bi > 0 { mt_after } else { 2.0 };
+                let mt = if bi > 0 { mt_after } else { SPACE_HALF };
                 let (full, runs, pills) =
                     build_inline_spans_runs_with_pills(spans, theme, weight, theme.ink_bright);
                 container = container.child(
@@ -2989,7 +3016,7 @@ fn render_block_slice_with_color(
                         .pt(px(mt))
                         .pb(px(if is_last_block { 0.0 } else { mb }))
                         .text_size(px(font_size))
-                        .line_height(px(lh))
+                        .line_height(lh)
                         .text_color(theme.ink_bright)
                         .child(SelectableText::styled_faded_with_pills(
                             SharedString::from(format!("{scope_id}-h-{bi}")),
@@ -3007,9 +3034,9 @@ fn render_block_slice_with_color(
                     div()
                         .w_full()
                         .min_w_0()
-                        .pb(px(if is_last_block { 0.0 } else { 11.0 }))
-                        .text_size(px(14.5))
-                        .line_height(px(23.5))
+                        .pb(px(if is_last_block { 0.0 } else { 12.0 }))
+                        .text_size(px(TYPE_BODY))
+                        .line_height(lh_prose(TYPE_BODY))
                         .text_color(prose_color)
                         .child(render_inline_paragraph(
                             &format!("{scope_id}-p-{bi}"),
@@ -3035,10 +3062,10 @@ fn render_block_slice_with_color(
                 container = container.child(
                     div()
                         .w_full()
-                        .mb(px(if is_last_block { 0.0 } else { 11.0 }))
-                        .pl(px(14.0))
-                        .pr(px(12.0))
-                        .py(px(8.0))
+                        .mb(px(if is_last_block { 0.0 } else { 12.0 }))
+                        .pl(px(SPACE_3))
+                        .pr(px(SPACE_3))
+                        .py(px(SPACE_2))
                         .rounded_r(px(RADIUS_2))
                         .bg(theme.faint.alpha(0.65))
                         .border_l_2()
@@ -3091,12 +3118,12 @@ fn render_block_slice_with_color(
                 let mut body = div()
                     .id(SharedString::from(format!("code-scroll-{block_key}")))
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(12.0))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_3))
                     .bg(theme.well)
                     .font_family(FONT_MONO)
-                    .text_size(px(12.5))
-                    .line_height(px(19.5))
+                    .text_size(px(TYPE_UI))
+                    .line_height(lh_ui(TYPE_UI))
                     .child(highlighted);
                 if !is_wrapped {
                     body = body.overflow_x_scroll();
@@ -3105,7 +3132,7 @@ fn render_block_slice_with_color(
                 container = container.child(
                     div()
                         .w_full()
-                        .mb(px(if is_last_block { 0.0 } else { 11.0 }))
+                        .mb(px(if is_last_block { 0.0 } else { 12.0 }))
                         .rounded(px(RADIUS_SM))
                         .bg(theme.elevated)
                         .border_1()
@@ -3134,7 +3161,7 @@ fn render_block_slice_with_color(
                             div()
                                 .h(px(30.0))
                                 .w_full()
-                                .px(px(12.0))
+                                .px(px(SPACE_3))
                                 .bg(theme.surface)
                                 .border_b_1()
                                 .border_color(theme.grid_minor)
@@ -3145,23 +3172,23 @@ fn render_block_slice_with_color(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_2))
                                         .child(
                                             div()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(11.0))
+                                                .text_size(px(TYPE_META))
                                                 .text_color(theme.ink_muted)
                                                 .child(lang_label),
                                         )
                                         .when(*unclosed, |row| {
                                             row.child(
                                                 div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .px(px(SPACE_1))
+                                                    .py(px(SPACE_HALF))
                                                     .rounded(px(RADIUS_2))
                                                     .bg(theme.tint_accent)
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(theme.pyrite)
                                                     .child("streaming"),
                                             )
@@ -3171,7 +3198,7 @@ fn render_block_slice_with_color(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(2.0))
+                                        .gap(px(SPACE_HALF))
                                         .when_some(run_cb, |actions, cb| {
                                             actions.child(
                                                 div()
@@ -3179,21 +3206,21 @@ fn render_block_slice_with_color(
                                                         "run-code-{block_key}"
                                                     )))
                                                     .h(px(22.0))
-                                                    .px(px(7.0))
+                                                    .px(px(SPACE_2))
                                                     .rounded(px(RADIUS_2))
                                                     .hover(|s| s.bg(theme.surface_hover))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
-                                                    .text_size(px(11.0))
+                                                    .gap(px(SPACE_1))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(theme.pyrite)
                                                     .on_click(move |_, window, cx| {
                                                         cb(run_text.clone(), window, cx);
                                                     })
                                                     .child(icon(
                                                         StudioIcon::Play,
-                                                        10.0,
+                                                        ICON_XS,
                                                         theme.pyrite,
                                                     ))
                                                     .child("Run"),
@@ -3206,7 +3233,7 @@ fn render_block_slice_with_color(
                                                         "wrap-code-{block_key}"
                                                     )))
                                                     .h(px(22.0))
-                                                    .px(px(7.0))
+                                                    .px(px(SPACE_2))
                                                     .rounded(px(RADIUS_2))
                                                     .when(is_wrapped, |b| {
                                                         b.bg(theme.surface_active)
@@ -3215,7 +3242,7 @@ fn render_block_slice_with_color(
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(if is_wrapped {
                                                         theme.ink_bright
                                                     } else {
@@ -3237,14 +3264,14 @@ fn render_block_slice_with_color(
                                                     "copy-code-{block_key}"
                                                 )))
                                                 .h(px(22.0))
-                                                .px(px(7.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_2))
                                                 .hover(|s| s.bg(theme.surface_hover))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(11.0))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_META))
                                                 .text_color(if is_copied {
                                                     theme.ok
                                                 } else {
@@ -3264,7 +3291,7 @@ fn render_block_slice_with_color(
                                                     } else {
                                                         StudioIcon::Copy
                                                     },
-                                                    11.0,
+                                                    ICON_SM,
                                                     if is_copied {
                                                         theme.ok
                                                     } else {
@@ -3286,17 +3313,17 @@ fn render_block_slice_with_color(
             } => {
                 let mut list_col = div()
                     .w_full()
-                    .mb(px(if is_last_block { 0.0 } else { 11.0 }))
+                    .mb(px(if is_last_block { 0.0 } else { 12.0 }))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .pl(px(2.0));
+                    .gap(px(SPACE_2))
+                    .pl(px(SPACE_HALF));
                 for (li, item) in items.iter().enumerate() {
                     let marker: AnyElement = if let Some(checked) = item.task_checked {
                         div()
                             .w(px(13.0))
                             .h(px(13.0))
-                            .mt(px(5.0))
+                            .mt(px(SPACE_1))
                             .rounded(px(RADIUS_2))
                             .border_1()
                             .border_color(if checked {
@@ -3309,7 +3336,9 @@ fn render_block_slice_with_color(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(checked, |b| b.child(icon(StudioIcon::Check, 9.0, theme.ok)))
+                            .when(checked, |b| {
+                                b.child(icon(StudioIcon::Check, ICON_XS, theme.ok))
+                            })
                             .into_any_element()
                     } else if *ordered {
                         div()
@@ -3317,8 +3346,8 @@ fn render_block_slice_with_color(
                             .flex_shrink_0()
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(13.0))
-                            .line_height(px(23.5))
+                            .text_size(px(TYPE_COMPACT))
+                            .line_height(lh_prose(TYPE_BODY))
                             .text_color(theme.ink_muted)
                             .child(format!("{}.", start + li as u64))
                             .into_any_element()
@@ -3326,8 +3355,8 @@ fn render_block_slice_with_color(
                         div()
                             .w(px(16.0))
                             .flex_shrink_0()
-                            .text_size(px(14.5))
-                            .line_height(px(23.5))
+                            .text_size(px(TYPE_BODY))
+                            .line_height(lh_prose(TYPE_BODY))
                             .text_color(theme.ink_muted)
                             .child("•")
                             .into_any_element()
@@ -3349,7 +3378,7 @@ fn render_block_slice_with_color(
                             .w_full()
                             .flex()
                             .items_start()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(marker)
                             .child(div().flex_1().min_w_0().child(body)),
                     );
@@ -3408,11 +3437,11 @@ fn render_block_slice_with_color(
                                 .flex_shrink_0()
                                 .flex_basis(px(col_w))
                                 .min_w(px(col_w))
-                                .px(px(12.0))
-                                .py(px(8.0))
+                                .px(px(SPACE_3))
+                                .py(px(SPACE_2))
                                 .overflow_hidden()
                                 .font_features(tabular_nums())
-                                .text_size(px(12.5))
+                                .text_size(px(TYPE_UI))
                                 .line_height(px(18.0))
                                 .text_color(theme.ink_bright)
                                 .child(content),
@@ -3456,12 +3485,12 @@ fn render_block_slice_with_color(
                                 .flex_shrink_0()
                                 .flex_basis(px(col_w))
                                 .min_w(px(col_w))
-                                .px(px(12.0))
-                                .py(px(8.0))
+                                .px(px(SPACE_3))
+                                .py(px(SPACE_2))
                                 .overflow_hidden()
                                 .font_features(tabular_nums())
-                                .text_size(px(13.0))
-                                .line_height(px(19.0))
+                                .text_size(px(TYPE_COMPACT))
+                                .line_height(lh_ui(TYPE_COMPACT))
                                 .text_color(theme.ink_primary)
                                 .child(content),
                         );
@@ -3473,7 +3502,7 @@ fn render_block_slice_with_color(
                     .id(SharedString::from(table_scroll_id))
                     .debug_selector(move || table_scroll_dbg.clone())
                     .w_full()
-                    .mb(px(if is_last_block { 0.0 } else { 11.0 }))
+                    .mb(px(if is_last_block { 0.0 } else { 12.0 }))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .rounded(px(RADIUS_SM))

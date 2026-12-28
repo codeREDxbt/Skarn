@@ -18,11 +18,13 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{
-    light_accent, mix_rgba, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM,
+    lh_ui, light_accent, mix_rgba, tabular_nums, StudioTheme, ThemeVariant, CONTROL_H_LG,
+    CONTROL_H_MD, CONTROL_H_SM, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SPACE_HALF, TYPE_BADGE,
+    TYPE_COMPACT, TYPE_UI,
 };
 use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
-use crate::ui::icons::{icon, StudioIcon};
+use crate::ui::icons::{icon, StudioIcon, ICON_LG, ICON_MD, ICON_SM};
 
 // ---------------------------------------------------------------------------
 // Keybindings for reusable single-line `StudioTextInput`
@@ -115,8 +117,8 @@ impl StudioButton {
 
         let mut base = div()
             .id(id)
-            .h(px(28.0))
-            .px(px(10.0))
+            .h(px(CONTROL_H_MD))
+            .px(px(SPACE_2))
             .rounded(px(RADIUS_SM))
             .bg(if disabled { theme.surface } else { bg })
             .border_1()
@@ -125,8 +127,8 @@ impl StudioButton {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
-            .text_size(px(12.0))
+            .gap(px(SPACE_1))
+            .text_size(px(TYPE_UI))
             .font_weight(match variant {
                 ButtonVariant::Accent => FontWeight::SEMIBOLD,
                 _ => FontWeight::MEDIUM,
@@ -143,7 +145,7 @@ impl StudioButton {
         if let Some(ic) = icon_kind {
             base = base.child(icon(
                 ic,
-                13.0,
+                ICON_SM,
                 if disabled { theme.ink_disabled } else { fg },
             ));
         }
@@ -180,6 +182,13 @@ impl StudioButton {
         fg: gpui::Rgba,
         hover_bg: gpui::Rgba,
     ) -> Stateful<Div> {
+        let icon_sz = if size_px >= 32.0 {
+            ICON_LG
+        } else if size_px >= 26.0 {
+            ICON_MD
+        } else {
+            ICON_SM
+        };
         div()
             .id(id)
             .w(px(size_px))
@@ -191,7 +200,48 @@ impl StudioButton {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .child(icon(icon_kind, (size_px - 10.0).clamp(11.0, 16.0), fg))
+            .child(icon(icon_kind, icon_sz, fg))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StudioEyebrow & StudioKeycap (T6)
+// ---------------------------------------------------------------------------
+
+/// Shared uppercase section eyebrow (`FONT_UI` `10px` `SEMIBOLD`).
+pub struct StudioEyebrow;
+
+impl StudioEyebrow {
+    pub fn render(theme: StudioTheme, label: &str) -> Div {
+        div()
+            .font_family(FONT_UI)
+            .text_size(px(TYPE_BADGE))
+            .line_height(lh_ui(TYPE_BADGE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.ink_muted)
+            .child(label.to_ascii_uppercase())
+    }
+}
+
+/// Shared monospace keyboard-shortcut keycap (`FONT_MONO` `10px` `tabular-nums`).
+pub struct StudioKeycap;
+
+impl StudioKeycap {
+    pub fn render(theme: StudioTheme, label: impl Into<SharedString>) -> Div {
+        div()
+            .flex_shrink_0()
+            .px(px(SPACE_1))
+            .py(px(SPACE_HALF))
+            .rounded(px(RADIUS_1))
+            .bg(theme.elevated)
+            .border_1()
+            .border_color(theme.grid_minor)
+            .font_family(FONT_MONO)
+            .font_features(tabular_nums())
+            .text_size(px(TYPE_BADGE))
+            .line_height(lh_ui(TYPE_BADGE))
+            .text_color(theme.ink_muted)
+            .child(label.into())
     }
 }
 
@@ -291,8 +341,119 @@ impl StudioCallout {
             CalloutTone::Error => (theme.err, theme.err_well, StudioIcon::Error),
         };
         let headline: SharedString = headline.into();
+        let stack_action = detail.is_some();
         #[cfg(test)]
         let probe_idx = alloc_row_probe(format!("callout:{headline}"));
+
+        let text_col = {
+            let col = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_HALF))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(TYPE_UI))
+                        .line_height(lh_ui(TYPE_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_bright)
+                        .child(headline),
+                )
+                .when_some(detail, |col, text| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_UI))
+                            .line_height(lh_ui(TYPE_UI))
+                            .text_color(theme.ink_secondary)
+                            .child(text),
+                    )
+                });
+            #[cfg(test)]
+            let col = if let Some(idx) = probe_idx {
+                col.child(record_row_probe(idx, |e, b| e.text_col = Some(b)))
+            } else {
+                col
+            };
+            col
+        };
+
+        let header_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .h(lh_ui(TYPE_UI))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(icon(icon_kind, ICON_MD, stripe)),
+            )
+            .child(text_col);
+
+        let body = if stack_action {
+            // Stack action cleanly below prose aligned with the text column so narrow
+            // sidebars/panes never starve paragraphs into a ~50px vertical sliver.
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(header_row)
+                .when_some(action, |col, act| {
+                    let act_wrap = div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(ICON_MD + SPACE_2))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .child(act);
+                    #[cfg(test)]
+                    let act_wrap = if let Some(idx) = probe_idx {
+                        act_wrap.child(record_row_probe(idx, |e, b| e.action = Some(b)))
+                    } else {
+                        act_wrap
+                    };
+                    col.child(act_wrap)
+                })
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_3))
+                .child(header_row.flex_1().min_w(px(140.0)))
+                .when_some(action, |row, act| {
+                    let act_wrap = div().relative().flex_shrink_0().child(act);
+                    #[cfg(test)]
+                    let act_wrap = if let Some(idx) = probe_idx {
+                        act_wrap.child(record_row_probe(idx, |e, b| e.action = Some(b)))
+                    } else {
+                        act_wrap
+                    };
+                    row.child(act_wrap)
+                })
+        };
 
         let card = div()
             .relative()
@@ -304,85 +465,11 @@ impl StudioCallout {
             .border_1()
             .border_color(theme.grid_minor)
             .overflow_hidden()
-            .pl(px(14.0))
-            .pr(px(14.0))
-            .py(px(10.0))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.0))
-                    .bg(stripe),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h(px(18.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(icon(icon_kind, 14.0, stripe)),
-                    )
-                    .child({
-                        let text_col = div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink_bright)
-                                    .child(headline),
-                            )
-                            .when_some(detail, |col, text| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(12.0))
-                                        .text_color(theme.ink_secondary)
-                                        .child(text),
-                                )
-                            });
-                        #[cfg(test)]
-                        let text_col = if let Some(idx) = probe_idx {
-                            text_col.child(record_row_probe(idx, |e, b| e.text_col = Some(b)))
-                        } else {
-                            text_col
-                        };
-                        text_col
-                    }),
-            )
-            .when_some(action, |row, act| {
-                let act_wrap = div().relative().flex_shrink_0().child(act);
-                #[cfg(test)]
-                let act_wrap = if let Some(idx) = probe_idx {
-                    act_wrap.child(record_row_probe(idx, |e, b| e.action = Some(b)))
-                } else {
-                    act_wrap
-                };
-                row.child(act_wrap)
-            });
+            .flex_row()
+            .items_stretch()
+            .child(div().w(px(SIDEBAR_ACCENT_PX)).flex_shrink_0().bg(stripe))
+            .child(body);
 
         #[cfg(test)]
         let card = if let Some(idx) = probe_idx {
@@ -424,37 +511,38 @@ impl StudioToggleRow {
             .min_w_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .p(px(12.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_SM))
             .bg(theme.elevated)
             .border_1()
             .border_color(border_color)
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(SPACE_3))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(160.0))
                     .overflow_hidden()
                     .flex()
                     .items_start()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
-                            .h(px(18.0))
+                            .h(lh_ui(TYPE_COMPACT))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .child(icon(icon_kind, 15.0, icon_color)),
+                            .child(icon(icon_kind, ICON_MD, icon_color)),
                     )
                     .child({
                         let text_col = div()
                             .relative()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_HALF))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
@@ -462,7 +550,8 @@ impl StudioToggleRow {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TYPE_COMPACT))
+                                    .line_height(lh_ui(TYPE_COMPACT))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.ink_bright)
                                     .child(title),
@@ -471,7 +560,8 @@ impl StudioToggleRow {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_UI))
+                                    .line_height(lh_ui(TYPE_UI))
                                     .text_color(theme.ink_secondary)
                                     .child(description.into()),
                             );
@@ -969,12 +1059,15 @@ impl StudioEmptyState {
     ) -> Div {
         div()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
-            .px(px(24.0))
+            .gap(px(SPACE_2))
+            .px(px(SPACE_6))
             .child(
                 div()
                     .w(px(36.0))
@@ -986,7 +1079,7 @@ impl StudioEmptyState {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(icon_kind, 18.0, theme.ink_muted)),
+                    .child(icon(icon_kind, ICON_LG, theme.ink_muted)),
             )
             .child(
                 div()
@@ -996,13 +1089,14 @@ impl StudioEmptyState {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
-                            .max_w_full()
+                            .w_full()
                             .min_w_0()
                             .text_center()
-                            .text_size(px(13.5))
+                            .text_size(px(TYPE_COMPACT))
+                            .line_height(lh_ui(TYPE_COMPACT))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.ink_primary)
                             .child(title.into()),
@@ -1013,12 +1107,15 @@ impl StudioEmptyState {
                             .w_full()
                             .min_w_0()
                             .text_center()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
+                            .line_height(lh_ui(TYPE_UI))
                             .text_color(theme.ink_muted)
                             .child(subtitle.into()),
                     ),
             )
-            .when_some(action, |col, act| col.child(div().pt(px(4.0)).child(act)))
+            .when_some(action, |col, act| {
+                col.child(div().pt(px(SPACE_1)).child(act))
+            })
     }
 }
 
@@ -1052,7 +1149,7 @@ impl StudioModal {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(24.0))
+                .p(px(SPACE_6))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, on_backdrop_click)
@@ -1109,6 +1206,28 @@ impl StudioPopover {
         !reduce_motion
     }
 
+    /// Shared matte floating popover container: single surface (`surface_floating`),
+    /// single hairline border (`grid_major`), single radius (`RADIUS_MD`), single padding
+    /// (`SPACE_1` default; callers may override via `.p(px(SPACE_2))`), zero ad-hoc drop shadows.
+    pub fn panel(id: impl Into<SharedString>, theme: StudioTheme, width_px: f32) -> Stateful<Div> {
+        let id_str: SharedString = id.into();
+        div()
+            .id(id_str)
+            .relative()
+            .w(px(width_px))
+            .max_w_full()
+            .p(px(SPACE_1))
+            .rounded(px(RADIUS_MD))
+            .bg(theme.surface_floating)
+            .border_1()
+            .border_color(theme.grid_major)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_HALF))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+    }
+
     pub fn render(
         id: impl Into<SharedString>,
         theme: StudioTheme,
@@ -1118,21 +1237,7 @@ impl StudioPopover {
         body: AnyElement,
     ) -> AnyElement {
         let id_str: SharedString = id.into();
-        let panel = div()
-            .id(id_str.clone())
-            .relative()
-            .w(px(width_px))
-            .p(px(4.0))
-            .rounded(px(RADIUS_MD))
-            .bg(theme.surface_floating)
-            .border_1()
-            .border_color(theme.grid_major)
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(body);
+        let panel = Self::panel(id_str.clone(), theme, width_px).child(body);
 
         let animated_panel = if Self::should_animate(reduce_motion) {
             let anim_id = SharedString::from(format!("{id_str}-enter"));
@@ -1141,7 +1246,7 @@ impl StudioPopover {
                     anim_id,
                     Animation::new(Duration::from_millis(110))
                         .with_easing(crate::ui::motion::ease_out_cubic),
-                    |el, delta| el.opacity(delta).top(px(4.0 * (1.0 - delta))),
+                    |el, delta| el.opacity(delta).top(px(SPACE_1 * (1.0 - delta))),
                 )
                 .into_any_element()
         } else {
@@ -1151,7 +1256,7 @@ impl StudioPopover {
         deferred(
             anchored()
                 .anchor(anchor)
-                .snap_to_window_with_margin(px(8.0))
+                .snap_to_window_with_margin(px(SPACE_2))
                 .child(animated_panel),
         )
         .priority(20)
@@ -1231,22 +1336,9 @@ impl StudioPopover {
                             anchored()
                                 .anchor(anchor)
                                 .offset(point(px(0.0), px(offset_y_px)))
-                                .snap_to_window_with_margin(px(8.0))
+                                .snap_to_window_with_margin(px(SPACE_2))
                                 .child({
-                                    let panel = div()
-                                        .id(popover_id.clone())
-                                        .relative()
-                                        .w(px(width_px))
-                                        .p(px(4.0))
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(theme.surface_floating)
-                                        .border_1()
-                                        .border_color(theme.grid_major)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .occlude()
-                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    let panel = Self::panel(popover_id.clone(), theme, width_px)
                                         .child(wrapped_body);
                                     if Self::should_animate(reduce_motion) {
                                         panel
@@ -1255,7 +1347,8 @@ impl StudioPopover {
                                                 Animation::new(Duration::from_millis(110))
                                                     .with_easing(crate::ui::motion::ease_out_cubic),
                                                 |el, delta| {
-                                                    el.opacity(delta).top(px(4.0 * (1.0 - delta)))
+                                                    el.opacity(delta)
+                                                        .top(px(SPACE_1 * (1.0 - delta)))
                                                 },
                                             )
                                             .into_any_element()
@@ -2172,7 +2265,11 @@ impl Render for StudioTextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let is_focused = self.focus_handle.is_focused(window);
-        let height = if self.compact { px(26.0) } else { px(32.0) };
+        let height = if self.compact {
+            px(CONTROL_H_SM)
+        } else {
+            px(CONTROL_H_LG)
+        };
 
         let menu_el = self.context_menu.clone();
 
@@ -2203,7 +2300,7 @@ impl Render for StudioTextInput {
             .w_full()
             .min_w_0()
             .h(height)
-            .px(px(8.0))
+            .px(px(SPACE_2))
             .rounded(px(if self.compact { RADIUS_2 } else { RADIUS_SM }))
             .bg(t.well)
             .border_1()
@@ -2212,8 +2309,8 @@ impl Render for StudioTextInput {
             .items_center()
             .overflow_hidden()
             .when(self.monospace, |el| el.font_family(FONT_MONO))
-            .text_size(px(if self.compact { 12.0 } else { 12.5 }))
-            .line_height(px(18.0))
+            .text_size(px(if self.compact { TYPE_UI } else { TYPE_COMPACT }))
+            .line_height(lh_ui(if self.compact { TYPE_UI } else { TYPE_COMPACT }))
             .child(
                 div()
                     .w_full()
@@ -2473,6 +2570,157 @@ mod tests {
             true,
             false,
         ));
+    }
+
+    #[gpui::test]
+    async fn studio_callout_and_toggle_row_never_collapse_or_clip_at_narrow_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let viewport = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(520.0), px(1600.0)),
+        };
+        let widths = [240.0_f32, 260.0, 280.0, 320.0, 360.0];
+        let window = cx
+            .update(move |cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(viewport)),
+                        ..Default::default()
+                    },
+                    move |_, cx| cx.new(move |_| NarrowPrimitivesHarness { widths }),
+                )
+            })
+            .await
+            .expect("open narrow primitives harness window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        begin_row_bounds_capture();
+        vcx.draw(point(px(0.0), px(0.0)), viewport.size, |_, _| div());
+        let rows = take_row_bounds_capture();
+        assert_eq!(
+            rows.len(),
+            widths.len() * 2,
+            "expected StudioCallout + StudioToggleRow measurements for every width"
+        );
+
+        let eps = 0.5_f32;
+        for (i, w) in widths.iter().copied().enumerate() {
+            let callout = &rows[i * 2];
+            let card = callout.card.expect("callout card bounds");
+            let text_col = callout.text_col.expect("callout text_col bounds");
+            let action = callout.action.expect("callout action bounds");
+            assert!(
+                f32::from(card.size.width) <= w + eps,
+                "callout@{w}: card width {:?} overflowed container",
+                card.size.width
+            );
+            assert!(
+                f32::from(text_col.size.width) >= w - 72.0,
+                "callout@{w}: text column crushed to {:?} (expected readable width >= {})",
+                text_col.size.width,
+                w - 72.0
+            );
+            assert!(
+                f32::from(action.top()) >= f32::from(text_col.bottom()) - 1.0,
+                "callout@{w}: expected action {:?} stacked below text_col {:?}",
+                action,
+                text_col
+            );
+            assert!(
+                f32::from(card.bottom()) >= f32::from(action.bottom()) - eps
+                    && f32::from(card.bottom()) >= f32::from(text_col.bottom()) - eps,
+                "callout@{w}: vertical clip detected (card={card:?}, text={text_col:?}, action={action:?})"
+            );
+
+            let toggle = &rows[i * 2 + 1];
+            let tcard = toggle.card.expect("toggle card bounds");
+            let ttext = toggle.text_col.expect("toggle text_col bounds");
+            let tact = toggle.action.expect("toggle action bounds");
+            assert!(
+                f32::from(tcard.size.width) <= w + eps,
+                "toggle@{w}: card width {:?} overflowed container",
+                tcard.size.width
+            );
+            assert!(
+                f32::from(ttext.size.width) >= 136.0,
+                "toggle@{w}: text column crushed to {:?}",
+                ttext.size.width
+            );
+            let horiz_clear = f32::from(ttext.right()) <= f32::from(tact.left()) + eps;
+            let vert_clear = f32::from(ttext.bottom()) <= f32::from(tact.top()) + eps;
+            assert!(
+                horiz_clear || vert_clear,
+                "toggle@{w}: text_col {ttext:?} overlapped action {tact:?}"
+            );
+            assert!(
+                f32::from(tcard.bottom()) >= f32::from(tact.bottom()) - eps
+                    && f32::from(tcard.bottom()) >= f32::from(ttext.bottom()) - eps,
+                "toggle@{w}: vertical clip detected (card={tcard:?}, text={ttext:?}, action={tact:?})"
+            );
+        }
+    }
+
+    struct NarrowPrimitivesHarness {
+        widths: [f32; 5],
+    }
+
+    impl Render for NarrowPrimitivesHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let t = StudioTheme::basalt_dark();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .children(self.widths.into_iter().map(|w| {
+                    let wi = w as u32;
+                    div()
+                        .w(px(w))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_1))
+                        .child(StudioCallout::render(
+                            t,
+                            CalloutTone::Info,
+                            "No project open — open a folder to edit files",
+                            Some(
+                                "Scratch mode stays active for chat, web research, and planning."
+                                    .into(),
+                            ),
+                            Some(
+                                StudioButton::new(
+                                    SharedString::from(format!("narrow-open-{wi}")),
+                                    "Open Folder…",
+                                    t,
+                                    ButtonVariant::Hairline,
+                                    Some(StudioIcon::Folder),
+                                    false,
+                                )
+                                .into_any_element(),
+                            ),
+                        ))
+                        .child(StudioToggleRow::render(
+                            t,
+                            StudioIcon::Shield,
+                            t.pyrite,
+                            t.grid_minor,
+                            "Check automatically on startup",
+                            "Notify when a newer version is published on GitHub Releases.",
+                            StudioButton::new(
+                                SharedString::from(format!("narrow-toggle-{wi}")),
+                                "Enabled",
+                                t,
+                                ButtonVariant::Accent,
+                                None,
+                                false,
+                            )
+                            .into_any_element(),
+                        ))
+                }))
+        }
     }
 
     type MonolithBoundRecord = (String, Bounds<Pixels>, f32);

@@ -9,12 +9,13 @@ use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedStrin
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
 use crate::theme::{
     mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2,
-    RADIUS_PILL, RADIUS_SM,
+    RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
+    SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::{
     brand_for_provider, icon, render_brand_icon, spinner_icon, ButtonVariant, CalloutTone,
-    StudioButton, StudioCallout, StudioIcon, StudioModal, StudioTextInput, StudioToggleRow,
-    BRAND_MD,
+    StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal, StudioTextInput,
+    StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM,
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
@@ -241,13 +242,12 @@ impl SettingsModalView {
         let selected = tab == active;
         div()
             .id(SharedString::from(format!("settings-tab-{label}")))
+            .relative()
             .h(px(30.0))
-            .px(px(10.0))
-            .rounded(px(RADIUS_SM))
-            .bg(if selected { t.elevated } else { t.surface })
-            .border_l_2()
-            .border_color(if selected {
-                t.pyrite
+            .px(px(SPACE_3))
+            .rounded_r(px(RADIUS_SM))
+            .bg(if selected {
+                t.elevated
             } else {
                 t.surface.alpha(0.0)
             })
@@ -255,8 +255,8 @@ impl SettingsModalView {
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .text_size(px(12.5))
+            .gap(px(SPACE_2))
+            .text_size(px(TYPE_UI))
             .font_weight(if selected {
                 FontWeight::SEMIBOLD
             } else {
@@ -270,9 +270,20 @@ impl SettingsModalView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.bridge.update(cx, |b, cx| b.set_settings_tab(tab, cx));
             }))
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(SIDEBAR_ACCENT_PX))
+                        .bg(t.pyrite),
+                )
+            })
             .child(icon(
                 ic,
-                13.5,
+                ICON_MD,
                 if selected { t.pyrite } else { t.ink_muted },
             ))
             .child(label)
@@ -316,7 +327,7 @@ impl SettingsModalView {
             .min_w_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .p(px(12.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_SM))
             .bg(t.elevated)
             .border_1()
@@ -325,12 +336,12 @@ impl SettingsModalView {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(SPACE_3))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .min_w(px(180.0))
                     .flex_1()
                     .overflow_hidden()
@@ -341,11 +352,11 @@ impl SettingsModalView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TYPE_COMPACT))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child("Active provider connection"),
@@ -353,12 +364,12 @@ impl SettingsModalView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_PILL))
                                     .bg(badge_bg)
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(badge_fg)
                                     .child(badge_label),
                             ),
@@ -368,7 +379,7 @@ impl SettingsModalView {
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(TYPE_META))
                             .text_color(t.ink_muted)
                             .child(status_detail),
                     ),
@@ -401,12 +412,12 @@ impl SettingsModalView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(10.5))
+                    .text_size(px(TYPE_BADGE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_muted)
                     .child("PROVIDER PRESETS"),
@@ -417,18 +428,17 @@ impl SettingsModalView {
                     .min_w_0()
                     .flex()
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .children(PROVIDER_PRESETS.iter().map(|preset| {
                         let selected = self.selected_preset == Some(preset.id);
                         let card = div()
                             .id(SharedString::from(format!("preset-{}", preset.id)))
                             .relative()
-                            .w(px(174.0))
+                            .flex_1()
+                            .min_w(px(160.0))
                             .max_w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
                             .overflow_hidden()
-                            .p(px(10.0))
+                            .p(px(SPACE_3))
                             .rounded(px(RADIUS_SM))
                             .bg(if selected {
                                 t.surface_active
@@ -441,7 +451,7 @@ impl SettingsModalView {
                             .cursor_pointer()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_HALF))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apply_preset(preset, cx);
                             }))
@@ -452,14 +462,14 @@ impl SettingsModalView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .min_w_0()
                                             .flex_1()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .child(render_brand_icon(
                                                 brand_for_provider(preset.id),
                                                 BRAND_MD,
@@ -470,7 +480,7 @@ impl SettingsModalView {
                                                     .min_w_0()
                                                     .flex_1()
                                                     .truncate()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(TYPE_UI))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.ink_bright)
                                                     .child(preset.label),
@@ -478,10 +488,10 @@ impl SettingsModalView {
                                     )
                                     .when(!preset.needs_key, |row| {
                                         row.child(
-                                            mono_label(9.5, t.ok)
+                                            mono_label(TYPE_BADGE, t.ok)
                                                 .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
+                                                .px(px(SPACE_1))
+                                                .py(px(SPACE_HALF))
                                                 .rounded(px(RADIUS_2))
                                                 .bg(t.ok_well)
                                                 .child("LOCAL"),
@@ -493,7 +503,7 @@ impl SettingsModalView {
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_muted)
                                     .child(preset.detail),
                             );
@@ -525,19 +535,19 @@ impl SettingsModalView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_3))
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(TYPE_META))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_secondary)
                             .child("Base URL"),
@@ -556,7 +566,7 @@ impl SettingsModalView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
                             .w_full()
@@ -564,12 +574,12 @@ impl SettingsModalView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_secondary)
                                     .child("API Key (stored in OS keyring)"),
@@ -579,7 +589,7 @@ impl SettingsModalView {
                                     .id("settings-toggle-reveal-key")
                                     .flex_shrink_0()
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_muted)
                                     .hover(|s| s.text_color(t.ink_bright))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -609,18 +619,18 @@ impl SettingsModalView {
                     .flex_wrap()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child({
                         let icon_el = if is_connecting {
                             spinner_icon(
                                 "settings-test-connect-spinner",
-                                13.0,
+                                ICON_MD,
                                 t.ink_disabled,
                                 true,
                                 cx.reduce_motion(),
                             )
                         } else {
-                            icon(StudioIcon::Check, 13.0, t.pyrite_ink).into_any_element()
+                            icon(StudioIcon::Check, ICON_MD, t.pyrite_ink).into_any_element()
                         };
                         StudioButton::new_with_icon_element(
                             "settings-test-connect-btn",
@@ -650,7 +660,34 @@ impl SettingsModalView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SPACE_4))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Providers & Models"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(TYPE_UI))
+                            .text_color(t.ink_secondary)
+                            .child(SETTINGS_PROVIDERS_KEY_NOTE),
+                    ),
+            )
             // Connection status header card
             .child(status_card)
             // Provider preset grid (neutral cards — zero preselection bias)
@@ -685,15 +722,15 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .pt(px(4.0))
+                    .gap(px(SPACE_2))
+                    .pt(px(SPACE_1))
                     .border_t_1()
                     .border_color(t.grid_minor)
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("DEFAULT MODEL"),
@@ -704,7 +741,7 @@ impl SettingsModalView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_HALF))
                             .children(models.into_iter().take(12).map(|m| {
                                 let is_active = active_model_id.as_deref() == Some(m.id.as_str());
                                 let model_id = m.id.clone();
@@ -715,7 +752,7 @@ impl SettingsModalView {
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .h(px(28.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if is_active {
                                         t.surface_active
@@ -727,7 +764,7 @@ impl SettingsModalView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let chosen = model_id.clone();
                                         this.bridge.update(cx, |b, cx| {
@@ -740,7 +777,7 @@ impl SettingsModalView {
                                             .flex_1()
                                             .truncate()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if is_active {
                                                 t.ink_bright
                                             } else {
@@ -751,7 +788,7 @@ impl SettingsModalView {
                                     .when(is_active, |row| {
                                         row.child(div().flex_shrink_0().child(icon(
                                             StudioIcon::Check,
-                                            12.0,
+                                            ICON_SM,
                                             t.pyrite,
                                         )))
                                     })
@@ -960,7 +997,34 @@ impl SettingsModalView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(SPACE_5))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Appearance & Behavior"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(TYPE_UI))
+                            .text_color(t.ink_secondary)
+                            .child("Select a mineral palette and tune workspace behavior."),
+                    ),
+            )
             // Mineral theme selector
             .child(
                 div()
@@ -969,12 +1033,12 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("MINERAL THEME"),
@@ -985,7 +1049,7 @@ impl SettingsModalView {
                             .min_w_0()
                             .flex()
                             .flex_wrap()
-                            .gap(px(10.0))
+                            .gap(px(SPACE_3))
                             .children(ThemeVariant::ALL.into_iter().map(|variant| {
                                 let preview = variant.palette();
                                 let selected = variant == active_theme;
@@ -998,7 +1062,7 @@ impl SettingsModalView {
                                     .flex_1()
                                     .min_w(px(150.0))
                                     .overflow_hidden()
-                                    .p(px(10.0))
+                                    .p(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if selected {
                                         t.surface_active
@@ -1011,7 +1075,7 @@ impl SettingsModalView {
                                     .cursor_pointer()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| b.set_theme(variant, cx));
                                     }))
@@ -1026,10 +1090,10 @@ impl SettingsModalView {
                                             .bg(preview.ground)
                                             .border_1()
                                             .border_color(preview.grid_major)
-                                            .px(px(6.0))
+                                            .px(px(SPACE_2))
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_1))
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1062,12 +1126,12 @@ impl SettingsModalView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .child(
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(TYPE_UI))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.ink_bright)
                                                     .child(variant.label()),
@@ -1075,7 +1139,7 @@ impl SettingsModalView {
                                             .when(selected, |r| {
                                                 r.child(div().flex_shrink_0().child(icon(
                                                     StudioIcon::Check,
-                                                    12.0,
+                                                    ICON_SM,
                                                     t.pyrite,
                                                 )))
                                             }),
@@ -1085,7 +1149,7 @@ impl SettingsModalView {
                                             .w_full()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .text_size(px(11.0))
+                                            .text_size(px(TYPE_META))
                                             .text_color(t.ink_muted)
                                             .child(variant.subtitle()),
                                     );
@@ -1114,12 +1178,12 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("STARTUP SURFACE"),
@@ -1130,7 +1194,7 @@ impl SettingsModalView {
                             .min_w_0()
                             .flex()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .children(StartupSurface::ALL.into_iter().map(|surface| {
                                 let selected = surface == startup_surface;
                                 let card = div()
@@ -1142,7 +1206,7 @@ impl SettingsModalView {
                                     .flex_1()
                                     .min_w(px(140.0))
                                     .overflow_hidden()
-                                    .p(px(10.0))
+                                    .p(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if selected {
                                         t.surface_active
@@ -1155,7 +1219,7 @@ impl SettingsModalView {
                                     .cursor_pointer()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(SPACE_HALF))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| {
                                             b.set_startup_surface(surface, cx);
@@ -1168,12 +1232,12 @@ impl SettingsModalView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .child(
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(TYPE_UI))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if selected {
                                                         t.ink_bright
@@ -1185,7 +1249,7 @@ impl SettingsModalView {
                                             .when(selected, |r| {
                                                 r.child(div().flex_shrink_0().child(icon(
                                                     StudioIcon::Check,
-                                                    11.5,
+                                                    ICON_SM,
                                                     t.pyrite,
                                                 )))
                                             }),
@@ -1195,7 +1259,7 @@ impl SettingsModalView {
                                             .w_full()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .text_size(px(10.5))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(t.ink_muted)
                                             .child(surface.subtitle()),
                                     );
@@ -1220,12 +1284,12 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("DEFAULT TRANSCRIPT VIEW MODE"),
@@ -1236,7 +1300,7 @@ impl SettingsModalView {
                             .min_w_0()
                             .flex()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .children(TranscriptViewMode::ALL.into_iter().map(|mode| {
                                 let selected = mode == default_view_mode;
                                 let pill = div()
@@ -1247,7 +1311,7 @@ impl SettingsModalView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .h(px(30.0))
-                                    .px(px(12.0))
+                                    .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if selected {
                                         t.surface_active
@@ -1260,7 +1324,7 @@ impl SettingsModalView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -1319,24 +1383,24 @@ impl SettingsModalView {
             .min_w_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .p(px(12.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_SM))
             .bg(t.elevated)
             .border_1()
             .border_color(t.grid_minor)
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(SPACE_1))
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(TYPE_BADGE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_muted)
                     .child("ACTIVE FOLDER"),
             )
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(TYPE_COMPACT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.ink_bright)
                     .child(project_name),
@@ -1345,7 +1409,7 @@ impl SettingsModalView {
                 div()
                     .truncate()
                     .font_family(FONT_MONO)
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .text_color(t.ink_muted)
                     .child(project_path),
             );
@@ -1412,7 +1476,7 @@ impl SettingsModalView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SPACE_4))
             .child(
                 div()
                     .w_full()
@@ -1420,12 +1484,12 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(15.0))
+                            .text_size(px(TYPE_HEADING))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_bright)
                             .child("Project / Workspace"),
@@ -1435,7 +1499,7 @@ impl SettingsModalView {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .text_color(t.ink_secondary)
                             .child(
                                 "Mutating tools still ask for approval until you trust a folder.",
@@ -1567,7 +1631,7 @@ impl SettingsModalView {
             .min_w_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .p(px(12.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_SM))
             .bg(t.elevated)
             .border_1()
@@ -1576,7 +1640,7 @@ impl SettingsModalView {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(SPACE_3))
             .child(
                 div()
                     .flex_1()
@@ -1584,18 +1648,18 @@ impl SettingsModalView {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("CURRENT VERSION"),
                     )
                     .child(
-                        mono_label(14.0, t.ink_bright)
+                        mono_label(TYPE_BODY, t.ink_bright)
                             .w_full()
                             .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1607,7 +1671,7 @@ impl SettingsModalView {
                             .min_w_0()
                             .truncate()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(REPOSITORY_URL),
                     ),
@@ -1620,7 +1684,7 @@ impl SettingsModalView {
                     .flex_wrap()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .when(restart_ready, |row| {
                         row.child(
                             StudioButton::new(
@@ -1795,7 +1859,7 @@ impl SettingsModalView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(SPACE_4))
             .child(
                 div()
                     .w_full()
@@ -1803,12 +1867,12 @@ impl SettingsModalView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(15.0))
+                            .text_size(px(TYPE_HEADING))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_bright)
                             .child("Updates"),
@@ -1818,7 +1882,7 @@ impl SettingsModalView {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .text_color(t.ink_secondary)
                             .child(UPDATES_SUBTITLE),
                     ),
@@ -1848,7 +1912,7 @@ impl SettingsModalView {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_1))
                         .child(
                             div()
                                 .w_full()
@@ -1858,7 +1922,7 @@ impl SettingsModalView {
                                 .overflow_hidden()
                                 .child(div().w(gpui::relative(pct)).h_full().bg(t.info)),
                         )
-                        .child(mono_metric(11.0, t.ink_muted).child(if total > 0 {
+                        .child(mono_metric(TYPE_META, t.ink_muted).child(if total > 0 {
                             format!("{:.0}% · {downloaded} / {total} bytes", pct * 100.0)
                         } else {
                             format!("{downloaded} bytes")
@@ -1905,9 +1969,7 @@ impl Render for SettingsModalView {
             .overflow_x_hidden()
             .track_scroll(&self.content_scroll)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .pl(px(20.0))
-            .pr(px(24.0))
-            .py(px(20.0))
+            .p(px(SPACE_5))
             .child(tab_content);
         #[cfg(test)]
         let content_viewport = content_viewport
@@ -1927,10 +1989,10 @@ impl Render for SettingsModalView {
             .bg(t.surface)
             .border_r_1()
             .border_color(t.grid_major)
-            .p(px(10.0))
+            .p(px(SPACE_3))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(SPACE_1))
             .child(self.render_tab_btn(
                 SettingsTab::Providers,
                 active_tab,
@@ -1984,7 +2046,7 @@ impl Render for SettingsModalView {
                     .flex_shrink_0()
                     .w_full()
                     .min_w_0()
-                    .px(px(16.0))
+                    .px(px(SPACE_4))
                     .bg(t.surface)
                     .border_b_1()
                     .border_color(t.grid_major)
@@ -1995,28 +2057,16 @@ impl Render for SettingsModalView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(icon(StudioIcon::Settings, 15.0, t.pyrite))
+                            .gap(px(SPACE_2))
+                            .child(icon(StudioIcon::Settings, ICON_MD, t.pyrite))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child("Settings"),
                             )
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(RADIUS_2))
-                                    .bg(t.elevated)
-                                    .border_1()
-                                    .border_color(t.grid_minor)
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(t.ink_muted)
-                                    .child("Ctrl+,"),
-                            ),
+                            .child(StudioKeycap::render(t, "Ctrl+,")),
                     )
                     .child(
                         StudioButton::icon_only(
@@ -2242,8 +2292,10 @@ mod tests {
                 row.label
             );
             if let Some(action) = row.action {
+                let horiz_clear = f32::from(text_col.right()) <= f32::from(action.left()) + eps;
+                let vert_clear = f32::from(text_col.bottom()) <= f32::from(action.top()) + eps;
                 assert!(
-                    f32::from(text_col.right()) <= f32::from(action.left()) + eps,
+                    horiz_clear || vert_clear,
                     "[{label}] row `{}` text_col {text_col:?} overlapped action {action:?}",
                     row.label
                 );

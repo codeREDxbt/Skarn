@@ -9,6 +9,7 @@
   - Step 4: `--surface-3` (tactile keycaps, chips, segmented thumbs)
   - Step 5: `--surface-floating` (CommandPalette, SettingsDialog, ConnectModal, trace popovers)
 - **Architectural Gridlines:** `--grid-major` (`--ink-hi` alias), `--grid-minor` (`--ink-rule` alias), `--grid-intersect`. Assign single-sided seams per owning shell cell to avoid `2px` doubling at 125%/150% Windows DPI.
+- **Concentric Radius Tiers (T3 Option B):** `RADIUS_0 = 0px`, `RADIUS_1 = 2px` (keycaps, tight micro-badges), `RADIUS_2 = 4px` (inner segments, chips), `RADIUS_SM = 6px` (buttons, rows, callouts, inputs), `RADIUS_MD = 10px` (popovers, cards, bubbles), `RADIUS_LG = 14px` (modals), `RADIUS_PILL = 999px` (status dots, circular gauges). Zero raw numeric `rounded(px(...))` bypasses.
 
 ## Status Bar Policy: Live or Absent
 - Every displayed item must react to real state changes.

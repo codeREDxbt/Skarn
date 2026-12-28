@@ -18,9 +18,11 @@ use skarn_protocol::{ApprovalNeededDto, DecisionPromptDto, QuestionPromptOptionD
 
 use crate::runtime_bridge::{AnsweredQuestionReceipt, RuntimeBridge};
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    lh_prose, lh_ui, tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_COMPACT, TYPE_META,
+    TYPE_UI,
 };
-use crate::ui::{icon, StudioIcon, StudioTextInput};
+use crate::ui::{icon, StudioIcon, StudioTextInput, ICON_MD, ICON_SM, ICON_XS};
 
 /// Infer multi-select intent cleanly from the prompt text when the wire schema
 /// does not carry an explicit boolean flag.
@@ -332,14 +334,14 @@ impl Render for QuestionCardView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .w_full()
-            .p(px(14.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_MD))
             .bg(t.elevated)
             .border_1()
             .border_color(t.pyrite.alpha(0.75))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(SPACE_3))
             // Header: monochrome question icon + headline + step counter
             .child(
                 div()
@@ -347,19 +349,19 @@ impl Render for QuestionCardView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
-                            .child(icon(StudioIcon::Question, 14.5, t.pyrite))
+                            .child(icon(StudioIcon::Question, ICON_MD, t.pyrite))
                             .child(
                                 div()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child(self.header.clone()),
@@ -367,14 +369,14 @@ impl Render for QuestionCardView {
                             .when(is_multi, |row| {
                                 row.child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.5))
+                                        .px(px(SPACE_1))
+                                        .py(px(SPACE_HALF))
                                         .rounded(px(RADIUS_2))
                                         .bg(t.surface)
                                         .border_1()
                                         .border_color(t.grid_minor)
                                         .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child("MULTI-SELECT"),
                                 )
@@ -384,20 +386,20 @@ impl Render for QuestionCardView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .flex_shrink_0()
                             .when(show_step, |row| {
                                 row.child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
+                                        .px(px(SPACE_2))
+                                        .py(px(SPACE_HALF))
                                         .rounded(px(RADIUS_PILL))
                                         .bg(t.tint_accent)
                                         .border_1()
                                         .border_color(t.pyrite.alpha(0.45))
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.pyrite)
                                         .child(format!(
@@ -410,7 +412,7 @@ impl Render for QuestionCardView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_muted)
                                     .child("Needs answer"),
                             ),
@@ -419,14 +421,14 @@ impl Render for QuestionCardView {
             // Question body
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .line_height(px(19.5))
+                    .text_size(px(TYPE_COMPACT))
+                    .line_height(lh_prose(TYPE_COMPACT))
                     .text_color(t.ink_primary)
                     .child(self.prompt_text.clone()),
             )
             // Structured choice rows (single-select or multi-select with 1.–9. shortcuts)
             .when(has_options, |el| {
-                el.child(div().flex().flex_col().gap(px(6.0)).children(
+                el.child(div().flex().flex_col().gap(px(SPACE_2)).children(
                     self.options.iter().enumerate().map(|(idx, opt)| {
                         let is_selected = self.selected_indices.contains(&idx);
                         let shortcut_label = if idx < 9 {
@@ -438,12 +440,16 @@ impl Render for QuestionCardView {
                         div()
                             .id(SharedString::from(btn_id))
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
+                            .px(px(SPACE_3))
+                            .py(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .bg(if is_selected { t.tint_accent } else { t.well })
                             .border_1()
-                            .border_color(if is_selected { t.pyrite } else { t.grid_minor })
+                            .border_color(if is_selected {
+                                t.pyrite
+                            } else {
+                                t.well.alpha(0.0)
+                            })
                             .hover(|s| {
                                 s.bg(if is_selected {
                                     t.tint_accent
@@ -455,18 +461,18 @@ impl Render for QuestionCardView {
                             .cursor_pointer()
                             .flex()
                             .items_start()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_option_index(idx, cx);
                             }))
                             // Selection glyph (radio circle or checkbox square)
                             .child(
                                 div()
-                                    .mt(px(2.0))
+                                    .mt(px(SPACE_HALF))
                                     .w(px(14.0))
                                     .h(px(14.0))
                                     .flex_shrink_0()
-                                    .rounded(px(if is_multi { RADIUS_2 } else { 7.0 }))
+                                    .rounded(px(if is_multi { RADIUS_2 } else { RADIUS_PILL }))
                                     .bg(if is_selected { t.pyrite } else { t.surface })
                                     .border_1()
                                     .border_color(if is_selected { t.pyrite } else { t.grid_major })
@@ -474,17 +480,21 @@ impl Render for QuestionCardView {
                                     .items_center()
                                     .justify_center()
                                     .when(is_selected, |indicator| {
-                                        indicator.child(icon(StudioIcon::Check, 9.5, t.pyrite_ink))
+                                        indicator.child(icon(
+                                            StudioIcon::Check,
+                                            ICON_XS,
+                                            t.pyrite_ink,
+                                        ))
                                     }),
                             )
                             // Numeric shortcut hint (`1.` – `9.`)
                             .when(!shortcut_label.is_empty(), |row| {
                                 row.child(
                                     div()
-                                        .mt(px(1.0))
+                                        .mt(px(SPACE_HALF))
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .text_color(if is_selected {
                                             t.pyrite
                                         } else {
@@ -500,10 +510,10 @@ impl Render for QuestionCardView {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(SPACE_HALF))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(px(TYPE_UI))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if is_selected {
                                                 t.ink_bright
@@ -515,8 +525,8 @@ impl Render for QuestionCardView {
                                     .when_some(opt.description.clone(), |inner, desc| {
                                         inner.child(
                                             div()
-                                                .text_size(px(11.5))
-                                                .line_height(px(16.0))
+                                                .text_size(px(TYPE_UI))
+                                                .line_height(lh_ui(TYPE_UI))
                                                 .text_color(t.ink_secondary)
                                                 .child(desc),
                                         )
@@ -531,12 +541,12 @@ impl Render for QuestionCardView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_1))
                         .when(has_options, |col| {
                             col.child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_muted)
                                     .child("Other / custom answer"),
                             )
@@ -548,15 +558,15 @@ impl Render for QuestionCardView {
             .child(
                 div()
                     .w_full()
-                    .pt(px(2.0))
+                    .pt(px(SPACE_HALF))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(if has_options {
                                 "1–9 select · Enter submit · Esc skip"
@@ -568,12 +578,12 @@ impl Render for QuestionCardView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("question-skip-{qid}")))
                                     .h(px(28.0))
-                                    .px(px(10.0))
+                                    .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(t.surface)
                                     .border_1()
@@ -582,7 +592,7 @@ impl Render for QuestionCardView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -594,7 +604,7 @@ impl Render for QuestionCardView {
                                 div()
                                     .id(SharedString::from(format!("question-submit-{qid}")))
                                     .h(px(28.0))
-                                    .px(px(12.0))
+                                    .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if can_submit { t.pyrite } else { t.surface_3 })
                                     .border_1()
@@ -604,8 +614,8 @@ impl Render for QuestionCardView {
                                     })
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
+                                    .gap(px(SPACE_1))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if can_submit {
                                         t.pyrite_ink
@@ -635,26 +645,26 @@ pub fn render_answered_receipt(receipt: &AnsweredQuestionReceipt, t: StudioTheme
             receipt.question_id
         )))
         .w_full()
-        .px(px(12.0))
-        .py(px(8.0))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
         .rounded(px(RADIUS_SM))
         .bg(t.well)
         .border_1()
         .border_color(t.grid_minor)
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(SPACE_1))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .min_w_0()
                         .child(icon(
                             if receipt.skipped {
@@ -662,13 +672,13 @@ pub fn render_answered_receipt(receipt: &AnsweredQuestionReceipt, t: StudioTheme
                             } else {
                                 StudioIcon::Check
                             },
-                            11.5,
+                            ICON_SM,
                             if receipt.skipped { t.ink_muted } else { t.ok },
                         ))
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_secondary)
                                 .child(format!("Q: {}", receipt.question)),
                         ),
@@ -677,7 +687,7 @@ pub fn render_answered_receipt(receipt: &AnsweredQuestionReceipt, t: StudioTheme
                     div()
                         .flex_shrink_0()
                         .font_family(FONT_MONO)
-                        .text_size(px(9.5))
+                        .text_size(px(TYPE_BADGE))
                         .text_color(if receipt.skipped { t.ink_muted } else { t.ok })
                         .child(if receipt.skipped {
                             "Skipped"
@@ -688,8 +698,8 @@ pub fn render_answered_receipt(receipt: &AnsweredQuestionReceipt, t: StudioTheme
         )
         .child(
             div()
-                .pl(px(17.5))
-                .text_size(px(12.0))
+                .pl(px(SPACE_4))
+                .text_size(px(TYPE_UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(answer_color)
                 .child(format!("A: {}", receipt.answer)),

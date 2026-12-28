@@ -61,6 +61,10 @@ use ui::{
 };
 use workflows_pane::WorkflowsPaneView;
 
+use crate::theme::{
+    DRAWER_HEADER_H, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
+use crate::ui::{ICON_MD, ICON_SM};
 /// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
 /// Neither `AgentsWindow` nor `EditorWindow` owns the other or calls `cx.quit()`.
 #[derive(Clone)]
@@ -335,8 +339,10 @@ impl AgentsWindow {
         let inspector_pane = cx.new(|cx| {
             InspectorPaneView::new(bridge.clone(), git_pane.clone(), terminal_pane.clone(), cx)
         });
-        let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
-        let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
+        let decisions_pane =
+            cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true));
+        let workflows_pane =
+            cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true));
         let quick_open =
             cx.new(|cx| explorer_pane::QuickOpenModal::new_inline_preview(bridge.clone(), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
@@ -508,17 +514,25 @@ impl AgentsWindow {
             div()
                 .id(id)
                 .h(px(22.0))
-                .px(px(8.0))
+                .px(px(SPACE_2))
                 .rounded(px(RADIUS_SM))
-                .bg(if active { t.elevated } else { t.surface })
+                .bg(if active {
+                    t.elevated
+                } else {
+                    t.surface.alpha(0.0)
+                })
                 .border_1()
-                .border_color(if active { t.grid_minor } else { t.surface })
+                .border_color(if active {
+                    t.grid_minor
+                } else {
+                    t.surface.alpha(0.0)
+                })
                 .hover(|s| s.bg(t.surface_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.0))
+                .gap(px(SPACE_1))
+                .text_size(px(TYPE_META))
                 .text_color(if active { t.ink_bright } else { t.ink_muted })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.bridge.update(cx, |b, cx| {
@@ -530,7 +544,11 @@ impl AgentsWindow {
                         this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
                     }
                 }))
-                .child(icon(ic, 11.5, if active { t.pyrite } else { t.ink_muted }))
+                .child(icon(
+                    ic,
+                    ICON_SM,
+                    if active { t.pyrite } else { t.ink_muted },
+                ))
                 .child(label)
         };
         let term_btn = drawer_tab(
@@ -562,14 +580,14 @@ impl AgentsWindow {
             .h(px(height_px))
             .bg(t.surface)
             .border_t_1()
-            .border_color(t.grid_major)
+            .border_color(t.grid_minor)
             .flex()
             .flex_col()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(30.0))
-                    .px(px(8.0))
+                    .h(px(DRAWER_HEADER_H))
+                    .px(px(SPACE_2))
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
@@ -579,7 +597,7 @@ impl AgentsWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .child(term_btn)
                             .child(dec_btn)
                             .child(wf_btn),
@@ -709,7 +727,7 @@ impl AgentsWindow {
             .flex()
             .items_center()
             .justify_center()
-            .p(px(28.0))
+            .p(px(SPACE_6))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -734,7 +752,7 @@ impl AgentsWindow {
                     .child(
                         div()
                             .h(px(38.0))
-                            .px(px(12.0))
+                            .px(px(SPACE_3))
                             .bg(t.surface)
                             .border_b_1()
                             .border_color(t.grid_minor)
@@ -742,20 +760,20 @@ impl AgentsWindow {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(px(SPACE_3))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(icon(StudioIcon::Image, 13.0, t.ink_muted))
+                                    .child(icon(StudioIcon::Image, ICON_MD, t.ink_muted))
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(TYPE_UI))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.ink_bright)
                                             .child(filename),
@@ -765,7 +783,7 @@ impl AgentsWindow {
                                             .flex_shrink_0()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(10.5))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(t.ink_muted)
                                             .child(meta),
                                     ),
@@ -775,7 +793,7 @@ impl AgentsWindow {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .flex_shrink_0()
                                     .child(
                                         StudioButton::new(
@@ -787,7 +805,7 @@ impl AgentsWindow {
                                             false,
                                         )
                                         .h(px(24.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_image(
@@ -815,7 +833,7 @@ impl AgentsWindow {
                                             false,
                                         )
                                         .h(px(24.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 let bridge = this.bridge.clone();
@@ -841,7 +859,11 @@ impl AgentsWindow {
                                                 this.bridge
                                                     .update(cx, |b, cx| b.close_lightbox(cx));
                                             }))
-                                            .child(icon(StudioIcon::Close, 12.0, t.ink_secondary)),
+                                            .child(icon(
+                                                StudioIcon::Close,
+                                                ICON_SM,
+                                                t.ink_secondary,
+                                            )),
                                     ),
                             ),
                     )
@@ -851,7 +873,7 @@ impl AgentsWindow {
                             .min_h(px(240.0))
                             .max_h(px(640.0))
                             .bg(t.well)
-                            .p(px(16.0))
+                            .p(px(SPACE_4))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1050,17 +1072,17 @@ impl Render for AgentsWindow {
                     .top(px(theme::TITLEBAR_HEIGHT_PX + 8.0))
                     .right(px(12.0))
                     .h(px(22.0))
-                    .px(px(8.0))
+                    .px(px(SPACE_2))
                     .rounded(px(theme::RADIUS_PILL))
                     .bg(t.surface_floating)
                     .border_1()
                     .border_color(budget_color.alpha(0.65))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .font_family(FONT_MONO)
                     .font_features(tabular_nums())
-                    .text_size(px(10.0))
+                    .text_size(px(TYPE_BADGE))
                     .text_color(t.ink_secondary)
                     .occlude()
                     .child(
@@ -1139,19 +1161,9 @@ impl Render for AgentsWindow {
             )
             .child(self.titlebar.clone())
             .when_some(last_error, |el, err| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .child(StudioCallout::render(
-                            t,
-                            CalloutTone::Error,
-                            err,
-                            None,
-                            None,
-                        )),
-                )
+                el.child(div().w_full().px(px(SPACE_3)).py(px(SPACE_2)).child(
+                    StudioCallout::render(t, CalloutTone::Error, err, None, None),
+                ))
             })
             .child(
                 div()
@@ -1172,10 +1184,8 @@ impl Render for AgentsWindow {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_1()
-                            .border_color(t.ground)
                             .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                                style.border_color(t.pyrite)
+                                style.border_1().border_color(t.pyrite)
                             })
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                                 let dropped = paths.0.to_vec();

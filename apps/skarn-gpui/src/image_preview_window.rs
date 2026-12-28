@@ -19,8 +19,11 @@ use gpui::{
 
 use crate::image_attachments::{format_byte_size, gpui_format_for_mime};
 use crate::runtime_bridge::RuntimeBridge;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_SM};
-use crate::ui::{icon, StudioIcon};
+use crate::theme::{
+    tabular_nums, StudioTheme, CONTROL_H_MD, FONT_MONO, FONT_UI, RADIUS_SM, SPACE_1, SPACE_2,
+    SPACE_3, TITLEBAR_HEIGHT_PX, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
+use crate::ui::{icon, StudioIcon, ICON_MD, ICON_SM};
 
 actions!(image_preview, [ClosePreview]);
 
@@ -232,8 +235,8 @@ impl ImagePreviewWindow {
         let fg = if active { t.pyrite } else { t.ink_secondary };
         div()
             .id(id)
-            .h(px(24.0))
-            .px(px(if label.is_some() { 8.0 } else { 6.0 }))
+            .h(px(CONTROL_H_MD))
+            .px(px(if label.is_some() { SPACE_2 } else { 4.0 }))
             .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(if active { t.pyrite } else { t.grid_minor })
@@ -242,11 +245,11 @@ impl ImagePreviewWindow {
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .text_size(px(11.0))
+            .gap(px(SPACE_1))
+            .text_size(px(TYPE_META))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
-            .when_some(ic, |el, icon_kind| el.child(icon(icon_kind, 12.0, fg)))
+            .when_some(ic, |el, icon_kind| el.child(icon(icon_kind, ICON_SM, fg)))
             .when_some(label, |el, text| el.child(text))
     }
 }
@@ -284,14 +287,14 @@ impl Render for ImagePreviewWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Calm 36px frameless titlebar
+            // Calm 40px frameless titlebar (parity with Agents & Editor windows)
             .child(
                 div()
                     .id("preview-titlebar")
-                    .h(px(36.0))
+                    .h(px(TITLEBAR_HEIGHT_PX))
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
+                    .px(px(SPACE_2))
                     .bg(t.surface)
                     .border_b_1()
                     .border_color(t.grid_minor)
@@ -299,21 +302,21 @@ impl Render for ImagePreviewWindow {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_3))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .window_control_area(WindowControlArea::Drag)
-                            .child(icon(StudioIcon::Image, 13.0, t.ink_muted))
+                            .child(icon(StudioIcon::Image, ICON_MD, t.ink_muted))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_bright)
                                     .child(self.data.filename.clone()),
@@ -323,7 +326,7 @@ impl Render for ImagePreviewWindow {
                                     .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_muted)
                                     .child(self.data.dimensions_label()),
                             )
@@ -332,7 +335,7 @@ impl Render for ImagePreviewWindow {
                                     .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_secondary)
                                     .child(self.zoom_label()),
                             ),
@@ -342,7 +345,7 @@ impl Render for ImagePreviewWindow {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .flex_shrink_0()
                             .child(
                                 self.titlebar_button(
@@ -497,7 +500,7 @@ fn apply_topmost(_window: &Window, _topmost: bool) {}
 pub fn preview_window_options(data: &PreviewImageData, cx: &App) -> WindowOptions {
     let img_w = (data.width.max(1)) as f32;
     let img_h = (data.height.max(1)) as f32;
-    let titlebar_h = 36.0;
+    let titlebar_h = TITLEBAR_HEIGHT_PX;
     let max_w = 1080.0;
     let max_h = 740.0;
     let scale = (max_w / img_w).min(max_h / img_h).min(1.0);

@@ -12,12 +12,12 @@ use std::rc::Rc;
 
 use gpui::{
     actions, anchored, deferred, div, point, prelude::*, px, size, App, Context, FocusHandle,
-    Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Point, Render, SharedString, Size,
-    Window,
+    Focusable, KeyBinding, MouseButton, Pixels, Point, Render, SharedString, Size, Window,
 };
 
-use crate::theme::{mono_label, StudioTheme, FONT_MONO, RADIUS_MD, RADIUS_SM};
-use crate::ui::icons::{icon, StudioIcon};
+use crate::theme::{StudioTheme, RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3, SPACE_HALF, TYPE_UI};
+use crate::ui::icons::{icon, StudioIcon, ICON_SM};
+use crate::ui::primitives::{StudioEyebrow, StudioKeycap};
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = 228.0;
 pub const CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
@@ -439,13 +439,13 @@ impl Render for StudioContextMenu {
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
+                        .gap(px(SPACE_HALF))
                         .children(entries.into_iter().enumerate().map(|(idx, entry)| {
                             match entry {
                                 ContextMenuEntry::Separator => div()
                                     .w_full()
                                     .h(px(CONTEXT_MENU_SEP_HEIGHT_PX))
-                                    .px(px(6.0))
+                                    .px(px(SPACE_2))
                                     .flex()
                                     .items_center()
                                     .child(div().w_full().h(px(1.0)).bg(t.grid_minor))
@@ -453,15 +453,11 @@ impl Render for StudioContextMenu {
                                 ContextMenuEntry::Header(label) => div()
                                     .w_full()
                                     .h(px(CONTEXT_MENU_HEADER_HEIGHT_PX))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .flex()
                                     .items_center()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink_muted)
-                                    .truncate()
-                                    .child(label)
+                                    .overflow_hidden()
+                                    .child(StudioEyebrow::render(t, label.as_ref()).truncate())
                                     .into_any_element(),
                                 ContextMenuEntry::Action(item) => {
                                     let is_selected = !item.disabled && selected == Some(idx);
@@ -498,14 +494,14 @@ impl Render for StudioContextMenu {
                                         .id(id)
                                         .w_full()
                                         .h(px(CONTEXT_MENU_ROW_HEIGHT_PX))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(row_bg)
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(10.0))
-                                        .text_size(px(12.0))
+                                        .gap(px(SPACE_3))
+                                        .text_size(px(TYPE_UI))
                                         .text_color(fg);
                                     if !disabled {
                                         let danger = item.danger;
@@ -537,7 +533,7 @@ impl Render for StudioContextMenu {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .when_some(item.icon, |el, ic| {
@@ -548,23 +544,16 @@ impl Render for StudioContextMenu {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .child(icon(ic, 12.5, ic_fg)),
+                                                        .child(icon(ic, ICON_SM, ic_fg)),
                                                 )
                                             })
                                             .child(div().truncate().child(item.label)),
                                     )
                                     .when_some(item.shortcut, |el, sc| {
                                         el.child(
-                                            mono_label(
-                                                10.0,
-                                                if item.disabled {
-                                                    t.ink_disabled
-                                                } else {
-                                                    t.ink_muted
-                                                },
-                                            )
-                                            .flex_shrink_0()
-                                            .child(sc),
+                                            StudioKeycap::render(t, sc).when(item.disabled, |kc| {
+                                                kc.text_color(t.ink_disabled)
+                                            }),
                                         )
                                     })
                                     .into_any_element()

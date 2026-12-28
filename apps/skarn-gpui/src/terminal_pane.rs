@@ -16,17 +16,20 @@ use gpui::{
 };
 
 use crate::runtime_bridge::{RuntimeBridge, TerminalSessionBuffer};
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_SM, SPACE_1, SPACE_2, SPACE_HALF,
+    TYPE_BADGE, TYPE_META,
+};
 use crate::ui::{
     icon, ButtonVariant, ContextMenuEntry, ContextMenuItem, StudioButton, StudioContextMenu,
-    StudioEmptyState, StudioIcon,
+    StudioEmptyState, StudioIcon, ICON_SM,
 };
 
-pub const TERM_FONT_SIZE_PX: f32 = 12.5;
+pub const TERM_FONT_SIZE_PX: f32 = 12.0;
 pub const TERM_CELL_WIDTH_PX: f32 = 7.6;
 pub const TERM_CELL_HEIGHT_PX: f32 = 17.0;
-pub const TERM_PAD_X_PX: f32 = 10.0;
-pub const TERM_PAD_Y_PX: f32 = 6.0;
+pub const TERM_PAD_X_PX: f32 = 12.0;
+pub const TERM_PAD_Y_PX: f32 = 8.0;
 
 actions!(
     terminal_pane,
@@ -496,11 +499,11 @@ impl TerminalPaneView {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.grid_minor)
-            .px(px(6.0))
+            .px(px(SPACE_2))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .id("terminal-tabs-strip")
@@ -508,7 +511,7 @@ impl TerminalPaneView {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(3.0))
+                    .gap(px(SPACE_1))
                     .overflow_x_scroll()
                     .children(
                         tabs.iter()
@@ -526,17 +529,25 @@ impl TerminalPaneView {
                                         "term-tab-{ix}"
                                     ))))
                                     .h(px(22.0))
-                                    .px(px(7.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
-                                    .bg(if is_active { t.elevated } else { t.surface })
+                                    .bg(if is_active {
+                                        t.elevated
+                                    } else {
+                                        t.surface.alpha(0.0)
+                                    })
                                     .border_1()
-                                    .border_color(if is_active { t.grid_minor } else { t.surface })
+                                    .border_color(if is_active {
+                                        t.grid_minor
+                                    } else {
+                                        t.surface.alpha(0.0)
+                                    })
                                     .hover(|s| s.bg(t.surface_hover))
                                     .cursor_pointer()
                                     .flex()
                                     .flex_shrink_0()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(SPACE_1))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.bridge.update(cx, |b, cx| {
                                             b.select_terminal(select_id.clone(), cx)
@@ -545,7 +556,7 @@ impl TerminalPaneView {
                                     }))
                                     .child(icon(
                                         StudioIcon::Terminal,
-                                        11.0,
+                                        ICON_SM,
                                         if is_active { t.pyrite } else { t.ink_muted },
                                     ))
                                     .child(
@@ -553,7 +564,7 @@ impl TerminalPaneView {
                                             .max_w(px(140.0))
                                             .truncate()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if is_active {
                                                 t.ink_bright
                                             } else {
@@ -564,12 +575,12 @@ impl TerminalPaneView {
                                     .when_some(*exit_code, |el, code| {
                                         el.child(
                                             div()
-                                                .px(px(4.0))
+                                                .px(px(SPACE_1))
                                                 .rounded(px(RADIUS_1))
                                                 .bg(if code == 0 { t.ok_well } else { t.err_well })
                                                 .font_family(FONT_MONO)
                                                 .font_features(tabular_nums())
-                                                .text_size(px(9.5))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(if code == 0 { t.ok } else { t.err })
                                                 .child(format!("exit {code}")),
                                         )
@@ -601,7 +612,7 @@ impl TerminalPaneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .flex_shrink_0()
                     .when(active_id.is_some(), |acts| {
                         acts.child(
@@ -647,8 +658,8 @@ impl TerminalPaneView {
                             false,
                         )
                         .h(px(22.0))
-                        .px(px(6.0))
-                        .text_size(px(11.0))
+                        .px(px(SPACE_2))
+                        .text_size(px(TYPE_META))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let (cols, rows) = this
                                 .bridge

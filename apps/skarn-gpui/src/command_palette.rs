@@ -27,8 +27,14 @@ use crate::explorer_pane::collect_workspace_files;
 use crate::runtime_bridge::{
     BottomDockTab, ComposerWorkMode, RuntimeBridge, SettingsTab, TranscriptViewMode,
 };
-use crate::theme::{tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_1, RADIUS_SM};
-use crate::ui::{icon, StudioEmptyState, StudioIcon, StudioModal, StudioTextInput};
+use crate::theme::{
+    tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_SM, SPACE_2, SPACE_3, TYPE_BADGE,
+    TYPE_UI,
+};
+use crate::ui::{
+    icon, StudioEmptyState, StudioIcon, StudioKeycap, StudioModal, StudioTextInput, ICON_MD,
+    ICON_SM,
+};
 use crate::{open_or_focus_agents_window, open_or_focus_editor_window};
 
 actions!(
@@ -813,28 +819,15 @@ impl Render for CommandPaletteModal {
             .flex_col()
             .child(
                 div()
-                    .p(px(12.0))
+                    .p(px(SPACE_3))
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(icon(StudioIcon::Search, 14.0, t.pyrite))
+                    .gap(px(SPACE_2))
+                    .child(icon(StudioIcon::Search, ICON_MD, t.pyrite))
                     .child(div().flex_1().child(self.input.clone()))
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(RADIUS_1))
-                            .bg(t.elevated)
-                            .border_1()
-                            .border_color(t.grid_minor)
-                            .font_family(FONT_MONO)
-                            .font_features(tabular_nums())
-                            .text_size(px(10.0))
-                            .text_color(t.ink_muted)
-                            .child("ESC"),
-                    ),
+                    .child(StudioKeycap::render(t, "ESC")),
             )
             .child(if items.is_empty() {
                 div().flex_1().child(StudioEmptyState::render(
@@ -846,7 +839,7 @@ impl Render for CommandPaletteModal {
                 ))
             } else {
                 let count = items.len();
-                div().flex_1().min_h_0().p(px(6.0)).child(
+                div().flex_1().min_h_0().p(px(SPACE_2)).child(
                     uniform_list(
                         "command-palette-results",
                         count,
@@ -862,7 +855,7 @@ impl Render for CommandPaletteModal {
                                         .id(("command-palette-row", idx))
                                         .w_full()
                                         .h(px(34.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(if is_selected {
                                             t.surface_active
@@ -874,7 +867,7 @@ impl Render for CommandPaletteModal {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_2))
                                         .on_click(_cx.listener(move |this, _, window, cx| {
                                             this.execute_action(action.clone(), window, cx);
                                         }))
@@ -882,12 +875,12 @@ impl Render for CommandPaletteModal {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(8.0))
+                                                .gap(px(SPACE_2))
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(icon(
                                                     ic,
-                                                    13.0,
+                                                    ICON_MD,
                                                     if is_selected || item.active {
                                                         t.pyrite
                                                     } else {
@@ -897,7 +890,7 @@ impl Render for CommandPaletteModal {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(12.5))
+                                                        .text_size(px(TYPE_UI))
                                                         .font_weight(if is_selected {
                                                             FontWeight::MEDIUM
                                                         } else {
@@ -917,7 +910,7 @@ impl Render for CommandPaletteModal {
                                                             .min_w_0()
                                                             .truncate()
                                                             .font_family(FONT_MONO)
-                                                            .text_size(px(10.5))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(t.ink_muted)
                                                             .child(sub),
                                                     )
@@ -927,35 +920,25 @@ impl Render for CommandPaletteModal {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_2))
                                                 .flex_shrink_0()
                                                 .when(item.active, |el| {
                                                     el.child(icon(
                                                         StudioIcon::Check,
-                                                        11.0,
+                                                        ICON_SM,
                                                         t.pyrite,
                                                     ))
                                                 })
                                                 .when_some(item.shortcut, |el, sc| {
                                                     el.child(
-                                                        div()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(RADIUS_1))
-                                                            .bg(t.elevated)
-                                                            .border_1()
-                                                            .border_color(t.grid_minor)
-                                                            .font_family(FONT_MONO)
-                                                            .font_features(tabular_nums())
-                                                            .text_size(px(10.0))
-                                                            .text_color(t.ink_secondary)
-                                                            .child(sc),
+                                                        StudioKeycap::render(t, sc)
+                                                            .text_color(t.ink_secondary),
                                                     )
                                                 })
                                                 .child(
                                                     div()
                                                         .font_family(FONT_MONO)
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(TYPE_BADGE))
                                                         .text_color(t.ink_muted)
                                                         .child(SharedString::from(cat_label)),
                                                 ),
@@ -971,14 +954,14 @@ impl Render for CommandPaletteModal {
             .child(
                 div()
                     .h(px(26.0))
-                    .px(px(12.0))
+                    .px(px(SPACE_3))
                     .border_t_1()
                     .border_color(t.grid_minor)
                     .bg(t.surface)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(10.5))
+                    .text_size(px(TYPE_BADGE))
                     .text_color(t.ink_muted)
                     .child("↑↓ navigate · Enter run · Esc close")
                     .child(

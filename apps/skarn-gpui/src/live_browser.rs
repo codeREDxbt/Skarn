@@ -17,13 +17,19 @@ use gpui::{canvas, div, prelude::*, px, Context, Entity, Render, SharedString, W
 use url::Url;
 
 use crate::runtime_bridge::RuntimeBridge;
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_HALF, TYPE_BADGE, TYPE_META,
+};
 #[cfg(not(windows))]
-use crate::theme::RADIUS_MD;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::theme::{RADIUS_MD, SPACE_5, SPACE_6, TYPE_BODY, TYPE_UI};
 #[cfg(windows)]
 use crate::ui::StudioEmptyState;
+#[cfg(not(windows))]
+use crate::ui::ICON_LG;
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioTextInput,
+    ICON_SM,
 };
 
 pub const DEFAULT_PREVIEW_URL: &str = "http://localhost:5173";
@@ -548,10 +554,10 @@ impl Render for LiveBrowserView {
                     .bg(t.surface)
                     .border_b_1()
                     .border_color(t.grid_major)
-                    .px(px(8.0))
+                    .px(px(SPACE_2))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         StudioButton::icon_only(
                             "browser-back-btn",
@@ -608,15 +614,15 @@ impl Render for LiveBrowserView {
                     // Per-port isolation pill
                     .child(
                         div()
-                            .px(px(5.0))
-                            .py(px(2.0))
+                            .px(px(SPACE_1))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_1))
                             .bg(t.ok_well)
                             .border_1()
                             .border_color(t.grid_minor)
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(10.0))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ok)
                             .flex_shrink_0()
                             .child(port_label),
@@ -626,8 +632,8 @@ impl Render for LiveBrowserView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
+                            .gap(px(SPACE_HALF))
+                            .p(px(SPACE_HALF))
                             .rounded(px(RADIUS_SM))
                             .bg(t.elevated)
                             .border_1()
@@ -651,7 +657,7 @@ impl Render for LiveBrowserView {
                                     }))
                                     .child(icon(
                                         vp.icon(),
-                                        12.5,
+                                        ICON_SM,
                                         if active { t.pyrite } else { t.ink_muted },
                                     ))
                             })),
@@ -671,8 +677,8 @@ impl Render for LiveBrowserView {
                             false,
                         )
                         .h(px(24.0))
-                        .px(px(8.0))
-                        .text_size(px(11.0))
+                        .px(px(SPACE_2))
+                        .text_size(px(TYPE_META))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.send_console_to_agent(cx);
                         })),
@@ -698,7 +704,7 @@ impl Render for LiveBrowserView {
             .when_some(self.blocked_reason.clone(), |col, reason| {
                 col.child(
                     div()
-                        .p(px(10.0))
+                        .p(px(SPACE_3))
                         .flex_shrink_0()
                         .child(StudioCallout::render(
                             t,
@@ -749,7 +755,7 @@ impl Render for LiveBrowserView {
                         .min_h_0()
                         .w_full()
                         .bg(t.well)
-                        .p(px(24.0))
+                        .p(px(SPACE_6))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -757,7 +763,7 @@ impl Render for LiveBrowserView {
                             div()
                                 .w_full()
                                 .max_w(px(460.0))
-                                .p(px(20.0))
+                                .p(px(SPACE_5))
                                 .rounded(px(RADIUS_MD))
                                 .bg(t.surface)
                                 .border_1()
@@ -765,7 +771,7 @@ impl Render for LiveBrowserView {
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(px(12.0))
+                                .gap(px(SPACE_3))
                                 .child(
                                     div()
                                         .w(px(36.0))
@@ -777,11 +783,11 @@ impl Render for LiveBrowserView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon(StudioIcon::Globe, 18.0, t.ink_secondary)),
+                                        .child(icon(StudioIcon::Globe, ICON_LG, t.ink_secondary)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(14.0))
+                                        .text_size(px(TYPE_BODY))
                                         .text_color(t.ink_bright)
                                         .child(if has_valid {
                                             LIVE_BROWSER_EXTERNAL_READY_TITLE
@@ -793,14 +799,14 @@ impl Render for LiveBrowserView {
                                     card.child(
                                         div()
                                             .max_w_full()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
+                                            .px(px(SPACE_3))
+                                            .py(px(SPACE_1))
                                             .rounded(px(RADIUS_SM))
                                             .bg(t.well)
                                             .border_1()
                                             .border_color(t.grid_minor)
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(px(TYPE_META))
                                             .text_color(t.pyrite)
                                             .truncate()
                                             .child(url),
@@ -808,7 +814,7 @@ impl Render for LiveBrowserView {
                                 })
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(TYPE_UI))
                                         .text_color(t.ink_secondary)
                                         .text_center()
                                         .child(if has_valid {
@@ -822,8 +828,8 @@ impl Render for LiveBrowserView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(8.0))
-                                        .pt(px(4.0))
+                                        .gap(px(SPACE_2))
+                                        .pt(px(SPACE_1))
                                         .child(
                                             StudioButton::new(
                                                 "browser-open-external-btn",
@@ -834,8 +840,8 @@ impl Render for LiveBrowserView {
                                                 !has_valid,
                                             )
                                             .h(px(28.0))
-                                            .px(px(12.0))
-                                            .text_size(px(12.0))
+                                            .px(px(SPACE_3))
+                                            .text_size(px(TYPE_UI))
                                             .when(has_valid, |btn| {
                                                 btn.on_click(move |_, _, _| {
                                                     if let Some(url) = open_target.as_deref() {
@@ -854,8 +860,8 @@ impl Render for LiveBrowserView {
                                                 !has_valid,
                                             )
                                             .h(px(28.0))
-                                            .px(px(12.0))
-                                            .text_size(px(12.0))
+                                            .px(px(SPACE_3))
+                                            .text_size(px(TYPE_UI))
                                             .when(has_valid, |btn| {
                                                 btn.on_click(move |_, _, cx| {
                                                     if let Some(url) = copy_target.as_deref() {

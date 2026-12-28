@@ -7,13 +7,65 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use gpui::{div, px, rgb, rgba, App, Div, FontFeatures, Rgba, Styled};
+use gpui::{div, px, rgb, rgba, App, Div, FontFeatures, Pixels, Rgba, Styled};
 
 /// Embedded SIL OFL UI typeface (`Schibsted Grotesk`) and monospace typeface (`CommitMono`).
 pub const FONT_UI: &str = "Schibsted Grotesk";
 pub const FONT_MONO: &str = "CommitMono";
 
-/// Concentric radius scale (`tokens.css` §4).
+/// 4px spacing & geometry ladder (micro-gap `SPACE_HALF = 2.0` reserved for hairlines/tight chips).
+#[allow(dead_code)]
+pub const SPACE_HALF: f32 = 2.0;
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 20.0;
+pub const SPACE_6: f32 = 24.0;
+
+/// Control & chrome height ladder.
+pub const CONTROL_H_XS: f32 = 22.0;
+pub const CONTROL_H_SM: f32 = 26.0;
+pub const CONTROL_H_MD: f32 = 28.0;
+pub const CONTROL_H_LG: f32 = 32.0;
+pub const DRAWER_HEADER_H: f32 = 30.0;
+pub const PANE_HEADER_H: f32 = 34.0;
+
+/// T1 6-step typography scale (strict `>= 10.0` floor).
+pub const TYPE_BADGE: f32 = 10.0;
+pub const TYPE_META: f32 = 11.0;
+pub const TYPE_UI: f32 = 12.0;
+pub const TYPE_COMPACT: f32 = 13.0;
+pub const TYPE_BODY: f32 = 14.0;
+pub const TYPE_HEADING: f32 = 16.0;
+
+/// T2 line-height multipliers paired with `TYPE_*`.
+pub const LH_TIGHT: f32 = 1.3;
+pub const LH_UI: f32 = 1.4;
+pub const LH_PROSE: f32 = 1.6;
+
+/// Compute a whole-pixel line height from a `TYPE_*` font size and `LH_*` multiplier.
+#[inline]
+pub fn lh_px(size_px: f32, factor: f32) -> Pixels {
+    px((size_px * factor).round())
+}
+
+#[inline]
+pub fn lh_tight(size_px: f32) -> Pixels {
+    lh_px(size_px, LH_TIGHT)
+}
+
+#[inline]
+pub fn lh_ui(size_px: f32) -> Pixels {
+    lh_px(size_px, LH_UI)
+}
+
+#[inline]
+pub fn lh_prose(size_px: f32) -> Pixels {
+    lh_px(size_px, LH_PROSE)
+}
+
+/// Concentric radius scale (Craft Constitution v2, T3 Option B).
 #[allow(dead_code)]
 pub const RADIUS_0: f32 = 0.0;
 pub const RADIUS_1: f32 = 2.0;
@@ -739,7 +791,84 @@ mod tests {
         assert_eq!(RADIUS_0, 0.0);
         assert_eq!(RADIUS_1, 2.0);
         assert_eq!(RADIUS_2, 4.0);
+        assert_eq!(RADIUS_SM, 6.0);
+        assert_eq!(RADIUS_MD, 10.0);
+        assert_eq!(RADIUS_LG, 14.0);
+        assert_eq!(RADIUS_PILL, 999.0);
         assert_eq!(FONT_UI, "Schibsted Grotesk");
         assert_eq!(FONT_MONO, "CommitMono");
+    }
+
+    #[test]
+    fn polish_2_type_spacing_icon_and_titlebar_parity_invariants() {
+        // T1: strict >= 10.0 floor and monotonic 6-step scale
+        let type_scale = [
+            TYPE_BADGE,
+            TYPE_META,
+            TYPE_UI,
+            TYPE_COMPACT,
+            TYPE_BODY,
+            TYPE_HEADING,
+        ];
+        assert!(type_scale.iter().all(|&s| s >= 10.0));
+        assert!(type_scale.windows(2).all(|w| w[0] < w[1]));
+
+        // T2: line-height multipliers
+        assert_eq!(LH_TIGHT, 1.3);
+        assert_eq!(LH_UI, 1.4);
+        assert_eq!(LH_PROSE, 1.6);
+
+        // 4px spacing ladder + 2px hairline micro-gap
+        assert_eq!(
+            [SPACE_HALF, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6],
+            [2.0, 4.0, 8.0, 12.0, 16.0, 20.0, 24.0]
+        );
+        // Control & chrome height ladder
+        assert_eq!(
+            [
+                CONTROL_H_XS,
+                CONTROL_H_SM,
+                CONTROL_H_MD,
+                CONTROL_H_LG,
+                DRAWER_HEADER_H,
+                PANE_HEADER_H,
+                TITLEBAR_HEIGHT_PX
+            ],
+            [22.0, 26.0, 28.0, 32.0, 30.0, 34.0, 40.0]
+        );
+        // I1: 5-step icon scale
+        assert_eq!(
+            [
+                crate::ui::ICON_XS,
+                crate::ui::ICON_SM,
+                crate::ui::ICON_MD,
+                crate::ui::ICON_LG,
+                crate::ui::ICON_XL
+            ],
+            [10.0, 12.0, 14.0, 16.0, 24.0]
+        );
+
+        // Titlebar height parity across all 3 windows (Agents, Editor, ImagePreview)
+        for src in [
+            include_str!("titlebar.rs"),
+            include_str!("editor_window.rs"),
+            include_str!("image_preview_window.rs"),
+        ] {
+            let prod = src.split("mod tests {").next().unwrap_or(src);
+            assert!(
+                prod.contains("TITLEBAR_HEIGHT_PX"),
+                "expected window titlebar to reference TITLEBAR_HEIGHT_PX"
+            );
+            assert!(
+                !prod.contains("let titlebar_h = 36.0;"),
+                "image preview must not hardcode 36px titlebar height"
+            );
+        }
+
+        // 0 idle animations guarantee
+        assert_eq!(
+            crate::ui::motion::FrameTelemetry::new().active_animations(),
+            0
+        );
     }
 }

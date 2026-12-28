@@ -25,9 +25,14 @@ use crate::runtime_bridge::{
     TRANSCRIPT_MIN_WIDTH_PX,
 };
 use crate::terminal_pane::TerminalPaneView;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
+use crate::theme::{
+    lh_ui, tabular_nums, StudioTheme, FONT_MONO, PANE_HEADER_H, RADIUS_2, RADIUS_PILL, RADIUS_SM,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
-use crate::ui::{icon, spinner_icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+use crate::ui::{
+    icon, spinner_icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon, ICON_SM, ICON_XS,
+};
 
 /// Returns `true` strictly when an active todo row should pulse opacity.
 #[inline]
@@ -91,7 +96,7 @@ pub(crate) fn render_todo_row(
             .id(dot_id.clone())
             .w(px(6.0))
             .h(px(6.0))
-            .rounded_full()
+            .rounded(px(RADIUS_PILL))
             .bg(t.pyrite);
         let dot = if animate {
             // Opacity-only pulse: zero layout geometry (`w`/`h`) churn during streaming.
@@ -111,16 +116,16 @@ pub(crate) fn render_todo_row(
             .relative()
             .flex_shrink_0()
             .overflow_hidden()
-            .pl(px(10.0))
-            .pr(px(8.0))
-            .py(px(7.0))
+            .pl(px(SPACE_3))
+            .pr(px(SPACE_2))
+            .py(px(SPACE_2))
             .rounded(px(RADIUS_2))
             .bg(t.elevated)
             .border_1()
             .border_color(t.grid_major)
             .flex()
             .items_start()
-            .gap(px(7.0))
+            .gap(px(SPACE_2))
             .child(rail)
             .child(
                 div()
@@ -136,8 +141,8 @@ pub(crate) fn render_todo_row(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
+                    .text_size(px(TYPE_META))
+                    .line_height(lh_ui(TYPE_META))
                     .text_color(t.ink_bright)
                     .child(todo.title.clone()),
             )
@@ -153,16 +158,16 @@ pub(crate) fn render_todo_row(
             .relative()
             .flex_shrink_0()
             .overflow_hidden()
-            .pl(px(10.0))
-            .pr(px(8.0))
-            .py(px(7.0))
+            .pl(px(SPACE_3))
+            .pr(px(SPACE_2))
+            .py(px(SPACE_2))
             .rounded(px(RADIUS_2))
             .bg(t.faint)
             .border_1()
             .border_color(t.grid_minor)
             .flex()
             .items_start()
-            .gap(px(7.0))
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .absolute()
@@ -181,19 +186,19 @@ pub(crate) fn render_todo_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .child(
                         div()
                             .w(px(1.5))
                             .h(px(7.0))
-                            .rounded_full()
+                            .rounded(px(RADIUS_PILL))
                             .bg(t.warn.alpha(0.85)),
                     )
                     .child(
                         div()
                             .w(px(1.5))
                             .h(px(7.0))
-                            .rounded_full()
+                            .rounded(px(RADIUS_PILL))
                             .bg(t.warn.alpha(0.85)),
                     ),
             )
@@ -201,8 +206,8 @@ pub(crate) fn render_todo_row(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
+                    .text_size(px(TYPE_META))
+                    .line_height(lh_ui(TYPE_META))
                     .text_color(t.ink_secondary)
                     .child(todo.title.clone()),
             )
@@ -220,16 +225,16 @@ pub(crate) fn render_todo_row(
             "{id_prefix}-row-{idx}-{todo_id}"
         )))
         .flex_shrink_0()
-        .pl(px(10.0))
-        .pr(px(8.0))
-        .py(px(7.0))
+        .pl(px(SPACE_3))
+        .pr(px(SPACE_2))
+        .py(px(SPACE_2))
         .rounded(px(RADIUS_2))
         .bg(t.faint)
         .border_1()
         .border_color(t.grid_minor)
         .flex()
         .items_start()
-        .gap(px(7.0))
+        .gap(px(SPACE_2))
         .child(
             div()
                 .w(px(12.0))
@@ -238,14 +243,14 @@ pub(crate) fn render_todo_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(ic, 11.5, col_color)),
+                .child(icon(ic, ICON_SM, col_color)),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.5))
-                .line_height(px(16.0))
+                .text_size(px(TYPE_META))
+                .line_height(lh_ui(TYPE_META))
                 .text_color(if todo.status == TodoStatusDto::Completed {
                     t.ink_muted
                 } else {
@@ -264,13 +269,13 @@ struct PaneTooltip {
 impl Render for PaneTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(7.0))
-            .py(px(3.0))
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
             .rounded(px(RADIUS_2))
             .bg(self.t.elevated)
             .border_1()
             .border_color(self.t.grid_major)
-            .text_size(px(10.5))
+            .text_size(px(TYPE_BADGE))
             .text_color(self.t.ink_primary)
             .child(self.text)
     }
@@ -394,19 +399,27 @@ impl InspectorPaneView {
                     .debug_selector(move || sel_name.clone())
                     .relative()
                     .h(px(26.0))
-                    .px(px(6.0))
+                    .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
-                    .bg(if active { t.elevated } else { t.surface })
+                    .bg(if active {
+                        t.elevated
+                    } else {
+                        t.surface.alpha(0.0)
+                    })
                     .border_1()
-                    .border_color(if active { t.grid_minor } else { t.surface })
+                    .border_color(if active {
+                        t.grid_minor
+                    } else {
+                        t.surface.alpha(0.0)
+                    })
                     .hover(|s| s.bg(t.surface_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .flex_shrink_0()
                     .font_features(tabular_nums())
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -431,7 +444,7 @@ impl InspectorPaneView {
                     .when(badge_active && tab == InspectorTab::Agents, |el| {
                         el.child(spinner_icon(
                             "inspector-agents-tab-spinner",
-                            10.5,
+                            ICON_XS,
                             t.pyrite,
                             true,
                             cx.reduce_motion(),
@@ -488,8 +501,8 @@ impl InspectorPaneView {
 
         div()
             .id("inspector-tab-bar")
-            .h(px(34.0))
-            .px(px(6.0))
+            .h(px(PANE_HEADER_H))
+            .px(px(SPACE_2))
             .flex_shrink_0()
             .border_b_1()
             .border_color(t.grid_minor)
@@ -497,14 +510,14 @@ impl InspectorPaneView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.0))
+            .gap(px(SPACE_1))
             .child(
                 div()
                     .relative()
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .min_w_0()
                     .overflow_hidden()
                     .child(
@@ -541,7 +554,7 @@ impl InspectorPaneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .flex_shrink_0()
                     .child({
                         let expand_tooltip = if is_expanded {
@@ -614,7 +627,7 @@ impl InspectorPaneView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(16.0))
+                .p(px(SPACE_4))
                 .child(StudioEmptyState::render(
                     t,
                     StudioIcon::Spark,
@@ -631,10 +644,10 @@ impl InspectorPaneView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .p(px(8.0))
+            .p(px(SPACE_2))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .children(subagents.into_iter().map(|card| {
                 let expanded = focused_id.as_deref() == Some(card.id.as_str());
                 self.render_agent_card(&card, expanded, t, cx)
@@ -706,12 +719,12 @@ impl InspectorPaneView {
             .child(
                 div()
                     .id(SharedString::from(format!("agent-card-header-{}", card.id)))
-                    .p(px(10.0))
+                    .p(px(SPACE_3))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.surface_hover))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.bridge
                             .update(cx, |b, cx| b.toggle_focused_subagent(&card_id_toggle, cx));
@@ -722,12 +735,12 @@ impl InspectorPaneView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .min_w_0()
                                     .flex_1()
                                     .child(icon(
@@ -736,13 +749,13 @@ impl InspectorPaneView {
                                         } else {
                                             StudioIcon::ChevronRight
                                         },
-                                        11.0,
+                                        ICON_SM,
                                         t.ink_muted,
                                     ))
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(TYPE_UI))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_bright)
                                             .child(card.mission.clone()),
@@ -759,8 +772,8 @@ impl InspectorPaneView {
                                         false,
                                     )
                                     .h(px(20.0))
-                                    .px(px(6.0))
-                                    .text_size(px(10.5))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_BADGE))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -778,30 +791,30 @@ impl InspectorPaneView {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(5.0))
+                            .gap(px(SPACE_1))
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_PILL))
                                     .bg(t.surface)
                                     .border_1()
                                     .border_color(t.grid_minor)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_secondary)
                                     .child(card.policy_label()),
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_PILL))
                                     .bg(status_bg)
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(10.0))
+                                    .gap(px(SPACE_1))
+                                    .text_size(px(TYPE_BADGE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(status_color)
                                     .child(if running {
@@ -816,7 +829,7 @@ impl InspectorPaneView {
                                             cx.reduce_motion(),
                                         )
                                     } else {
-                                        icon(status_icon, 10.0, status_color).into_any_element()
+                                        icon(status_icon, ICON_XS, status_color).into_any_element()
                                     })
                                     .child(card.status_label()),
                             )
@@ -825,7 +838,7 @@ impl InspectorPaneView {
                                     .ml_auto()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_muted)
                                     .child(telemetry),
                             ),
@@ -835,7 +848,7 @@ impl InspectorPaneView {
                         div()
                             .truncate()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(if running {
                                 t.ink_secondary
                             } else if matches!(card.status, Some(SubagentTerminalStatus::Failed)) {
@@ -853,21 +866,21 @@ impl InspectorPaneView {
                         .border_t_1()
                         .border_color(t.grid_minor)
                         .bg(t.surface)
-                        .p(px(8.0))
+                        .p(px(SPACE_2))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(SPACE_1))
                         .when_some(
                             card.summary.as_deref().filter(|s| !s.trim().is_empty()),
                             |body, summary| {
                                 body.child(
                                     div()
-                                        .p(px(7.0))
+                                        .p(px(SPACE_2))
                                         .rounded(px(RADIUS_2))
                                         .bg(t.faint)
                                         .border_1()
                                         .border_color(t.grid_minor)
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_primary)
                                         .child(summary.to_string()),
                                 )
@@ -876,7 +889,7 @@ impl InspectorPaneView {
                         .when(card.logs.is_empty(), |body| {
                             body.child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_muted)
                                     .child("No tool calls recorded yet."),
                             )
@@ -899,14 +912,14 @@ impl InspectorPaneView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(SPACE_HALF))
                                 .child(
                                     div()
                                         .flex()
                                         .items_start()
-                                        .gap(px(5.0))
+                                        .gap(px(SPACE_1))
                                         .font_family(FONT_MONO)
-                                        .text_size(px(10.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .child(div().text_color(label_color).child(prefix))
                                         .child(
                                             div()
@@ -924,9 +937,9 @@ impl InspectorPaneView {
                                 .when_some(entry.detail.as_ref(), |col, detail| {
                                     col.child(
                                         div()
-                                            .pl(px(12.0))
+                                            .pl(px(SPACE_3))
                                             .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(if entry.is_err {
                                                 t.err
                                             } else {
@@ -975,7 +988,7 @@ impl InspectorPaneView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(16.0))
+                .p(px(SPACE_4))
                 .child(StudioEmptyState::render(
                     t,
                     StudioIcon::Check,
@@ -997,24 +1010,24 @@ impl InspectorPaneView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .p(px(10.0))
+            .p(px(SPACE_3))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(SPACE_3))
             .when(has_plan, |col| {
                 col.child(
                     div()
-                        .p(px(8.0))
+                        .p(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
                         .bg(t.faint)
                         .border_1()
                         .border_color(t.grid_minor)
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_1))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.pyrite)
                                 .child(plan_phase_label(plan_phase)),
@@ -1022,7 +1035,7 @@ impl InspectorPaneView {
                         .when_some(plan_title, |box_el, summary| {
                             box_el.child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_primary)
                                     .child(summary),
                             )
@@ -1034,7 +1047,7 @@ impl InspectorPaneView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .child(
                             div()
                                 .flex()
@@ -1042,7 +1055,7 @@ impl InspectorPaneView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink_muted)
                                         .child("CHECKLIST"),
@@ -1051,7 +1064,7 @@ impl InspectorPaneView {
                                     div()
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child(format!("{done_count}/{}", todos.len())),
                                 ),
@@ -1066,10 +1079,10 @@ impl InspectorPaneView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink_muted)
                                 .child("COMMANDS"),
@@ -1088,7 +1101,7 @@ impl InspectorPaneView {
                                 };
                                 div()
                                     .id(("inspector-term-row", i))
-                                    .p(px(7.0))
+                                    .p(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.faint)
                                     .border_1()
@@ -1098,7 +1111,7 @@ impl InspectorPaneView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let tid = tid.clone();
                                         this.bridge.update(cx, |b, cx| {
@@ -1113,19 +1126,19 @@ impl InspectorPaneView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .child(icon(
                                                 StudioIcon::Terminal,
-                                                11.5,
+                                                ICON_SM,
                                                 t.ink_secondary,
                                             ))
                                             .child(
                                                 div()
                                                     .truncate()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_primary)
                                                     .child(title),
                                             ),
@@ -1134,7 +1147,7 @@ impl InspectorPaneView {
                                         div()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(10.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(status_color)
                                             .child(status_text),
                                     )
@@ -1176,7 +1189,7 @@ impl InspectorPaneView {
                 false,
             )
             .h(px(22.0))
-            .px(px(6.0))
+            .px(px(SPACE_2))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.bridge.update(cx, |b, cx| b.clear_agents_diff(cx));
             }))
@@ -1201,7 +1214,7 @@ impl InspectorPaneView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(16.0))
+                .p(px(SPACE_4))
                 .child(StudioEmptyState::render(
                     t,
                     StudioIcon::Folder,

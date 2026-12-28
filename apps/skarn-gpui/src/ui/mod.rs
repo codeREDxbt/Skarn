@@ -15,11 +15,14 @@ pub use brand_icon::{
 #[cfg(test)]
 pub use context_menu::register_context_menu_keybindings;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
-pub use icons::{icon, spinner_icon, StudioAssetSource, StudioIcon};
+pub use icons::{
+    icon, spinner_icon, StudioAssetSource, StudioIcon, ICON_LG, ICON_MD, ICON_SM, ICON_XL, ICON_XS,
+};
 pub use launch_emblem::{
     elapsed_secs_since_ms, format_launch_meta, launch_title, AgentLaunchEmblem,
 };
 pub use primitives::{
     ButtonVariant, CalloutTone, MonolithIndicator, MonolithState, StudioButton, StudioCallout,
-    StudioEmptyState, StudioModal, StudioPopover, StudioTextInput, StudioToggleRow,
+    StudioEmptyState, StudioEyebrow, StudioKeycap, StudioModal, StudioPopover, StudioTextInput,
+    StudioToggleRow,
 };
