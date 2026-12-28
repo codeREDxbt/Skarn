@@ -7,7 +7,8 @@ Skarn's application to the [SignPath Foundation](https://signpath.org/) for free
 Until SignPath signing is active:
 
 - Official Windows installers (`Skarn-Setup-<version>.exe`) are distributed **unsigned** (`NotSigned`) and accompanied by a `.sha256` checksum file for download integrity verification (see [README.md](README.md#windows-installation--verification)).
-- Automatic in-app updates remain **compile-time disabled** (`UPDATES_ENABLED = false`).
+- Automatic in-app updates are **enabled** (`UPDATES_ENABLED = true`) using fail-closed **Minisign (Ed25519)** verification pinned to public key `RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI` over `SHA256SUMS.txt.minisig` (with `tag:` and `repo:` trusted-comment verification) signed via the protected `release-signing` GitHub Environment.
+- Windows Authenticode enforcement (`REQUIRE_AUTHENTICODE = false`) remains **log-only** while SignPath Foundation approval is pending and never bypasses Minisign verification.
 
 For current CI signing mechanics (secrets and verification steps), see [SIGNING.md](SIGNING.md).
 
@@ -58,7 +59,7 @@ Skarn initiates outbound network connections **only** when explicitly requested 
 
 1. **AI model providers:** User-configured BYOK API endpoints or local inference servers selected for a session. Enabling workspace `local-only` mode blocks outbound cloud inference at the orchestrator boundary.
 2. **User-triggered tools and URLs:** Explicit user-initiated `git`, LSP, MCP, or workflow commands, and URLs opened on demand in the lazy Live Browser.
-3. **GitHub Releases updates (future, currently disabled):** Checking for and downloading signed releases from `https://github.com/codeREDxbt/Skarn` only after Authenticode signing and in-app updates (`UPDATES_ENABLED`) are enabled.
+3. **GitHub Releases updates:** Checking for and downloading Minisign-verified releases from `https://github.com/codeREDxbt/Skarn` (`UPDATES_ENABLED = true`). Every release manifest (`SHA256SUMS.txt`) must pass fail-closed Ed25519 verification against the pinned public key before installation proceeds.
 
 ## Reporting Security Issues or Certificate Misuse
 

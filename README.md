@@ -20,7 +20,10 @@ Skarn is a **100% pure-Rust, native GPUI** desktop coding-agent workstation buil
 - **Multi-plane execution &amp; per-session Git worktrees** supporting native Skarn alongside `Claude Agent`, `codex app-server`, `Antigravity` (`agy acp`), `Gemini CLI` (`gemini --acp`), and custom ACP planes using native CLI auth (zero credential proxying), with opt-in isolated worktrees
 - **Studio v3 Craft mineral themes** (`Basalt Dark`, `Alabaster Daylight`, `Cordierite Galaxy`) with bundled `Schibsted Grotesk` and `CommitMono` (`tabular-nums`) typography
 - **Per-block virtualized streaming** with non-hijacking sticky scroll and native GPUI **Cleavage Shear** monolith activity indicator
-- **Workspace HUD** with plane/worktree switcher, active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
+- **Branded two-panel plane &amp; model switcher** with official provider logos, quick search (`>10` models), inline thinking effort, atomic plane+model switching, and per-plane CLI version checks with one-click in-app updates
+- **Workspace HUD** with plane/worktree switcher, 5-hour &amp; weekly remaining usage windows (`<= 20%` progressive pill), active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
+- **Cold-start launch emblems** (`AgentLaunchEmblem`) and native GPUI **Cleavage Shear** monolith activity indicator honoring `reduce_motion` with strict `0 idle` GPU telemetry
+- **Minisign-verified in-app updater** (`UPDATES_ENABLED = true`) with fail-closed Ed25519 `SHA256SUMS.txt.minisig` verification, live download progress, and Windows/Linux install handoff
 - **Multi-block native text selection** across streamed prose, diffs, and code blocks
 - **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY / Unix PTY terminal and built-in `git2` workbench
 
@@ -57,7 +60,7 @@ if ($actual -ne $expected) {
 Write-Host "SHA-256 verified: $actual" -ForegroundColor Green
 ```
 
-> **Signing note:** Pre-signing `0.x` builds (including `0.2.0`) are unsigned (`NotSigned`). Always verify the published SHA-256 checksum above before installing. Background auto-update checks remain disabled (`UPDATES_ENABLED = false`) until SignPath Foundation Authenticode signing is enabled; see [CODE_SIGNING.md](CODE_SIGNING.md) and [SECURITY.md](SECURITY.md).
+> **Signing note:** Pre-signing `0.x` builds (including `0.2.0`) do not yet carry a Windows Authenticode signature (`NotSigned`, pending SignPath Foundation approval). The in-app updater is enabled (`UPDATES_ENABLED = true`) and verifies every release manifest with fail-closed **Minisign (Ed25519)** signatures over `SHA256SUMS.txt.minisig`. Always verify manual downloads with the published SHA-256 checksum above before installing; see [CODE_SIGNING.md](CODE_SIGNING.md) and [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -136,14 +139,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, Conventional Comm
 
 | Release | Focus |
 |---|---|
-| **`v0.2.0`** | **Coding Planes & Worktrees (current)**: `ExecutionPlane` / `PlaneRegistry` / `NativeSkarnPlane`, `ExternalCliPlane` (`Claude Agent`), `CodexAppServerPlane` (`codex app-server`), `AcpPlane` (`Antigravity`, `Gemini CLI`, & custom ACP), opt-in per-session Git worktrees, Composer Workspace HUD, and `.skarn` workspace path migration |
+| **`v0.2.0`** | **Coding Planes, Worktrees & Minisign Updater (current)**: `ExecutionPlane` / `PlaneRegistry` / `NativeSkarnPlane`, `ExternalCliPlane` (`Claude Agent`), `CodexAppServerPlane` (`codex app-server`), `AcpPlane` (`Antigravity`, `Gemini CLI`, & custom ACP), opt-in per-session Git worktrees, Usage HUD, cold-start launch emblems, one-click CLI plane updater, branded two-panel plane/model switcher, Minisign Ed25519 verified in-app updater, WCAG 2.1 AA design system polish, and `.skarn` workspace path migration |
 | **`v0.2.1`** | **Verification & Terminal Polish**: raw PTY toggle, turn checkpoints UI, and LSP closed-loop verification |
 
 ---
 
 ## Code signing policy
 
-Skarn's application to the SignPath Foundation for free open-source Windows Authenticode code signing is currently **pending**. Until signing is enabled, Windows installers are unsigned (verify them via the published `.sha256` checksums above) and automatic in-app updates remain disabled (`UPDATES_ENABLED = false`).
+Skarn's application to the SignPath Foundation for free open-source Windows Authenticode code signing is currently **pending** (Authenticode remains log-only with `REQUIRE_AUTHENTICODE = false`). The in-app updater is **enabled** (`UPDATES_ENABLED = true`) and enforces fail-closed **Minisign (Ed25519)** verification over `SHA256SUMS.txt.minisig` before any update is installed. Manual Windows installers should also be verified via the published `.sha256` checksums above.
 
 See [CODE_SIGNING.md](CODE_SIGNING.md) for the full code-signing policy, artifact scope, team roles, privacy/network disclosure, and reporting process.
 
