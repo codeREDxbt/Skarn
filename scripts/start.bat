@@ -2,12 +2,12 @@
 setlocal EnableExtensions
 rem Skarn - start the native GPUI desktop app that is already built in this repo.
 rem
-rem   start.bat
+rem   scripts\start.bat
 rem
 rem The binary is target\release\skarn-gpui.exe, or
 rem %CARGO_TARGET_DIR%\release\skarn-gpui.exe when CARGO_TARGET_DIR is set.
 
-cd /d "%~dp0"
+cd /d "%~dp0\.."
 if errorlevel 1 (
     echo start: could not enter the repository root 1>&2
     exit /b 1
