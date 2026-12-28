@@ -178,6 +178,7 @@ pub struct FilePreviewPaneView {
     bridge: gpui::Entity<RuntimeBridge>,
     loaded_key: Option<(String, bool, bool)>, // (rel_path, staged, is_inline)
     loaded_revision: u64,
+    loaded_tree_revision: Option<u64>,
     last_mtime: Option<SystemTime>,
     last_len: u64,
     content: String,
@@ -203,6 +204,7 @@ impl FilePreviewPaneView {
             bridge,
             loaded_key: None,
             loaded_revision: 0,
+            loaded_tree_revision: None,
             last_mtime: None,
             last_len: 0,
             content: String::new(),
@@ -263,10 +265,11 @@ impl FilePreviewPaneView {
     }
 
     fn sync_from_bridge(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (preview, ws_root, rev, diff_rows) = self.bridge.read_with(cx, |b, _| {
+        let (preview, ws_root, rev, tree_rev, diff_rows) = self.bridge.read_with(cx, |b, _| {
             let preview = b.file_preview.clone();
             let ws_root = b.active_effective_workspace_root().map(|s| s.to_string());
             let rev = b.file_preview_revision;
+            let tree_rev = b.file_tree_revision;
             let rows = preview
                 .as_ref()
                 .filter(|fp| fp.inline_content.is_none())
@@ -279,7 +282,7 @@ impl FilePreviewPaneView {
                     }
                 })
                 .unwrap_or_default();
-            (preview, ws_root, rev, rows)
+            (preview, ws_root, rev, tree_rev, rows)
         });
 
         let Some(fp) = preview else {
@@ -297,6 +300,14 @@ impl FilePreviewPaneView {
         let next_key = (fp.rel_path.clone(), fp.staged, is_inline);
         let key_changed = self.loaded_key.as_ref() != Some(&next_key);
         let rev_changed = self.loaded_revision != rev;
+        let tree_rev_changed = self.loaded_tree_revision != Some(tree_rev);
+
+        // Skip synchronous filesystem canonicalize/metadata calls on unrelated streaming
+        // bridge notifications; probe disk only when key, preview revision, tree revision,
+        // or explicit refresh changes.
+        if !force && !key_changed && !rev_changed && !tree_rev_changed {
+            return;
+        }
 
         if !is_inline {
             self.added_lines = added_lines_from_diff(&diff_rows);
@@ -353,6 +364,7 @@ impl FilePreviewPaneView {
 
         self.loaded_key = Some(next_key);
         self.loaded_revision = rev;
+        self.loaded_tree_revision = Some(tree_rev);
 
         match read_workspace_file_safe(&root, &fp.rel_path) {
             Ok((_path, content, mtime, len)) => {

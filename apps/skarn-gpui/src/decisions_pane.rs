@@ -183,7 +183,11 @@ impl Render for DecisionsPaneView {
                                     } else {
                                         ButtonVariant::Hairline
                                     },
-                                    Some(StudioIcon::Lock),
+                                    Some(if local_only {
+                                        StudioIcon::Lock
+                                    } else {
+                                        StudioIcon::Unlock
+                                    }),
                                     false,
                                 )
                                 .h(px(22.0))

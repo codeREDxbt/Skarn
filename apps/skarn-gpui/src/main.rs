@@ -626,18 +626,27 @@ impl AgentsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let closed_overlay = if self.bridge.read(cx).command_palette_open {
+        let closed_overlay = if self.bridge.read(cx).lightbox_image.is_some() {
+            self.bridge.update(cx, |b, cx| b.close_lightbox(cx));
+            true
+        } else if self.titlebar.update(cx, |tb, cx| tb.close_view_menu(cx))
+            || self
+                .sidebar
+                .update(cx, |sb, cx| sb.close_workspace_menu(cx))
+        {
+            true
+        } else if self.bridge.read(cx).command_palette_open {
             self.bridge.update(cx, |b, cx| b.close_command_palette(cx));
             true
         } else if self.bridge.read(cx).quick_open_visible {
             self.bridge.update(cx, |b, cx| b.close_quick_open(cx));
             true
+        } else if self.bridge.read(cx).settings_open {
+            self.bridge.update(cx, |b, cx| b.close_settings(cx));
+            true
         } else if self.transcript.read(cx).is_search_open() {
             self.transcript
                 .update(cx, |t, cx| t.close_search(window, cx));
-            true
-        } else if self.bridge.read(cx).settings_open {
-            self.bridge.update(cx, |b, cx| b.close_settings(cx));
             true
         } else {
             false

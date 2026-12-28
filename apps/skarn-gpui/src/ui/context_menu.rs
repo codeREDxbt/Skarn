@@ -16,7 +16,7 @@ use gpui::{
     Window,
 };
 
-use crate::theme::{StudioTheme, FONT_MONO, RADIUS_MD, RADIUS_SM};
+use crate::theme::{mono_label, StudioTheme, FONT_MONO, RADIUS_MD, RADIUS_SM};
 use crate::ui::icons::{icon, StudioIcon};
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = 228.0;
@@ -555,16 +555,16 @@ impl Render for StudioContextMenu {
                                     )
                                     .when_some(item.shortcut, |el, sc| {
                                         el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(10.0))
-                                                .text_color(if item.disabled {
+                                            mono_label(
+                                                10.0,
+                                                if item.disabled {
                                                     t.ink_disabled
                                                 } else {
                                                     t.ink_muted
-                                                })
-                                                .child(sc),
+                                                },
+                                            )
+                                            .flex_shrink_0()
+                                            .child(sc),
                                         )
                                     })
                                     .into_any_element()

@@ -657,7 +657,11 @@ pub fn render_answered_receipt(receipt: &AnsweredQuestionReceipt, t: StudioTheme
                         .gap(px(6.0))
                         .min_w_0()
                         .child(icon(
-                            StudioIcon::Check,
+                            if receipt.skipped {
+                                StudioIcon::Ban
+                            } else {
+                                StudioIcon::Check
+                            },
                             11.5,
                             if receipt.skipped { t.ink_muted } else { t.ok },
                         ))

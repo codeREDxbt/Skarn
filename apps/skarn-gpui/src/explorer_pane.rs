@@ -3,13 +3,16 @@
 //! Backed directly by `SkarnRuntime`'s `FileTreeDto`, `skarn_git::FileStatus`
 //! indicators (`M`, `A`, `U`, `D`, `R`), and `skarn_fs::fuzzy::fuzzy_find`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    actions, div, prelude::*, px, uniform_list, Anchor, App, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Render, SharedString, Window,
+    actions, div, prelude::*, px, uniform_list, Anchor, App, Bounds, ClipboardItem, Context,
+    Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Render,
+    SharedString, Window,
 };
 use skarn_protocol::{FileTreeNodeDto, FileTreeNodeKind};
 
@@ -322,6 +325,7 @@ pub struct ExplorerPaneView {
     inline_preview_mode: bool,
     expanded: HashSet<String>,
     switcher_open: bool,
+    switcher_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     path_input: Entity<StudioTextInput>,
     inline_op: Option<ExplorerInlineOp>,
     inline_input: Entity<StudioTextInput>,
@@ -417,6 +421,7 @@ impl ExplorerPaneView {
             inline_input,
             confirm_delete_rel: None,
             context_menu: None,
+            switcher_trigger_bounds: Rc::new(Cell::new(None)),
         }
     }
 
@@ -794,7 +799,76 @@ impl ExplorerPaneView {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Scratch · No Project".to_string());
 
-        div()
+        let reduce_motion = cx.reduce_motion();
+        let switcher_trigger = div()
+            .id("explorer-folder-switcher-btn")
+            .w_full()
+            .min_w_0()
+            .h(px(24.0))
+            .px(px(4.0))
+            .rounded(px(RADIUS_2))
+            .hover(|s| s.bg(t.surface_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.switcher_open = !this.switcher_open;
+                cx.notify();
+            }))
+            .child(icon(
+                StudioIcon::Folder,
+                12.5,
+                if is_scratch { t.ink_muted } else { t.pyrite },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_scratch {
+                        t.ink_secondary
+                    } else {
+                        t.ink_bright
+                    })
+                    .child(ws_name),
+            )
+            .child(icon(
+                if open {
+                    StudioIcon::ChevronUp
+                } else {
+                    StudioIcon::ChevronDown
+                },
+                10.5,
+                t.ink_muted,
+            ))
+            .into_any_element();
+
+        let weak_switcher = cx.entity().downgrade();
+        let switcher_el = StudioPopover::render_anchored_trigger(
+            "explorer-folder-switcher-root",
+            "explorer-switcher-popover",
+            t,
+            Anchor::TopLeft,
+            4.0,
+            236.0,
+            open,
+            reduce_motion,
+            switcher_trigger,
+            self.switcher_trigger_bounds.clone(),
+            None,
+            None,
+            move |_, cx| {
+                let _ = weak_switcher.update(cx, |this, cx| {
+                    this.switcher_open = false;
+                    cx.notify();
+                });
+            },
+        );
+
+        let header = div()
             .id("explorer-workspace-header")
             .relative()
             .h(px(34.0))
@@ -806,52 +880,7 @@ impl ExplorerPaneView {
             .items_center()
             .justify_between()
             .gap(px(4.0))
-            .child(
-                div()
-                    .id("explorer-folder-switcher-btn")
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.0))
-                    .px(px(4.0))
-                    .rounded(px(RADIUS_2))
-                    .hover(|s| s.bg(t.surface_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switcher_open = !this.switcher_open;
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        StudioIcon::Folder,
-                        12.5,
-                        if is_scratch { t.ink_muted } else { t.pyrite },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_scratch {
-                                t.ink_secondary
-                            } else {
-                                t.ink_bright
-                            })
-                            .child(ws_name),
-                    )
-                    .child(icon(
-                        if open {
-                            StudioIcon::ChevronUp
-                        } else {
-                            StudioIcon::ChevronDown
-                        },
-                        10.5,
-                        t.ink_muted,
-                    )),
-            )
+            .child(div().flex_1().min_w_0().child(switcher_el))
             .child(
                 StudioButton::icon_only(
                     "explorer-refresh-btn",
@@ -864,55 +893,144 @@ impl ExplorerPaneView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.bridge.update(cx, |b, cx| b.refresh_tree(cx));
                 })),
-            )
-            .when(open, |header| {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.switcher_open = false;
-                        cx.notify();
-                    }))
-                    .child(
+            );
+
+        header.when(open, |header| {
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .id("explorer-open-folder-native-btn")
+                        .h(px(28.0))
+                        .px(px(6.0))
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.switcher_open = false;
+                            this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(t.ink_bright)
+                                .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
+                                .child("Open Folder…"),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(9.5))
+                                .text_color(t.ink_muted)
+                                .child("Ctrl+Shift+O"),
+                        ),
+                )
+                .when(is_git_repo, |col| {
+                    col.child(
                         div()
-                            .id("explorer-open-folder-native-btn")
-                            .h(px(28.0))
+                            .id("explorer-new-worktree-btn")
+                            .h(px(26.0))
                             .px(px(6.0))
                             .rounded(px(RADIUS_SM))
                             .hover(|s| s.bg(t.surface_hover))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(t.ink_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.switcher_open = false;
-                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                this.bridge
+                                    .update(cx, |b, cx| b.new_session_in_worktree(cx));
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(t.ink_bright)
-                                    .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
-                                    .child("Open Folder…"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(t.ink_muted)
-                                    .child("Ctrl+Shift+O"),
-                            ),
+                            .child(icon(StudioIcon::GitBranch, 11.5, t.ink_secondary))
+                            .child("New Session in Worktree"),
                     )
-                    .when(is_git_repo, |col| {
-                        col.child(
+                })
+                .child(div().px(px(4.0)).pt(px(2.0)).child(self.path_input.clone()))
+                .when(!recent.is_empty(), |col| {
+                    col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
+                        .child(
                             div()
-                                .id("explorer-new-worktree-btn")
+                                .px(px(6.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink_muted)
+                                .child("RECENT PROJECTS"),
+                        )
+                        .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                            let p = proj.path.clone();
+                            div()
+                                .id(("explorer-recent", i))
+                                .h(px(30.0))
+                                .px(px(6.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(if proj.is_active {
+                                    t.surface_active
+                                } else {
+                                    t.surface_floating
+                                })
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.open_folder_at(p.clone(), cx);
+                                    });
+                                    this.switcher_open = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(if proj.is_active {
+                                                    t.ink_bright
+                                                } else {
+                                                    t.ink_primary
+                                                })
+                                                .child(proj.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(t.ink_muted)
+                                                .child(proj.path),
+                                        ),
+                                )
+                                .when(proj.is_active, |row| {
+                                    row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
+                                })
+                        }))
+                })
+                .when(!is_scratch, |col| {
+                    col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
+                        .child(
+                            div()
+                                .id("explorer-close-project-btn")
                                 .h(px(26.0))
                                 .px(px(6.0))
                                 .rounded(px(RADIUS_SM))
@@ -922,118 +1040,54 @@ impl ExplorerPaneView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(11.5))
-                                .text_color(t.ink_primary)
+                                .text_color(t.ink_secondary)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.switcher_open = false;
-                                    this.bridge
-                                        .update(cx, |b, cx| b.new_session_in_worktree(cx));
+                                    this.bridge.update(cx, |b, cx| b.close_project(cx));
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::GitBranch, 11.5, t.ink_secondary))
-                                .child("New Session in Worktree"),
+                                .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
+                                .child("Close Project"),
                         )
-                    })
-                    .child(div().px(px(4.0)).pt(px(2.0)).child(self.path_input.clone()))
-                    .when(!recent.is_empty(), |col| {
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("RECENT PROJECTS"),
-                            )
-                            .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
-                                let p = proj.path.clone();
-                                div()
-                                    .id(("explorer-recent", i))
-                                    .h(px(30.0))
-                                    .px(px(6.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(if proj.is_active {
-                                        t.surface_active
-                                    } else {
-                                        t.surface_floating
-                                    })
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.open_folder_at(p.clone(), cx);
-                                        });
-                                        this.switcher_open = false;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.5))
-                                                    .text_color(if proj.is_active {
-                                                        t.ink_bright
-                                                    } else {
-                                                        t.ink_primary
-                                                    })
-                                                    .child(proj.name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.ink_muted)
-                                                    .child(proj.path),
-                                            ),
-                                    )
-                                    .when(proj.is_active, |row| {
-                                        row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
-                                    })
-                            }))
-                    })
-                    .when(!is_scratch, |col| {
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
-                            .child(
-                                div()
-                                    .id("explorer-close-project-btn")
-                                    .h(px(26.0))
-                                    .px(px(6.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.5))
-                                    .text_color(t.ink_secondary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.switcher_open = false;
-                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
-                                        cx.notify();
-                                    }))
-                                    .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
-                                    .child("Close Project"),
-                            )
-                    })
-                    .into_any_element();
+                })
+                .into_any_element();
 
-                header.child(div().mt(px(30.0)).child(StudioPopover::render(
-                    "explorer-switcher-popover",
-                    t,
-                    Anchor::TopLeft,
-                    236.0,
-                    body,
-                )))
-            })
+            let out_bounds = self.switcher_trigger_bounds.clone();
+            header.child(
+                div()
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .child(StudioPopover::render(
+                        "explorer-switcher-popover",
+                        t,
+                        Anchor::TopLeft,
+                        236.0,
+                        reduce_motion,
+                        div()
+                            .on_mouse_down_out(cx.listener(
+                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    if out_bounds.get().is_some_and(|b| b.contains(&ev.position)) {
+                                        return;
+                                    }
+                                    this.switcher_open = false;
+                                    cx.notify();
+                                },
+                            ))
+                            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                                    cx.stop_propagation();
+                                    this.switcher_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(body)
+                            .into_any_element(),
+                    )),
+            )
+        })
     }
 }
 
@@ -1118,6 +1172,13 @@ impl Render for ExplorerPaneView {
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                        cx.stop_propagation();
+                        this.confirm_delete_rel = None;
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -1368,6 +1429,8 @@ pub struct QuickOpenModal {
     input: Entity<StudioTextInput>,
     query: String,
     selected_idx: usize,
+    cached_tree_rev: Cell<Option<u64>>,
+    cached_all_files: RefCell<Vec<(PathBuf, String)>>,
     focus_handle: FocusHandle,
 }
 
@@ -1431,6 +1494,8 @@ impl QuickOpenModal {
             input,
             query: String::new(),
             selected_idx: 0,
+            cached_tree_rev: Cell::new(None),
+            cached_all_files: RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -1446,11 +1511,20 @@ impl QuickOpenModal {
     }
 
     pub fn filtered_matches(&self, cx: &App) -> Vec<(String, String)> {
-        let Some(root) = self.bridge.read(cx).file_tree.root.as_ref() else {
-            return Vec::new();
-        };
-        let all = collect_workspace_files(root);
-        rank_quick_open_files(&all, &self.query)
+        let b = self.bridge.read(cx);
+        let rev = b.file_tree_revision;
+        if self.cached_tree_rev.get() != Some(rev) {
+            let collected = b
+                .file_tree
+                .root
+                .as_ref()
+                .map(collect_workspace_files)
+                .unwrap_or_default();
+            *self.cached_all_files.borrow_mut() = collected;
+            self.cached_tree_rev.set(Some(rev));
+        }
+        let cached = self.cached_all_files.borrow();
+        rank_quick_open_files(cached.as_slice(), &self.query)
     }
 
     fn accept_selected(&mut self, cx: &mut Context<Self>) {

@@ -43,6 +43,7 @@ pub fn register_terminal_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-c", TerminalCopy, Some("TerminalPane")),
         KeyBinding::new("ctrl-shift-v", TerminalPaste, Some("TerminalPane")),
         KeyBinding::new("ctrl-shift-t", TerminalNewTab, Some("TerminalPane")),
+        KeyBinding::new("ctrl-shift-w", TerminalCloseTab, Some("TerminalPane")),
     ]);
 }
 
@@ -607,7 +608,7 @@ impl TerminalPaneView {
                             StudioButton::icon_only(
                                 "terminal-clear-btn",
                                 t,
-                                StudioIcon::Trash,
+                                StudioIcon::Eraser,
                                 20.0,
                                 t.ink_muted,
                                 t.surface_hover,

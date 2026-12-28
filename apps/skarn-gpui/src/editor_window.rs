@@ -274,8 +274,14 @@ impl EditorWindow {
     }
 
     fn on_escape(&mut self, _: &EditorEscapeOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bridge.read(cx).command_palette_open {
+        if self.resize_drag.take().is_some() {
+            cx.notify();
+        } else if self.bridge.read(cx).command_palette_open {
             self.bridge.update(cx, |b, cx| b.close_command_palette(cx));
+            self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        } else if self.bridge.read(cx).live_browser_open {
+            self.bridge
+                .update(cx, |b, cx| b.set_live_browser_open(false, cx));
             self.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
         } else if self.transcript.read(cx).is_search_open() {
             self.transcript
@@ -543,7 +549,7 @@ impl EditorWindow {
                         StudioButton::icon_only(
                             "editor-right-dock-toggle",
                             t,
-                            StudioIcon::Spark,
+                            StudioIcon::PanelRight,
                             28.0,
                             if right_open {
                                 t.pyrite

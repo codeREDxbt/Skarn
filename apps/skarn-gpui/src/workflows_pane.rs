@@ -110,15 +110,36 @@ pub struct WorkflowsPaneView {
     bridge: Entity<RuntimeBridge>,
     compact: bool,
     selected_spec_name: Option<String>,
+    cached_ws_root: Option<String>,
+    cached_tree_rev: Option<u64>,
+    cached_specs: Vec<WorkflowSpecDto>,
 }
 
 impl WorkflowsPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, compact: bool, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        let (ws_root, tree_rev) = bridge.read_with(cx, |b, _| {
+            (b.bootstrap.workspace.root.clone(), b.file_tree_revision)
+        });
+        let cached_specs = discover_workspace_workflows(ws_root.as_deref());
+        cx.observe(&bridge, |this, b, cx| {
+            let (ws_root, tree_rev) = b.read_with(cx, |br, _| {
+                (br.bootstrap.workspace.root.clone(), br.file_tree_revision)
+            });
+            if ws_root != this.cached_ws_root || Some(tree_rev) != this.cached_tree_rev {
+                this.cached_specs = discover_workspace_workflows(ws_root.as_deref());
+                this.cached_ws_root = ws_root;
+                this.cached_tree_rev = Some(tree_rev);
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             compact,
             selected_spec_name: None,
+            cached_ws_root: ws_root,
+            cached_tree_rev: Some(tree_rev),
+            cached_specs,
         }
     }
 
@@ -398,16 +419,15 @@ impl WorkflowsPaneView {
 
 impl Render for WorkflowsPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (t, ws_root, runs, approvals, active_id) = self.bridge.read_with(cx, |b, _| {
+        let (t, runs, approvals, active_id) = self.bridge.read_with(cx, |b, _| {
             (
                 b.theme(),
-                b.bootstrap.workspace.root.clone(),
                 b.workflow_runs.clone(),
                 b.workflow_approvals.clone(),
                 b.active_workflow_run_id.clone(),
             )
         });
-        let specs = discover_workspace_workflows(ws_root.as_deref());
+        let specs = &self.cached_specs;
         let active_run = active_id
             .as_deref()
             .and_then(|id| runs.iter().find(|r| r.run_id == id))
@@ -503,7 +523,7 @@ impl Render for WorkflowsPaneView {
                                         .text_color(t.ink_muted)
                                         .child("WORKSPACE WORKFLOWS"),
                                 )
-                                .children(specs.into_iter().enumerate().map(|(ix, spec)| {
+                                .children(specs.iter().enumerate().map(|(ix, spec)| {
                                     let run_spec = spec.clone();
                                     let toggle_name = spec.name.clone();
                                     let expanded =

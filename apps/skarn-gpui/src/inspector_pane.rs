@@ -27,7 +27,25 @@ use crate::runtime_bridge::{
 use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
-use crate::ui::{icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+use crate::ui::{icon, spinner_icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon};
+
+/// Returns `true` strictly when an active todo row should pulse opacity.
+#[inline]
+pub(crate) const fn todo_row_is_animating(
+    status: TodoStatusDto,
+    is_streaming: bool,
+    reduce_motion: bool,
+) -> bool {
+    matches!(status, TodoStatusDto::InProgress) && is_streaming && !reduce_motion
+}
+
+/// Human-readable header label for [`PlanPhaseDto`] (zero raw `Debug` output).
+pub(crate) const fn plan_phase_label(phase: PlanPhaseDto) -> &'static str {
+    match phase {
+        PlanPhaseDto::Planning => "PLAN · PLANNING",
+        PlanPhaseDto::Executing => "PLAN · EXECUTING",
+    }
+}
 
 /// Shared Studio v3 todo checklist row used by both the Right Inspector `Tasks`
 /// tab and the Composer's Active Task Mini-Popover.
@@ -36,6 +54,7 @@ pub(crate) fn render_todo_row(
     idx: usize,
     todo: &TodoDto,
     is_streaming: bool,
+    reduce_motion: bool,
     t: StudioTheme,
 ) -> AnyElement {
     let todo_id = todo.id.clone();
@@ -43,12 +62,46 @@ pub(crate) fn render_todo_row(
     let is_interrupted = todo.status == TodoStatusDto::InProgress && !is_streaming;
 
     if is_active_running {
+        let animate = todo_row_is_animating(todo.status, is_streaming, reduce_motion);
         let rail_id = SharedString::from(format!("{id_prefix}-active-rail-{idx}-{todo_id}"));
         let dot_id = SharedString::from(format!("{id_prefix}-active-dot-{idx}-{todo_id}"));
         let pulse_anim = || {
             Animation::new(Duration::from_millis(1200))
                 .repeat_synced()
                 .with_easing(ease_in_out)
+        };
+        let rail = div()
+            .id(rail_id.clone())
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(2.0))
+            .bg(t.pyrite);
+        let rail = if animate {
+            rail.with_animation(rail_id, pulse_anim(), |el, delta| {
+                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                el.opacity(0.45 + 0.55 * wave)
+            })
+            .into_any_element()
+        } else {
+            rail.into_any_element()
+        };
+        let dot = div()
+            .id(dot_id.clone())
+            .w(px(6.0))
+            .h(px(6.0))
+            .rounded_full()
+            .bg(t.pyrite);
+        let dot = if animate {
+            // Opacity-only pulse: zero layout geometry (`w`/`h`) churn during streaming.
+            dot.with_animation(dot_id, pulse_anim(), |el, delta| {
+                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                el.opacity(0.4 + 0.6 * wave)
+            })
+            .into_any_element()
+        } else {
+            dot.into_any_element()
         };
         return div()
             .id(SharedString::from(format!(
@@ -68,20 +121,7 @@ pub(crate) fn render_todo_row(
             .flex()
             .items_start()
             .gap(px(7.0))
-            .child(
-                div()
-                    .id(rail_id.clone())
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.0))
-                    .bg(t.pyrite)
-                    .with_animation(rail_id, pulse_anim(), |el, delta| {
-                        let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                        el.opacity(0.45 + 0.55 * wave)
-                    }),
-            )
+            .child(rail)
             .child(
                 div()
                     .w(px(12.0))
@@ -90,19 +130,7 @@ pub(crate) fn render_todo_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .id(dot_id.clone())
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(t.pyrite)
-                            .with_animation(dot_id, pulse_anim(), |el, delta| {
-                                let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                                let sz = 5.0 + 1.8 * wave;
-                                el.w(px(sz)).h(px(sz)).opacity(0.4 + 0.6 * wave)
-                            }),
-                    ),
+                    .child(dot),
             )
             .child(
                 div()
@@ -401,7 +429,13 @@ impl InspectorPaneView {
                         }
                     }))
                     .when(badge_active && tab == InspectorTab::Agents, |el| {
-                        el.child(icon(StudioIcon::Spinner, 10.5, t.pyrite))
+                        el.child(spinner_icon(
+                            "inspector-agents-tab-spinner",
+                            10.5,
+                            t.pyrite,
+                            true,
+                            cx.reduce_motion(),
+                        ))
                     })
                     .child(label)
                     .child(
@@ -770,7 +804,20 @@ impl InspectorPaneView {
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(status_color)
-                                    .child(icon(status_icon, 10.0, status_color))
+                                    .child(if running {
+                                        spinner_icon(
+                                            SharedString::from(format!(
+                                                "agent-card-spinner-{}",
+                                                card.id
+                                            )),
+                                            10.0,
+                                            status_color,
+                                            true,
+                                            cx.reduce_motion(),
+                                        )
+                                    } else {
+                                        icon(status_icon, 10.0, status_color).into_any_element()
+                                    })
                                     .child(card.status_label()),
                             )
                             .child(
@@ -970,7 +1017,7 @@ impl InspectorPaneView {
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.pyrite)
-                                .child(format!("PLAN · {:?}", plan_phase).to_ascii_uppercase()),
+                                .child(plan_phase_label(plan_phase)),
                         )
                         .when_some(plan_title, |box_el, summary| {
                             box_el.child(
@@ -1010,7 +1057,7 @@ impl InspectorPaneView {
                                 ),
                         )
                         .children(todos.into_iter().enumerate().map(|(idx, todo)| {
-                            render_todo_row("task", idx, &todo, is_streaming, t)
+                            render_todo_row("task", idx, &todo, is_streaming, cx.reduce_motion(), t)
                         })),
                 )
             })
@@ -1287,6 +1334,24 @@ impl Render for InspectorPaneView {
         // If we haven't measured the initial active tab yet, schedule one frame to snap indicator.
         let needs_initial_tab_measure =
             !self.tab_indicator_initialized && self.tab_bounds.borrow().is_empty();
+        let active_todo_pulses = if effective_tab == InspectorTab::Tasks && !reduce_motion {
+            self.bridge.read_with(cx, |b, _| {
+                if !b.is_active_turn_running() {
+                    return 0;
+                }
+                b.active_session()
+                    .map(|s| {
+                        s.todos
+                            .iter()
+                            .filter(|td| todo_row_is_animating(td.status, true, reduce_motion))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+        } else {
+            0
+        };
+        telemetry.set_todo_pulse_active(active_todo_pulses);
         let active_anim_count =
             usize::from(width_active) + usize::from(ind_x_active || ind_w_active);
         telemetry.set_inspector_active(active_anim_count);

@@ -285,6 +285,7 @@ pub struct FrameTelemetry {
     tracker: Mutex<FrameTimingTracker>,
     active_transcript: AtomicUsize,
     active_inspector: AtomicUsize,
+    active_todo_pulse: AtomicUsize,
     active_shell: AtomicUsize,
     active_composer: AtomicUsize,
 }
@@ -301,6 +302,7 @@ impl FrameTelemetry {
             tracker: Mutex::new(FrameTimingTracker::new()),
             active_transcript: AtomicUsize::new(0),
             active_inspector: AtomicUsize::new(0),
+            active_todo_pulse: AtomicUsize::new(0),
             active_shell: AtomicUsize::new(0),
             active_composer: AtomicUsize::new(0),
         }
@@ -320,6 +322,10 @@ impl FrameTelemetry {
         self.active_inspector.store(count, Ordering::Relaxed);
     }
 
+    pub fn set_todo_pulse_active(&self, count: usize) {
+        self.active_todo_pulse.store(count, Ordering::Relaxed);
+    }
+
     pub fn set_shell_active(&self, count: usize) {
         self.active_shell.store(count, Ordering::Relaxed);
     }
@@ -331,6 +337,7 @@ impl FrameTelemetry {
     pub fn active_animations(&self) -> usize {
         self.active_transcript.load(Ordering::Relaxed)
             + self.active_inspector.load(Ordering::Relaxed)
+            + self.active_todo_pulse.load(Ordering::Relaxed)
             + self.active_shell.load(Ordering::Relaxed)
             + self.active_composer.load(Ordering::Relaxed)
     }
