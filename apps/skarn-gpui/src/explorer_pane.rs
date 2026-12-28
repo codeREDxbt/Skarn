@@ -19,12 +19,14 @@ use skarn_protocol::{FileTreeNodeDto, FileTreeNodeKind};
 use crate::runtime_bridge::{EditorTabKind, FilePreviewMode, RuntimeBridge};
 use crate::theme::{
     tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SIDEBAR_ACCENT_PX,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
 };
 use crate::toasts::ToastTone;
 use crate::ui::{
     context_menu::reveal_in_file_explorer, icon, ButtonVariant, CalloutTone, ContextMenuEntry,
-    ContextMenuItem, StudioButton, StudioCallout, StudioContextMenu, StudioEmptyState, StudioIcon,
-    StudioModal, StudioPopover, StudioTextInput,
+    ContextMenuItem, StudioButton, StudioCallout, StudioContextMenu, StudioEmptyState,
+    StudioEyebrow, StudioIcon, StudioKeycap, StudioModal, StudioPopover, StudioTextInput, ICON_MD,
+    ICON_SM, ICON_XS,
 };
 
 actions!(
@@ -805,20 +807,20 @@ impl ExplorerPaneView {
             .w_full()
             .min_w_0()
             .h(px(24.0))
-            .px(px(4.0))
+            .px(px(SPACE_1))
             .rounded(px(RADIUS_2))
             .hover(|s| s.bg(t.surface_hover))
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(SPACE_1))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.switcher_open = !this.switcher_open;
                 cx.notify();
             }))
             .child(icon(
                 StudioIcon::Folder,
-                12.5,
+                ICON_SM,
                 if is_scratch { t.ink_muted } else { t.pyrite },
             ))
             .child(
@@ -826,7 +828,7 @@ impl ExplorerPaneView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(TYPE_UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if is_scratch {
                         t.ink_secondary
@@ -841,7 +843,7 @@ impl ExplorerPaneView {
                 } else {
                     StudioIcon::ChevronDown
                 },
-                10.5,
+                ICON_XS,
                 t.ink_muted,
             ))
             .into_any_element();
@@ -872,14 +874,14 @@ impl ExplorerPaneView {
             .id("explorer-workspace-header")
             .relative()
             .h(px(34.0))
-            .px(px(10.0))
+            .px(px(SPACE_3))
             .flex_shrink_0()
             .border_b_1()
             .border_color(t.grid_minor)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.0))
+            .gap(px(SPACE_1))
             .child(div().flex_1().min_w_0().child(switcher_el))
             .child(
                 StudioButton::icon_only(
@@ -899,19 +901,19 @@ impl ExplorerPaneView {
             let body = div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(SPACE_1))
                 .child(
                     div()
                         .id("explorer-open-folder-native-btn")
                         .h(px(28.0))
-                        .px(px(6.0))
+                        .px(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
                         .hover(|s| s.bg(t.surface_hover))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.switcher_open = false;
                             this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
@@ -921,33 +923,27 @@ impl ExplorerPaneView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
+                                .gap(px(SPACE_2))
+                                .text_size(px(TYPE_UI))
                                 .text_color(t.ink_bright)
-                                .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
+                                .child(icon(StudioIcon::Folder, ICON_SM, t.pyrite))
                                 .child("Open Folder…"),
                         )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(9.5))
-                                .text_color(t.ink_muted)
-                                .child("Ctrl+Shift+O"),
-                        ),
+                        .child(StudioKeycap::render(t, "Ctrl+Shift+O")),
                 )
                 .when(is_git_repo, |col| {
                     col.child(
                         div()
                             .id("explorer-new-worktree-btn")
                             .h(px(26.0))
-                            .px(px(6.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .hover(|s| s.bg(t.surface_hover))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(11.5))
+                            .gap(px(SPACE_2))
+                            .text_size(px(TYPE_META))
                             .text_color(t.ink_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.switcher_open = false;
@@ -955,100 +951,115 @@ impl ExplorerPaneView {
                                     .update(cx, |b, cx| b.new_session_in_worktree(cx));
                                 cx.notify();
                             }))
-                            .child(icon(StudioIcon::GitBranch, 11.5, t.ink_secondary))
+                            .child(icon(StudioIcon::GitBranch, ICON_SM, t.ink_secondary))
                             .child("New Session in Worktree"),
                     )
                 })
-                .child(div().px(px(4.0)).pt(px(2.0)).child(self.path_input.clone()))
+                .child(
+                    div()
+                        .px(px(SPACE_1))
+                        .pt(px(SPACE_HALF))
+                        .child(self.path_input.clone()),
+                )
                 .when(!recent.is_empty(), |col| {
-                    col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.ink_muted)
-                                .child("RECENT PROJECTS"),
-                        )
-                        .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
-                            let p = proj.path.clone();
-                            div()
-                                .id(("explorer-recent", i))
-                                .h(px(30.0))
-                                .px(px(6.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(if proj.is_active {
-                                    t.surface_active
-                                } else {
-                                    t.surface_floating
-                                })
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bridge.update(cx, |b, cx| {
-                                        b.open_folder_at(p.clone(), cx);
-                                    });
-                                    this.switcher_open = false;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(11.5))
-                                                .text_color(if proj.is_active {
-                                                    t.ink_bright
-                                                } else {
-                                                    t.ink_primary
-                                                })
-                                                .child(proj.name),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .text_color(t.ink_muted)
-                                                .child(proj.path),
-                                        ),
-                                )
-                                .when(proj.is_active, |row| {
-                                    row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
-                                })
-                        }))
+                    col.child(
+                        div()
+                            .h(px(1.0))
+                            .mx(px(SPACE_1))
+                            .my(px(SPACE_HALF))
+                            .bg(t.grid_minor),
+                    )
+                    .child(
+                        div()
+                            .px(px(SPACE_2))
+                            .child(StudioEyebrow::render(t, "Recent Projects")),
+                    )
+                    .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                        let p = proj.path.clone();
+                        div()
+                            .id(("explorer-recent", i))
+                            .min_h(px(36.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if proj.is_active {
+                                t.surface_active
+                            } else {
+                                t.surface_floating
+                            })
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    b.open_folder_at(p.clone(), cx);
+                                });
+                                this.switcher_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(TYPE_META))
+                                            .text_color(if proj.is_active {
+                                                t.ink_bright
+                                            } else {
+                                                t.ink_primary
+                                            })
+                                            .child(proj.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.ink_muted)
+                                            .child(proj.path),
+                                    ),
+                            )
+                            .when(proj.is_active, |row| {
+                                row.child(icon(StudioIcon::Check, ICON_SM, t.pyrite))
+                            })
+                    }))
                 })
                 .when(!is_scratch, |col| {
-                    col.child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(t.grid_minor))
-                        .child(
-                            div()
-                                .id("explorer-close-project-btn")
-                                .h(px(26.0))
-                                .px(px(6.0))
-                                .rounded(px(RADIUS_SM))
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.5))
-                                .text_color(t.ink_secondary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.switcher_open = false;
-                                    this.bridge.update(cx, |b, cx| b.close_project(cx));
-                                    cx.notify();
-                                }))
-                                .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
-                                .child("Close Project"),
-                        )
+                    col.child(
+                        div()
+                            .h(px(1.0))
+                            .mx(px(SPACE_1))
+                            .my(px(SPACE_HALF))
+                            .bg(t.grid_minor),
+                    )
+                    .child(
+                        div()
+                            .id("explorer-close-project-btn")
+                            .h(px(26.0))
+                            .px(px(SPACE_2))
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .text_size(px(TYPE_META))
+                            .text_color(t.ink_secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switcher_open = false;
+                                this.bridge.update(cx, |b, cx| b.close_project(cx));
+                                cx.notify();
+                            }))
+                            .child(icon(StudioIcon::Close, ICON_SM, t.ink_muted))
+                            .child("Close Project"),
+                    )
                 })
                 .into_any_element();
 
@@ -1120,14 +1131,14 @@ impl Render for ExplorerPaneView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(px(SPACE_2))
+                .py(px(SPACE_2))
                 .bg(t.elevated)
                 .border_b_1()
                 .border_color(t.grid_minor)
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(SPACE_1))
                 .child(
                     div()
                         .flex()
@@ -1136,7 +1147,7 @@ impl Render for ExplorerPaneView {
                         .child(
                             div()
                                 .font_family(FONT_MONO)
-                                .text_size(px(9.5))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.pyrite)
                                 .child(label),
@@ -1163,15 +1174,15 @@ impl Render for ExplorerPaneView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(px(SPACE_2))
+                .py(px(SPACE_2))
                 .bg(t.err_well)
                 .border_b_1()
                 .border_color(t.err)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                     if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                         cx.stop_propagation();
@@ -1184,7 +1195,7 @@ impl Render for ExplorerPaneView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(px(TYPE_META))
                         .text_color(t.ink_bright)
                         .child(format!("Delete {rel}?")),
                 )
@@ -1192,7 +1203,7 @@ impl Render for ExplorerPaneView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_1))
                         .child(
                             StudioButton::new(
                                 "explorer-delete-cancel",
@@ -1203,8 +1214,8 @@ impl Render for ExplorerPaneView {
                                 false,
                             )
                             .h(px(22.0))
-                            .px(px(6.0))
-                            .text_size(px(10.5))
+                            .px(px(SPACE_2))
+                            .text_size(px(TYPE_BADGE))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_delete_rel = None;
                                 cx.notify();
@@ -1220,8 +1231,8 @@ impl Render for ExplorerPaneView {
                                 false,
                             )
                             .h(px(22.0))
-                            .px(px(6.0))
-                            .text_size(px(10.5))
+                            .px(px(SPACE_2))
+                            .text_size(px(TYPE_BADGE))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.execute_delete(&rel_exec, cx);
@@ -1244,9 +1255,13 @@ impl Render for ExplorerPaneView {
             .when_some(delete_bar, |el, bar| el.child(bar))
             .child(if !has_root {
                 div()
+                    .id("explorer-empty-callout-scroll")
                     .flex_1()
                     .min_h_0()
-                    .p(px(10.0))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(px(SPACE_3))
                     .child(StudioCallout::render(
                         t,
                         CalloutTone::Info,
@@ -1265,23 +1280,28 @@ impl Render for ExplorerPaneView {
                                 false,
                             )
                             .h(px(26.0))
-                            .px(px(8.0))
+                            .px(px(SPACE_2))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
                             }))
                             .into_any_element(),
                         ),
                     ))
+                    .into_any_element()
             } else if rows.is_empty() {
-                div().flex_1().min_h_0().child(StudioEmptyState::render(
-                    t,
-                    StudioIcon::Files,
-                    "Workspace is empty",
-                    "No files were found in this directory.",
-                    None,
-                ))
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(StudioEmptyState::render(
+                        t,
+                        StudioIcon::Files,
+                        "Workspace is empty",
+                        "No files were found in this directory.",
+                        None,
+                    ))
+                    .into_any_element()
             } else {
-                div().flex_1().min_h_0().w_full().py(px(4.0)).child(
+                div().flex_1().min_h_0().w_full().py(px(SPACE_1)).child(
                     uniform_list(
                         "explorer-tree-list",
                         row_count,
@@ -1319,7 +1339,7 @@ impl Render for ExplorerPaneView {
                                         .w_full()
                                         .h(px(24.0))
                                         .pl(px(indent))
-                                        .pr(px(8.0))
+                                        .pr(px(SPACE_2))
                                         .bg(if is_active {
                                             t.surface_active
                                         } else {
@@ -1329,7 +1349,7 @@ impl Render for ExplorerPaneView {
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(SPACE_1))
                                         .on_click(_cx.listener(move |this, _, _, cx| {
                                             if is_dir {
                                                 this.toggle_dir(&path_for_click, cx);
@@ -1373,16 +1393,16 @@ impl Render for ExplorerPaneView {
                                                 } else {
                                                     StudioIcon::ChevronRight
                                                 },
-                                                10.0,
+                                                ICON_XS,
                                                 t.ink_muted,
                                             )
                                         } else {
-                                            icon(StudioIcon::File, 12.0, t.ink_muted)
+                                            icon(StudioIcon::File, ICON_SM, t.ink_muted)
                                         })
                                         .when(is_dir, |el| {
                                             el.child(icon(
                                                 StudioIcon::Folder,
-                                                12.0,
+                                                ICON_SM,
                                                 if row.is_ignored {
                                                     t.ink_disabled
                                                 } else {
@@ -1395,7 +1415,7 @@ impl Render for ExplorerPaneView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(12.0))
+                                                .text_size(px(TYPE_UI))
                                                 .text_color(fg)
                                                 .child(SharedString::from(row.name.clone())),
                                         )
@@ -1404,7 +1424,7 @@ impl Render for ExplorerPaneView {
                                                 div()
                                                     .font_family(FONT_MONO)
                                                     .font_features(tabular_nums())
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(git_badge_color(letter, t))
                                                     .child(letter.to_string()),
@@ -1417,6 +1437,7 @@ impl Render for ExplorerPaneView {
                     )
                     .size_full(),
                 )
+                .into_any_element()
             })
             .when_some(menu_el, |el, menu| el.child(menu))
     }
@@ -1593,24 +1614,24 @@ impl Render for QuickOpenModal {
             .flex_col()
             .child(
                 div()
-                    .p(px(12.0))
+                    .p(px(SPACE_3))
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(icon(StudioIcon::Search, 14.0, t.ink_muted))
+                    .gap(px(SPACE_2))
+                    .child(icon(StudioIcon::Search, ICON_MD, t.ink_muted))
                     .child(div().flex_1().child(self.input.clone()))
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_1))
                             .bg(t.elevated)
                             .border_1()
                             .border_color(t.grid_minor)
                             .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child("ESC"),
                     ),
@@ -1625,7 +1646,7 @@ impl Render for QuickOpenModal {
                 ))
             } else {
                 let count = matches.len();
-                div().flex_1().min_h_0().p(px(6.0)).child(
+                div().flex_1().min_h_0().p(px(SPACE_2)).child(
                     uniform_list(
                         "quick-open-results",
                         count,
@@ -1643,7 +1664,7 @@ impl Render for QuickOpenModal {
                                         .id(("quick-open-row", idx))
                                         .w_full()
                                         .h(px(30.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(if is_selected {
                                             t.surface_active
@@ -1654,7 +1675,7 @@ impl Render for QuickOpenModal {
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(SPACE_2))
                                         .on_click(_cx.listener(move |this, _, _, cx| {
                                             let inline_preview = this.inline_preview_mode;
                                             this.bridge.update(cx, |b, cx| {
@@ -1673,12 +1694,12 @@ impl Render for QuickOpenModal {
                                         }))
                                         .child(icon(
                                             StudioIcon::File,
-                                            12.5,
+                                            ICON_SM,
                                             if is_selected { t.pyrite } else { t.ink_muted },
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_size(px(TYPE_UI))
                                                 .font_weight(if is_selected {
                                                     FontWeight::MEDIUM
                                                 } else {
@@ -1698,7 +1719,7 @@ impl Render for QuickOpenModal {
                                                     .min_w_0()
                                                     .truncate()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_muted)
                                                     .child(dir_tag.clone()),
                                             )

@@ -10,6 +10,14 @@ use gpui::{
     SharedString, Styled, Svg, Transformation,
 };
 
+/// I1 5-step monochrome icon optical scale.
+#[allow(dead_code)]
+pub const ICON_XS: f32 = 10.0;
+pub const ICON_SM: f32 = 12.0;
+pub const ICON_MD: f32 = 14.0;
+pub const ICON_LG: f32 = 16.0;
+pub const ICON_XL: f32 = 24.0;
+
 /// Studio v3 monochrome icon identifiers used across Stages G3–G6.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum StudioIcon {

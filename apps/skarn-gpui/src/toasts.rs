@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{deferred, div, prelude::*, px, AnyElement, FontWeight, SharedString};
 
-use crate::theme::{StudioTheme, RADIUS_SM};
-use crate::ui::{icon, StudioButton, StudioIcon};
+use crate::theme::{StudioTheme, RADIUS_SM, SPACE_2, SPACE_3, SPACE_HALF, TYPE_META, TYPE_UI};
+use crate::ui::{icon, StudioButton, StudioIcon, ICON_MD};
 
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(5);
@@ -179,12 +179,12 @@ pub fn render_toast_stack(
             .border_1()
             .border_color(t.grid_major)
             .overflow_hidden()
-            .pl(px(12.0))
-            .pr(px(10.0))
-            .py(px(8.0))
+            .pl(px(SPACE_3))
+            .pr(px(SPACE_3))
+            .py(px(SPACE_2))
             .flex()
             .items_start()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .on_hover(move |hovered, window, cx| {
                 hover_cb(id, *hovered, window, cx);
             })
@@ -203,7 +203,7 @@ pub fn render_toast_stack(
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .child(icon(ic, 13.0, stripe)),
+                    .child(icon(ic, ICON_MD, stripe)),
             )
             .child(
                 div()
@@ -211,11 +211,11 @@ pub fn render_toast_stack(
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.5))
+                    .gap(px(SPACE_HALF))
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_bright)
                             .child(title),
@@ -223,7 +223,7 @@ pub fn render_toast_stack(
                     .when_some(detail, |col, text| {
                         col.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_secondary)
                                 .child(text),
                         )
@@ -254,7 +254,7 @@ pub fn render_toast_stack(
                 .bottom(px(14.0))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(SPACE_2))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(cards),

@@ -35,11 +35,14 @@ use crate::runtime_bridge::{
     binary_file_type_label, format_file_size_bytes, FilePreviewMode, FilePreviewState,
     RuntimeBridge,
 };
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::toasts::ToastTone;
 use crate::ui::{
     context_menu::open_file_externally, icon, ButtonVariant, StudioButton, StudioEmptyState,
-    StudioIcon,
+    StudioIcon, ICON_SM,
 };
 
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -434,11 +437,11 @@ impl FilePreviewPaneView {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.grid_major)
-            .px(px(8.0))
-            .py(px(6.0))
+            .px(px(SPACE_2))
+            .py(px(SPACE_2))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(SPACE_2))
             // Row 1: Back + Leaf filename + dimmed dir + +N/-M badge
             .child(
                 div()
@@ -447,12 +450,12 @@ impl FilePreviewPaneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
                             .child(
@@ -470,18 +473,18 @@ impl FilePreviewPaneView {
                                     },
                                 )),
                             )
-                            .child(icon(StudioIcon::File, 12.0, t.ink_muted))
+                            .child(icon(StudioIcon::File, ICON_SM, t.ink_muted))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(5.0))
+                                    .gap(px(SPACE_1))
                                     .overflow_hidden()
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(px(TYPE_META))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_bright)
                                             .flex_shrink_0()
@@ -492,7 +495,7 @@ impl FilePreviewPaneView {
                                             div()
                                                 .truncate()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(10.0))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(t.ink_muted)
                                                 .child(d.to_string()),
                                         )
@@ -505,18 +508,18 @@ impl FilePreviewPaneView {
                             row.child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.5))
+                                    .px(px(SPACE_1))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_1))
                                     .bg(t.elevated)
                                     .border_1()
                                     .border_color(t.grid_minor)
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .child(
                                         div().text_color(t.ok).child(format!("+{}", fp.additions)),
                                     )
@@ -535,13 +538,13 @@ impl FilePreviewPaneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .id("file-preview-mode-toggle")
                             .flex()
                             .items_center()
-                            .p(px(2.0))
+                            .p(px(SPACE_HALF))
                             .rounded(px(RADIUS_SM))
                             .bg(t.well)
                             .border_1()
@@ -550,7 +553,7 @@ impl FilePreviewPaneView {
                                 div()
                                     .id("file-preview-tab-preview")
                                     .h(px(20.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(if mode == FilePreviewMode::Preview {
                                         t.elevated
@@ -560,7 +563,7 @@ impl FilePreviewPaneView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(if mode == FilePreviewMode::Preview {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -583,7 +586,7 @@ impl FilePreviewPaneView {
                                     div()
                                         .id("file-preview-tab-diff")
                                         .h(px(20.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_2))
                                         .bg(if mode == FilePreviewMode::Diff {
                                             t.elevated
@@ -593,7 +596,7 @@ impl FilePreviewPaneView {
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .font_weight(if mode == FilePreviewMode::Diff {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -617,7 +620,7 @@ impl FilePreviewPaneView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .flex_shrink_0()
                             .child(
                                 StudioButton::icon_only(
@@ -653,8 +656,8 @@ impl FilePreviewPaneView {
                                     self.content.is_empty(),
                                 )
                                 .h(px(22.0))
-                                .px(px(6.0))
-                                .text_size(px(10.5))
+                                .px(px(SPACE_2))
+                                .text_size(px(TYPE_BADGE))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.copy_with_feedback(
@@ -677,8 +680,8 @@ impl FilePreviewPaneView {
                                         false,
                                     )
                                     .h(px(22.0))
-                                    .px(px(6.0))
-                                    .text_size(px(10.5))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_BADGE))
                                     .debug_selector(|| "file-preview-open-editor".to_string())
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -762,7 +765,7 @@ impl FilePreviewPaneView {
                                             .w(px(44.0))
                                             .h_full()
                                             .flex_shrink_0()
-                                            .pr(px(8.0))
+                                            .pr(px(SPACE_2))
                                             .bg(if is_added {
                                                 t.diff_add_gutter
                                             } else {
@@ -775,7 +778,7 @@ impl FilePreviewPaneView {
                                             .justify_end()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(11.0))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if is_added {
                                                 t.ok
                                             } else {
@@ -787,10 +790,10 @@ impl FilePreviewPaneView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .pl(px(10.0))
-                                            .pr(px(12.0))
+                                            .pl(px(SPACE_3))
+                                            .pr(px(SPACE_3))
                                             .font_family(FONT_MONO)
-                                            .text_size(px(12.0))
+                                            .text_size(px(TYPE_UI))
                                             .overflow_hidden()
                                             .child(styled),
                                     )
@@ -817,8 +820,8 @@ impl FilePreviewPaneView {
             .w_full()
             .overflow_y_scroll()
             .bg(t.ground)
-            .px(px(16.0))
-            .py(px(14.0))
+            .px(px(SPACE_4))
+            .py(px(SPACE_3))
             .child(render_markdown_blocks(
                 "file-preview-md",
                 &self.md_blocks,

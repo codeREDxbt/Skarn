@@ -46,14 +46,16 @@ use crate::runtime_bridge::{
 };
 use crate::stream_pacer::StreamPacer;
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
-    RADIUS_SM,
+    lh_prose, lh_ui, tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD,
+    RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_HALF,
+    TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     elapsed_secs_since_ms, format_launch_meta, icon, launch_title, AgentLaunchEmblem,
     ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
     MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
+    ICON_MD, ICON_SM, ICON_XL, ICON_XS,
 };
 
 actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
@@ -1502,7 +1504,7 @@ impl TranscriptView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(SPACE_1))
                 .opacity(if always_visible { 1.0 } else { 0.0 })
                 .when(!always_visible, |el| {
                     el.group_hover(group_name, |s| s.opacity(1.0))
@@ -1513,14 +1515,14 @@ impl TranscriptView {
                             .id(SharedString::from(format!("copy-asst-{id}")))
                             .debug_selector(|| "transcript-action-copy".to_string())
                             .h(px(22.0))
-                            .px(px(6.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
                             .hover(|s| s.bg(t.surface.alpha(0.55)).text_color(t.ink_primary))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
+                            .gap(px(SPACE_1))
+                            .text_size(px(TYPE_META))
                             .text_color(if is_copied { t.ok } else { t.ink_muted })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.copy_with_feedback(copy_key.clone(), copy_text.clone(), cx);
@@ -1531,7 +1533,7 @@ impl TranscriptView {
                                 } else {
                                     StudioIcon::Copy
                                 },
-                                12.0,
+                                ICON_SM,
                                 if is_copied { t.ok } else { t.ink_muted },
                             ))
                             .child(if is_copied { "Copied" } else { "Copy" }),
@@ -1541,14 +1543,14 @@ impl TranscriptView {
                             .id(SharedString::from(format!("reply-asst-{id}")))
                             .debug_selector(|| "transcript-action-reply".to_string())
                             .h(px(22.0))
-                            .px(px(6.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
                             .hover(|s| s.bg(t.surface.alpha(0.55)).text_color(t.ink_primary))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
+                            .gap(px(SPACE_1))
+                            .text_size(px(TYPE_META))
                             .text_color(t.ink_muted)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.bridge.update(cx, |b, cx| {
@@ -1559,7 +1561,7 @@ impl TranscriptView {
                                     );
                                 });
                             }))
-                            .child(icon(StudioIcon::Undo, 12.0, t.ink_muted))
+                            .child(icon(StudioIcon::Undo, ICON_SM, t.ink_muted))
                             .child("Reply"),
                     )
                 })
@@ -1569,12 +1571,12 @@ impl TranscriptView {
                             .id(SharedString::from(format!("retry-asst-{id}")))
                             .debug_selector(|| "transcript-action-retry".to_string())
                             .h(px(22.0))
-                            .px(px(6.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
+                            .gap(px(SPACE_1))
+                            .text_size(px(TYPE_META))
                             .text_color(if is_running {
                                 t.ink_disabled
                             } else {
@@ -1597,7 +1599,7 @@ impl TranscriptView {
                             })
                             .child(icon(
                                 StudioIcon::Refresh,
-                                12.0,
+                                ICON_SM,
                                 if is_running {
                                     t.ink_disabled
                                 } else {
@@ -2016,7 +2018,7 @@ impl TranscriptView {
                 .flex_row()
                 .flex_wrap()
                 .justify_end()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .children(decoded_items.into_iter().map(|preview| {
                     let id = preview.id.clone();
                     let click_data = preview.clone();
@@ -2034,7 +2036,7 @@ impl TranscriptView {
                         .flex()
                         .flex_col()
                         .items_end()
-                        .gap(px(2.0))
+                        .gap(px(SPACE_HALF))
                         .child(
                             div()
                                 .id(SharedString::from(format!("tx-thumb-{id}")))
@@ -2082,14 +2084,14 @@ impl TranscriptView {
                                             let data = popout_data.clone();
                                             open_image_preview_window(data, bridge, cx);
                                         }))
-                                        .child(icon(StudioIcon::PopOut, 10.0, t.ink_bright)),
+                                        .child(icon(StudioIcon::PopOut, ICON_XS, t.ink_bright)),
                                 ),
                         )
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(9.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
                                 .child(meta_lbl),
                         )
@@ -2475,7 +2477,7 @@ impl TranscriptView {
             .min_w_0()
             .overflow_hidden()
             .font_features(tabular_nums())
-            .text_size(px(12.0))
+            .text_size(px(TYPE_UI))
             .when(!prefix.is_empty(), |el| {
                 el.child(
                     div()
@@ -2809,33 +2811,42 @@ impl TranscriptView {
                 move || format!("transcript-tool-row-{cid}")
             })
             .group(group_name.clone())
+            .relative()
             .w_full()
-            .px(px(6.0))
-            .py(px(3.5))
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
             .rounded(px(RADIUS_SM))
             .hover(|s| s.bg(t.surface.alpha(0.45)))
             .when(is_error, |el| {
-                el.border_l_2().border_color(t.err.alpha(0.55)).pl(px(8.0))
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(2.0))
+                        .bottom(px(2.0))
+                        .w(px(2.0))
+                        .bg(t.err.alpha(0.55)),
+                )
             })
             .flex()
             .flex_col()
-            .gap(px(2.5))
+            .gap(px(SPACE_HALF))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
                             .child(icon(
                                 row_icon,
-                                12.0,
+                                ICON_SM,
                                 if is_error {
                                     t.err
                                 } else if is_running {
@@ -2848,7 +2859,7 @@ impl TranscriptView {
                                 div()
                                     .flex_shrink_0()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if is_error {
                                         t.err
@@ -2863,7 +2874,7 @@ impl TranscriptView {
                                 div()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_muted)
                                     .child(tool.target_hint()),
                             ),
@@ -2872,7 +2883,7 @@ impl TranscriptView {
                         div()
                             .flex_shrink_0()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(status_color)
                             .when(tool.finished && !is_error, |el| {
                                 el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0))
@@ -2894,9 +2905,9 @@ impl TranscriptView {
                     };
                     el.child(
                         div()
-                            .pl(px(18.0))
+                            .pl(px(SPACE_4))
                             .font_family(FONT_MONO)
-                            .text_size(px(11.0))
+                            .text_size(px(TYPE_META))
                             .text_color(if is_error {
                                 t.err.alpha(0.9)
                             } else {
@@ -2986,15 +2997,15 @@ impl TranscriptView {
                 tool.call_id
             )))
             .w_full()
-            .px(px(6.0))
-            .py(px(4.5))
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
             .rounded(px(RADIUS_SM))
             .hover(|s| s.bg(t.surface.alpha(0.45)))
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let target = focus_target.clone();
                 this.bridge.update(cx, |b, cx| {
@@ -3009,12 +3020,12 @@ impl TranscriptView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .min_w_0()
                     .flex_1()
                     .child(icon(
                         StudioIcon::Spark,
-                        12.0,
+                        ICON_SM,
                         if status_opt.is_none() {
                             t.pyrite
                         } else {
@@ -3024,19 +3035,19 @@ impl TranscriptView {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_secondary)
                             .child(mission),
                     )
                     .child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
+                            .px(px(SPACE_1))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_PILL))
                             .bg(t.surface.alpha(0.55))
                             .flex_shrink_0()
-                            .text_size(px(9.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(policy_label),
                     ),
@@ -3045,28 +3056,28 @@ impl TranscriptView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .flex_shrink_0()
                     .when_some(step_ratio, |row, ratio| {
                         row.child(
                             div()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
                                 .child(ratio),
                         )
                     })
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_PILL))
                             .bg(status_bg)
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(10.0))
+                            .gap(px(SPACE_1))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(status_color)
                             .child(if status_opt.is_none() {
@@ -3078,7 +3089,7 @@ impl TranscriptView {
                                     self.motion_reduce,
                                 )
                             } else {
-                                icon(status_icon, 10.0, status_color).into_any_element()
+                                icon(status_icon, ICON_XS, status_color).into_any_element()
                             })
                             .child(status_label),
                     ),
@@ -3143,7 +3154,7 @@ impl TranscriptView {
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
                     .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
                     .h(px(30.0))
-                    .px(px(10.0))
+                    .px(px(SPACE_3))
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(t.grid_minor)
@@ -3153,7 +3164,7 @@ impl TranscriptView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_turn_expanded(toggle_id.clone(), cx);
                     }))
@@ -3161,10 +3172,10 @@ impl TranscriptView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
-                            .child(icon(StudioIcon::ChevronDown, 12.0, t.ink_muted))
+                            .child(icon(StudioIcon::ChevronDown, ICON_SM, t.ink_muted))
                             .child(MonolithIndicator::render(
                                 format!("work-monolith-{turn_id}"),
                                 t,
@@ -3180,11 +3191,11 @@ impl TranscriptView {
                                 "live-thinking-collapse-btn-{turn_id}"
                             )))
                             .debug_selector(|| "live-thinking-collapse-btn".to_string())
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_1))
                             .hover(|s| s.bg(t.surface_hover))
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3236,16 +3247,16 @@ impl TranscriptView {
                         }
                     }))
                     .bg(t.faint)
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_3))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .children(body_paragraphs.into_iter().enumerate().map(|(pi, para)| {
                         div()
                             .w_full()
-                            .text_size(px(12.0))
-                            .line_height(px(17.5))
+                            .text_size(px(TYPE_UI))
+                            .line_height(lh_ui(TYPE_UI))
                             .text_color(t.ink_muted)
                             .child(SelectableText::plain(
                                 SharedString::from(format!("live-think-para-{turn_id}-{pi}")),
@@ -3277,18 +3288,18 @@ impl TranscriptView {
                 "thinking-steps-{turn_id}-{batch_ix}"
             )))
             .w_full()
-            .px(px(6.0))
-            .py(px(2.0))
+            .px(px(SPACE_2))
+            .py(px(SPACE_HALF))
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(SPACE_1))
             .children(steps.iter().enumerate().map(|(si, step)| {
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
+                    .gap(px(SPACE_2))
+                    .text_size(px(TYPE_UI))
+                    .line_height(lh_ui(TYPE_UI))
                     .text_color(t.ink_muted)
                     .child(div().flex_shrink_0().text_color(t.ink_disabled).child("·"))
                     .child(div().flex_1().min_w_0().child(SelectableText::plain(
@@ -3307,9 +3318,9 @@ impl TranscriptView {
         div()
             .w_full()
             .relative()
-            .pl(px(12.0))
-            .pr(px(8.0))
-            .py(px(3.0))
+            .pl(px(SPACE_3))
+            .pr(px(SPACE_2))
+            .py(px(SPACE_1))
             .child(
                 div()
                     .absolute()
@@ -3321,8 +3332,8 @@ impl TranscriptView {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
+                    .text_size(px(TYPE_UI))
+                    .line_height(lh_ui(TYPE_UI))
                     .text_color(t.ink_muted)
                     .child(text.to_string()),
             )
@@ -3370,14 +3381,14 @@ impl TranscriptView {
                         "transcript-tool-group-toggle-{group_id}"
                     )))
                     .h(px(26.0))
-                    .px(px(6.0))
+                    .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
                     .hover(|s| s.bg(t.surface.alpha(0.45)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_tool_group(&toggle_turn_id, toggle_group_id.clone(), cx);
                     }))
@@ -3385,22 +3396,22 @@ impl TranscriptView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
                             .child(
-                                icon(StudioIcon::ChevronRight, 12.0, t.ink_muted)
+                                icon(StudioIcon::ChevronRight, ICON_SM, t.ink_muted)
                                     .with_transformation(Transformation::rotate(radians(
                                         group_progress * std::f32::consts::FRAC_PI_2,
                                     ))),
                             )
-                            .child(icon(group_icon, 12.0, t.ink_muted))
+                            .child(icon(group_icon, ICON_SM, t.ink_muted))
                             .child(
                                 div()
                                     .truncate()
                                     .font_family(if is_edit_group { FONT_MONO } else { FONT_UI })
                                     .font_features(tabular_nums())
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .text_color(t.ink_muted)
                                     .child(summary_text),
                             ),
@@ -3411,11 +3422,11 @@ impl TranscriptView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .child(div().text_color(t.ok).child(format!("+{add}")))
                                     .child(div().text_color(t.err).child(format!("-{del}"))),
                             )
@@ -3427,7 +3438,7 @@ impl TranscriptView {
                                 .flex_shrink_0()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
                                 .child(format!("{} steps", tools.len())),
                         )
@@ -3439,14 +3450,14 @@ impl TranscriptView {
                         .relative()
                         .top(px(3.0 * (1.0 - group_progress)))
                         .opacity(group_progress)
-                        .ml(px(12.0))
-                        .pl(px(10.0))
-                        .py(px(2.0))
+                        .ml(px(SPACE_3))
+                        .pl(px(SPACE_3))
+                        .py(px(SPACE_HALF))
                         .border_l_1()
                         .border_color(t.grid_minor)
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(SPACE_HALF))
                         .children(tools.iter().map(|tool| self.render_tool_row(tool, t, cx))),
                 )
             })
@@ -3660,7 +3671,7 @@ impl TranscriptView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .children(children)
                 .into_any_element();
         }
@@ -3681,7 +3692,7 @@ impl TranscriptView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .children(thought_and_interim)
                 .when(!work.tools.is_empty(), |el| {
                     let label = if work.is_streaming {
@@ -3718,19 +3729,19 @@ impl TranscriptView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .when(!work.modified_files.is_empty(), |el| {
-                    el.child(div().flex().flex_wrap().gap(px(6.0)).children(
+                    el.child(div().flex().flex_wrap().gap(px(SPACE_2)).children(
                         work.modified_files.iter().map(|path| {
                             div()
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_1))
                                 .rounded(px(RADIUS_2))
                                 .bg(t.elevated)
                                 .border_1()
                                 .border_color(t.grid_minor)
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.0))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_primary)
                                 .child(path.clone())
                         }),
@@ -3788,14 +3799,14 @@ impl TranscriptView {
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
                     .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
                     .h(px(28.0))
-                    .px(px(6.0))
+                    .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
                     .hover(|s| s.bg(t.surface.alpha(0.45)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_turn_expanded(toggle_id.clone(), cx);
                     }))
@@ -3803,7 +3814,7 @@ impl TranscriptView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
                             .child(icon(
@@ -3812,7 +3823,7 @@ impl TranscriptView {
                                 } else {
                                     StudioIcon::ChevronRight
                                 },
-                                12.0,
+                                ICON_SM,
                                 t.ink_muted,
                             ))
                             .when(work.is_streaming, |el| {
@@ -3830,7 +3841,7 @@ impl TranscriptView {
                                 } else {
                                     (StudioIcon::Check, t.ink_muted)
                                 };
-                                el.child(icon(ic, 12.0, color))
+                                el.child(icon(ic, ICON_SM, color))
                             })
                             .child(if work.is_streaming {
                                 self.render_active_status_label(label, t)
@@ -3838,7 +3849,7 @@ impl TranscriptView {
                                 div()
                                     .truncate()
                                     .font_features(tabular_nums())
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .text_color(t.ink_muted)
                                     .child(label.to_string())
                                     .into_any_element()
@@ -3847,13 +3858,13 @@ impl TranscriptView {
                     .when(!work.is_streaming && work.unresolved_issues > 0, |el| {
                         el.child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_HALF))
                                 .rounded(px(RADIUS_2))
                                 .bg(t.err_well)
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.err)
                                 .child(format!(
                                     "{} {}",
@@ -3880,12 +3891,12 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
-                            .ml(px(12.0))
-                            .pl(px(10.0))
-                            .pt(px(2.0))
+                            .ml(px(SPACE_3))
+                            .pl(px(SPACE_3))
+                            .pt(px(SPACE_HALF))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_HALF))
                             .children(visible_tools),
                     )
                 }
@@ -3907,14 +3918,14 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
-                            .ml(px(12.0))
-                            .pl(px(10.0))
-                            .py(px(4.0))
+                            .ml(px(SPACE_3))
+                            .pl(px(SPACE_3))
+                            .py(px(SPACE_1))
                             .border_l_1()
                             .border_color(t.grid_minor)
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(SPACE_1))
                             .children(body_items),
                     )
                 }
@@ -3948,12 +3959,12 @@ impl TranscriptView {
                 t.grid_major
             })
             .overflow_hidden()
-            .pl(px(14.0))
-            .pr(px(12.0))
-            .py(px(10.0))
+            .pl(px(SPACE_3))
+            .pr(px(SPACE_3))
+            .py(px(SPACE_3))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .absolute()
@@ -3968,29 +3979,29 @@ impl TranscriptView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(icon(StudioIcon::Shield, 13.0, stripe))
+                            .gap(px(SPACE_2))
+                            .child(icon(StudioIcon::Shield, ICON_MD, stripe))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child(plan.title.clone()),
                             )
                             .child(
                                 div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
+                                    .px(px(SPACE_1))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_2))
                                     .bg(if approved { t.ok_well } else { t.tint_accent })
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(9.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(stripe)
                                     .child(if approved {
                                         "APPROVED".to_string()
@@ -4004,7 +4015,7 @@ impl TranscriptView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .when_some(deny_approval, |actions, payload| {
                                     actions.child(
                                         StudioButton::new(
@@ -4016,7 +4027,7 @@ impl TranscriptView {
                                             false,
                                         )
                                         .h(px(24.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.bridge.update(cx, |b, cx| {
@@ -4043,7 +4054,7 @@ impl TranscriptView {
                                         false,
                                     )
                                     .h(px(24.0))
-                                    .px(px(9.0))
+                                    .px(px(SPACE_2))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.bridge.update(cx, |b, cx| {
@@ -4072,28 +4083,26 @@ impl TranscriptView {
             .when_some(plan.summary.clone(), |el, summary| {
                 el.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(TYPE_UI))
                         .text_color(t.ink_secondary)
                         .child(summary),
                 )
             })
-            .child(div().flex().flex_col().gap(px(4.0)).children(
+            .child(div().flex().flex_col().gap(px(SPACE_1)).children(
                 plan.steps.iter().enumerate().map(|(i, step)| {
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
+                        .gap(px(SPACE_2))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
                         .rounded(px(RADIUS_SM))
                         .bg(t.surface)
-                        .border_1()
-                        .border_color(t.grid_minor)
                         .child(
                             div()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(if approved { t.ok } else { t.pyrite })
                                 .child(format!("{:02}", i + 1)),
                         )
@@ -4101,7 +4110,7 @@ impl TranscriptView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(12.0))
+                                .text_size(px(TYPE_UI))
                                 .text_color(t.ink_primary)
                                 .child(step.clone()),
                         )
@@ -4154,15 +4163,15 @@ impl TranscriptView {
             .id(SharedString::from(format!("turn-checkpoint-{turn_id}")))
             .debug_selector(|| "transcript-turn-checkpoint".to_string())
             .w_full()
-            .px(px(10.0))
-            .py(px(8.0))
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
             .rounded(px(RADIUS_SM))
             .bg(t.surface)
             .border_1()
             .border_color(t.grid_minor)
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(SPACE_2))
             // Primary checkpoint summary + action bar
             .child(
                 div()
@@ -4171,18 +4180,18 @@ impl TranscriptView {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Diff, 12.0, t.ink_muted))
+                            .gap(px(SPACE_2))
+                            .child(icon(StudioIcon::Diff, ICON_SM, t.ink_muted))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_primary)
                                     .child(format!(
@@ -4195,10 +4204,10 @@ impl TranscriptView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_1))
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .child(
                                             div().text_color(t.ok).child(format!("+{total_add}")),
                                         )
@@ -4211,7 +4220,7 @@ impl TranscriptView {
                                 hdr.child(
                                     div()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child("· Undone"),
                                 )
@@ -4223,12 +4232,12 @@ impl TranscriptView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .font_family(FONT_UI)
                                     .font_features(tabular_nums())
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
                                     .child(if count == 1 {
                                         "Undo this 1 file edit?".to_string()
@@ -4247,7 +4256,7 @@ impl TranscriptView {
                                         )
                                     })
                                     .h(px(22.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.err_well)
                                     .border_1()
@@ -4256,7 +4265,7 @@ impl TranscriptView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.err)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4281,7 +4290,7 @@ impl TranscriptView {
                                         format!("turn-checkpoint-undo-cancel-{turn_id_cancel_sel}")
                                     })
                                     .h(px(22.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.elevated)
                                     .border_1()
@@ -4290,7 +4299,7 @@ impl TranscriptView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_confirming_undo_turn(
@@ -4307,7 +4316,7 @@ impl TranscriptView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(SPACE_1))
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -4318,7 +4327,7 @@ impl TranscriptView {
                                         move || format!("turn-checkpoint-view-changes-{sel}")
                                     })
                                     .h(px(22.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.elevated)
                                     .border_1()
@@ -4327,7 +4336,7 @@ impl TranscriptView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_primary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| {
@@ -4346,7 +4355,7 @@ impl TranscriptView {
                                         move || format!("turn-checkpoint-open-editor-{sel}")
                                     })
                                     .h(px(22.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.elevated)
                                     .border_1()
@@ -4355,7 +4364,7 @@ impl TranscriptView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let target = first_path.clone();
@@ -4380,7 +4389,7 @@ impl TranscriptView {
                                             move || format!("turn-checkpoint-undo-{sel}")
                                         })
                                         .h(px(22.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_2))
                                         .bg(t.surface)
                                         .border_1()
@@ -4389,7 +4398,7 @@ impl TranscriptView {
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_secondary)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let target = turn_id_undo_target.clone();
@@ -4412,7 +4421,7 @@ impl TranscriptView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(SPACE_1))
                     .children(work.file_changes.iter().enumerate().map(|(i, fc)| {
                         let target_path = fc.path.clone();
                         let target_path_menu = fc.path.clone();
@@ -4422,7 +4431,7 @@ impl TranscriptView {
                         div()
                             .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
                             .h(px(22.0))
-                            .px(px(7.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
                             .bg(t.elevated)
                             .border_1()
@@ -4431,10 +4440,10 @@ impl TranscriptView {
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(SPACE_1))
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.bridge.update(cx, |b, cx| {
                                     b.open_turn_file_diff(&target_path, in_editor, cx);
@@ -4529,8 +4538,8 @@ impl TranscriptView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.0))
-                                        .text_size(px(10.0))
+                                        .gap(px(SPACE_1))
+                                        .text_size(px(TYPE_BADGE))
                                         .child(div().text_color(t.ok).child(format!("+{add}")))
                                         .child(div().text_color(t.err).child(format!("-{del}"))),
                                 )
@@ -4596,42 +4605,42 @@ impl TranscriptView {
 
         div()
             .w_full()
-            .p(px(12.0))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_MD))
             .bg(t.elevated)
             .border_1()
             .border_color(if is_high_risk { t.err } else { t.warn })
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .child(icon(
                                 StudioIcon::Shield,
-                                14.0,
+                                ICON_MD,
                                 if is_high_risk { t.err } else { t.warn },
                             ))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(12.0))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child(approval.tool_name.clone()),
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_2))
                                     .bg(if is_high_risk {
                                         t.err_well
@@ -4639,28 +4648,26 @@ impl TranscriptView {
                                         t.warn_well
                                     })
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(if is_high_risk { t.err } else { t.warn })
                                     .child(risk_label),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(TYPE_META))
                             .text_color(t.ink_muted)
                             .child("Action required"),
                     ),
             )
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
                     .bg(t.well)
-                    .border_1()
-                    .border_color(t.grid_minor)
                     .font_family(FONT_MONO)
-                    .text_size(px(12.0))
+                    .text_size(px(TYPE_UI))
                     .text_color(t.ink_primary)
                     .child(approval.path_or_command.clone()),
             )
@@ -4673,14 +4680,12 @@ impl TranscriptView {
                 };
                 el.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
                         .bg(t.surface)
-                        .border_1()
-                        .border_color(t.grid_minor)
                         .font_family(FONT_MONO)
-                        .text_size(px(11.0))
+                        .text_size(px(TYPE_META))
                         .text_color(t.ink_secondary)
                         .child(preview),
                 )
@@ -4690,7 +4695,7 @@ impl TranscriptView {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         StudioButton::new(
                             SharedString::from(format!(
@@ -4773,7 +4778,7 @@ impl TranscriptView {
                             .flex()
                             .flex_col()
                             .items_end()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .when_some(rendered_images, |el, strip| el.child(strip))
                             .when(!text.trim().is_empty(), |el| {
                                 el.child(
@@ -4781,14 +4786,14 @@ impl TranscriptView {
                                         .debug_selector(move || {
                                             format!("user-prompt-bubble-{bubble_sel_id}")
                                         })
-                                        .px(px(14.0))
-                                        .py(px(10.0))
+                                        .px(px(SPACE_3))
+                                        .py(px(SPACE_3))
                                         .rounded(px(RADIUS_MD))
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(t.grid_minor)
-                                        .text_size(px(14.0))
-                                        .line_height(px(22.0))
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(lh_prose(TYPE_BODY))
                                         .text_color(t.ink_bright)
                                         .on_mouse_down(
                                             MouseButton::Right,
@@ -4857,7 +4862,7 @@ impl TranscriptView {
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("copy-user-{id}")))
@@ -4865,7 +4870,7 @@ impl TranscriptView {
                                             .opacity(if is_copied { 1.0 } else { 0.0 })
                                             .group_hover(group_name, |s| s.opacity(1.0))
                                             .h(px(22.0))
-                                            .px(px(6.0))
+                                            .px(px(SPACE_2))
                                             .rounded(px(RADIUS_2))
                                             .hover(|s| {
                                                 s.bg(t.surface.alpha(0.55))
@@ -4874,8 +4879,8 @@ impl TranscriptView {
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .text_size(px(11.5))
+                                            .gap(px(SPACE_1))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if is_copied { t.ok } else { t.ink_muted })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.copy_with_feedback(
@@ -4890,7 +4895,7 @@ impl TranscriptView {
                                                 } else {
                                                     StudioIcon::Copy
                                                 },
-                                                12.0,
+                                                ICON_SM,
                                                 if is_copied { t.ok } else { t.ink_muted },
                                             ))
                                             .child(if is_copied { "Copied" } else { "Copy" }),
@@ -4905,7 +4910,7 @@ impl TranscriptView {
                                                     "user-prompt-toggle-expand".to_string()
                                                 })
                                                 .h(px(20.0))
-                                                .px(px(6.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_2))
                                                 .hover(|s| {
                                                     s.bg(t.surface.alpha(0.55))
@@ -4914,8 +4919,8 @@ impl TranscriptView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(3.0))
-                                                .text_size(px(11.0))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_META))
                                                 .text_color(t.ink_muted)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.toggle_user_prompt_expanded(
@@ -4929,7 +4934,7 @@ impl TranscriptView {
                                                     } else {
                                                         StudioIcon::ChevronDown
                                                     },
-                                                    10.5,
+                                                    ICON_XS,
                                                     t.ink_muted,
                                                 ))
                                                 .child(if is_prompt_expanded {
@@ -4958,17 +4963,17 @@ impl TranscriptView {
                 div()
                     .id(SharedString::from(format!("flat-reason-{id}")))
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(3.0))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_1))
                     .rounded(px(RADIUS_1))
                     .bg(t.faint)
                     .border_l_2()
                     .border_color(t.pyrite.alpha(0.55))
                     .flex()
                     .items_start()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
+                    .gap(px(SPACE_2))
+                    .text_size(px(TYPE_UI))
+                    .line_height(lh_ui(TYPE_UI))
                     .text_color(t.ink_secondary)
                     .on_mouse_down(
                         MouseButton::Right,
@@ -4994,7 +4999,7 @@ impl TranscriptView {
                             .flex_shrink_0()
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(10.0))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(format!("{:02}", step_index + 1)),
                     )
@@ -5360,7 +5365,7 @@ impl TranscriptView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .when_some(extracted_plan, |el, plan| {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
@@ -5375,13 +5380,13 @@ impl TranscriptView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.5))
+                                    .gap(px(SPACE_2))
+                                    .text_size(px(TYPE_UI))
                                     .text_color(self.active_status_color(t))
                                     .child(MonolithIndicator::render(
                                         format!("footer-monolith-{id}"),
                                         t,
-                                        24.0,
+                                        16.0,
                                         MonolithState::Working,
                                         self.motion_reduce,
                                     ))
@@ -5605,7 +5610,7 @@ impl TranscriptView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .when(!menu_prose.is_empty(), |el| {
                         el.on_mouse_down(
                             MouseButton::Right,
@@ -5710,13 +5715,13 @@ impl TranscriptView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.5))
+                                    .gap(px(SPACE_2))
+                                    .text_size(px(TYPE_UI))
                                     .text_color(self.active_status_color(t))
                                     .child(MonolithIndicator::render(
                                         format!("turn-monolith-{id}"),
                                         t,
-                                        24.0,
+                                        16.0,
                                         MonolithState::Working,
                                         self.motion_reduce,
                                     ))
@@ -5781,7 +5786,7 @@ impl TranscriptView {
         };
         div()
             .w_full()
-            .px(px(24.0))
+            .px(px(SPACE_6))
             .pt(px(pt_px))
             .pb(px(pb_px))
             .flex()
@@ -5791,19 +5796,11 @@ impl TranscriptView {
                     .w_full()
                     .max_w(px(760.0))
                     .when(is_search_match, |el| {
-                        el.rounded(px(RADIUS_MD))
-                            .p(px(4.0))
-                            .bg(if is_active_search_match {
-                                t.tint_accent
-                            } else {
-                                t.surface
-                            })
-                            .border_1()
-                            .border_color(if is_active_search_match {
-                                t.pyrite
-                            } else {
-                                t.grid_minor
-                            })
+                        el.rounded(px(RADIUS_SM)).bg(if is_active_search_match {
+                            t.tint_accent
+                        } else {
+                            t.surface
+                        })
                     })
                     .child(inner),
             )
@@ -5831,21 +5828,21 @@ impl TranscriptView {
             .right(px(16.0))
             .w(px(320.0))
             .h(px(34.0))
-            .px(px(8.0))
+            .px(px(SPACE_2))
             .rounded(px(RADIUS_MD))
             .bg(t.surface_floating)
             .border_1()
             .border_color(t.grid_major)
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .child(icon(StudioIcon::Search, 12.5, t.ink_muted))
+            .gap(px(SPACE_2))
+            .child(icon(StudioIcon::Search, ICON_SM, t.ink_muted))
             .child(div().flex_1().min_w_0().child(self.search_input.clone()))
             .child(
                 div()
                     .font_family(FONT_MONO)
                     .font_features(tabular_nums())
-                    .text_size(px(10.5))
+                    .text_size(px(TYPE_BADGE))
                     .text_color(if total > 0 {
                         t.ink_secondary
                     } else {
@@ -5859,7 +5856,7 @@ impl TranscriptView {
                     "transcript-search-prev",
                     t,
                     StudioIcon::ChevronUp,
-                    20.0,
+                    22.0,
                     t.ink_secondary,
                     t.surface_hover,
                 )
@@ -5870,25 +5867,22 @@ impl TranscriptView {
                     "transcript-search-next",
                     t,
                     StudioIcon::ChevronDown,
-                    20.0,
+                    22.0,
                     t.ink_secondary,
                     t.surface_hover,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.next_search_match(cx))),
             )
             .child(
-                div()
-                    .id("transcript-search-close")
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(RADIUS_1))
-                    .hover(|s| s.bg(t.surface_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx)))
-                    .child(icon(StudioIcon::Close, 11.0, t.ink_muted)),
+                StudioButton::icon_only(
+                    "transcript-search-close",
+                    t,
+                    StudioIcon::Close,
+                    22.0,
+                    t.ink_muted,
+                    t.surface_hover,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
             )
             .into_any_element()
     }
@@ -5917,26 +5911,29 @@ impl Render for TranscriptView {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(14.0))
-                .px(px(24.0))
-                .child(icon(StudioIcon::Emblem, 28.0, t.pyrite))
+                .gap(px(SPACE_3))
+                .px(px(SPACE_6))
+                .child(icon(StudioIcon::Emblem, ICON_XL, t.pyrite))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(SPACE_1))
                         .child(
                             div()
-                                .text_size(px(16.0))
+                                .text_size(px(TYPE_HEADING))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink_bright)
                                 .child("Skarn"),
                         )
                         .child(
-                            div().text_size(px(13.0)).text_color(t.ink_secondary).child(
-                                "Ask anything or start an agent task in the composer below.",
-                            ),
+                            div()
+                                .text_size(px(TYPE_COMPACT))
+                                .text_color(t.ink_secondary)
+                                .child(
+                                    "Ask anything or start an agent task in the composer below.",
+                                ),
                         ),
                 )
                 .when(!has_provider, |el| {
@@ -6102,8 +6099,8 @@ impl Render for TranscriptView {
                                 .debug_selector(|| "transcript-agent-launch-row".into())
                                 .w_full()
                                 .flex_shrink_0()
-                                .px(px(20.0))
-                                .py(px(10.0))
+                                .px(px(SPACE_5))
+                                .py(px(SPACE_3))
                                 .border_t_1()
                                 .border_color(t.grid_minor)
                                 .bg(t.surface)
@@ -6117,12 +6114,12 @@ impl Render for TranscriptView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(10.0))
+                                        .gap(px(SPACE_3))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(10.0))
+                                                .gap(px(SPACE_3))
                                                 .min_w_0()
                                                 .child(AgentLaunchEmblem::render(
                                                     "transcript-launch",
@@ -6136,11 +6133,11 @@ impl Render for TranscriptView {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(8.0))
+                                                        .gap(px(SPACE_2))
                                                         .min_w_0()
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.5))
+                                                                .text_size(px(TYPE_UI))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(t.ink_primary)
                                                                 .truncate()
@@ -6151,7 +6148,7 @@ impl Render for TranscriptView {
                                                                 .flex_shrink_0()
                                                                 .font_family(FONT_MONO)
                                                                 .font_features(tabular_nums())
-                                                                .text_size(px(11.0))
+                                                                .text_size(px(TYPE_META))
                                                                 .text_color(t.ink_muted)
                                                                 .child(meta),
                                                         ),
@@ -6164,7 +6161,7 @@ impl Render for TranscriptView {
                                                     "transcript-launch-stop-btn".into()
                                                 })
                                                 .h(px(22.0))
-                                                .px(px(8.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(t.err_well)
                                                 .border_1()
@@ -6173,8 +6170,8 @@ impl Render for TranscriptView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(10.5))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_BADGE))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.err)
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -6183,7 +6180,7 @@ impl Render for TranscriptView {
                                                     });
                                                     cx.notify();
                                                 }))
-                                                .child(icon(StudioIcon::Stop, 9.5, t.err))
+                                                .child(icon(StudioIcon::Stop, ICON_XS, t.err))
                                                 .child("Stop"),
                                         ),
                                 ),
@@ -6246,12 +6243,12 @@ impl Render for TranscriptView {
                                 .max_h(px(160.0))
                                 .overflow_y_scroll()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                                .px(px(24.0))
-                                .py(px(6.0))
+                                .px(px(SPACE_6))
+                                .py(px(SPACE_2))
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(SPACE_1))
                                 .children(answered_receipts.into_iter().map(|receipt| {
                                     div()
                                         .w_full()
@@ -6276,20 +6273,20 @@ impl Render for TranscriptView {
                             div()
                                 .id("transcript-copied-selection-pill")
                                 .h(px(26.0))
-                                .px(px(11.0))
+                                .px(px(SPACE_3))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(t.surface_floating)
                                 .border_1()
                                 .border_color(t.ok.alpha(0.55))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.0))
+                                .gap(px(SPACE_1))
+                                .text_size(px(TYPE_META))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.ok)
                                 .occlude()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                                .child(icon(StudioIcon::Check, 11.0, t.ok))
+                                .child(icon(StudioIcon::Check, ICON_SM, t.ok))
                                 .child("Copied selection"),
                         ),
                 )
@@ -6307,7 +6304,7 @@ impl Render for TranscriptView {
                             div()
                                 .id("transcript-jump-to-latest")
                                 .h(px(28.0))
-                                .px(px(12.0))
+                                .px(px(SPACE_3))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(t.surface_floating)
                                 .border_1()
@@ -6316,8 +6313,8 @@ impl Render for TranscriptView {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.5))
+                                .gap(px(SPACE_1))
+                                .text_size(px(TYPE_META))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.ink_bright)
                                 .occlude()
@@ -6325,7 +6322,7 @@ impl Render for TranscriptView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.jump_to_latest(cx);
                                 }))
-                                .child(icon(StudioIcon::ChevronDown, 12.0, t.pyrite))
+                                .child(icon(StudioIcon::ChevronDown, ICON_SM, t.pyrite))
                                 .child("Jump to latest"),
                         ),
                 )

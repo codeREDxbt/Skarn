@@ -44,15 +44,16 @@ use crate::runtime_bridge::{
     ComposerRecoveryState, ComposerWorkMode, ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
 };
 use crate::theme::{
-    mono_label, mono_metric, tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2,
-    RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, CONTROL_H_MD, CONTROL_H_SM,
+    FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_META, TYPE_UI,
 };
 use crate::toasts::ToastTone;
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, BrandId,
     CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu, StudioIcon,
-    StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM,
+    StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM, ICON_MD, ICON_SM, ICON_XS,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -782,7 +783,7 @@ struct SwitcherModelRow {
 
 const LEVEL1_WIDTH_PX: f32 = 252.0;
 const LEVEL2_WIDTH_PX: f32 = 288.0;
-const FLYOUT_GAP_PX: f32 = 6.0;
+const FLYOUT_GAP_PX: f32 = 4.0;
 const QUICK_SEARCH_THRESHOLD: usize = 10;
 
 const BYOK_CANONICAL_PROVIDERS: [(&str, &str); 6] = [
@@ -2331,7 +2332,7 @@ impl ComposerView {
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .gap(px(8.0))
+                .gap(px(SPACE_2))
                 .children(items.into_iter().map(|att| {
                     let id = att.id.clone();
                     let remove_id = att.id.clone();
@@ -2345,7 +2346,7 @@ impl ComposerView {
                         .group(group_name.clone())
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(SPACE_1))
                         .w(px(64.0))
                         .child(
                             div()
@@ -2393,7 +2394,7 @@ impl ComposerView {
                                             cx.stop_propagation();
                                             this.remove_pending_image(&remove_id, cx);
                                         }))
-                                        .child(icon(StudioIcon::Close, 9.5, t.ink_bright)),
+                                        .child(icon(StudioIcon::Close, ICON_XS, t.ink_bright)),
                                 )
                                 // Hover Pop Out icon button
                                 .child(
@@ -2421,17 +2422,17 @@ impl ComposerView {
                                             let data = preview_popout.clone();
                                             open_image_preview_window(data, bridge, cx);
                                         }))
-                                        .child(icon(StudioIcon::PopOut, 9.5, t.ink_bright)),
+                                        .child(icon(StudioIcon::PopOut, ICON_XS, t.ink_bright)),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.0))
+                                .gap(px(SPACE_HALF))
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(9.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
                                 .child(dims)
                                 .child(size_lbl),
@@ -2457,7 +2458,7 @@ impl ComposerView {
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .children(items.into_iter().enumerate().map(|(idx, snip)| {
                     let remove_id = snip.id.clone();
                     let preview_name = snip.filename.clone();
@@ -2470,16 +2471,16 @@ impl ComposerView {
                     div()
                         .id(("pending-snippet-chip", idx))
                         .h(px(26.0))
-                        .pl(px(8.0))
-                        .pr(px(4.0))
+                        .pl(px(SPACE_2))
+                        .pr(px(SPACE_1))
                         .rounded(px(RADIUS_SM))
                         .bg(t.surface)
                         .border_1()
                         .border_color(t.grid_major)
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(icon(StudioIcon::File, 11.5, t.pyrite))
+                        .gap(px(SPACE_2))
+                        .child(icon(StudioIcon::File, ICON_SM, t.pyrite))
                         .child(
                             div()
                                 .id(("pending-snippet-preview", idx))
@@ -2487,7 +2488,7 @@ impl ComposerView {
                                 .hover(|s| s.opacity(0.85))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(SPACE_1))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.bridge.update(cx, |b, cx| {
                                         b.open_inline_preview(
@@ -2501,7 +2502,7 @@ impl ComposerView {
                                 .child(
                                     div()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_bright)
                                         .child(snip.filename),
                                 )
@@ -2509,7 +2510,7 @@ impl ComposerView {
                                     div()
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child(meta),
                                 ),
@@ -2529,7 +2530,7 @@ impl ComposerView {
                                     this.pending_snippets.retain(|s| s.id != remove_id);
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::Close, 9.5, t.ink_secondary)),
+                                .child(icon(StudioIcon::Close, ICON_XS, t.ink_secondary)),
                         )
                 })),
         )
@@ -3809,7 +3810,7 @@ impl ComposerView {
         // Compact pill status dot/icon for Active Task Peak Pill.
         // Strictly static unless `is_streaming && !reduce_motion && (has_in_progress || !has_todos)`.
         let task_pill_indicator = if todo_summary.all_completed {
-            icon(StudioIcon::Check, 10.5, t.ok).into_any_element()
+            icon(StudioIcon::Check, ICON_XS, t.ok).into_any_element()
         } else if animate_task_peak {
             let dot_id = SharedString::from("composer-task-pill-pulse");
             div()
@@ -3824,7 +3825,7 @@ impl ComposerView {
                         .id(dot_id.clone())
                         .w(px(6.0))
                         .h(px(6.0))
-                        .rounded_full()
+                        .rounded(px(RADIUS_PILL))
                         .bg(t.pyrite)
                         .with_animation(
                             dot_id,
@@ -3844,7 +3845,7 @@ impl ComposerView {
                 .w(px(6.0))
                 .h(px(6.0))
                 .flex_shrink_0()
-                .rounded_full()
+                .rounded(px(RADIUS_PILL))
                 .bg(t.warn.alpha(0.85))
                 .into_any_element()
         } else {
@@ -3852,7 +3853,7 @@ impl ComposerView {
                 .w(px(5.5))
                 .h(px(5.5))
                 .flex_shrink_0()
-                .rounded_full()
+                .rounded(px(RADIUS_PILL))
                 .bg(t.ink_muted.alpha(0.75))
                 .into_any_element()
         };
@@ -3866,7 +3867,7 @@ impl ComposerView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(SPACE_2))
             .when(cfg!(test), |el| {
                 #[cfg(test)]
                 {
@@ -3892,7 +3893,7 @@ impl ComposerView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(SPACE_1))
                     .min_w_0()
                     .overflow_hidden()
                     .child(
@@ -3903,7 +3904,7 @@ impl ComposerView {
                             .min_w_0()
                             .overflow_hidden()
                             .h(px(22.0))
-                            .px(px(7.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .bg(if ws_open { t.elevated } else { t.surface })
                             .border_1()
@@ -3912,7 +3913,7 @@ impl ComposerView {
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(SPACE_1))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let reduce = cx.reduce_motion();
                                 if this.active_popover == Some(ActivePopover::Workspace) {
@@ -3944,7 +3945,7 @@ impl ComposerView {
                                         .w(px(5.5))
                                         .h(px(5.5))
                                         .flex_shrink_0()
-                                        .rounded_full()
+                                        .rounded(px(RADIUS_PILL))
                                         .bg(t.pyrite),
                                 )
                             })
@@ -3955,7 +3956,7 @@ impl ComposerView {
                                     } else {
                                         StudioIcon::Folder
                                     },
-                                    11.0,
+                                    ICON_SM,
                                     if is_scratch { t.ink_muted } else { t.pyrite },
                                 ))
                             })
@@ -3964,7 +3965,7 @@ impl ComposerView {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(if is_scratch && !is_worktree {
                                         t.ink_muted
                                     } else {
@@ -3974,14 +3975,14 @@ impl ComposerView {
                             )
                             .when_some(low_quota_token, |pill, (tok, is_limit)| {
                                 pill.child(
-                                    mono_metric(10.0, if is_limit { t.err } else { t.warn })
+                                    mono_metric(TYPE_BADGE, if is_limit { t.err } else { t.warn })
                                         .flex_shrink_0()
                                         .child(format!("· {tok}")),
                                 )
                             })
                             .when_some(plane_update_token, |pill, tok| {
                                 pill.child(
-                                    mono_metric(10.0, t.pyrite.alpha(0.85))
+                                    mono_metric(TYPE_BADGE, t.pyrite.alpha(0.85))
                                         .flex_shrink_0()
                                         .child(format!("· ↑ {tok}")),
                                 )
@@ -3992,7 +3993,7 @@ impl ComposerView {
                                 } else {
                                     StudioIcon::ChevronDown
                                 },
-                                9.5,
+                                ICON_XS,
                                 t.ink_muted,
                             )),
                     )
@@ -4003,7 +4004,7 @@ impl ComposerView {
                                 .id("composer-diff-pill")
                                 .relative()
                                 .h(px(22.0))
-                                .px(px(6.0))
+                                .px(px(SPACE_2))
                                 .rounded(px(RADIUS_SM))
                                 .bg(t.surface)
                                 .border_1()
@@ -4013,10 +4014,10 @@ impl ComposerView {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_1))
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_active_popover(None, cx.reduce_motion());
                                     this.bridge.update(cx, |b, cx| {
@@ -4088,7 +4089,7 @@ impl ComposerView {
                             px(280.0)
                         })
                         .h(px(22.0))
-                        .px(px(7.0))
+                        .px(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
                         .bg(if tasks_open { t.elevated } else { t.surface })
                         .border_1()
@@ -4097,7 +4098,7 @@ impl ComposerView {
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(SPACE_1))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let reduce = cx.reduce_motion();
                             if this.active_popover == Some(ActivePopover::Tasks) {
@@ -4129,7 +4130,7 @@ impl ComposerView {
                                 .flex_shrink_0()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(if todo_summary.all_completed {
                                     t.ok
                                 } else {
@@ -4142,7 +4143,7 @@ impl ComposerView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(if todo_summary.has_in_progress && is_streaming {
                                         t.ink_bright
                                     } else {
@@ -4157,7 +4158,7 @@ impl ComposerView {
                             } else {
                                 StudioIcon::ChevronDown
                             },
-                            9.5,
+                            ICON_XS,
                             t.ink_muted,
                         )),
                 )
@@ -4189,16 +4190,15 @@ impl ComposerView {
                     .relative()
                     .w(px(320.0))
                     .max_w_full()
-                    .p(px(6.0))
+                    .p(px(SPACE_1))
                     .rounded(px(RADIUS_MD))
-                    .bg(t.elevated)
+                    .bg(t.surface_floating)
                     .border_1()
                     .border_color(t.grid_major)
-                    .shadow_md()
                     .opacity(anim_opacity)
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(SPACE_HALF))
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -4238,17 +4238,17 @@ impl ComposerView {
                     // Section 1: Execution Plane
                     .child(
                         div()
-                            .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(3.0))
+                            .px(px(SPACE_2))
+                            .pt(px(SPACE_1))
+                            .pb(px(SPACE_1))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_muted)
                                     .child("EXECUTION PLANE"),
@@ -4256,12 +4256,12 @@ impl ComposerView {
                             .child(
                                 div()
                                     .id("composer-plane-check-updates")
-                                    .px(px(5.0))
-                                    .py(px(1.5))
+                                    .px(px(SPACE_1))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_2))
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.0))
+                                    .gap(px(SPACE_1))
                                     .flex_shrink_0()
                                     .when(!plane_updates_checking, |btn| {
                                         btn.cursor_pointer().hover(|s| s.bg(t.surface_hover))
@@ -4277,11 +4277,11 @@ impl ComposerView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child(icon(StudioIcon::Refresh, 9.5, t.ink_muted))
+                                    .child(icon(StudioIcon::Refresh, ICON_XS, t.ink_muted))
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(9.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(t.ink_muted)
                                             .child(if plane_updates_checking {
                                                 "Checking…"
@@ -4294,9 +4294,9 @@ impl ComposerView {
                     .when(is_streaming, |col| {
                         col.child(
                             div()
-                                .px(px(8.0))
-                                .pb(px(2.0))
-                                .text_size(px(9.5))
+                                .px(px(SPACE_2))
+                                .pb(px(SPACE_HALF))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.warn)
                                 .child("Wait for turn to finish"),
                         )
@@ -4329,8 +4329,8 @@ impl ComposerView {
 
                                 div()
                                     .id(("composer-plane-row", idx))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if is_active {
                                         t.surface_active
@@ -4343,7 +4343,7 @@ impl ComposerView {
                                     .when(is_disabled, |row| row.opacity(0.62))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(SPACE_1))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if is_active || is_disabled {
                                             return;
@@ -4367,12 +4367,12 @@ impl ComposerView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SPACE_2))
                                                     .min_w_0()
                                                     .flex_1()
                                                     .child(
@@ -4386,7 +4386,7 @@ impl ComposerView {
                                                             .child(if is_active {
                                                                 icon(
                                                                     StudioIcon::Check,
-                                                                    11.0,
+                                                                    ICON_SM,
                                                                     t.pyrite,
                                                                 )
                                                                 .into_any_element()
@@ -4394,7 +4394,7 @@ impl ComposerView {
                                                                 div()
                                                                     .w(px(5.0))
                                                                     .h(px(5.0))
-                                                                    .rounded_full()
+                                                                    .rounded(px(RADIUS_PILL))
                                                                     .bg(if plane.available {
                                                                         t.ink_muted.alpha(0.6)
                                                                     } else {
@@ -4407,7 +4407,7 @@ impl ComposerView {
                                                         div()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_size(px(11.5))
+                                                            .text_size(px(TYPE_META))
                                                             .font_weight(if is_active {
                                                                 FontWeight::SEMIBOLD
                                                             } else {
@@ -4426,7 +4426,7 @@ impl ComposerView {
                                                         inline_installed_tag,
                                                         |name_row, ver| {
                                                             name_row.child(
-                                                                mono_label(9.0, t.ink_muted)
+                                                                mono_label(TYPE_BADGE, t.ink_muted)
                                                                     .flex_shrink_0()
                                                                     .child(ver),
                                                             )
@@ -4438,19 +4438,19 @@ impl ComposerView {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(3.0))
+                                                        .gap(px(SPACE_1))
                                                         .flex_shrink_0()
                                                         .children(cap_pills.into_iter().map(
                                                             |cap| {
                                                                 div()
-                                                                    .px(px(4.5))
-                                                                    .py(px(1.5))
+                                                                    .px(px(SPACE_1))
+                                                                    .py(px(SPACE_HALF))
                                                                     .rounded(px(RADIUS_2))
                                                                     .bg(t.surface)
                                                                     .border_1()
                                                                     .border_color(t.grid_minor)
                                                                     .font_family(FONT_MONO)
-                                                                    .text_size(px(9.0))
+                                                                    .text_size(px(TYPE_BADGE))
                                                                     .text_color(t.ink_muted)
                                                                     .child(cap)
                                                             },
@@ -4461,11 +4461,11 @@ impl ComposerView {
                                     .when_some(block_reason, |row, reason| {
                                         row.child(
                                             div()
-                                                .pl(px(18.0))
+                                                .pl(px(SPACE_4))
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(if !plane.available {
                                                     t.ink_muted
                                                 } else {
@@ -4484,13 +4484,13 @@ impl ComposerView {
                                                 let pid_for_btn = update_id.clone();
                                                 row.child(
                                                     div()
-                                                        .pl(px(18.0))
+                                                        .pl(px(SPACE_4))
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SPACE_2))
                                                         .child(
-                                                            mono_label(9.5, t.pyrite.alpha(0.9))
+                                                            mono_label(TYPE_BADGE, t.pyrite.alpha(0.9))
                                                                 .min_w_0()
                                                                 .truncate()
                                                                 .child(match (delta, btn_disabled) {
@@ -4514,8 +4514,8 @@ impl ComposerView {
                                                                         "composer-plane-update-btn",
                                                                         idx,
                                                                     ))
-                                                                    .px(px(6.0))
-                                                                    .py(px(1.5))
+                                                                    .px(px(SPACE_2))
+                                                                    .py(px(SPACE_HALF))
                                                                     .rounded(px(RADIUS_2))
                                                                     .bg(t.surface)
                                                                     .border_1()
@@ -4526,7 +4526,7 @@ impl ComposerView {
                                                                     })
                                                                     .flex_shrink_0()
                                                                     .font_family(FONT_MONO)
-                                                                    .text_size(px(9.0))
+                                                                    .text_size(px(TYPE_BADGE))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(if btn_disabled {
                                                                         t.ink_disabled
@@ -4584,28 +4584,28 @@ impl ComposerView {
                                                 .when_some(note, |r, msg| {
                                                     r.child(
                                                         div()
-                                                            .pl(px(18.0))
+                                                            .pl(px(SPACE_4))
                                                             .min_w_0()
                                                             .font_family(FONT_MONO)
-                                                            .text_size(px(9.0))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(t.ink_muted)
                                                             .child(msg),
                                                     )
                                                 })
                                             }
                                             PlaneUpdateState::Updating => row.child(
-                                                mono_label(9.5, t.pyrite.alpha(0.9))
-                                                    .pl(px(18.0))
+                                                mono_label(TYPE_BADGE, t.pyrite.alpha(0.9))
+                                                    .pl(px(SPACE_4))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(6.0))
+                                                    .gap(px(SPACE_2))
                                                     .child(delta.unwrap_or_default())
                                                     .child("Updating…"),
                                             ),
                                             PlaneUpdateState::Updated => row.child(
-                                                mono_label(9.5, t.ok)
-                                                    .pl(px(18.0))
+                                                mono_label(TYPE_BADGE, t.ok)
+                                                    .pl(px(SPACE_4))
                                                     .child(
                                                         info.message
                                                             .clone()
@@ -4617,17 +4617,17 @@ impl ComposerView {
                                                 let cmd = info.manual_command.clone();
                                                 row.when_some(delta, |r, d| {
                                                     r.child(
-                                                        mono_label(9.5, t.pyrite.alpha(0.85))
-                                                            .pl(px(18.0))
+                                                        mono_label(TYPE_BADGE, t.pyrite.alpha(0.85))
+                                                            .pl(px(SPACE_4))
                                                             .child(d),
                                                     )
                                                 })
                                                 .when_some(hint, |r, msg| {
                                                     r.child(
                                                         div()
-                                                            .pl(px(18.0))
+                                                            .pl(px(SPACE_4))
                                                             .font_family(FONT_MONO)
-                                                            .text_size(px(9.0))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(t.ink_muted)
                                                             .child(msg),
                                                     )
@@ -4635,10 +4635,10 @@ impl ComposerView {
                                                 .when_some(cmd, |r, c| {
                                                     r.child(
                                                         div()
-                                                            .pl(px(18.0))
+                                                            .pl(px(SPACE_4))
                                                             .min_w_0()
                                                             .font_family(FONT_MONO)
-                                                            .text_size(px(9.0))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(t.ink_secondary)
                                                             .child(c),
                                                     )
@@ -4653,17 +4653,17 @@ impl ComposerView {
                                                 let pid_for_btn = update_id.clone();
                                                 row.child(
                                                     div()
-                                                        .pl(px(18.0))
+                                                        .pl(px(SPACE_4))
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap(px(6.0))
+                                                        .gap(px(SPACE_2))
                                                         .child(
                                                             div()
                                                                 .min_w_0()
                                                                 .flex_1()
                                                                 .font_family(FONT_MONO)
-                                                                .text_size(px(9.0))
+                                                                .text_size(px(TYPE_BADGE))
                                                                 .text_color(t.err)
                                                                 .child(msg),
                                                         )
@@ -4674,15 +4674,15 @@ impl ComposerView {
                                                                         "composer-plane-retry-update-btn",
                                                                         idx,
                                                                     ))
-                                                                    .px(px(6.0))
-                                                                    .py(px(1.5))
+                                                                    .px(px(SPACE_2))
+                                                                    .py(px(SPACE_HALF))
                                                                     .rounded(px(RADIUS_2))
                                                                     .bg(t.surface)
                                                                     .border_1()
                                                                     .border_color(t.grid_minor)
                                                                     .flex_shrink_0()
                                                                     .font_family(FONT_MONO)
-                                                                    .text_size(px(9.0))
+                                                                    .text_size(px(TYPE_BADGE))
                                                                     .text_color(if btn_disabled {
                                                                         t.ink_disabled
                                                                     } else {
@@ -4747,15 +4747,15 @@ impl ComposerView {
                     .when_some(plane_err, |col, msg| {
                         col.child(
                             div()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .text_size(px(10.0))
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_1))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.err)
                                 .child(msg),
                         )
                     })
                     // 1px architectural hairline between Execution Plane & Usage
-                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    .child(div().h(px(1.0)).mx(px(SPACE_1)).my(px(SPACE_1)).bg(t.grid_minor))
                     // Sub-block: Active plane structured usage windows
                     .child({
                         let usage_plane_id = active_plane.id.clone();
@@ -4783,34 +4783,34 @@ impl ComposerView {
 
                         div()
                             .id("composer-plane-usage-section")
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(SPACE_1))
                                             .min_w_0()
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.ink_muted)
                                                     .child("USAGE"),
                                             )
                                             .when_some(usage_meta_suffix, |hdr, meta| {
                                                 hdr.child(
-                                                    mono_label(9.0, t.ink_muted)
+                                                    mono_label(TYPE_BADGE, t.ink_muted)
                                                         .min_w_0()
                                                         .truncate()
                                                         .child(meta),
@@ -4820,12 +4820,12 @@ impl ComposerView {
                                     .child(
                                         div()
                                             .id("composer-plane-usage-refresh")
-                                            .px(px(5.0))
-                                            .py(px(1.5))
+                                            .px(px(SPACE_1))
+                                            .py(px(SPACE_HALF))
                                             .rounded(px(RADIUS_2))
                                             .flex()
                                             .items_center()
-                                            .gap(px(3.0))
+                                            .gap(px(SPACE_1))
                                             .flex_shrink_0()
                                             .when(!active_usage_refreshing, |btn| {
                                                 btn.cursor_pointer()
@@ -4842,11 +4842,11 @@ impl ComposerView {
                                                 });
                                                 cx.notify();
                                             }))
-                                            .child(icon(StudioIcon::Refresh, 9.5, t.ink_muted))
+                                            .child(icon(StudioIcon::Refresh, ICON_XS, t.ink_muted))
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.0))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child(if active_usage_refreshing {
                                                         "Checking…"
@@ -4861,14 +4861,14 @@ impl ComposerView {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(SPACE_1))
                                         .when_some(group.name.clone(), |g, name| {
                                             g.child(
                                                 div()
                                                     .min_w_0()
                                                     .truncate()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_secondary)
                                                     .child(name),
                                             )
@@ -4885,13 +4885,13 @@ impl ComposerView {
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(2.0))
+                                                .gap(px(SPACE_HALF))
                                                 .child(
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
                                                         .font_family(FONT_MONO)
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(TYPE_BADGE))
                                                         .text_color(if pct <= 20.0 {
                                                             bar_color
                                                         } else {
@@ -4924,7 +4924,7 @@ impl ComposerView {
                                             None => note,
                                         };
                                         s.child(
-                                            mono_label(9.0, t.ink_muted)
+                                            mono_label(TYPE_BADGE, t.ink_muted)
                                                 .min_w_0()
                                                 .truncate()
                                                 .child(line),
@@ -4938,28 +4938,28 @@ impl ComposerView {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child(usage_fallback_message(&active_plane_usage)),
                                 )
                             })
                     })
                     // 1px architectural hairline between Execution Plane & Workspace Isolation
-                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    .child(div().h(px(1.0)).mx(px(SPACE_1)).my(px(SPACE_1)).bg(t.grid_minor))
                     // Section 2: Workspace Isolation
                     .child(
                         div()
-                            .px(px(8.0))
-                            .pt(px(2.0))
-                            .pb(px(3.0))
+                            .px(px(SPACE_2))
+                            .pt(px(SPACE_HALF))
+                            .pb(px(SPACE_1))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_muted)
                                     .child("WORKSPACE ISOLATION"),
@@ -4970,7 +4970,7 @@ impl ComposerView {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_secondary)
                                         .child(base),
                                 )
@@ -4978,17 +4978,17 @@ impl ComposerView {
                     )
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .flex_shrink_0()
-                                    .rounded_full()
+                                    .rounded(px(RADIUS_PILL))
                                     .bg(if is_worktree { t.pyrite } else { t.ink_muted }),
                             )
                             .child(
@@ -4997,7 +4997,7 @@ impl ComposerView {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(if is_worktree {
                                         t.ink_bright
                                     } else {
@@ -5010,7 +5010,7 @@ impl ComposerView {
                         div()
                             .id("composer-ws-new-worktree")
                             .h(px(26.0))
-                            .px(px(8.0))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .when(is_git_repo, |row| {
                                 row.cursor_pointer().hover(|s| s.bg(t.surface_hover))
@@ -5019,7 +5019,7 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !is_git_repo {
                                     return;
@@ -5038,9 +5038,9 @@ impl ComposerView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .min_w_0()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .text_color(if is_git_repo {
                                         t.ink_primary
                                     } else {
@@ -5048,7 +5048,7 @@ impl ComposerView {
                                     })
                                     .child(icon(
                                         StudioIcon::GitBranch,
-                                        11.5,
+                                        ICON_SM,
                                         if is_git_repo {
                                             t.pyrite
                                         } else {
@@ -5062,7 +5062,7 @@ impl ComposerView {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(9.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child("Not a Git repo"),
                                 )
@@ -5075,14 +5075,14 @@ impl ComposerView {
                             div()
                                 .id("composer-ws-cleanup-worktree")
                                 .h(px(26.0))
-                                .px(px(8.0))
+                                .px(px(SPACE_2))
                                 .rounded(px(RADIUS_SM))
                                 .hover(|s| s.bg(t.surface_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.0))
+                                .gap(px(SPACE_2))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_secondary)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let Some(sid) = sid.clone() else {
@@ -5101,7 +5101,7 @@ impl ComposerView {
                                     };
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::Trash, 11.0, t.ink_muted))
+                                .child(icon(StudioIcon::Trash, ICON_SM, t.ink_muted))
                                 .child("Clean up worktree"),
                         )
                     })
@@ -5110,24 +5110,24 @@ impl ComposerView {
                         col.child(
                             div()
                                 .id("composer-ws-cleanup-dirty-confirm")
-                                .mx(px(4.0))
-                                .my(px(2.0))
-                                .p(px(7.0))
+                                .mx(px(SPACE_1))
+                                .my(px(SPACE_HALF))
+                                .p(px(SPACE_2))
                                 .rounded(px(RADIUS_SM))
                                 .bg(t.warn_well)
                                 .border_1()
                                 .border_color(t.warn.alpha(0.45))
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(px(10.5))
+                                        .gap(px(SPACE_1))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.warn)
-                                        .child(icon(StudioIcon::Warning, 11.0, t.warn))
+                                        .child(icon(StudioIcon::Warning, ICON_SM, t.warn))
                                         .child("Uncommitted changes — Force remove?"),
                                 )
                                 .child(
@@ -5135,12 +5135,12 @@ impl ComposerView {
                                         .flex()
                                         .items_center()
                                         .justify_end()
-                                        .gap(px(5.0))
+                                        .gap(px(SPACE_1))
                                         .child(
                                             div()
                                                 .id("composer-ws-cleanup-cancel")
                                                 .h(px(22.0))
-                                                .px(px(8.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_2))
                                                 .bg(t.surface)
                                                 .border_1()
@@ -5149,7 +5149,7 @@ impl ComposerView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(10.5))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(t.ink_secondary)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.worktree_cleanup_state =
@@ -5163,7 +5163,7 @@ impl ComposerView {
                                             div()
                                                 .id("composer-ws-cleanup-force")
                                                 .h(px(22.0))
-                                                .px(px(8.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_2))
                                                 .bg(t.err_well)
                                                 .border_1()
@@ -5172,7 +5172,7 @@ impl ComposerView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(10.5))
+                                                .text_size(px(TYPE_BADGE))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.err)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -5196,29 +5196,29 @@ impl ComposerView {
                     .when_some(cleanup_err, |col, msg| {
                         col.child(
                             div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .text_size(px(10.0))
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_1))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.err)
                                 .child(msg),
                         )
                     })
                     // Subtle live workspace quick-actions footer (Changes + Open/Switch Folder)
-                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    .child(div().h(px(1.0)).mx(px(SPACE_1)).my(px(SPACE_1)).bg(t.grid_minor))
                     .when(!is_scratch, |col| {
                         col.child(
                             div()
                                 .id("composer-ws-changes-row")
                                 .debug_selector(|| "composer-ws-changes-row".into())
-                                .h(px(25.0))
-                                .px(px(8.0))
+                                .h(px(CONTROL_H_SM))
+                                .px(px(SPACE_2))
                                 .rounded(px(RADIUS_SM))
                                 .hover(|s| s.bg(t.surface_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_active_popover(None, cx.reduce_motion());
                                     this.bridge.update(cx, |b, cx| {
@@ -5230,20 +5230,20 @@ impl ComposerView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.0))
+                                        .gap(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_primary)
-                                        .child(icon(StudioIcon::Diff, 11.0, t.ink_secondary))
+                                        .child(icon(StudioIcon::Diff, ICON_SM, t.ink_secondary))
                                         .child("Changes"),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(SPACE_1))
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .when(diff_stats.files > 0, |r| {
                                             r.child(
                                                 div()
@@ -5275,15 +5275,15 @@ impl ComposerView {
                     .child(
                         div()
                             .id("composer-ws-open-folder")
-                            .h(px(24.0))
-                            .px(px(8.0))
+                            .h(px(CONTROL_H_SM))
+                            .px(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .hover(|s| s.bg(t.surface_hover))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_active_popover(None, cx.reduce_motion());
                                 this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
@@ -5293,10 +5293,10 @@ impl ComposerView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.0))
+                                    .gap(px(SPACE_2))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
-                                    .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
+                                    .child(icon(StudioIcon::Folder, ICON_SM, t.ink_muted))
                                     .child(if is_scratch {
                                         "Open Folder…"
                                     } else {
@@ -5304,7 +5304,7 @@ impl ComposerView {
                                     }),
                             )
                             .child(
-                                mono_label(9.0, t.ink_muted).child("Ctrl+Shift+O"),
+                                mono_label(TYPE_BADGE, t.ink_muted).child("Ctrl+Shift+O"),
                             ),
                     );
 
@@ -5338,10 +5338,9 @@ impl ComposerView {
                     .max_w_full()
                     .max_h(px(320.0))
                     .rounded(px(RADIUS_MD))
-                    .bg(t.elevated)
+                    .bg(t.surface_floating)
                     .border_1()
                     .border_color(t.grid_major)
-                    .shadow_md()
                     .opacity(anim_opacity)
                     .flex()
                     .flex_col()
@@ -5388,7 +5387,7 @@ impl ComposerView {
                         div()
                             .relative()
                             .h(px(34.0))
-                            .px(px(10.0))
+                            .px(px(SPACE_3))
                             .flex_shrink_0()
                             .border_b_1()
                             .border_color(t.grid_minor)
@@ -5396,7 +5395,7 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .when(cfg!(test), |el| {
                                 #[cfg(test)]
                                 {
@@ -5423,12 +5422,12 @@ impl ComposerView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .min_w_0()
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_muted)
                                             .child(if has_todos { "TASKS" } else { "ACTIVE TURN" }),
@@ -5437,7 +5436,7 @@ impl ComposerView {
                                         div()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(10.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(if todo_summary.all_completed {
                                                 t.ok
                                             } else if !has_todos && is_streaming {
@@ -5452,14 +5451,14 @@ impl ComposerView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(SPACE_1))
                                     .flex_shrink_0()
                                     .when(is_streaming, |hdr| {
                                         hdr.child(
                                             div()
                                                 .id("composer-tasks-stop-turn")
                                                 .h(px(22.0))
-                                                .px(px(7.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(t.err_well)
                                                 .border_1()
@@ -5468,8 +5467,8 @@ impl ComposerView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(10.5))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_BADGE))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.err)
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -5478,7 +5477,7 @@ impl ComposerView {
                                                     });
                                                     cx.notify();
                                                 }))
-                                                .child(icon(StudioIcon::Stop, 9.5, t.err))
+                                                .child(icon(StudioIcon::Stop, ICON_XS, t.err))
                                                 .child("Stop"),
                                         )
                                     })
@@ -5490,7 +5489,7 @@ impl ComposerView {
                                                     "composer-tasks-open-inspector".into()
                                                 })
                                                 .h(px(22.0))
-                                                .px(px(7.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(t.elevated)
                                                 .border_1()
@@ -5501,8 +5500,8 @@ impl ComposerView {
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(10.5))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_BADGE))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.ink_primary)
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -5521,7 +5520,7 @@ impl ComposerView {
                                                 .child("Open in Inspector")
                                                 .child(icon(
                                                     StudioIcon::ArrowRight,
-                                                    10.0,
+                                                    ICON_XS,
                                                     t.ink_muted,
                                                 )),
                                         )
@@ -5537,19 +5536,19 @@ impl ComposerView {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.task_popover_scroll)
-                            .px(px(8.0))
-                            .py(px(8.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_2))
                             .flex()
                             .flex_col()
                             .justify_start()
                             .items_stretch()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .when(!has_todos && is_streaming, |list| {
                                 list.child(
                                     div()
-                                        .px(px(4.0))
-                                        .py(px(6.0))
-                                        .text_size(px(11.0))
+                                        .px(px(SPACE_1))
+                                        .py(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_muted)
                                         .child("Turn in progress — no plan steps reported yet."),
                                 )
@@ -5726,7 +5725,7 @@ impl ComposerView {
                     .id("composer-permission-mode-trigger")
                     .relative()
                     .h(px(20.0))
-                    .px(px(6.0))
+                    .px(px(SPACE_2))
                     .rounded(px(RADIUS_2))
                     .bg(bg)
                     .border_1()
@@ -5735,7 +5734,7 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(
                         gpui::canvas(
                             move |b, _, _| {
@@ -5761,11 +5760,11 @@ impl ComposerView {
                         }
                         cx.notify();
                     }))
-                    .child(icon(pill_icon, 10.0, fg))
+                    .child(icon(pill_icon, ICON_XS, fg))
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg)
                             .child(pill_label),
@@ -5776,7 +5775,7 @@ impl ComposerView {
                         } else {
                             StudioIcon::ChevronUp
                         },
-                        8.5,
+                        ICON_XS,
                         if is_turbo { t.warn } else { t.ink_muted },
                     )),
             )
@@ -5784,7 +5783,7 @@ impl ComposerView {
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(SPACE_1))
                     .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         if perm_out_check
                             .get()
@@ -5799,10 +5798,10 @@ impl ComposerView {
                     }))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
                             .font_family(FONT_MONO)
-                            .text_size(px(9.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_muted)
                             .child("WORKSPACE PERMISSIONS"),
@@ -5817,8 +5816,8 @@ impl ComposerView {
                         div()
                             .id(("composer-perm-opt", idx))
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .bg(if is_selected && opt_is_turbo {
                                 t.warn_well
@@ -5832,7 +5831,7 @@ impl ComposerView {
                             .flex()
                             .items_start()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(SPACE_2))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if needs_trust {
                                     this.pending_trust_prompt_mode = Some(opt_mode);
@@ -5850,7 +5849,7 @@ impl ComposerView {
                                 div()
                                     .flex()
                                     .items_start()
-                                    .gap(px(7.0))
+                                    .gap(px(SPACE_2))
                                     .flex_1()
                                     .min_w_0()
                                     .child(
@@ -5861,7 +5860,7 @@ impl ComposerView {
                                             .items_center()
                                             .child(icon(
                                                 ic,
-                                                12.0,
+                                                ICON_SM,
                                                 if opt_is_turbo {
                                                     t.warn
                                                 } else if is_selected {
@@ -5875,11 +5874,11 @@ impl ComposerView {
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(1.5))
+                                            .gap(px(SPACE_HALF))
                                             .min_w_0()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(TYPE_META))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if opt_is_turbo {
                                                         t.warn
@@ -5892,8 +5891,8 @@ impl ComposerView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.0))
-                                                    .line_height(px(13.5))
+                                                    .text_size(px(TYPE_BADGE))
+                                                    .line_height(lh_ui(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child(desc),
                                             ),
@@ -5902,7 +5901,7 @@ impl ComposerView {
                             .when(is_selected, |row| {
                                 row.child(icon(
                                     StudioIcon::Check,
-                                    11.0,
+                                    ICON_SM,
                                     if opt_is_turbo { t.warn } else { t.pyrite },
                                 ))
                             })
@@ -5913,22 +5912,22 @@ impl ComposerView {
                         } else {
                             "This workspace is untrusted. Trust it first to enable Auto-edit or Full access."
                         };
-                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.grid_minor))
+                        col.child(div().h(px(1.0)).mx(px(SPACE_2)).my(px(SPACE_HALF)).bg(t.grid_minor))
                             .child(
                                 div()
                                     .id("composer-perm-trust-prompt")
-                                    .p(px(8.0))
+                                    .p(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .bg(t.warn_well)
                                     .border_1()
                                     .border_color(t.warn.alpha(0.55))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .line_height(px(14.5))
+                                            .text_size(px(TYPE_BADGE))
+                                            .line_height(lh_ui(TYPE_BADGE))
                                             .text_color(t.ink_primary)
                                             .child(prompt_label),
                                     )
@@ -5937,7 +5936,7 @@ impl ComposerView {
                                             div()
                                                 .id("composer-perm-trust-and-switch")
                                                 .h(px(24.0))
-                                                .px(px(8.0))
+                                                .px(px(SPACE_2))
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(t.pyrite)
                                                 .hover(|s| s.opacity(0.92))
@@ -5945,8 +5944,8 @@ impl ComposerView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(11.0))
+                                                .gap(px(SPACE_1))
+                                                .text_size(px(TYPE_META))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.pyrite_ink)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -5961,7 +5960,7 @@ impl ComposerView {
                                                     });
                                                     cx.notify();
                                                 }))
-                                                .child(icon(StudioIcon::Shield, 11.0, t.pyrite_ink))
+                                                .child(icon(StudioIcon::Shield, ICON_SM, t.pyrite_ink))
                                                 .child("Trust Workspace"),
                                         )
                                     }),
@@ -5980,7 +5979,7 @@ impl ComposerView {
                                     div()
                                         .id("composer-permission-popover")
                                         .w(px(292.0))
-                                        .p(px(6.0))
+                                        .p(px(SPACE_1))
                                         .rounded(px(RADIUS_MD))
                                         .bg(t.surface_floating)
                                         .border_1()
@@ -6016,34 +6015,34 @@ impl ComposerView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(SPACE_HALF))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.set_active_popover(None, cx.reduce_motion());
                 cx.notify();
             }))
             .child(
                 div()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .text_color(t.ink_muted)
                     .child("Mentions")
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .child(format!("@{query}")),
                     ),
             )
             .when(items.is_empty(), |col| {
                 col.child(
                     div()
-                        .px(px(8.0))
-                        .py(px(8.0))
-                        .text_size(px(12.0))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_2))
+                        .text_size(px(TYPE_UI))
                         .text_color(t.ink_muted)
                         .child("No matching files, folders, or skills"),
                 )
@@ -6058,8 +6057,8 @@ impl ComposerView {
                 };
                 div()
                     .id(SharedString::from(format!("mention-opt-{ix}")))
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
                     .rounded(px(RADIUS_SM))
                     .bg(if selected {
                         t.surface_active
@@ -6070,7 +6069,7 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener({
                         let chosen = item.clone();
                         move |this, _, window, cx| {
@@ -6079,7 +6078,7 @@ impl ComposerView {
                     }))
                     .child(icon(
                         ic,
-                        12.5,
+                        ICON_SM,
                         if selected { t.pyrite } else { t.ink_muted },
                     ))
                     .child(
@@ -6087,7 +6086,7 @@ impl ComposerView {
                             div()
                                 .truncate()
                                 .font_family(FONT_MONO)
-                                .text_size(px(11.5))
+                                .text_size(px(TYPE_META))
                                 .text_color(if selected {
                                     t.ink_bright
                                 } else {
@@ -6110,14 +6109,14 @@ impl ComposerView {
                             div()
                                 .id("composer-mention-popover")
                                 .w(px(340.0))
-                                .p(px(4.0))
+                                .p(px(SPACE_1))
                                 .rounded(px(RADIUS_MD))
                                 .bg(t.surface_floating)
                                 .border_1()
                                 .border_color(t.grid_major)
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(SPACE_HALF))
                                 .occlude()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(body),
@@ -6146,34 +6145,34 @@ impl ComposerView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(SPACE_HALF))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.set_active_popover(None, cx.reduce_motion());
                 cx.notify();
             }))
             .child(
                 div()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .text_color(t.ink_muted)
                     .child("Slash commands")
                     .child(
                         div()
                             .font_family(FONT_MONO)
-                            .text_size(px(10.5))
+                            .text_size(px(TYPE_BADGE))
                             .child(format!("/{query}")),
                     ),
             )
             .when(items.is_empty(), |col| {
                 col.child(
                     div()
-                        .px(px(8.0))
-                        .py(px(8.0))
-                        .text_size(px(12.0))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_2))
+                        .text_size(px(TYPE_UI))
                         .text_color(t.ink_muted)
                         .child("No matching commands or skills"),
                 )
@@ -6189,8 +6188,8 @@ impl ComposerView {
                 };
                 div()
                     .id(SharedString::from(format!("slash-opt-{ix}")))
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
                     .rounded(px(RADIUS_SM))
                     .bg(if selected {
                         t.surface_active
@@ -6201,7 +6200,7 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .on_click(cx.listener({
                         let chosen = item.clone();
                         move |this, _, window, cx| {
@@ -6210,7 +6209,7 @@ impl ComposerView {
                     }))
                     .child(icon(
                         ic,
-                        12.5,
+                        ICON_SM,
                         if selected { t.pyrite } else { t.ink_muted },
                     ))
                     .child(
@@ -6222,7 +6221,7 @@ impl ComposerView {
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if selected {
                                         t.ink_bright
@@ -6234,19 +6233,19 @@ impl ComposerView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(t.ink_muted)
                                     .child(item.description.clone()),
                             ),
                     )
                     .child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
+                            .px(px(SPACE_1))
+                            .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_2))
                             .bg(t.surface)
                             .font_family(FONT_MONO)
-                            .text_size(px(9.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(item.badge),
                     )
@@ -6264,14 +6263,14 @@ impl ComposerView {
                             div()
                                 .id("composer-slash-popover")
                                 .w(px(340.0))
-                                .p(px(4.0))
+                                .p(px(SPACE_1))
                                 .rounded(px(RADIUS_MD))
                                 .bg(t.surface_floating)
                                 .border_1()
                                 .border_color(t.grid_major)
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(SPACE_HALF))
                                 .occlude()
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(body),
@@ -6431,8 +6430,8 @@ impl ComposerView {
                     .id("composer-model-trigger")
                     .debug_selector(|| "composer-model-trigger".to_string())
                     .relative()
-                    .h(px(26.0))
-                    .px(px(if self.compact { 5.0 } else { 7.0 }))
+                    .h(px(CONTROL_H_MD))
+                    .px(px(if self.compact { 4.0 } else { 8.0 }))
                     .min_w_0()
                     .max_w(px(if self.compact { 176.0 } else { 300.0 }))
                     .overflow_hidden()
@@ -6442,8 +6441,8 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.5))
+                    .gap(px(SPACE_1))
+                    .text_size(px(TYPE_META))
                     .text_color(t.ink_primary)
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
@@ -6482,7 +6481,7 @@ impl ComposerView {
                         el.child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
                                 .child(sec),
                         )
@@ -6493,7 +6492,7 @@ impl ComposerView {
                         } else {
                             StudioIcon::ChevronDown
                         },
-                        11.0,
+                        ICON_SM,
                         t.ink_muted,
                     ))),
             )
@@ -6528,7 +6527,7 @@ impl ComposerView {
                     .rounded(px(RADIUS_MD))
                     .bg(t.surface_floating)
                     .border_1()
-                    .border_color(t.grid_minor)
+                    .border_color(t.grid_major)
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -6539,16 +6538,16 @@ impl ComposerView {
                     .child(
                         div()
                             .h(px(30.0))
-                            .px(px(10.0))
+                            .px(px(SPACE_3))
                             .border_b_1()
                             .border_color(t.grid_minor)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_secondary)
                                     .child("Plane & Provider"),
@@ -6575,154 +6574,172 @@ impl ComposerView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child(icon(StudioIcon::Refresh, 11.5, t.ink_muted)),
+                                    .child(icon(StudioIcon::Refresh, ICON_SM, t.ink_muted)),
                             ),
                     )
                     // Group 1: Coding Planes
-                    .child(div().p(px(4.0)).flex().flex_col().gap(px(1.0)).children(
-                        coding_planes.into_iter().enumerate().map(|(idx, plane)| {
-                            let is_active_plane = plane.id == active_plane.id;
-                            let is_focused = focused_target.as_ref()
-                                == Some(&ModelFlyoutTarget::Plane(plane.id.clone()));
-                            let label = plane_display_label(&plane).to_string();
-                            let brand = brand_for_plane(plane.kind);
-                            let pid_hover = plane.id.clone();
-                            let pid_click = plane.id.clone();
-                            let available = plane.available;
-                            div()
-                                .id(("switcher-plane-row", idx))
-                                .debug_selector(move || {
-                                    format!("switcher-plane-{}", plane.id.as_str())
-                                })
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(if is_focused {
-                                    t.surface_active
-                                } else {
-                                    gpui::rgba(0x0000_0000)
-                                })
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .when(!narrow, |row| {
-                                    row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                        let next = ModelFlyoutTarget::Plane(pid_hover.clone());
-                                        if *hovered {
-                                            if this.model_flyout_target.as_ref() == Some(&next) {
-                                                this.model_hover_pending = None;
-                                                return;
-                                            }
-                                            this.model_hover_pending = Some(next.clone());
-                                            this.model_hover_task =
-                                                cx.spawn(async move |weak, cx| {
-                                                    cx.background_executor()
-                                                        .timer(Duration::from_millis(120))
-                                                        .await;
-                                                    let _ = weak.update(cx, |v, cx| {
-                                                        if v.model_hover_pending.as_ref()
-                                                            == Some(&next)
-                                                        {
-                                                            v.model_hover_pending = None;
-                                                            v.model_flyout_target = Some(next);
-                                                            v.model_search_query.clear();
-                                                            v.model_search_input
-                                                                .update(cx, |inp, cx| {
-                                                                    inp.set_value("", cx)
-                                                                });
-                                                            v.model_list_scroll.set_offset(point(
-                                                                px(0.0),
-                                                                px(0.0),
-                                                            ));
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                });
-                                        } else if this.model_hover_pending.as_ref() == Some(&next) {
-                                            this.model_hover_pending = None;
-                                            this.model_hover_task = gpui::Task::ready(());
-                                        }
-                                    }))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let next = ModelFlyoutTarget::Plane(pid_click.clone());
-                                    this.model_flyout_target = Some(next);
-                                    this.model_flyout_narrow_in_level2 = true;
-                                    this.model_search_query.clear();
-                                    this.model_search_input
-                                        .update(cx, |inp, cx| inp.set_value("", cx));
-                                    this.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(render_brand_icon(brand, BRAND_MD, is_dark))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.0))
-                                                .font_weight(if is_active_plane {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if is_active_plane {
-                                                    t.ink_bright
-                                                } else if available {
-                                                    t.ink_primary
-                                                } else {
-                                                    t.ink_muted
-                                                })
-                                                .child(label),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_shrink_0()
-                                        .when(is_active_plane, |r| {
-                                            r.child(
-                                                div()
-                                                    .w(px(5.0))
-                                                    .h(px(5.0))
-                                                    .rounded_full()
-                                                    .bg(t.pyrite),
-                                            )
-                                        })
-                                        .when(!is_active_plane && !available, |r| {
-                                            r.child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.0))
-                                                    .text_color(t.ink_muted)
-                                                    .child("Setup"),
-                                            )
-                                        })
-                                        .child(icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)),
-                                )
-                        }),
-                    ))
-                    // Hairline + Section label
-                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
                     .child(
                         div()
-                            .px(px(10.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
+                            .p(px(SPACE_1))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_HALF))
+                            .children(coding_planes.into_iter().enumerate().map(|(idx, plane)| {
+                                let is_active_plane = plane.id == active_plane.id;
+                                let is_focused = focused_target.as_ref()
+                                    == Some(&ModelFlyoutTarget::Plane(plane.id.clone()));
+                                let label = plane_display_label(&plane).to_string();
+                                let brand = brand_for_plane(plane.kind);
+                                let pid_hover = plane.id.clone();
+                                let pid_click = plane.id.clone();
+                                let available = plane.available;
+                                div()
+                                    .id(("switcher-plane-row", idx))
+                                    .debug_selector(move || {
+                                        format!("switcher-plane-{}", plane.id.as_str())
+                                    })
+                                    .h(px(30.0))
+                                    .px(px(SPACE_2))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if is_focused {
+                                        t.surface_active
+                                    } else {
+                                        gpui::rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_2))
+                                    .when(!narrow, |row| {
+                                        row.on_hover(cx.listener(
+                                            move |this, hovered: &bool, _, cx| {
+                                                let next =
+                                                    ModelFlyoutTarget::Plane(pid_hover.clone());
+                                                if *hovered {
+                                                    if this.model_flyout_target.as_ref()
+                                                        == Some(&next)
+                                                    {
+                                                        this.model_hover_pending = None;
+                                                        return;
+                                                    }
+                                                    this.model_hover_pending = Some(next.clone());
+                                                    this.model_hover_task =
+                                                        cx.spawn(async move |weak, cx| {
+                                                            cx.background_executor()
+                                                                .timer(Duration::from_millis(120))
+                                                                .await;
+                                                            let _ = weak.update(cx, |v, cx| {
+                                                                if v.model_hover_pending.as_ref()
+                                                                    == Some(&next)
+                                                                {
+                                                                    v.model_hover_pending = None;
+                                                                    v.model_flyout_target =
+                                                                        Some(next);
+                                                                    v.model_search_query.clear();
+                                                                    v.model_search_input.update(
+                                                                        cx,
+                                                                        |inp, cx| {
+                                                                            inp.set_value("", cx)
+                                                                        },
+                                                                    );
+                                                                    v.model_list_scroll.set_offset(
+                                                                        point(px(0.0), px(0.0)),
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        });
+                                                } else if this.model_hover_pending.as_ref()
+                                                    == Some(&next)
+                                                {
+                                                    this.model_hover_pending = None;
+                                                    this.model_hover_task = gpui::Task::ready(());
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let next = ModelFlyoutTarget::Plane(pid_click.clone());
+                                        this.model_flyout_target = Some(next);
+                                        this.model_flyout_narrow_in_level2 = true;
+                                        this.model_search_query.clear();
+                                        this.model_search_input
+                                            .update(cx, |inp, cx| inp.set_value("", cx));
+                                        this.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_2))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(render_brand_icon(brand, BRAND_MD, is_dark))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(TYPE_UI))
+                                                    .font_weight(if is_active_plane {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_active_plane {
+                                                        t.ink_bright
+                                                    } else if available {
+                                                        t.ink_primary
+                                                    } else {
+                                                        t.ink_muted
+                                                    })
+                                                    .child(label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .flex_shrink_0()
+                                            .when(is_active_plane, |r| {
+                                                r.child(
+                                                    div()
+                                                        .w(px(5.0))
+                                                        .h(px(5.0))
+                                                        .rounded(px(RADIUS_PILL))
+                                                        .bg(t.pyrite),
+                                                )
+                                            })
+                                            .when(!is_active_plane && !available, |r| {
+                                                r.child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .text_color(t.ink_muted)
+                                                        .child("Setup"),
+                                                )
+                                            })
+                                            .child(icon(
+                                                StudioIcon::ChevronRight,
+                                                ICON_SM,
+                                                t.ink_muted,
+                                            )),
+                                    )
+                            })),
+                    )
+                    // Hairline + Section label
+                    .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
+                    .child(
+                        div()
+                            .px(px(SPACE_3))
+                            .pt(px(SPACE_2))
+                            .pb(px(SPACE_HALF))
                             .font_family(FONT_MONO)
-                            .text_size(px(9.5))
+                            .text_size(px(TYPE_BADGE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_muted)
                             .child("BYOK · Skarn Native"),
@@ -6730,11 +6747,11 @@ impl ComposerView {
                     // Group 2: BYOK Providers
                     .child(
                         div()
-                            .px(px(4.0))
-                            .pb(px(4.0))
+                            .px(px(SPACE_1))
+                            .pb(px(SPACE_1))
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .gap(px(SPACE_HALF))
                             .children(byok_providers.into_iter().enumerate().map(
                                 |(idx, (pid, label))| {
                                     let is_active_provider = active_plane.id.is_native_skarn()
@@ -6755,7 +6772,7 @@ impl ComposerView {
                                         .id(("switcher-provider-row", idx))
                                         .debug_selector(move || format!("switcher-provider-{pid}"))
                                         .h(px(29.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(if is_focused {
                                             t.surface_active
@@ -6767,7 +6784,7 @@ impl ComposerView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_2))
                                         .when(!narrow, |row| {
                                             row.on_hover(cx.listener(
                                                 move |this, hovered: &bool, _, cx| {
@@ -6846,7 +6863,7 @@ impl ComposerView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(8.0))
+                                                .gap(px(SPACE_2))
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(render_brand_icon(brand, BRAND_MD, is_dark))
@@ -6854,7 +6871,7 @@ impl ComposerView {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(TYPE_UI))
                                                         .font_weight(if is_active_provider {
                                                             FontWeight::SEMIBOLD
                                                         } else {
@@ -6874,14 +6891,14 @@ impl ComposerView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(5.0))
+                                                .gap(px(SPACE_1))
                                                 .flex_shrink_0()
                                                 .when(count > 0, |r| {
                                                     r.child(
                                                         div()
                                                             .font_family(FONT_MONO)
                                                             .font_features(tabular_nums())
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(if is_active_provider {
                                                                 t.pyrite
                                                             } else {
@@ -6892,7 +6909,7 @@ impl ComposerView {
                                                 })
                                                 .child(icon(
                                                     StudioIcon::ChevronRight,
-                                                    11.0,
+                                                    ICON_SM,
                                                     t.ink_muted,
                                                 )),
                                         )
@@ -6900,25 +6917,25 @@ impl ComposerView {
                             )),
                     )
                     // Hairline footer: View Usage & Configure Providers
-                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                    .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
                     .child(
                         div()
-                            .p(px(4.0))
+                            .p(px(SPACE_1))
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .gap(px(SPACE_HALF))
                             .child(
                                 div()
                                     .id("composer-model-view-usage")
                                     .h(px(27.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .hover(|s| s.bg(t.surface_hover))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -6929,19 +6946,19 @@ impl ComposerView {
                                         cx.notify();
                                     }))
                                     .child("View Usage")
-                                    .child(icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)),
+                                    .child(icon(StudioIcon::ChevronRight, ICON_SM, t.ink_muted)),
                             )
                             .child(
                                 div()
                                     .id("composer-model-configure-providers")
                                     .h(px(27.0))
-                                    .px(px(8.0))
+                                    .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .hover(|s| s.bg(t.surface_hover))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -7008,7 +7025,7 @@ impl ComposerView {
                         .rounded(px(RADIUS_MD))
                         .bg(t.surface_floating)
                         .border_1()
-                        .border_color(t.grid_minor)
+                        .border_color(t.grid_major)
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -7019,18 +7036,18 @@ impl ComposerView {
                         .child(
                             div()
                                 .h(px(30.0))
-                                .px(px(8.0))
+                                .px(px(SPACE_2))
                                 .border_b_1()
                                 .border_color(t.grid_minor)
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_2))
                                         .min_w_0()
                                         .flex_1()
                                         .when(narrow, |hdr| {
@@ -7038,14 +7055,14 @@ impl ComposerView {
                                                 div()
                                                     .id("composer-model-level2-back")
                                                     .h(px(22.0))
-                                                    .px(px(4.0))
+                                                    .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_SM))
                                                     .hover(|s| s.bg(t.surface_hover))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(3.0))
-                                                    .text_size(px(11.0))
+                                                    .gap(px(SPACE_1))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_secondary)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
@@ -7055,7 +7072,7 @@ impl ComposerView {
                                                     }))
                                                     .child(icon(
                                                         StudioIcon::ChevronLeft,
-                                                        12.0,
+                                                        ICON_SM,
                                                         t.ink_secondary,
                                                     ))
                                                     .child("Back"),
@@ -7066,7 +7083,7 @@ impl ComposerView {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(px(TYPE_META))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.ink_primary)
                                                 .child(target_title),
@@ -7093,7 +7110,7 @@ impl ComposerView {
                                                 });
                                                 cx.notify();
                                             }))
-                                            .child(icon(StudioIcon::Refresh, 11.0, t.ink_muted)),
+                                            .child(icon(StudioIcon::Refresh, ICON_SM, t.ink_muted)),
                                     )
                                 }),
                         )
@@ -7103,7 +7120,7 @@ impl ComposerView {
                                 div()
                                     .id("composer-model-quick-search")
                                     .debug_selector(|| "composer-model-quick-search".to_string())
-                                    .p(px(6.0))
+                                    .p(px(SPACE_2))
                                     .border_b_1()
                                     .border_color(t.grid_minor)
                                     .flex_shrink_0()
@@ -7119,21 +7136,21 @@ impl ComposerView {
                                 .max_h(px(264.0))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.model_list_scroll)
-                                .p(px(4.0))
+                                .p(px(SPACE_1))
                                 .flex()
                                 .flex_col()
-                                .gap(px(1.0))
+                                .gap(px(SPACE_HALF))
                                 .when(!has_rows, |list| {
                                     list.child(
                                         div()
-                                            .px(px(8.0))
-                                            .py(px(10.0))
+                                            .px(px(SPACE_2))
+                                            .py(px(SPACE_3))
                                             .flex()
                                             .flex_col()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_muted)
                                                     .child(if !query.is_empty() {
                                                         "No matching models.".to_string()
@@ -7147,7 +7164,7 @@ impl ComposerView {
                                                 col.child(
                                                     div()
                                                         .id("composer-model-open-settings-link")
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(TYPE_META))
                                                         .text_color(t.pyrite)
                                                         .cursor_pointer()
                                                         .hover(|s| s.opacity(0.85))
@@ -7183,8 +7200,8 @@ impl ComposerView {
                                         )))
                                         .w_full()
                                         .min_h(px(29.0))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
+                                        .px(px(SPACE_2))
+                                        .py(px(SPACE_1))
                                         .rounded(px(RADIUS_SM))
                                         .bg(if is_selected {
                                             t.surface_active
@@ -7196,8 +7213,8 @@ impl ComposerView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(8.0))
-                                        .text_size(px(12.0))
+                                        .gap(px(SPACE_2))
+                                        .text_size(px(TYPE_UI))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             let chosen_plane = plane_id.clone();
@@ -7219,7 +7236,7 @@ impl ComposerView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(7.0))
+                                                .gap(px(SPACE_2))
                                                 .min_w_0()
                                                 .flex_1()
                                                 .child(render_brand_icon(
@@ -7244,13 +7261,13 @@ impl ComposerView {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(5.0))
+                                                .gap(px(SPACE_1))
                                                 .flex_shrink_0()
                                                 .when_some(model.tier_tag, |r, tag| {
                                                     r.child(
                                                         div()
                                                             .font_family(FONT_MONO)
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(TYPE_BADGE))
                                                             .text_color(t.ink_muted)
                                                             .child(tag),
                                                     )
@@ -7258,7 +7275,7 @@ impl ComposerView {
                                                 .when(is_selected, |row| {
                                                     row.child(icon(
                                                         StudioIcon::Check,
-                                                        11.5,
+                                                        ICON_SM,
                                                         t.pyrite,
                                                     ))
                                                 }),
@@ -7271,22 +7288,22 @@ impl ComposerView {
                             target_matches_active && !reasoning_options.is_empty(),
                             |panel| {
                                 panel
-                                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                                    .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
                                     .child(
                                         div()
                                             .id("composer-model-effort-bar")
                                             .debug_selector(|| {
                                                 "composer-model-effort-bar".to_string()
                                             })
-                                            .px(px(8.0))
-                                            .py(px(6.0))
+                                            .px(px(SPACE_2))
+                                            .py(px(SPACE_2))
                                             .flex()
                                             .flex_col()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_1))
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child("Thinking Effort"),
                                             )
@@ -7295,7 +7312,7 @@ impl ComposerView {
                                                     .flex()
                                                     .flex_wrap()
                                                     .items_center()
-                                                    .gap(px(3.0))
+                                                    .gap(px(SPACE_1))
                                                     .children(reasoning_options.iter().map(
                                                         |opt| {
                                                             let selected = active_effort
@@ -7312,7 +7329,7 @@ impl ComposerView {
                                                             opt.id
                                                         )))
                                                         .h(px(22.0))
-                                                        .px(px(6.5))
+                                                        .px(px(SPACE_2))
                                                         .rounded(px(RADIUS_SM))
                                                         .bg(if selected {
                                                             t.surface_active
@@ -7329,7 +7346,7 @@ impl ComposerView {
                                                         .cursor_pointer()
                                                         .flex()
                                                         .items_center()
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(TYPE_BADGE))
                                                         .text_color(if selected {
                                                             t.ink_bright
                                                         } else {
@@ -7411,7 +7428,7 @@ impl ComposerView {
                     .id(id)
                     .debug_selector(move || id.to_string())
                     .h(px(22.0))
-                    .px(px(7.0))
+                    .px(px(SPACE_2))
                     .flex_shrink_0()
                     .rounded(px(RADIUS_SM))
                     .bg(t.elevated)
@@ -7421,7 +7438,7 @@ impl ComposerView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .font_weight(if is_primary {
                         FontWeight::MEDIUM
                     } else {
@@ -7442,7 +7459,7 @@ impl ComposerView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .flex_shrink_0()
                     .child(
                         action_btn("composer-recovery-choose-folder", "Choose folder", true, t)
@@ -7475,7 +7492,7 @@ impl ComposerView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .flex_shrink_0()
                     .child(
                         action_btn(
@@ -7511,7 +7528,7 @@ impl ComposerView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .flex_shrink_0()
                     .child(
                         action_btn(
@@ -7542,7 +7559,7 @@ impl ComposerView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .flex_shrink_0()
                     .child(
                         action_btn("composer-recovery-retry", "Retry", true, t).on_click(
@@ -7573,7 +7590,7 @@ impl ComposerView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bridge.update(cx, |b, cx| b.dismiss_recovery_bar(cx));
                             }))
-                            .child(icon(StudioIcon::Close, 10.5, t.ink_muted)),
+                            .child(icon(StudioIcon::Close, ICON_XS, t.ink_muted)),
                     )
                     .into_any_element();
                 (StudioIcon::Warning, t.err, message, acts)
@@ -7587,31 +7604,29 @@ impl ComposerView {
                 .w_full()
                 .min_w_0()
                 .min_h(px(30.0))
-                .px(px(8.0))
-                .py(px(4.0))
+                .px(px(SPACE_2))
+                .py(px(SPACE_1))
                 .rounded(px(RADIUS_SM))
                 .bg(t.surface)
-                .border_1()
-                .border_color(t.grid_major)
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .flex_1()
                         .min_w(px(140.0))
-                        .child(icon(lead_icon, 12.0, icon_color))
+                        .child(icon(lead_icon, ICON_SM, icon_color))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_primary)
                                 .child(message),
                         ),
@@ -7658,43 +7673,23 @@ impl ComposerView {
         };
 
         let has_overhead = metrics.system_and_rules_tokens > 0 || metrics.tools_tokens > 0;
-        let bar_total_w = 278.0_f32;
-        let seg_sys_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
-            (bar_total_w * (metrics.system_and_rules_tokens as f32 / window_denom)).max(
-                if metrics.system_and_rules_tokens > 0 {
-                    2.0
-                } else {
-                    0.0
-                },
-            )
+        let seg_sys_ratio = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (metrics.system_and_rules_tokens as f32 / window_denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let seg_tools_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
-            (bar_total_w * (metrics.tools_tokens as f32 / window_denom))
-                .max(if metrics.tools_tokens > 0 { 2.0 } else { 0.0 })
+        let seg_tools_ratio = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (metrics.tools_tokens as f32 / window_denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let seg_msgs_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
-            (bar_total_w * (metrics.messages_tokens as f32 / window_denom)).max(
-                if metrics.messages_tokens > 0 {
-                    2.0
-                } else {
-                    0.0
-                },
-            )
+        let seg_msgs_ratio = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (metrics.messages_tokens as f32 / window_denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let seg_att_w = if metrics.context_window > 0 && metrics.used_tokens > 0 {
-            (bar_total_w * (metrics.attachments_tokens as f32 / window_denom)).max(
-                if metrics.attachments_tokens > 0 {
-                    2.0
-                } else {
-                    0.0
-                },
-            )
+        let seg_att_ratio = if metrics.context_window > 0 && metrics.used_tokens > 0 {
+            (metrics.attachments_tokens as f32 / window_denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -7739,15 +7734,15 @@ impl ComposerView {
         div()
             .id("composer-context-root")
             .relative()
-            .h(px(26.0))
+            .h(px(CONTROL_H_MD))
             .flex_shrink_0()
             .child(
                 div()
                     .id("composer-context-trigger")
                     .debug_selector(|| "composer-context-trigger".to_string())
                     .relative()
-                    .h(px(26.0))
-                    .px(px(if self.compact { 5.0 } else { 7.0 }))
+                    .h(px(CONTROL_H_MD))
+                    .px(px(if self.compact { 4.0 } else { 8.0 }))
                     .rounded(px(RADIUS_SM))
                     .bg(if open { t.surface_3 } else { t.surface })
                     .border_1()
@@ -7757,7 +7752,7 @@ impl ComposerView {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(SPACE_1))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let reduce = cx.reduce_motion();
                         let next = if this.active_popover == Some(ActivePopover::Context) {
@@ -7784,12 +7779,12 @@ impl ComposerView {
                         .inset_0()
                         .size_full(),
                     )
-                    // Compact 12px mineral ring gauge (exact radius to avoid subpixel pill sliver)
+                    // Compact 12px mineral ring gauge (tokenized pill radius)
                     .child(
                         div()
                             .w(px(12.0))
                             .h(px(12.0))
-                            .rounded(px(6.0))
+                            .rounded(px(RADIUS_PILL))
                             .border_2()
                             .border_color(if metrics.used_tokens > 0 {
                                 indicator_color
@@ -7806,7 +7801,7 @@ impl ComposerView {
                                     div()
                                         .w(px(core_sz))
                                         .h(px(core_sz))
-                                        .rounded(px(core_sz * 0.5))
+                                        .rounded(px(RADIUS_PILL))
                                         .bg(indicator_color),
                                 )
                             }),
@@ -7815,7 +7810,7 @@ impl ComposerView {
                         div()
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(11.0))
+                            .text_size(px(TYPE_META))
                             .text_color(if metrics.used_tokens == 0 {
                                 t.ink_muted
                             } else {
@@ -7835,10 +7830,10 @@ impl ComposerView {
                     .id("composer-context-popover-body")
                     .debug_selector(|| "composer-context-popover".to_string())
                     .w_full()
-                    .p(px(8.0))
+                    .p(px(SPACE_1))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_3))
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -7855,17 +7850,17 @@ impl ComposerView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(SPACE_HALF))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(12.0))
+                                            .text_size(px(TYPE_UI))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_bright)
                                             .child("Context budget"),
@@ -7876,7 +7871,7 @@ impl ComposerView {
                                             .truncate()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(11.0))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if metrics.used_tokens == 0 {
                                                 t.ink_muted
                                             } else {
@@ -7889,7 +7884,7 @@ impl ComposerView {
                                 hdr.child(
                                     div()
                                         .truncate()
-                                        .text_size(px(11.0))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_muted)
                                         .child(label),
                                 )
@@ -7906,17 +7901,41 @@ impl ComposerView {
                             .border_color(t.grid_minor)
                             .overflow_hidden()
                             .flex()
-                            .when(seg_sys_w > 0.0, |bar| {
-                                bar.child(div().h_full().w(px(seg_sys_w)).bg(t.info))
+                            .when(seg_sys_ratio > 0.0, |bar| {
+                                bar.child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(seg_sys_ratio))
+                                        .min_w(px(2.0))
+                                        .bg(t.info),
+                                )
                             })
-                            .when(seg_tools_w > 0.0, |bar| {
-                                bar.child(div().h_full().w(px(seg_tools_w)).bg(t.ink_secondary))
+                            .when(seg_tools_ratio > 0.0, |bar| {
+                                bar.child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(seg_tools_ratio))
+                                        .min_w(px(2.0))
+                                        .bg(t.ink_secondary),
+                                )
                             })
-                            .when(seg_msgs_w > 0.0, |bar| {
-                                bar.child(div().h_full().w(px(seg_msgs_w)).bg(indicator_color))
+                            .when(seg_msgs_ratio > 0.0, |bar| {
+                                bar.child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(seg_msgs_ratio))
+                                        .min_w(px(2.0))
+                                        .bg(indicator_color),
+                                )
                             })
-                            .when(seg_att_w > 0.0, |bar| {
-                                bar.child(div().h_full().w(px(seg_att_w)).bg(t.ok))
+                            .when(seg_att_ratio > 0.0, |bar| {
+                                bar.child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(seg_att_ratio))
+                                        .min_w(px(2.0))
+                                        .bg(t.ok),
+                                )
                             }),
                     )
                     // Honest tabular breakdown rows
@@ -7924,7 +7943,7 @@ impl ComposerView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .child(self.breakdown_row(sys_rules_label, sys_rules_val, t.info, cx))
                             .child(self.breakdown_row(tools_label, tools_val, t.ink_secondary, cx))
                             .child(self.breakdown_row(
@@ -7955,13 +7974,13 @@ impl ComposerView {
                             .when(metrics.subagent_count > 0, |rows| {
                                 rows.child(
                                     div()
-                                        .mt(px(4.0))
-                                        .pt(px(6.0))
+                                        .mt(px(SPACE_1))
+                                        .pt(px(SPACE_2))
                                         .border_t_1()
                                         .border_color(t.grid_minor)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_1))
                                         .child(self.breakdown_row(
                                             "Main thread",
                                             format_compact_tokens(metrics.main_thread_tokens),
@@ -7984,13 +8003,13 @@ impl ComposerView {
                     )
                     .child(
                         div()
-                            .pt(px(6.0))
+                            .pt(px(SPACE_2))
                             .border_t_1()
                             .border_color(t.grid_minor)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(mono_metric(11.0, t.ink_muted).child(
+                            .child(mono_metric(TYPE_META, t.ink_muted).child(
                                 if metrics.context_window > 0 {
                                     format!("Auto-compacts at {}%", metrics.threshold_pct)
                                 } else {
@@ -8001,7 +8020,7 @@ impl ComposerView {
                                 div()
                                     .id("context-compact-btn")
                                     .h(px(26.0))
-                                    .px(px(10.0))
+                                    .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .bg(if can_compact { t.surface_3 } else { t.surface })
                                     .border_1()
@@ -8023,7 +8042,7 @@ impl ComposerView {
                                     })
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if can_compact {
                                         t.ink_bright
@@ -8060,12 +8079,12 @@ impl ComposerView {
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(11.5))
+            .text_size(px(TYPE_META))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .text_color(t.ink_secondary)
                     .child(div().w(px(7.0)).h(px(7.0)).rounded(px(RADIUS_1)).bg(swatch))
                     .child(label.to_string()),
@@ -8089,52 +8108,66 @@ impl ComposerView {
             div()
                 .id("composer-reply-pill")
                 .debug_selector(|| "composer-reply-pill".to_string())
+                .relative()
                 .w_full()
                 .min_w_0()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(RADIUS_2))
+                .overflow_hidden()
+                .rounded_r(px(RADIUS_2))
                 .bg(t.surface)
-                .border_l_1()
-                .border_color(t.pyrite.alpha(0.75))
                 .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(icon(StudioIcon::Undo, 11.0, t.ink_muted))
+                .flex_row()
+                .items_stretch()
                 .child(
                     div()
+                        .w(px(SIDEBAR_ACCENT_PX))
                         .flex_shrink_0()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.ink_secondary)
-                        .child("Replying to"),
+                        .bg(t.pyrite.alpha(0.75)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(t.ink_muted)
-                        .child(target.excerpt),
-                )
-                .child(
-                    div()
-                        .id("composer-reply-dismiss")
-                        .debug_selector(|| "composer-reply-dismiss".to_string())
-                        .flex_shrink_0()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded(px(RADIUS_1))
-                        .hover(|s| s.bg(t.surface_hover))
-                        .cursor_pointer()
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| b.clear_reply_target(cx));
-                        }))
-                        .child(icon(StudioIcon::Close, 10.0, t.ink_muted)),
+                        .gap(px(SPACE_1))
+                        .child(icon(StudioIcon::Undo, ICON_SM, t.ink_muted))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(TYPE_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_secondary)
+                                .child("Replying to"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TYPE_UI))
+                                .text_color(t.ink_muted)
+                                .child(target.excerpt),
+                        )
+                        .child(
+                            div()
+                                .id("composer-reply-dismiss")
+                                .debug_selector(|| "composer-reply-dismiss".to_string())
+                                .flex_shrink_0()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(RADIUS_1))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| b.clear_reply_target(cx));
+                                }))
+                                .child(icon(StudioIcon::Close, ICON_XS, t.ink_muted)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -8232,11 +8265,11 @@ impl Render for ComposerView {
             .bg(t.ground)
             .px(px(outer_px))
             .pb(px(outer_pb))
-            .pt(px(8.0))
+            .pt(px(SPACE_2))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(SPACE_2))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .when(vision_blocked, |el| {
                 el.child(
@@ -8275,7 +8308,7 @@ impl Render for ComposerView {
                     .flex()
                     .flex_col()
                     .child(grounding_strip)
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .relative()
                     .when(cfg!(test), |el| {
                         #[cfg(test)]
@@ -8311,17 +8344,17 @@ impl Render for ComposerView {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .child(
                                         div()
                                             .id("composer-work-mode-pill")
                                             .h(px(20.0))
-                                            .px(px(6.0))
+                                            .px(px(SPACE_2))
                                             .rounded(px(RADIUS_2))
                                             .bg(if work_mode == ComposerWorkMode::Plan {
                                                 t.tint_accent
@@ -8338,7 +8371,7 @@ impl Render for ComposerView {
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_1))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.bridge
                                                     .update(cx, |b, cx| b.toggle_work_mode(cx));
@@ -8349,7 +8382,7 @@ impl Render for ComposerView {
                                                 } else {
                                                     StudioIcon::Code
                                                 },
-                                                10.0,
+                                                ICON_XS,
                                                 if work_mode == ComposerWorkMode::Plan {
                                                     t.pyrite
                                                 } else {
@@ -8359,7 +8392,7 @@ impl Render for ComposerView {
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(
                                                         if work_mode == ComposerWorkMode::Plan {
@@ -8376,7 +8409,7 @@ impl Render for ComposerView {
                                         row.child(
                                             div()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(t.ink_muted)
                                                 .child(if work_mode == ComposerWorkMode::Plan {
                                                     "Plan active · Shift+Tab Build"
@@ -8390,7 +8423,7 @@ impl Render for ComposerView {
                                 strip.child(
                                     div()
                                         .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.pyrite)
                                         .child("Enter to steer · Esc stop"),
                                 )
@@ -8404,7 +8437,7 @@ impl Render for ComposerView {
                                 .w_full()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(5.0))
+                                .gap(px(SPACE_1))
                                 .children(steering_notes.into_iter().enumerate().map(
                                     |(idx, note)| {
                                         let note_id = note.id.clone();
@@ -8412,19 +8445,19 @@ impl Render for ComposerView {
                                             .id(("steering-chip", idx))
                                             .max_w_full()
                                             .h(px(22.0))
-                                            .pl(px(7.0))
-                                            .pr(px(4.0))
+                                            .pl(px(SPACE_2))
+                                            .pr(px(SPACE_1))
                                             .rounded(px(RADIUS_2))
                                             .bg(t.tint_accent)
                                             .border_1()
                                             .border_color(t.pyrite.alpha(0.55))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(SPACE_1))
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.pyrite)
                                                     .child("QUEUED"),
@@ -8433,7 +8466,7 @@ impl Render for ComposerView {
                                                 div()
                                                     .max_w(px(260.0))
                                                     .truncate()
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_primary)
                                                     .child(note.text),
                                             )
@@ -8455,7 +8488,7 @@ impl Render for ComposerView {
                                                     }))
                                                     .child(icon(
                                                         StudioIcon::Close,
-                                                        9.5,
+                                                        ICON_XS,
                                                         t.ink_secondary,
                                                     )),
                                             )
@@ -8508,14 +8541,12 @@ impl Render for ComposerView {
                             .min_h(px(COMPOSER_MIN_INPUT_HEIGHT_PX))
                             .max_h(px(COMPOSER_MAX_INPUT_HEIGHT_PX))
                             .overflow_hidden()
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
                             .bg(t.well)
-                            .border_1()
-                            .border_color(t.grid_minor)
-                            .text_size(px(13.5))
-                            .line_height(px(20.0))
+                            .text_size(px(TYPE_BODY))
+                            .line_height(lh_ui(TYPE_BODY))
                             .when(cfg!(test), |el| {
                                 #[cfg(test)]
                                 {
@@ -8635,7 +8666,7 @@ impl Render for ComposerView {
                                     })
                                     .child(icon(
                                         StudioIcon::Image,
-                                        14.0,
+                                        ICON_MD,
                                         if has_images {
                                             t.pyrite
                                         } else {
@@ -8649,7 +8680,7 @@ impl Render for ComposerView {
                                         .flex()
                                         .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_1))
                                         .when(has_text, |grp| {
                                             grp.child(
                                                 div()
@@ -8671,7 +8702,7 @@ impl Render for ComposerView {
                                                     }))
                                                     .child(icon(
                                                         StudioIcon::Send,
-                                                        12.5,
+                                                        ICON_SM,
                                                         t.pyrite_ink,
                                                     )),
                                             )
@@ -8717,7 +8748,7 @@ impl Render for ComposerView {
                                                         el
                                                     }
                                                 })
-                                                .child(icon(StudioIcon::Stop, 12.0, t.err)),
+                                                .child(icon(StudioIcon::Stop, ICON_SM, t.err)),
                                         ),
                                 )
                             })
@@ -8769,7 +8800,7 @@ impl Render for ComposerView {
                                         })
                                         .child(icon(
                                             StudioIcon::Send,
-                                            12.5,
+                                            ICON_SM,
                                             if can_send {
                                                 t.pyrite_ink
                                             } else {

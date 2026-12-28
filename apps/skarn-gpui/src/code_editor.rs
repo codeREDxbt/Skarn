@@ -25,10 +25,13 @@ use skarn_protocol::{BufferId, DiagnosticSeverity};
 
 use crate::markdown::{syntax_color, tokenize_code_line, SyntaxKind};
 use crate::runtime_bridge::RuntimeBridge;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, SPACE_1, SPACE_3, SPACE_HALF, TYPE_BADGE,
+    TYPE_META,
+};
 use crate::ui::{
     context_menu::reveal_in_file_explorer, icon, ContextMenuEntry, ContextMenuItem,
-    StudioContextMenu, StudioIcon,
+    StudioContextMenu, StudioIcon, ICON_SM,
 };
 
 const EDITOR_FONT_SIZE_PX: f32 = 13.0;
@@ -1574,32 +1577,32 @@ impl Render for CodeEditorView {
                     .h(px(24.0))
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
+                    .px(px(SPACE_3))
                     .bg(t.surface)
                     .border_t_1()
                     .border_color(t.grid_major)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_3))
                     .font_family(FONT_MONO)
                     .font_features(tabular_nums())
-                    .text_size(px(11.0))
+                    .text_size(px(TYPE_META))
                     .text_color(t.ink_secondary)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(SPACE_3))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .text_color(if errs > 0 { t.err } else { t.ink_muted })
                                     .child(icon(
                                         StudioIcon::Error,
-                                        11.0,
+                                        ICON_SM,
                                         if errs > 0 { t.err } else { t.ink_muted },
                                     ))
                                     .child(format!("E {errs}")),
@@ -1608,11 +1611,11 @@ impl Render for CodeEditorView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(SPACE_1))
                                     .text_color(if warns > 0 { t.warn } else { t.ink_muted })
                                     .child(icon(
                                         StudioIcon::Warning,
-                                        11.0,
+                                        ICON_SM,
                                         if warns > 0 { t.warn } else { t.ink_muted },
                                     ))
                                     .child(format!("W {warns}")),
@@ -1631,16 +1634,16 @@ impl Render for CodeEditorView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(SPACE_3))
                             .when(is_dirty, |row| {
                                 row.child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
+                                        .px(px(SPACE_1))
+                                        .py(px(SPACE_HALF))
                                         .rounded(px(RADIUS_1))
                                         .bg(t.tint_warn)
                                         .text_color(t.warn)
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .child("modified"),
                                 )
                             })

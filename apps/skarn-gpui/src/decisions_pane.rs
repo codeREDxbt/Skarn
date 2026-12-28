@@ -12,9 +12,13 @@ use skarn_protocol::{
 };
 
 use crate::runtime_bridge::RuntimeBridge;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, CONTROL_H_XS, DRAWER_HEADER_H, FONT_MONO, RADIUS_1, RADIUS_SM,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioEyebrow,
+    StudioIcon, ICON_SM,
 };
 
 pub fn action_class_label(c: ActionClassDto) -> &'static str {
@@ -102,12 +106,21 @@ fn phase_label(phase: DecisionPhaseDto) -> &'static str {
 
 pub struct DecisionsPaneView {
     bridge: Entity<RuntimeBridge>,
+    embedded: bool,
 }
 
 impl DecisionsPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
-        Self { bridge }
+        Self {
+            bridge,
+            embedded: false,
+        }
+    }
+
+    pub fn with_embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
+        self
     }
 }
 
@@ -122,6 +135,57 @@ impl Render for DecisionsPaneView {
             )
         });
 
+        let embedded = self.embedded;
+        let grants_len = grants.len();
+        let traces_len = traces.len();
+        let header_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .font_features(tabular_nums())
+                    .text_size(px(TYPE_BADGE))
+                    .text_color(t.ink_muted)
+                    .child(format!("{grants_len} grants · {traces_len} traces")),
+            )
+            .child(
+                StudioButton::new(
+                    "decisions-local-only-toggle",
+                    if local_only {
+                        "Local-only: ON"
+                    } else {
+                        "Local-only: OFF"
+                    },
+                    t,
+                    if local_only {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Hairline
+                    },
+                    Some(if local_only {
+                        StudioIcon::Lock
+                    } else {
+                        StudioIcon::Unlock
+                    }),
+                    false,
+                )
+                .h(px(CONTROL_H_XS))
+                .px(px(SPACE_2))
+                .text_size(px(TYPE_META))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bridge.update(cx, |b, cx| {
+                        b.set_local_only(!local_only, cx);
+                    });
+                })),
+            );
+        let (standalone_controls, embedded_controls) = if embedded {
+            (None, Some(header_controls))
+        } else {
+            (Some(header_controls), None)
+        };
+
         div()
             .id("decisions-pane-root")
             .size_full()
@@ -129,78 +193,37 @@ impl Render for DecisionsPaneView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Policy status header
-            .child(
-                div()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .bg(t.surface)
-                    .border_b_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Shield, 12.5, t.pyrite))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_bright)
-                                    .child("Decisions & Guardrails"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(10.0))
-                                    .text_color(t.ink_muted)
-                                    .child(format!(
-                                        "{} grants · {} traces",
-                                        grants.len(),
-                                        traces.len()
-                                    )),
-                            )
-                            .child(
-                                StudioButton::new(
-                                    "decisions-local-only-toggle",
-                                    if local_only { "Local-only: ON" } else { "Local-only: OFF" },
-                                    t,
-                                    if local_only {
-                                        ButtonVariant::Accent
-                                    } else {
-                                        ButtonVariant::Hairline
-                                    },
-                                    Some(if local_only {
-                                        StudioIcon::Lock
-                                    } else {
-                                        StudioIcon::Unlock
-                                    }),
-                                    false,
-                                )
-                                .h(px(22.0))
-                                .px(px(8.0))
-                                .text_size(px(10.5))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bridge.update(cx, |b, cx| {
-                                        b.set_local_only(!local_only, cx);
-                                    });
-                                })),
-                            ),
-                    ),
-            )
+            // Standalone policy header (collapsed into inline utility row when embedded in dock)
+            .when(!self.embedded, |root| {
+                root.child(
+                    div()
+                        .h(px(DRAWER_HEADER_H))
+                        .px(px(SPACE_2))
+                        .flex_shrink_0()
+                        .bg(t.surface)
+                        .border_b_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(icon(StudioIcon::Shield, ICON_SM, t.pyrite))
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.ink_bright)
+                                        .child("Decisions & Guardrails"),
+                                ),
+                        )
+                        .when_some(standalone_controls, |hdr, ctrl| hdr.child(ctrl)),
+                )
+            })
             // Scroll body
             .child(
                 div()
@@ -208,10 +231,20 @@ impl Render for DecisionsPaneView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(10.0))
+                    .p(px(SPACE_2))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(SPACE_3))
+                    .when_some(embedded_controls, |col, ctrl| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(ctrl),
+                        )
+                    })
                     .when(local_only, |col| {
                         col.child(StudioCallout::render(
                             t,
@@ -229,23 +262,17 @@ impl Render for DecisionsPaneView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("ACTIVE SCOPED GRANTS"),
-                            )
+                            .gap(px(SPACE_1))
+                            .child(StudioEyebrow::render(t, "Active Scoped Grants"))
                             .when(grants.is_empty(), |sec| {
                                 sec.child(
                                     div()
-                                        .p(px(8.0))
+                                        .p(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(t.surface)
                                         .border_1()
                                         .border_color(t.grid_minor)
-                                        .text_size(px(11.5))
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_muted)
                                         .child("No active session or project grants."),
                                 )
@@ -263,8 +290,8 @@ impl Render for DecisionsPaneView {
 
                                 div()
                                     .id(SharedString::from(format!("grant-row-{ix}")))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .bg(t.elevated)
                                     .border_1()
@@ -272,28 +299,28 @@ impl Render for DecisionsPaneView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .child(
                                                 div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .px(px(SPACE_1))
+                                                    .py(px(SPACE_HALF))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(if allow { t.ok_well } else { t.err_well })
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(if allow { t.ok } else { t.err })
                                                     .child(grant_decision_label(g.decision)),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(t.ink_primary)
                                                     .child(action_class_label(g.action_class)),
@@ -304,17 +331,17 @@ impl Render for DecisionsPaneView {
                                                     .min_w_0()
                                                     .truncate()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_secondary)
                                                     .child(g.target_pattern.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .px(px(4.0))
+                                                    .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(risk_well(g.max_risk, t))
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(risk_color(g.max_risk, t))
                                                     .child(risk_label(g.max_risk)),
                                             ),
@@ -329,8 +356,8 @@ impl Render for DecisionsPaneView {
                                             false,
                                         )
                                         .h(px(22.0))
-                                        .px(px(7.0))
-                                        .text_size(px(10.5))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_BADGE))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.bridge.update(cx, |b, cx| {
                                                 b.revoke_scoped_grant(
@@ -349,14 +376,8 @@ impl Render for DecisionsPaneView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("DECISION & APPROVAL HISTORY"),
-                            )
+                            .gap(px(SPACE_1))
+                            .child(StudioEyebrow::render(t, "Decision & Approval History"))
                             .when(traces.is_empty(), |sec| {
                                 sec.child(
                                     div().h(px(110.0)).child(StudioEmptyState::render(
@@ -371,58 +392,58 @@ impl Render for DecisionsPaneView {
                             .children(traces.iter().enumerate().map(|(ix, tr)| {
                                 div()
                                     .id(SharedString::from(format!("decision-trace-{ix}")))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(RADIUS_2))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_1))
+                                    .rounded(px(RADIUS_SM))
                                     .bg(t.surface)
                                     .border_1()
                                     .border_color(t.grid_minor)
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .child(
                                                 div()
-                                                    .px(px(4.0))
+                                                    .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(risk_well(tr.risk, t))
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(risk_color(tr.risk, t))
                                                     .child(risk_label(tr.risk)),
                                             )
                                             .child(
                                                 div()
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TYPE_META))
                                                     .text_color(t.ink_bright)
                                                     .child(tr.action_id.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .px(px(4.0))
+                                                    .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(t.elevated)
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_secondary)
                                                     .child(phase_label(tr.phase)),
                                             )
                                             .when(tr.privacy_blocked_cloud, |r| {
                                                 r.child(
                                                     div()
-                                                        .px(px(4.0))
+                                                        .px(px(SPACE_1))
                                                         .rounded(px(RADIUS_1))
                                                         .bg(t.ok_well)
                                                         .font_family(FONT_MONO)
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(TYPE_BADGE))
                                                         .text_color(t.ok)
                                                         .child("BLOCKED CLOUD"),
                                                 )
@@ -432,7 +453,7 @@ impl Render for DecisionsPaneView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child(tr.reason_code.clone()),
                                             ),
@@ -441,11 +462,11 @@ impl Render for DecisionsPaneView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(SPACE_2))
                                             .flex_shrink_0()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(10.0))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(t.ink_muted)
                                             .child(tier_label(tr.selected_tier))
                                             .when_some(tr.latency_ms, |r, ms| {

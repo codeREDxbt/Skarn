@@ -8,7 +8,10 @@ use std::ops::Range;
 
 use gpui::{div, prelude::*, px, uniform_list, AnyElement, FontWeight, SharedString};
 
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF,
+    TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::ui::{StudioEmptyState, StudioIcon};
 
 /// One flattened virtualized row rendered inside the Unified Diff Viewer.
@@ -149,25 +152,25 @@ pub fn render_diff_panel(
                 .h(px(34.0))
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
+                .px(px(SPACE_3))
                 .bg(theme.surface)
                 .border_b_1()
                 .border_color(theme.grid_major)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_2))
                         .min_w_0()
                         .flex_1()
                         .child(
                             div()
-                                .px(px(5.0))
-                                .py(px(1.5))
+                                .px(px(SPACE_1))
+                                .py(px(SPACE_HALF))
                                 .rounded(px(RADIUS_1))
                                 .bg(if staged {
                                     theme.ok_well
@@ -177,7 +180,7 @@ pub fn render_diff_panel(
                                 .border_1()
                                 .border_color(if staged { theme.ok } else { theme.grid_minor })
                                 .font_family(FONT_MONO)
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if staged {
                                     theme.ok
@@ -192,7 +195,7 @@ pub fn render_diff_panel(
                                 .min_w_0()
                                 .truncate()
                                 .font_family(FONT_MONO)
-                                .text_size(px(12.0))
+                                .text_size(px(TYPE_UI))
                                 .text_color(theme.ink_bright)
                                 .child(path.to_string()),
                         ),
@@ -201,11 +204,11 @@ pub fn render_diff_panel(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(SPACE_2))
                         .flex_shrink_0()
                         .font_family(FONT_MONO)
                         .font_features(tabular_nums())
-                        .text_size(px(11.0))
+                        .text_size(px(TYPE_META))
                         .child(div().text_color(theme.ok).child(format!("+{added}")))
                         .child(div().text_color(theme.err).child(format!("-{removed}")))
                         .when_some(header_action, |el, act| el.child(act)),
@@ -260,27 +263,27 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
         DiffRow::HunkHeader(header) => div()
             .w_full()
             .h(px(22.0))
-            .px(px(12.0))
+            .px(px(SPACE_3))
             .bg(t.diff_hunk_bg)
-            .border_y_1()
+            .border_b_1()
             .border_color(t.grid_minor)
             .flex()
             .items_center()
             .font_family(FONT_MONO)
             .font_features(tabular_nums())
-            .text_size(px(11.0))
+            .text_size(px(TYPE_META))
             .text_color(t.diff_hunk_ink)
             .child(header.clone())
             .into_any_element(),
         DiffRow::Notice(msg) => div()
             .w_full()
             .h(px(22.0))
-            .px(px(12.0))
+            .px(px(SPACE_3))
             .bg(t.surface)
             .flex()
             .items_center()
             .font_family(FONT_MONO)
-            .text_size(px(11.0))
+            .text_size(px(TYPE_META))
             .text_color(t.ink_muted)
             .child(msg.clone())
             .into_any_element(),
@@ -309,21 +312,21 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
                 .items_center()
                 .font_family(FONT_MONO)
                 .font_features(tabular_nums())
-                .text_size(px(12.0))
+                .text_size(px(TYPE_UI))
                 .overflow_hidden()
                 .child(
                     div()
                         .w(px(76.0))
                         .h_full()
                         .flex_shrink_0()
-                        .px(px(6.0))
+                        .px(px(SPACE_2))
                         .bg(gutter_bg)
                         .border_r_1()
                         .border_color(t.grid_minor)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.5))
+                        .text_size(px(TYPE_BADGE))
                         .text_color(t.editor_gutter_ink)
                         .child(old_str)
                         .child(new_str),
@@ -342,7 +345,7 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .pr(px(12.0))
+                        .pr(px(SPACE_3))
                         .truncate()
                         .text_color(text_color)
                         .child(if content.is_empty() {

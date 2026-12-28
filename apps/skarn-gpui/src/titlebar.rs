@@ -16,9 +16,13 @@ use gpui::{
 use crate::open_or_focus_editor_window;
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, TranscriptViewMode};
 use crate::theme::{
-    mono_label, tabular_nums, StudioTheme, RADIUS_PILL, RADIUS_SM, TITLEBAR_HEIGHT_PX,
+    tabular_nums, StudioTheme, CONTROL_H_MD, RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
 };
-use crate::ui::{icon, spinner_icon, ButtonVariant, StudioButton, StudioIcon, StudioPopover};
+use crate::ui::{
+    icon, spinner_icon, ButtonVariant, StudioButton, StudioIcon, StudioKeycap, StudioPopover,
+    ICON_LG, ICON_MD, ICON_SM,
+};
 use crate::updates::UpdateStatus;
 
 pub struct TitlebarView {
@@ -68,8 +72,8 @@ impl TitlebarView {
         let open = self.view_menu_open;
         let trigger = div()
             .id("titlebar-view-mode-trigger")
-            .h(px(26.0))
-            .px(px(8.0))
+            .h(px(CONTROL_H_MD))
+            .px(px(SPACE_2))
             .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(if open { t.pyrite } else { t.grid_minor })
@@ -78,8 +82,8 @@ impl TitlebarView {
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .text_size(px(12.0))
+            .gap(px(SPACE_1))
+            .text_size(px(TYPE_UI))
             .text_color(t.ink_primary)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.view_menu_open = !this.view_menu_open;
@@ -92,7 +96,7 @@ impl TitlebarView {
                 } else {
                     StudioIcon::ChevronDown
                 },
-                11.0,
+                ICON_SM,
                 t.ink_muted,
             ))
             .into_any_element();
@@ -101,25 +105,25 @@ impl TitlebarView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(SPACE_HALF))
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(px(TYPE_META))
                         .text_color(t.ink_muted)
                         .child("Transcript view")
-                        .child(mono_label(10.0, t.ink_muted).child("Ctrl+O")),
+                        .child(StudioKeycap::render(t, "Ctrl+O")),
                 )
                 .children(TranscriptViewMode::ALL.into_iter().map(|mode| {
                     let selected = mode == active_mode;
                     div()
                         .id(("view-mode-opt", mode as usize))
                         .h(px(28.0))
-                        .px(px(8.0))
+                        .px(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
                         .bg(if selected {
                             t.surface_active
@@ -131,7 +135,7 @@ impl TitlebarView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(12.0))
+                        .text_size(px(TYPE_UI))
                         .text_color(if selected {
                             t.ink_bright
                         } else {
@@ -146,7 +150,7 @@ impl TitlebarView {
                         }))
                         .child(mode.label())
                         .when(selected, |row| {
-                            row.child(icon(StudioIcon::Check, 11.5, t.pyrite))
+                            row.child(icon(StudioIcon::Check, ICON_SM, t.pyrite))
                         })
                 }))
                 .into_any_element()
@@ -220,26 +224,26 @@ impl Render for TitlebarView {
             .flex_shrink_0()
             .bg(t.surface)
             .border_b_1()
-            .border_color(t.grid_major)
-            .px(px(10.0))
+            .border_color(t.grid_minor)
+            .px(px(SPACE_2))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             // Zone 1: Left identity + sidebar toggle
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .id("titlebar-brand-drag")
                             .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Emblem, 18.0, t.pyrite)),
+                            .gap(px(SPACE_2))
+                            .child(icon(StudioIcon::Emblem, ICON_LG, t.pyrite)),
                     )
                     .child(
                         StudioButton::icon_only(
@@ -254,12 +258,16 @@ impl Render for TitlebarView {
                             },
                             t.surface_hover,
                         )
-                        .bg(if sidebar_open { t.elevated } else { t.surface })
+                        .bg(if sidebar_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
                         .border_color(if sidebar_open {
                             t.grid_minor
                         } else {
-                            t.surface
+                            t.surface.alpha(0.0)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_sidebar(cx));
@@ -277,12 +285,12 @@ impl Render for TitlebarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(12.0))
+                    .px(px(SPACE_3))
                     .child(
                         div()
                             .max_w(px(460.0))
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(TYPE_COMPACT))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_bright)
                             .child(title),
@@ -293,7 +301,7 @@ impl Render for TitlebarView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         StudioButton::icon_only(
                             "titlebar-terminal-toggle",
@@ -307,9 +315,17 @@ impl Render for TitlebarView {
                             },
                             t.surface_hover,
                         )
-                        .bg(if drawer_open { t.elevated } else { t.surface })
+                        .bg(if drawer_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
-                        .border_color(if drawer_open { t.grid_minor } else { t.surface })
+                        .border_color(if drawer_open {
+                            t.grid_minor
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge
                                 .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
@@ -326,13 +342,13 @@ impl Render for TitlebarView {
                         let insp_icon = if running_subagents > 0 {
                             spinner_icon(
                                 "titlebar-agents-spinner",
-                                13.0,
+                                ICON_MD,
                                 insp_fg,
                                 true,
                                 reduce_motion,
                             )
                         } else {
-                            icon(StudioIcon::Spark, 13.0, insp_fg).into_any_element()
+                            icon(StudioIcon::Spark, ICON_MD, insp_fg).into_any_element()
                         };
                         StudioButton::new_with_icon_element(
                             "titlebar-inspector-toggle",
@@ -349,17 +365,17 @@ impl Render for TitlebarView {
                             false,
                         )
                         .font_features(tabular_nums())
-                        .h(px(26.0))
-                        .px(px(8.0))
+                        .h(px(CONTROL_H_MD))
+                        .px(px(SPACE_2))
                         .bg(if inspector_open {
                             t.elevated
                         } else {
-                            t.surface
+                            t.surface.alpha(0.0)
                         })
                         .border_color(if inspector_open {
                             t.grid_major
                         } else {
-                            t.surface
+                            t.surface.alpha(0.0)
                         })
                         .text_color(insp_fg)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -376,8 +392,8 @@ impl Render for TitlebarView {
                             Some(StudioIcon::Code),
                             false,
                         )
-                        .h(px(26.0))
-                        .px(px(9.0))
+                        .h(px(CONTROL_H_MD))
+                        .px(px(SPACE_2))
                         .on_click(move |_, _, cx| {
                             open_or_focus_editor_window(bridge_for_editor.clone(), cx);
                         }),
@@ -399,9 +415,17 @@ impl Render for TitlebarView {
                                     },
                                     t.surface_hover,
                                 )
-                                .bg(if settings_open { t.elevated } else { t.surface })
+                                .bg(if settings_open {
+                                    t.elevated
+                                } else {
+                                    t.surface.alpha(0.0)
+                                })
                                 .border_1()
-                                .border_color(if settings_open { t.pyrite } else { t.surface })
+                                .border_color(if settings_open {
+                                    t.pyrite
+                                } else {
+                                    t.surface.alpha(0.0)
+                                })
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| {
@@ -437,7 +461,13 @@ impl Render for TitlebarView {
                                 )
                             }),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(t.grid_major))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(SPACE_HALF))
+                            .bg(t.grid_major),
+                    )
                     .child(
                         StudioButton::icon_only(
                             "win-ctrl-min",
@@ -482,7 +512,7 @@ impl Render for TitlebarView {
                                 crate::clear_agents_window_handle(cx);
                                 window.remove_window();
                             })
-                            .child(icon(StudioIcon::Close, 13.0, t.ink_secondary)),
+                            .child(icon(StudioIcon::Close, ICON_MD, t.ink_secondary)),
                     ),
             )
     }

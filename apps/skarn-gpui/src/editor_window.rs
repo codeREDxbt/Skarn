@@ -31,14 +31,15 @@ use crate::runtime_bridge::{
 use crate::settings_modal::SettingsModalView;
 use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_PILL, RADIUS_SM,
-    TITLEBAR_HEIGHT_PX,
+    tabular_nums, StudioTheme, DRAWER_HEADER_H, FONT_MONO, FONT_UI, PANE_HEADER_H, RADIUS_1,
+    RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_BADGE,
+    TYPE_META, TYPE_UI,
 };
 use crate::toasts::render_toast_stack;
 use crate::transcript::TranscriptView;
 use crate::ui::{
     context_menu::open_file_externally, icon, ButtonVariant, CalloutTone, StudioButton,
-    StudioCallout, StudioEmptyState, StudioIcon,
+    StudioCallout, StudioEmptyState, StudioIcon, ICON_LG, ICON_MD, ICON_SM,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -132,8 +133,10 @@ impl EditorWindow {
             TranscriptView::new_with_options(bridge.clone(), true, Some(on_search_dismiss), cx)
         });
         let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-        let decisions_pane = cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx));
-        let workflows_pane = cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx));
+        let decisions_pane =
+            cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true));
+        let workflows_pane =
+            cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true));
         // Strict lazy invariant: LiveBrowserView::new allocates zero WebView2 instances.
         let live_browser = cx.new(|cx| LiveBrowserView::new(bridge.clone(), cx));
         let quick_open = cx.new(|cx| QuickOpenModal::new(bridge.clone(), cx));
@@ -373,26 +376,26 @@ impl EditorWindow {
             .flex_shrink_0()
             .bg(t.surface)
             .border_b_1()
-            .border_color(t.grid_major)
-            .px(px(10.0))
+            .border_color(t.grid_minor)
+            .px(px(SPACE_2))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_2))
             // Zone 1: Brand + left sidebar toggle + workspace pill
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .id("editor-brand-drag")
                             .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Emblem, 18.0, t.pyrite)),
+                            .gap(px(SPACE_2))
+                            .child(icon(StudioIcon::Emblem, ICON_LG, t.pyrite)),
                     )
                     .child(
                         StudioButton::icon_only(
@@ -407,9 +410,17 @@ impl EditorWindow {
                             },
                             t.surface_hover,
                         )
-                        .bg(if left_open { t.elevated } else { t.surface })
+                        .bg(if left_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
-                        .border_color(if left_open { t.grid_minor } else { t.surface })
+                        .border_color(if left_open {
+                            t.grid_minor
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge
                                 .update(cx, |b, cx| b.toggle_editor_left_sidebar(cx));
@@ -419,7 +430,7 @@ impl EditorWindow {
                         div()
                             .max_w(px(180.0))
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .text_color(t.ink_secondary)
                             .child(ws_name),
                     ),
@@ -435,13 +446,13 @@ impl EditorWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(12.0))
+                    .px(px(SPACE_3))
                     .child(
                         div()
                             .max_w(px(440.0))
                             .truncate()
                             .font_family(FONT_MONO)
-                            .text_size(px(12.0))
+                            .text_size(px(TYPE_UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_bright)
                             .child(active_label),
@@ -452,7 +463,7 @@ impl EditorWindow {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         StudioButton::new(
                             "editor-quick-open-btn",
@@ -462,8 +473,8 @@ impl EditorWindow {
                             Some(StudioIcon::Search),
                             false,
                         )
-                        .h(px(26.0))
-                        .px(px(8.0))
+                        .h(px(28.0))
+                        .px(px(SPACE_2))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
                             if this.bridge.read(cx).quick_open_visible {
@@ -482,8 +493,8 @@ impl EditorWindow {
                             Some(StudioIcon::Globe),
                             false,
                         )
-                        .h(px(26.0))
-                        .px(px(8.0))
+                        .h(px(28.0))
+                        .px(px(SPACE_2))
                         .bg(if browser_open {
                             t.elevated
                         } else {
@@ -517,9 +528,17 @@ impl EditorWindow {
                             },
                             t.surface_hover,
                         )
-                        .bg(if bottom_open { t.elevated } else { t.surface })
+                        .bg(if bottom_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
-                        .border_color(if bottom_open { t.grid_minor } else { t.surface })
+                        .border_color(if bottom_open {
+                            t.grid_minor
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
                             if this.bridge.read(cx).bottom_dock_open
@@ -539,8 +558,8 @@ impl EditorWindow {
                             Some(StudioIcon::Spark),
                             false,
                         )
-                        .h(px(26.0))
-                        .px(px(9.0))
+                        .h(px(28.0))
+                        .px(px(SPACE_2))
                         .on_click(move |_, _, cx| {
                             open_or_focus_agents_window(bridge_for_agents.clone(), cx);
                         }),
@@ -558,9 +577,17 @@ impl EditorWindow {
                             },
                             t.surface_hover,
                         )
-                        .bg(if right_open { t.elevated } else { t.surface })
+                        .bg(if right_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
-                        .border_color(if right_open { t.grid_minor } else { t.surface })
+                        .border_color(if right_open {
+                            t.grid_minor
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge
                                 .update(cx, |b, cx| b.toggle_editor_right_dock(cx));
@@ -579,9 +606,17 @@ impl EditorWindow {
                             },
                             t.surface_hover,
                         )
-                        .bg(if settings_open { t.elevated } else { t.surface })
+                        .bg(if settings_open {
+                            t.elevated
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .border_1()
-                        .border_color(if settings_open { t.pyrite } else { t.surface })
+                        .border_color(if settings_open {
+                            t.pyrite
+                        } else {
+                            t.surface.alpha(0.0)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| {
                                 if b.settings_open {
@@ -592,7 +627,13 @@ impl EditorWindow {
                             });
                         })),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(t.grid_major))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(SPACE_HALF))
+                            .bg(t.grid_major),
+                    )
                     .child(
                         StudioButton::icon_only(
                             "editor-win-min",
@@ -637,7 +678,7 @@ impl EditorWindow {
                                 crate::clear_editor_window_handle(cx);
                                 window.remove_window();
                             })
-                            .child(icon(StudioIcon::Close, 13.0, t.ink_secondary)),
+                            .child(icon(StudioIcon::Close, ICON_MD, t.ink_secondary)),
                     ),
             )
     }
@@ -657,21 +698,21 @@ impl EditorWindow {
             .flex_shrink_0()
             .bg(t.surface)
             .border_r_1()
-            .border_color(t.grid_major)
+            .border_color(t.grid_minor)
             .flex()
             .flex_col()
             .overflow_hidden()
             // Tabbed rail switching cleanly between Files & Changes
             .child(
                 div()
-                    .h(px(32.0))
+                    .h(px(PANE_HEADER_H))
                     .flex_shrink_0()
-                    .px(px(6.0))
+                    .px(px(SPACE_2))
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(SPACE_1))
                     .child(self.left_tab_btn(
                         "left-tab-files",
                         "Files",
@@ -715,18 +756,26 @@ impl EditorWindow {
             .id(id)
             .flex_1()
             .h(px(24.0))
-            .px(px(8.0))
+            .px(px(SPACE_2))
             .rounded(px(RADIUS_SM))
-            .bg(if active { t.elevated } else { t.surface })
+            .bg(if active {
+                t.elevated
+            } else {
+                t.surface.alpha(0.0)
+            })
             .border_1()
-            .border_color(if active { t.grid_minor } else { t.surface })
+            .border_color(if active {
+                t.grid_minor
+            } else {
+                t.surface.alpha(0.0)
+            })
             .hover(|s| s.bg(t.surface_hover))
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.0))
-            .text_size(px(11.5))
+            .gap(px(SPACE_1))
+            .text_size(px(TYPE_META))
             .font_weight(if active {
                 FontWeight::MEDIUM
             } else {
@@ -739,19 +788,19 @@ impl EditorWindow {
             }))
             .child(icon(
                 icon_kind,
-                12.0,
+                ICON_SM,
                 if active { t.pyrite } else { t.ink_muted },
             ))
             .child(label)
             .when_some(badge, |el, n| {
                 el.child(
                     div()
-                        .px(px(4.0))
+                        .px(px(SPACE_1))
                         .rounded(px(RADIUS_1))
                         .bg(t.tint_accent)
                         .font_family(FONT_MONO)
                         .font_features(tabular_nums())
-                        .text_size(px(10.0))
+                        .text_size(px(TYPE_BADGE))
                         .text_color(t.pyrite)
                         .child(n.to_string()),
                 )
@@ -781,17 +830,25 @@ impl EditorWindow {
             div()
                 .id(id)
                 .h(px(22.0))
-                .px(px(8.0))
+                .px(px(SPACE_2))
                 .rounded(px(RADIUS_SM))
-                .bg(if active { t.elevated } else { t.surface })
+                .bg(if active {
+                    t.elevated
+                } else {
+                    t.surface.alpha(0.0)
+                })
                 .border_1()
-                .border_color(if active { t.grid_minor } else { t.surface })
+                .border_color(if active {
+                    t.grid_minor
+                } else {
+                    t.surface.alpha(0.0)
+                })
                 .hover(|s| s.bg(t.surface_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .text_size(px(11.0))
+                .gap(px(SPACE_1))
+                .text_size(px(TYPE_META))
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {
@@ -805,17 +862,21 @@ impl EditorWindow {
                         this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
                     }
                 }))
-                .child(icon(ic, 11.5, if active { t.pyrite } else { t.ink_muted }))
+                .child(icon(
+                    ic,
+                    ICON_SM,
+                    if active { t.pyrite } else { t.ink_muted },
+                ))
                 .child(label)
                 .when_some(badge, |el, n| {
                     el.child(
                         div()
-                            .px(px(4.0))
+                            .px(px(SPACE_1))
                             .rounded(px(RADIUS_1))
                             .bg(t.tint_accent)
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
-                            .text_size(px(9.5))
+                            .text_size(px(TYPE_BADGE))
                             .text_color(t.pyrite)
                             .child(n.to_string()),
                     )
@@ -855,7 +916,7 @@ impl EditorWindow {
             .h(px(height_px))
             .bg(t.surface)
             .border_t_1()
-            .border_color(t.grid_major)
+            .border_color(t.grid_minor)
             .child(
                 div()
                     .id("editor-bottom-resize-handle")
@@ -875,10 +936,10 @@ impl EditorWindow {
             )
             .child(
                 div()
-                    .h(px(30.0))
+                    .h(px(DRAWER_HEADER_H))
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(8.0))
+                    .px(px(SPACE_2))
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
@@ -888,7 +949,7 @@ impl EditorWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(SPACE_1))
                             .child(term_tab)
                             .child(dec_tab)
                             .child(wf_tab),
@@ -1005,7 +1066,7 @@ impl EditorWindow {
                                     .id(("editor-tab", idx))
                                     .relative()
                                     .h_full()
-                                    .px(px(12.0))
+                                    .px(px(SPACE_3))
                                     .bg(if is_active { t.well } else { t.surface })
                                     .border_r_1()
                                     .border_color(t.grid_minor)
@@ -1015,7 +1076,7 @@ impl EditorWindow {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.0))
+                                    .gap(px(SPACE_2))
                                     .flex_shrink_0()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.bridge.update(cx, |b, cx| {
@@ -1043,13 +1104,13 @@ impl EditorWindow {
                                         } else {
                                             StudioIcon::File
                                         },
-                                        11.5,
+                                        ICON_SM,
                                         if is_active { t.pyrite } else { t.ink_muted },
                                     ))
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
-                                            .text_size(px(11.5))
+                                            .text_size(px(TYPE_META))
                                             .text_color(if is_active {
                                                 t.ink_bright
                                             } else {
@@ -1277,19 +1338,9 @@ impl Render for EditorWindow {
             .overflow_hidden()
             .child(self.render_titlebar(t, window, cx))
             .when_some(last_error, |el, err| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .child(StudioCallout::render(
-                            t,
-                            CalloutTone::Error,
-                            err,
-                            None,
-                            None,
-                        )),
-                )
+                el.child(div().w_full().px(px(SPACE_3)).py(px(SPACE_2)).child(
+                    StudioCallout::render(t, CalloutTone::Error, err, None, None),
+                ))
             })
             .child(
                 div()

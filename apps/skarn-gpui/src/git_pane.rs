@@ -11,10 +11,14 @@ use gpui::{
 };
 
 use crate::runtime_bridge::{FilePreviewMode, RuntimeBridge};
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, DRAWER_HEADER_H, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1,
+    SPACE_2, SPACE_3, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioButton,
-    StudioCallout, StudioContextMenu, StudioEmptyState, StudioIcon, StudioTextInput,
+    StudioCallout, StudioContextMenu, StudioEmptyState, StudioIcon, StudioTextInput, ICON_SM,
+    ICON_XS,
 };
 
 /// Grouped git rows matching Studio v3 sections.
@@ -60,13 +64,13 @@ struct GitPaneTooltip {
 impl Render for GitPaneTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(7.0))
-            .py(px(3.0))
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
             .rounded(px(RADIUS_2))
             .bg(self.t.elevated)
             .border_1()
             .border_color(self.t.grid_major)
-            .text_size(px(10.5))
+            .text_size(px(TYPE_BADGE))
             .text_color(self.t.ink_primary)
             .child(self.text)
     }
@@ -292,30 +296,30 @@ impl GitPaneView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(SPACE_HALF))
                 .child(
                     div()
-                        .px(px(10.0))
-                        .pt(px(8.0))
-                        .pb(px(3.0))
+                        .px(px(SPACE_3))
+                        .pt(px(SPACE_2))
+                        .pb(px(SPACE_1))
                         .flex()
                         .items_center()
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.ink_muted)
                                 .child(title),
                         )
                         .child(
                             div()
-                                .px(px(5.0))
+                                .px(px(SPACE_1))
                                 .rounded(px(RADIUS_1))
                                 .bg(t.elevated)
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.0))
+                                .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_secondary)
                                 .child(count.to_string()),
                         ),
@@ -341,12 +345,12 @@ impl GitPaneView {
                         .group("git-row")
                         .w_full()
                         .h(px(26.0))
-                        .px(px(10.0))
+                        .px(px(SPACE_3))
                         .hover(|s| s.bg(t.surface_hover))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if in_drawer {
                                 this.bridge.update(cx, |b, cx| {
@@ -371,13 +375,13 @@ impl GitPaneView {
                                 );
                             }),
                         )
-                        .child(icon(StudioIcon::File, 12.0, t.ink_muted))
+                        .child(icon(StudioIcon::File, ICON_SM, t.ink_muted))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.0))
+                                .text_size(px(TYPE_UI))
                                 .text_color(t.ink_primary)
                                 .child(file_name),
                         )
@@ -385,7 +389,7 @@ impl GitPaneView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(2.0))
+                                .gap(px(SPACE_HALF))
                                 .when(show_open_in_editor, |acts| {
                                     acts.child(
                                         StudioButton::icon_only(
@@ -478,7 +482,7 @@ impl GitPaneView {
                                 .text_right()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
-                                .text_size(px(10.5))
+                                .text_size(px(TYPE_BADGE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(status_color(letter, t))
                                 .child(letter.to_string()),
@@ -498,10 +502,10 @@ impl GitPaneView {
                             .child(row_el)
                             .child(
                                 div()
-                                    .mx(px(8.0))
-                                    .mb(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
+                                    .mx(px(SPACE_2))
+                                    .mb(px(SPACE_1))
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_2))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.err_well)
                                     .border_1()
@@ -509,10 +513,10 @@ impl GitPaneView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(TYPE_META))
                                             .text_color(t.ink_bright)
                                             .child("Discard changes?"),
                                     )
@@ -520,7 +524,7 @@ impl GitPaneView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(SPACE_1))
                                             .child(
                                                 StudioButton::new(
                                                     SharedString::from(format!(
@@ -533,7 +537,7 @@ impl GitPaneView {
                                                     false,
                                                 )
                                                 .h(px(22.0))
-                                                .px(px(6.0))
+                                                .px(px(SPACE_2))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.confirm_discard_path = None;
                                                     cx.notify();
@@ -551,7 +555,7 @@ impl GitPaneView {
                                                     false,
                                                 )
                                                 .h(px(22.0))
-                                                .px(px(6.0))
+                                                .px(px(SPACE_2))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.confirm_discard_path = None;
                                                     this.bridge.update(cx, |b, cx| {
@@ -612,33 +616,33 @@ impl Render for GitPaneView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Branch header
+            // Branch utility header
             .child(
                 div()
-                    .h(px(34.0))
-                    .px(px(10.0))
+                    .h(px(DRAWER_HEADER_H))
+                    .px(px(SPACE_2))
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(t.grid_minor)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
-                            .child(icon(StudioIcon::GitBranch, 12.5, t.pyrite))
+                            .child(icon(StudioIcon::GitBranch, ICON_SM, t.pyrite))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
+                                    .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink_bright)
                                     .child(branch.unwrap_or_else(|| "No repo".to_string())),
@@ -661,25 +665,25 @@ impl Render for GitPaneView {
             .when(show_top_commit_box, |col| {
                 col.child(
                     div()
-                        .p(px(8.0))
+                        .p(px(SPACE_2))
                         .flex_shrink_0()
                         .border_b_1()
                         .border_color(t.grid_minor)
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .child(self.commit_input.clone())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .child(
                                     div()
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.5))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child(format!("{staged_count} staged")),
                                 )
@@ -693,7 +697,7 @@ impl Render for GitPaneView {
                                         !can_commit,
                                     )
                                     .h(px(24.0))
-                                    .px(px(10.0))
+                                    .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
@@ -711,7 +715,7 @@ impl Render for GitPaneView {
                 };
                 col.child(
                     div()
-                        .p(px(8.0))
+                        .p(px(SPACE_2))
                         .flex_shrink_0()
                         .child(StudioCallout::render(
                             t,
@@ -724,9 +728,13 @@ impl Render for GitPaneView {
             })
             .child(if is_scratch {
                 div()
+                    .id("git-empty-callout-scroll")
                     .flex_1()
                     .min_h_0()
-                    .p(px(10.0))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(px(SPACE_3))
                     .child(StudioCallout::render(
                         t,
                         CalloutTone::Info,
@@ -742,7 +750,7 @@ impl Render for GitPaneView {
                                 false,
                             )
                             .h(px(26.0))
-                            .px(px(8.0))
+                            .px(px(SPACE_2))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
                             }))
@@ -801,7 +809,7 @@ impl Render for GitPaneView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pb(px(8.0))
+                    .pb(px(SPACE_2))
                     .when_some(staged_sec, |c, s| c.child(s))
                     .when_some(wt_sec, |c, s| c.child(s))
                     .when_some(untracked_sec, |c, s| c.child(s))
@@ -825,11 +833,11 @@ impl Render for GitPaneView {
                         .border_t_1()
                         .border_color(t.grid_minor)
                         .bg(t.surface)
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_2))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(SPACE_2))
                         .child(
                             div()
                                 .id("inspector-changes-commit-toggle")
@@ -840,7 +848,7 @@ impl Render for GitPaneView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(SPACE_2))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.commit_bar_expanded = !this.commit_bar_expanded;
                                     cx.notify();
@@ -849,7 +857,7 @@ impl Render for GitPaneView {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_1))
                                         .min_w_0()
                                         .child(icon(
                                             if commit_expanded {
@@ -857,12 +865,12 @@ impl Render for GitPaneView {
                                             } else {
                                                 StudioIcon::ChevronRight
                                             },
-                                            10.5,
+                                            ICON_XS,
                                             t.ink_muted,
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(TYPE_META))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.ink_primary)
                                                 .child("Commit changes"),
@@ -873,7 +881,7 @@ impl Render for GitPaneView {
                                         .flex_shrink_0()
                                         .font_family(FONT_MONO)
                                         .font_features(tabular_nums())
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .text_color(t.ink_muted)
                                         .child(scope_label),
                                 ),
@@ -884,7 +892,7 @@ impl Render for GitPaneView {
                                     .w_full()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex_1()
@@ -914,7 +922,7 @@ impl Render for GitPaneView {
                                             btn.border_color(t.pyrite).text_color(t.pyrite)
                                         })
                                         .h(px(26.0))
-                                        .px(px(10.0))
+                                        .px(px(SPACE_3))
                                         .rounded(px(RADIUS_SM))
                                         .flex_shrink_0()
                                         .on_click(

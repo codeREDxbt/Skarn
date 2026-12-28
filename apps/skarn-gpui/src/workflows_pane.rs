@@ -13,9 +13,13 @@ use skarn_protocol::{
 };
 
 use crate::runtime_bridge::RuntimeBridge;
-use crate::theme::{tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM};
+use crate::theme::{
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+};
 use crate::ui::{
     icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioEmptyState, StudioIcon,
+    ICON_MD, ICON_SM,
 };
 
 /// Discover workflow JS scripts inside `.skarn/workflows/` or `*.workflow.js` at workspace root.
@@ -109,6 +113,7 @@ fn workflow_status_well(status: WorkflowStatus, t: StudioTheme) -> gpui::Rgba {
 pub struct WorkflowsPaneView {
     bridge: Entity<RuntimeBridge>,
     compact: bool,
+    embedded: bool,
     selected_spec_name: Option<String>,
     cached_ws_root: Option<String>,
     cached_tree_rev: Option<u64>,
@@ -136,11 +141,17 @@ impl WorkflowsPaneView {
         Self {
             bridge,
             compact,
+            embedded: compact,
             selected_spec_name: None,
             cached_ws_root: ws_root,
             cached_tree_rev: Some(tree_rev),
             cached_specs,
         }
+    }
+
+    pub fn with_embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
+        self
     }
 
     fn render_approval_card(
@@ -156,7 +167,7 @@ impl WorkflowsPaneView {
         let actions = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(SPACE_1))
             .child(
                 StudioButton::new(
                     SharedString::from(format!("wf-deny-{}", approval.approval_id.as_str())),
@@ -167,7 +178,7 @@ impl WorkflowsPaneView {
                     false,
                 )
                 .h(px(24.0))
-                .px(px(8.0))
+                .px(px(SPACE_2))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bridge.update(cx, |b, cx| {
                         b.answer_workflow_approval(
@@ -189,7 +200,7 @@ impl WorkflowsPaneView {
                     false,
                 )
                 .h(px(24.0))
-                .px(px(8.0))
+                .px(px(SPACE_2))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.bridge.update(cx, |b, cx| {
                         b.answer_workflow_approval(
@@ -227,8 +238,8 @@ impl WorkflowsPaneView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
+            .gap(px(SPACE_2))
+            .p(px(SPACE_3))
             .rounded(px(RADIUS_SM))
             .bg(t.elevated)
             .border_1()
@@ -239,31 +250,31 @@ impl WorkflowsPaneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(SPACE_2))
                             .min_w_0()
                             .flex_1()
-                            .child(icon(StudioIcon::Workflow, 13.0, t.pyrite))
+                            .child(icon(StudioIcon::Workflow, ICON_MD, t.pyrite))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
                                     .child(run.name.clone()),
                             )
                             .child(
                                 div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
+                                    .px(px(SPACE_1))
+                                    .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_1))
                                     .bg(workflow_status_well(run.status, t))
                                     .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
+                                    .text_size(px(TYPE_BADGE))
                                     .text_color(workflow_status_color(run.status, t))
                                     .child(workflow_status_label(run.status)),
                             ),
@@ -279,7 +290,7 @@ impl WorkflowsPaneView {
                                 false,
                             )
                             .h(px(22.0))
-                            .px(px(8.0))
+                            .px(px(SPACE_2))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.bridge
@@ -294,10 +305,10 @@ impl WorkflowsPaneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_3))
                     .font_family(FONT_MONO)
                     .font_features(tabular_nums())
-                    .text_size(px(10.5))
+                    .text_size(px(TYPE_BADGE))
                     .text_color(t.ink_muted)
                     .child(format!("{} tok", run.tokens))
                     .child(format!("${:.4} / ${:.2}", run.cost_usd, run.max_cost_usd))
@@ -314,25 +325,21 @@ impl WorkflowsPaneView {
             })
             // Phases strip
             .when(!run.phases.is_empty(), |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .children(run.phases.iter().map(|p| {
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(RADIUS_2))
-                                .bg(workflow_status_well(p.status, t))
-                                .border_1()
-                                .border_color(t.grid_minor)
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.0))
-                                .text_color(workflow_status_color(p.status, t))
-                                .child(p.name.clone())
-                        })),
-                )
+                col.child(div().flex().flex_wrap().gap(px(SPACE_1)).children(
+                    run.phases.iter().map(|p| {
+                        div()
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_HALF))
+                            .rounded(px(RADIUS_2))
+                            .bg(workflow_status_well(p.status, t))
+                            .border_1()
+                            .border_color(t.grid_minor)
+                            .font_family(FONT_MONO)
+                            .text_size(px(TYPE_BADGE))
+                            .text_color(workflow_status_color(p.status, t))
+                            .child(p.name.clone())
+                    }),
+                ))
             })
             // Step rows
             .when(!run.steps.is_empty(), |col| {
@@ -340,8 +347,8 @@ impl WorkflowsPaneView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
-                        .pt(px(4.0))
+                        .gap(px(SPACE_1))
+                        .pt(px(SPACE_1))
                         .border_t_1()
                         .border_color(t.grid_minor)
                         .children(run.steps.iter().map(|step| {
@@ -354,16 +361,16 @@ impl WorkflowsPaneView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
-                                .px(px(6.0))
-                                .py(px(3.0))
+                                .gap(px(SPACE_2))
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_1))
                                 .rounded(px(RADIUS_2))
                                 .bg(t.well)
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_2))
                                         .min_w_0()
                                         .flex_1()
                                         .child(
@@ -378,7 +385,7 @@ impl WorkflowsPaneView {
                                             div()
                                                 .truncate()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(11.0))
+                                                .text_size(px(TYPE_META))
                                                 .text_color(t.ink_primary)
                                                 .child(label),
                                         ),
@@ -388,7 +395,7 @@ impl WorkflowsPaneView {
                                         div()
                                             .max_w(px(160.0))
                                             .truncate()
-                                            .text_size(px(10.5))
+                                            .text_size(px(TYPE_BADGE))
                                             .text_color(t.ink_muted)
                                             .child(detail),
                                     )
@@ -402,13 +409,13 @@ impl WorkflowsPaneView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
-                        .pt(px(4.0))
+                        .gap(px(SPACE_HALF))
+                        .pt(px(SPACE_1))
                         .border_t_1()
                         .border_color(t.grid_minor)
                         .children(run.reports.iter().map(|rep| {
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(TYPE_META))
                                 .text_color(t.ink_secondary)
                                 .child(format!("• {}", rep.item))
                         })),
@@ -439,48 +446,51 @@ impl Render for WorkflowsPaneView {
         div()
             .id("workflows-pane-root")
             .size_full()
-            .bg(if self.compact { t.surface } else { t.ground })
+            .bg(t.ground)
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Header
-            .child(
-                div()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(StudioIcon::Workflow, 12.5, t.pyrite))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_bright)
-                                    .child(if self.compact {
-                                        "Automations"
-                                    } else {
-                                        "Workflows & Automations"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .font_features(tabular_nums())
-                            .text_size(px(10.0))
-                            .text_color(t.ink_muted)
-                            .child(format!("{} runs", runs.len())),
-                    ),
-            )
+            // Standalone header (collapsed when embedded under an outer tab bar)
+            .when(!self.embedded, |root| {
+                root.child(
+                    div()
+                        .h(px(30.0))
+                        .px(px(SPACE_2))
+                        .flex_shrink_0()
+                        .bg(t.surface)
+                        .border_b_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(icon(StudioIcon::Workflow, ICON_SM, t.pyrite))
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.ink_bright)
+                                        .child(if self.compact {
+                                            "Automations"
+                                        } else {
+                                            "Workflows & Automations"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_BADGE))
+                                .text_color(t.ink_muted)
+                                .child(format!("{} runs", runs.len())),
+                        ),
+                )
+            })
             .child(if is_empty {
                 div()
                     .flex_1()
@@ -499,10 +509,10 @@ impl Render for WorkflowsPaneView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(10.0))
+                    .p(px(SPACE_3))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(SPACE_3))
                     // Pending workflow approvals (always pinned visibly at top)
                     .children(
                         approvals
@@ -515,10 +525,10 @@ impl Render for WorkflowsPaneView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_1))
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink_muted)
                                         .child("WORKSPACE WORKFLOWS"),
@@ -530,14 +540,14 @@ impl Render for WorkflowsPaneView {
                                         self.selected_spec_name.as_deref() == Some(spec.name.as_str());
                                     div()
                                         .id(SharedString::from(format!("wf-spec-row-{ix}")))
-                                        .p(px(8.0))
+                                        .p(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(if expanded { t.pyrite } else { t.grid_minor })
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(SPACE_1))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if this.selected_spec_name.as_deref()
@@ -555,12 +565,12 @@ impl Render for WorkflowsPaneView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap(px(6.0))
+                                                .gap(px(SPACE_2))
                                                 .child(
                                                     div()
                                                         .truncate()
                                                         .font_family(FONT_MONO)
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(TYPE_META))
                                                         .text_color(t.ink_bright)
                                                         .child(spec.name.clone()),
                                                 )
@@ -576,7 +586,7 @@ impl Render for WorkflowsPaneView {
                                                         false,
                                                     )
                                                     .h(px(22.0))
-                                                    .px(px(8.0))
+                                                    .px(px(SPACE_2))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.bridge.update(cx, |b, cx| {
@@ -591,14 +601,14 @@ impl Render for WorkflowsPaneView {
                                         .when(expanded, |card| {
                                             card.child(
                                                 div()
-                                                    .pt(px(4.0))
+                                                    .pt(px(SPACE_1))
                                                     .border_t_1()
                                                     .border_color(t.grid_minor)
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(px(3.0))
+                                                    .gap(px(SPACE_1))
                                                     .font_family(FONT_MONO)
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child(format!(
                                                         "Budget cap: ${:.2} · {} command(s)",
@@ -622,10 +632,10 @@ impl Render for WorkflowsPaneView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(SPACE_1))
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(TYPE_BADGE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.ink_muted)
                                         .child("RUN HISTORY"),
@@ -638,7 +648,7 @@ impl Render for WorkflowsPaneView {
                                     div()
                                         .id(SharedString::from(format!("wf-run-item-{ix}")))
                                         .h(px(26.0))
-                                        .px(px(8.0))
+                                        .px(px(SPACE_2))
                                         .rounded(px(RADIUS_SM))
                                         .bg(if is_selected {
                                             t.surface_active
@@ -650,7 +660,7 @@ impl Render for WorkflowsPaneView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(px(SPACE_2))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.bridge.update(cx, |b, cx| {
                                                 b.select_workflow_run(select_id.clone(), cx);
@@ -659,7 +669,7 @@ impl Render for WorkflowsPaneView {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(px(TYPE_META))
                                                 .text_color(if is_selected {
                                                     t.ink_bright
                                                 } else {
@@ -671,7 +681,7 @@ impl Render for WorkflowsPaneView {
                                             div()
                                                 .flex_shrink_0()
                                                 .font_family(FONT_MONO)
-                                                .text_size(px(10.0))
+                                                .text_size(px(TYPE_BADGE))
                                                 .text_color(workflow_status_color(run.status, t))
                                                 .child(workflow_status_label(run.status)),
                                         )

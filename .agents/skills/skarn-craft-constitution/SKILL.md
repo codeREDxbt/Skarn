@@ -17,7 +17,7 @@ Load `references/craft-rules.md` before modifying CSS, `tokens.css`, or shell la
    - Settings = Dedicated workstation modal (`SettingsDialog` / `SettingsPanelView`), never a 300px sidebar route.
 3. **One vocabulary:** Permission modes are strictly `Read-only`, `Ask before changes`, `Auto-edit`, `Full access`.
 4. **Tokens & Tactile Material Discipline (Constitution v2):**
-   - Keep sharp `0 / 2 / 4` px radius identity (`--radius-0`, `--radius-1`, `--radius-2`, `--radius-pill`, zero raw `px` bypasses).
+   - Keep concentric radius tiers (`RADIUS_0 = 0`, `RADIUS_1 = 2`, `RADIUS_2 = 4`, `RADIUS_SM = 6`, `RADIUS_MD = 10`, `RADIUS_LG = 14`, `RADIUS_PILL` — amended Option B; zero raw `px` bypasses).
    - **Elevation Token Firewall (`box-shadow`):** Feature and shell stylesheets must NEVER declare literal `box-shadow` coordinates/alphas. Only `box-shadow: var(--elev-*)`, `box-shadow: var(--bevel-*)`, or `box-shadow: none` are legal. Concrete shadow values live exclusively in `--elev-*` and `--bevel-*` tokens inside `styles/tokens.css`, `styles/palette.css` (`[data-theme="light"]`), and `styles/theme-galaxy.css` (`[data-theme="galaxy"]`).
    - **Zero Scroll-Row Shadows:** Virtualized or high-frequency scrolling rows (`.cm-line`, `.file-tree-row`, `.problem-row`, `.decision-trace-list-item`, xterm cells) use flat token fills + `--grid-minor` 1px borders—never `box-shadow`.
    - **Surface Gradient & Effect Guard:** `--glow-*`, `--glass-*`, `--grad-*`, and `backdrop-filter` are unconditionally banned everywhere. `linear-gradient` and `radial-gradient` are banned outside approved `--surface-*` / `--bevel-*` token declarations in token sheets.
