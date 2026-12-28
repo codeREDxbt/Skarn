@@ -149,6 +149,9 @@ const REQUEST_HISTORY_MESSAGES: usize = 20;
 #[derive(Clone)]
 pub enum ApiKeySource {
     Keyring,
+    /// Keyring-free source returning `Ok(None)` without touching OS credential
+    /// stores (used by headless integration tests for external CLI/ACP planes).
+    NoKeyring,
     #[cfg(any(test, feature = "test-support"))]
     Fixed(Option<String>),
     #[cfg(any(test, feature = "test-support"))]
@@ -193,6 +196,7 @@ impl ApiKeySource {
                 }
                 Ok(None)
             }
+            Self::NoKeyring => Ok(None),
             #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(key) => Ok(key.clone()),
             #[cfg(any(test, feature = "test-support"))]
@@ -210,6 +214,12 @@ impl ApiKeySource {
                     ..Default::default()
                 })
             }
+            Self::NoKeyring => Err(ProtocolErrorDto {
+                code: "keyring_write_failed".into(),
+                message: "Cannot store API key on a keyring-free runtime.".into(),
+                retryable: false,
+                ..Default::default()
+            }),
             #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) => Err(ProtocolErrorDto {
                 code: "keyring_write_failed".into(),
@@ -235,6 +245,7 @@ impl ApiKeySource {
                     ..Default::default()
                 })
             }
+            Self::NoKeyring => Ok(()),
             #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) => Ok(()),
             #[cfg(any(test, feature = "test-support"))]
@@ -248,6 +259,7 @@ impl ApiKeySource {
     pub(crate) fn is_test_override(&self) -> bool {
         match self {
             Self::Keyring => false,
+            Self::NoKeyring => true,
             #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(_) | Self::Mutable(_) => true,
         }
@@ -7082,6 +7094,7 @@ impl SessionEngine {
             .map(str::to_owned);
         from_settings.or_else(|| match self.config.key_source {
             ApiKeySource::Keyring => skarn_settings::keyring::brave_key_get().ok().flatten(),
+            ApiKeySource::NoKeyring => None,
             #[cfg(any(test, feature = "test-support"))]
             ApiKeySource::Fixed(_) | ApiKeySource::Mutable(_) => None,
         })

@@ -2744,6 +2744,14 @@ impl SkarnRuntime {
         )
     }
 
+    /// Hermetic constructor backed by [`ApiKeySource::NoKeyring`] so headless
+    /// integration tests (e.g. external CLI / ACP planes on Linux CI) never
+    /// depend on a desktop secret service / D-Bus keyring.
+    #[doc(hidden)]
+    pub fn from_settings_path_without_keyring(settings_path: PathBuf) -> Self {
+        Self::from_settings_path_with_key(settings_path, None, ApiKeySource::NoKeyring)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_settings_path_with_mutable_key(
         settings_path: PathBuf,

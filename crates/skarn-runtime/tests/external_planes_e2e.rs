@@ -422,7 +422,7 @@ fn setup_worktree_runtime() -> (
     init_git_repo_with_commit(&repo_dir);
 
     let runtime =
-        SkarnRuntime::from_settings_path_with_fallback(app_data_dir.join("settings.json"), None);
+        SkarnRuntime::from_settings_path_without_keyring(app_data_dir.join("settings.json"));
     let open_env = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
         workspace_id: Some(WorkspaceId::new("no-workspace").unwrap()),
@@ -1223,9 +1223,8 @@ fn set_session_plane_persists_rejects_midstream_and_rejects_unavailable() {
     });
 
     let repo_dir = tmp.path().join("repo");
-    let reloaded = SkarnRuntime::from_settings_path_with_fallback(
+    let reloaded = SkarnRuntime::from_settings_path_without_keyring(
         tmp.path().join("app-data").join("settings.json"),
-        None,
     );
     let open_env = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
