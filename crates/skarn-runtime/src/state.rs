@@ -2744,6 +2744,14 @@ impl SkarnRuntime {
         )
     }
 
+    /// Hermetic constructor backed by [`ApiKeySource::NoKeyring`] so headless
+    /// integration tests (e.g. external CLI / ACP planes on Linux CI) never
+    /// depend on a desktop secret service / D-Bus keyring.
+    #[doc(hidden)]
+    pub fn from_settings_path_without_keyring(settings_path: PathBuf) -> Self {
+        Self::from_settings_path_with_key(settings_path, None, ApiKeySource::NoKeyring)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_settings_path_with_mutable_key(
         settings_path: PathBuf,
@@ -5048,6 +5056,7 @@ impl SkarnRuntime {
                 | FrontendCommand::SetSessionReasoningEffort { .. }
                 | FrontendCommand::SetSessionPinned { .. }
                 | FrontendCommand::SetSessionExpectedBranch { .. }
+                | FrontendCommand::SetSessionPlane { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
                 | FrontendCommand::HandoffSessionModel { .. }
@@ -5132,6 +5141,7 @@ impl SkarnRuntime {
                 | FrontendCommand::SetSessionReasoningEffort { .. }
                 | FrontendCommand::SetSessionPinned { .. }
                 | FrontendCommand::SetSessionExpectedBranch { .. }
+                | FrontendCommand::SetSessionPlane { .. }
                 | FrontendCommand::ToggleSessionTask { .. }
                 | FrontendCommand::MutateSessionTasks { .. }
                 | FrontendCommand::HandoffSessionModel { .. }
@@ -5174,6 +5184,7 @@ impl SkarnRuntime {
             | FrontendCommand::SetSessionReasoningEffort { session_id, .. }
             | FrontendCommand::SetSessionPinned { session_id, .. }
             | FrontendCommand::SetSessionExpectedBranch { session_id, .. }
+            | FrontendCommand::SetSessionPlane { session_id, .. }
             | FrontendCommand::ToggleSessionTask { session_id, .. }
             | FrontendCommand::MutateSessionTasks { session_id, .. }
             | FrontendCommand::HandoffSessionModel { session_id, .. } => Some(session_id),
@@ -5296,6 +5307,14 @@ impl SkarnRuntime {
             } => {
                 self.sessions
                     .set_session_expected_branch(&session_id, branch_name)?;
+                self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::SetSessionPlane {
+                session_id,
+                plane_id,
+            } => {
+                self.sessions.set_session_plane(&session_id, plane_id)?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }

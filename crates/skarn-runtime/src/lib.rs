@@ -9,10 +9,14 @@
 //! shell-specific capabilities ride [`HostPlatformServices`] and subscribers
 //! observe [`SkarnRuntime::subscribe`].
 
+pub mod acp_plane;
 pub mod adapter;
 pub mod agents_preferences;
 pub mod agents_preview;
 pub mod async_rt;
+pub mod cli_plane;
+pub mod cli_process;
+pub mod codex_plane;
 pub mod crash_log;
 pub mod events;
 pub mod explorer;
@@ -30,6 +34,9 @@ pub mod workflows_host;
 pub mod workflows_process;
 pub mod workspace;
 
+pub use acp_plane::{AcpPlane, AcpPlaneSpec};
+pub use cli_plane::{ExternalCliPlane, ExternalCliSpec};
+pub use codex_plane::{CodexAppServerPlane, CodexAppServerSpec};
 pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestionAnswer};
 pub use plane::{
     ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneRegistry,

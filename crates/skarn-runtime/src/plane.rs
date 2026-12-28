@@ -90,6 +90,10 @@ pub trait ExecutionPlane: Send + Sync {
         engine: &SessionEngine,
         request: PlaneApprovalRequest,
     ) -> Result<(), ProtocolErrorDto>;
+
+    /// Notify this plane that a Skarn session was deleted or switched away so
+    /// persistent subprocesses can close cleanly.
+    fn close_session(&self, _session_id: &SessionId) {}
 }
 
 /// Built-in execution plane wrapping Skarn's existing native agent runtime.
@@ -155,6 +159,18 @@ impl PlaneRegistry {
         }
     }
 
+    /// Create a registry pre-populated with Skarn's native plane and all
+    /// built-in external CLI / ACP adapters (ordered: `NativeSkarn`,
+    /// `AntigravityAcp`, `ClaudeAgentCli`, `CodexAppServer`, `GeminiCliAcp`).
+    pub fn with_builtin_planes() -> Self {
+        let registry = Self::with_native_skarn();
+        registry.register(Arc::new(crate::acp_plane::AcpPlane::antigravity()));
+        registry.register(Arc::new(crate::cli_plane::ExternalCliPlane::claude_agent()));
+        registry.register(Arc::new(crate::codex_plane::CodexAppServerPlane::codex()));
+        registry.register(Arc::new(crate::acp_plane::AcpPlane::gemini_cli()));
+        registry
+    }
+
     /// Create an empty registry (primarily for unit tests exercising missing-plane errors).
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
@@ -182,13 +198,15 @@ impl PlaneRegistry {
             .cloned()
     }
 
-    /// List descriptors for all registered planes (`NativeSkarn` first, then sorted by id).
+    /// List descriptors for all registered planes in canonical order:
+    /// `NativeSkarn`, `AntigravityAcp`, `ClaudeAgentCli`, `CodexAppServer`,
+    /// `GeminiCliAcp`, then custom planes sorted by id.
     pub fn list_planes(&self) -> Vec<PlaneDescriptor> {
         let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
         let mut list: Vec<PlaneDescriptor> = guard.values().map(|p| p.descriptor()).collect();
         list.sort_by(|a, b| {
-            b.id.is_native_skarn()
-                .cmp(&a.id.is_native_skarn())
+            plane_sort_rank(&a.id)
+                .cmp(&plane_sort_rank(&b.id))
                 .then_with(|| a.id.cmp(&b.id))
         });
         list
@@ -265,6 +283,17 @@ impl PlaneRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .get(request_id)
             .cloned()
+    }
+}
+
+fn plane_sort_rank(id: &PlaneId) -> u8 {
+    match id.as_str() {
+        skarn_protocol::NATIVE_SKARN_PLANE_ID => 0,
+        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => 1,
+        skarn_protocol::CLAUDE_AGENT_PLANE_ID => 2,
+        skarn_protocol::CODEX_APP_SERVER_PLANE_ID => 3,
+        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => 4,
+        _ => 5,
     }
 }
 
@@ -533,9 +562,13 @@ mod tests {
             .unwrap();
 
         let planes = runtime.available_planes();
-        assert_eq!(planes.len(), 2);
+        assert_eq!(planes.len(), 6);
         assert_eq!(planes[0].id, PlaneId::native_skarn());
-        assert_eq!(planes[1].id, PlaneId::new("mock_plane").unwrap());
+        assert_eq!(planes[1].id, PlaneId::antigravity_acp());
+        assert_eq!(planes[2].id, PlaneId::claude_agent_cli());
+        assert_eq!(planes[3].id, PlaneId::codex_app_server());
+        assert_eq!(planes[4].id, PlaneId::gemini_cli_acp());
+        assert_eq!(planes[5].id, PlaneId::new("mock_plane").unwrap());
         assert_eq!(
             runtime.session_plane(&session_id).id,
             PlaneId::new("mock_plane").unwrap()
@@ -654,8 +687,12 @@ mod tests {
             PlaneId::native_skarn()
         );
         let native_list = runtime.available_planes();
-        assert_eq!(native_list.len(), 1);
+        assert_eq!(native_list.len(), 5);
         assert_eq!(native_list[0].id, PlaneId::native_skarn());
+        assert_eq!(native_list[1].id, PlaneId::antigravity_acp());
+        assert_eq!(native_list[2].id, PlaneId::claude_agent_cli());
+        assert_eq!(native_list[3].id, PlaneId::codex_app_server());
+        assert_eq!(native_list[4].id, PlaneId::gemini_cli_acp());
 
         // Stopping an unknown request through PlaneRegistry -> NativeSkarnPlane succeeds quietly.
         let stop_env = skarn_protocol::RequestEnvelope {

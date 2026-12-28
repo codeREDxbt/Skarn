@@ -5132,6 +5132,32 @@ impl RuntimeBridge {
         self.runtime.session_plane(session_id)
     }
 
+    /// Assign the active session's execution plane (zero UI chrome; rejects
+    /// mid-stream switches and unavailable planes cleanly).
+    #[allow(dead_code)]
+    pub fn set_session_plane(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+    ) -> Result<(), ProtocolErrorDto> {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return Err(ProtocolErrorDto::new(
+                "session_not_found",
+                "No active session is selected.",
+                false,
+            ));
+        };
+        let env = self.envelope(
+            FrontendCommand::SetSessionPlane {
+                session_id: session_id.clone(),
+                plane_id,
+            },
+            Some(session_id),
+        );
+        self.runtime.dispatch_result(env)?;
+        self.resync_from_runtime();
+        Ok(())
+    }
+
     /// Read-only: whether the active session runs inside a Skarn-managed Git worktree.
     pub fn active_session_is_worktree(&self) -> bool {
         self.active_session().is_some_and(|s| {

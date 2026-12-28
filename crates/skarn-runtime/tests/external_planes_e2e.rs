@@ -1,0 +1,1247 @@
+//! Real OS subprocess end-to-end tests for Skarn's external execution planes:
+//! - Claude Agent CLI (`ExternalCliPlane`, one-shot NDJSON `stream-json`)
+//! - OpenAI Codex App Server (`CodexAppServerPlane`, bidirectional JSON-RPC)
+//! - ACP v1 (`AcpPlane`, Antigravity/Gemini/Custom JSON-RPC 2.0)
+//!
+//! Zero real vendor CLIs, zero Python/Node, zero network calls: each test
+//! re-execs `std::env::current_exe()` in a dedicated fake-server mode selected
+//! by `SKARN_FAKE_PLANE_MODE`.
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use skarn_protocol::{
+    AgentModeDto, AgentRequestDto, ApprovalId, DecisionDto, FrontendCommand, FrontendEvent,
+    PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, ProtocolErrorDto, RequestEnvelope,
+    RequestId, SessionId, WorkspaceId, WorkspaceIsolation, PROTOCOL_VERSION,
+};
+use skarn_runtime::plane::{
+    ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
+};
+use skarn_runtime::sessions::SessionEngine;
+use skarn_runtime::{
+    AcpPlane, AcpPlaneSpec, CodexAppServerPlane, CodexAppServerSpec, ExternalCliPlane,
+    ExternalCliSpec, SkarnRuntime,
+};
+
+const FAKE_MODE_ENV: &str = "SKARN_FAKE_PLANE_MODE";
+
+/// Self-reexec entrypoint invoked by the integration tests below.
+/// Exits early (immediately returning `Ok`) when run normally by `cargo test`.
+#[test]
+fn skarn_fake_plane_subprocess_entry() {
+    let Ok(mode) = std::env::var(FAKE_MODE_ENV) else {
+        return;
+    };
+    run_fake_subprocess(&mode);
+    std::process::exit(0);
+}
+
+fn write_json_stdout(val: &Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(val).unwrap());
+    let _ = out.flush();
+}
+
+fn read_json_stdin_line() -> Option<Value> {
+    let mut line = String::new();
+    let stdin = io::stdin();
+    loop {
+        line.clear();
+        let n = stdin.lock().read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return Some(val);
+        }
+    }
+}
+
+fn canonical_plain_cwd() -> String {
+    let cwd = std::env::current_dir().expect("current_dir");
+    let resolved = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    skarn_fs::display_path(&resolved)
+}
+
+fn run_fake_subprocess(mode: &str) {
+    // libtest writes `test <name> ... ` without a trailing newline before entering
+    // the test body; emit a newline so every JSON frame starts on column 0.
+    {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out);
+        let _ = out.flush();
+    }
+    match mode {
+        "claude_ok" => {
+            let cwd = canonical_plain_cwd();
+            write_json_stdout(&json!({
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-fake-model"
+            }));
+            write_json_stdout(&json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "hello from " }
+                }
+            }));
+            write_json_stdout(&json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": format!("fake-claude@{cwd}") }
+                }
+            }));
+            write_json_stdout(&json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": format!("hello from fake-claude@{cwd}"),
+                "usage": { "input_tokens": 12, "output_tokens": 8 },
+                "total_cost_usd": 0.002
+            }));
+        }
+        "claude_is_error_on_success" => {
+            write_json_stdout(&json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "result": "Not logged in. Please run login."
+            }));
+        }
+        "claude_hang" => {
+            write_json_stdout(&json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "started-sleeping" }
+                }
+            }));
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "acp_full" => {
+            // 1. initialize
+            let init = read_json_stdin_line().expect("acp initialize");
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["protocolVersion"], 1);
+            assert_eq!(init["params"]["clientCapabilities"], json!({}));
+            assert_eq!(init["params"]["clientInfo"]["name"], "skarn");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }));
+
+            // 2. session/new
+            let sess = read_json_stdin_line().expect("acp session/new");
+            assert_eq!(sess["method"], "session/new");
+            let passed_cwd = sess["params"]["cwd"].as_str().expect("cwd string");
+            assert!(!passed_cwd.starts_with(r"\\?\"));
+            assert_eq!(sess["params"]["mcpServers"], json!([]));
+            let expected_cwd = canonical_plain_cwd();
+            assert_eq!(passed_cwd, expected_cwd);
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": sess["id"],
+                "result": { "sessionId": "acp-sess-1" }
+            }));
+
+            // 3. session/prompt (Turn 1: thought + delta + tool + permission handshake)
+            let prompt1 = read_json_stdin_line().expect("acp session/prompt 1");
+            assert_eq!(prompt1["method"], "session/prompt");
+            assert_eq!(prompt1["params"]["sessionId"], "acp-sess-1");
+            let blocks = prompt1["params"]["prompt"]
+                .as_array()
+                .expect("prompt blocks");
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["type"], "text");
+            assert_eq!(blocks[0]["text"], "run-acp-turn-1");
+
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking" } }
+                }
+            }));
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("acp-cwd={passed_cwd};") } }
+                }
+            }));
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "echo", "rawInput": { "msg": "hi" } }
+                }
+            }));
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/request_permission",
+                "id": 900,
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "toolCall": { "toolCallId": "tc-1", "title": "Run echo", "kind": "execute", "rawInput": { "cmd": "echo hi" } },
+                    "options": [
+                        { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                        { "optionId": "deny-1", "name": "Reject", "kind": "reject_once" }
+                    ]
+                }
+            }));
+
+            let perm_resp = read_json_stdin_line().expect("acp permission response");
+            assert_eq!(perm_resp["id"], 900);
+            assert_eq!(perm_resp["result"]["outcome"]["outcome"], "selected");
+            assert_eq!(perm_resp["result"]["outcome"]["optionId"], "allow-1");
+
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed", "rawOutput": "hi" }
+                }
+            }));
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "approved-ok" } }
+                }
+            }));
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": prompt1["id"],
+                "result": { "stopReason": "end_turn" }
+            }));
+
+            // 4. session/prompt (Turn 2: cancel mid-flight via session/cancel)
+            let Some(prompt2) = read_json_stdin_line() else {
+                return;
+            };
+            if prompt2["method"] == "session/close" {
+                return;
+            }
+            assert_eq!(prompt2["method"], "session/prompt");
+            assert_eq!(prompt2["params"]["sessionId"], "acp-sess-1");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-sess-1",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "turn2-waiting" } }
+                }
+            }));
+            let cancel_msg = read_json_stdin_line().expect("acp session/cancel");
+            assert_eq!(cancel_msg["method"], "session/cancel");
+            assert_eq!(cancel_msg["params"]["sessionId"], "acp-sess-1");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": prompt2["id"],
+                "result": { "stopReason": "cancelled" }
+            }));
+        }
+        "acp_hang_ignore_cancel" => {
+            let init = read_json_stdin_line().expect("init");
+            write_json_stdout(
+                &json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            );
+            let sess = read_json_stdin_line().expect("session/new");
+            write_json_stdout(
+                &json!({ "jsonrpc": "2.0", "id": sess["id"], "result": { "sessionId": "acp-hang" } }),
+            );
+            let _prompt = read_json_stdin_line().expect("prompt");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp-hang",
+                    "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "hanging" } }
+                }
+            }));
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "acp_auth_err" => {
+            let init = read_json_stdin_line().expect("init");
+            write_json_stdout(
+                &json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            );
+            let sess = read_json_stdin_line().expect("session/new");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": sess["id"],
+                "error": { "code": -32000, "message": "Authentication required" }
+            }));
+        }
+        "codex_full" => {
+            // 1. initialize -> initialized notification
+            let init = read_json_stdin_line().expect("codex initialize");
+            assert_eq!(init["method"], "initialize");
+            write_json_stdout(&json!({
+                "id": init["id"],
+                "result": { "userAgent": "codex-fake/0.1" }
+            }));
+            let initialized = read_json_stdin_line().expect("codex initialized");
+            assert_eq!(initialized["method"], "initialized");
+
+            // 2. thread/start asserting canonical worktree cwd
+            let thread_req = read_json_stdin_line().expect("codex thread/start");
+            assert_eq!(thread_req["method"], "thread/start");
+            let passed_cwd = thread_req["params"]["cwd"].as_str().expect("cwd");
+            assert!(!passed_cwd.starts_with(r"\\?\"));
+            assert_eq!(passed_cwd, canonical_plain_cwd());
+            write_json_stdout(&json!({
+                "id": thread_req["id"],
+                "result": { "thread": { "id": "thr-1" } }
+            }));
+
+            // 3. turn/start -> delta -> tool -> approval -> completed
+            let turn1 = read_json_stdin_line().expect("codex turn/start 1");
+            assert_eq!(turn1["method"], "turn/start");
+            assert_eq!(turn1["params"]["threadId"], "thr-1");
+            write_json_stdout(&json!({
+                "id": turn1["id"],
+                "result": { "turn": { "id": "turn-1" } }
+            }));
+            write_json_stdout(&json!({
+                "method": "item/started",
+                "params": { "item": { "id": "cmd-1", "type": "commandExecution", "command": "git status" } }
+            }));
+            write_json_stdout(&json!({
+                "method": "item/agentMessage/delta",
+                "params": { "itemId": "msg-1", "delta": format!("codex-cwd={passed_cwd};") }
+            }));
+            write_json_stdout(&json!({
+                "id": 77,
+                "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "thr-1", "turnId": "turn-1", "command": "git status", "reason": "Check tree" }
+            }));
+            let approval = read_json_stdin_line().expect("codex approval response");
+            assert_eq!(approval["id"], 77);
+            assert_eq!(approval["result"]["decision"], "accept");
+            write_json_stdout(&json!({
+                "method": "item/completed",
+                "params": { "item": { "id": "cmd-1", "type": "commandExecution", "status": "completed", "exitCode": 0, "aggregatedOutput": "clean" } }
+            }));
+            write_json_stdout(&json!({
+                "method": "item/agentMessage/delta",
+                "params": { "itemId": "msg-1", "delta": "codex-approved" }
+            }));
+            write_json_stdout(&json!({
+                "method": "turn/completed",
+                "params": { "turn": { "id": "turn-1", "status": "completed" } }
+            }));
+
+            // 4. Turn 2: turn/interrupt cancellation
+            let Some(turn2) = read_json_stdin_line() else {
+                return;
+            };
+            assert_eq!(turn2["method"], "turn/start");
+            write_json_stdout(&json!({
+                "id": turn2["id"],
+                "result": { "turn": { "id": "turn-2" } }
+            }));
+            write_json_stdout(&json!({
+                "method": "item/agentMessage/delta",
+                "params": { "itemId": "msg-2", "delta": "codex-turn2-waiting" }
+            }));
+            let interrupt = read_json_stdin_line().expect("codex turn/interrupt");
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            assert_eq!(interrupt["params"]["threadId"], "thr-1");
+            assert_eq!(interrupt["params"]["turnId"], "turn-2");
+            write_json_stdout(&json!({
+                "id": interrupt["id"],
+                "result": {}
+            }));
+            write_json_stdout(&json!({
+                "method": "turn/completed",
+                "params": { "turn": { "id": "turn-2", "status": "interrupted" } }
+            }));
+        }
+        other => panic!("unknown fake plane mode: {other}"),
+    }
+}
+
+fn fake_entry_args() -> Vec<String> {
+    vec![
+        "--exact".to_owned(),
+        "skarn_fake_plane_subprocess_entry".to_owned(),
+        "--nocapture".to_owned(),
+        "--test-threads=1".to_owned(),
+    ]
+}
+
+fn init_git_repo_with_commit(dir: &Path) {
+    let mut init_opts = git2::RepositoryInitOptions::new();
+    init_opts.initial_head("main").expect("initial_head");
+    let raw = git2::Repository::init_opts(dir, &init_opts).expect("init repo");
+    let mut cfg = raw.config().expect("cfg");
+    cfg.set_str("user.name", "Skarn Test").expect("user.name");
+    cfg.set_str("user.email", "skarn-test@example.com")
+        .expect("user.email");
+    drop(cfg);
+    std::fs::write(dir.join("hello.txt"), "base\n").expect("write hello");
+    let mut index = raw.index().expect("index");
+    index.add_path(Path::new("hello.txt")).expect("add");
+    index.write().expect("write index");
+    let tree_id = index.write_tree().expect("write tree");
+    let tree = raw.find_tree(tree_id).expect("find tree");
+    let sig = raw.signature().expect("sig");
+    raw.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .expect("commit");
+}
+
+fn setup_worktree_runtime() -> (
+    tempfile::TempDir,
+    SkarnRuntime,
+    WorkspaceId,
+    SessionId,
+    PathBuf,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let app_data_dir = tmp.path().join("app-data");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    std::fs::create_dir_all(&app_data_dir).expect("mkdir app_data");
+    init_git_repo_with_commit(&repo_dir);
+
+    let runtime =
+        SkarnRuntime::from_settings_path_without_keyring(app_data_dir.join("settings.json"));
+    let open_env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(WorkspaceId::new("no-workspace").unwrap()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-open-repo").unwrap(),
+        session_id: None,
+        payload: FrontendCommand::OpenFolderAt {
+            root: repo_dir.to_string_lossy().into_owned(),
+        },
+    };
+    runtime.dispatch_result(open_env).expect("open repo");
+
+    let ws_id = runtime.bootstrap().workspace.id;
+    let create_env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-create-wt").unwrap(),
+        session_id: None,
+        payload: FrontendCommand::CreateSession {
+            isolation: WorkspaceIsolation::Worktree,
+            base_ref: None,
+        },
+    };
+    let session_id = match runtime
+        .dispatch_result(create_env)
+        .expect("create worktree")
+    {
+        skarn_protocol::CommandResultDto::NewSession(res) => res.session_id,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    let wt_str = runtime
+        .agents_snapshot()
+        .sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .and_then(|s| s.worktree_path.clone())
+        .expect("worktree path");
+    let wt_root = PathBuf::from(wt_str);
+    let wt_canon = skarn_fs::strip_verbatim_path(&std::fs::canonicalize(&wt_root).unwrap());
+    let repo_canon = skarn_fs::strip_verbatim_path(&std::fs::canonicalize(&repo_dir).unwrap());
+    assert_ne!(wt_canon, repo_canon);
+    (tmp, runtime, ws_id, session_id, wt_canon)
+}
+
+fn send_agent_cmd(
+    runtime: &SkarnRuntime,
+    ws_id: &WorkspaceId,
+    session_id: &SessionId,
+    req_id: &str,
+    prompt: &str,
+) {
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new(format!("cmd-{req_id}")).unwrap(),
+        session_id: Some(session_id.clone()),
+        payload: FrontendCommand::SendAgent {
+            request_id: RequestId::new(req_id).unwrap(),
+            request: AgentRequestDto {
+                session_id: session_id.clone(),
+                prompt: prompt.to_owned(),
+                model_id: None,
+                mode: AgentModeDto::AskBeforeChanges,
+                reasoning_effort: None,
+                system_instructions: None,
+                temperature: None,
+                editor_context: None,
+                attachments: Vec::new(),
+                context_mentions: Vec::new(),
+            },
+        },
+    };
+    runtime.dispatch_result(env).expect("send agent");
+}
+
+fn stop_cmd(runtime: &SkarnRuntime, ws_id: &WorkspaceId, session_id: &SessionId, req_id: &str) {
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new(format!("stop-{req_id}")).unwrap(),
+        session_id: Some(session_id.clone()),
+        payload: FrontendCommand::StopChat {
+            request_id: RequestId::new(req_id).unwrap(),
+        },
+    };
+    runtime.dispatch_result(env).expect("stop chat");
+}
+
+fn approve_cmd(
+    runtime: &SkarnRuntime,
+    ws_id: &WorkspaceId,
+    session_id: &SessionId,
+    req_id: &str,
+    approval_id: &ApprovalId,
+    decision: DecisionDto,
+) {
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new(format!("app-{}-{}", req_id, approval_id.as_str())).unwrap(),
+        session_id: Some(session_id.clone()),
+        payload: FrontendCommand::AgentDecision {
+            request_id: RequestId::new(req_id).unwrap(),
+            approval_id: approval_id.clone(),
+            decision,
+            resolution: None,
+        },
+    };
+    runtime.dispatch_result(env).expect("approve");
+}
+
+fn set_plane_cmd(
+    runtime: &SkarnRuntime,
+    ws_id: &WorkspaceId,
+    session_id: &SessionId,
+    plane_id: PlaneId,
+    cmd_id: &str,
+) -> Result<(), ProtocolErrorDto> {
+    let env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new(cmd_id).unwrap(),
+        session_id: Some(session_id.clone()),
+        payload: FrontendCommand::SetSessionPlane {
+            session_id: session_id.clone(),
+            plane_id,
+        },
+    };
+    runtime.dispatch_result(env).map(|_| ())
+}
+
+#[test]
+fn claude_agent_ndjson_streams_in_worktree_and_handles_is_error_on_success() {
+    let (_tmp, runtime, ws_id, session_id, wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut ok_spec = ExternalCliSpec::claude_agent();
+    ok_spec.fixed_executable = Some(exe.clone());
+    ok_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_ok".into())];
+    ok_spec.build_args = Arc::new(|_| fake_entry_args());
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(ok_spec)));
+
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-claude-1",
+    )
+    .expect("set claude plane");
+
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-1", "hi");
+
+    let (text, done) = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if env.session_id.as_ref() != Some(&session_id) {
+                        continue;
+                    }
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d) if d.request_id.as_str() == "req-claude-1" => {
+                            text.push_str(&d.text);
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-claude-1" =>
+                        {
+                            return (text, d.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed before AgentTurnDone");
+        })
+        .await
+        .expect("claude ok timed out")
+    });
+    assert!(done.completed);
+    assert!(done.error.is_none());
+    assert_eq!(done.model_id.as_deref(), Some("claude-fake-model"));
+    assert_eq!(done.total_tokens, 20);
+    assert_eq!(
+        text,
+        format!("hello from fake-claude@{}", wt_root.display())
+    );
+
+    // Now prove `is_error: true` on `subtype: "success"` fails cleanly with auth guidance.
+    let mut err_spec = ExternalCliSpec::claude_agent();
+    err_spec.fixed_executable = Some(exe);
+    err_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_is_error_on_success".into())];
+    err_spec.build_args = Arc::new(|_| fake_entry_args());
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(err_spec)));
+
+    let mut rx2 = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-err", "hi");
+    let err_done = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx2.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::AgentTurnDone(d) = &env.payload {
+                        if d.request_id.as_str() == "req-claude-err" {
+                            return d.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed before AgentTurnDone");
+        })
+        .await
+        .expect("claude err timed out")
+    });
+    assert!(!err_done.completed);
+    let err = err_done.error.expect("error expected on is_error=true");
+    assert!(err.is_auth_error);
+    assert!(err.message.contains("claude auth login"));
+}
+
+#[test]
+fn claude_agent_cancel_turn_kills_sleeping_subprocess_cleanly() {
+    let (_tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut hang_spec = ExternalCliSpec::claude_agent();
+    hang_spec.fixed_executable = Some(exe);
+    hang_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_hang".into())];
+    hang_spec.build_args = Arc::new(|_| fake_entry_args());
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(hang_spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-claude-hang",
+    )
+    .expect("set plane");
+
+    let mut rx = runtime.subscribe();
+    let started = Instant::now();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-hang", "sleep");
+
+    let done = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stopped = false;
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-claude-hang"
+                                && d.text == "started-sleeping"
+                                && !stopped =>
+                        {
+                            stopped = true;
+                            stop_cmd(&runtime, &ws_id, &session_id, "req-claude-hang");
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-claude-hang" =>
+                        {
+                            return d.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("cancel timed out")
+    });
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!done.completed);
+    assert!(done.error.is_none());
+    assert_eq!(done.end_message, "Stopped by user");
+}
+
+#[test]
+fn acp_plane_round_trip_worktree_permission_cancel_and_hang_escalation() {
+    let (_tmp, runtime, ws_id, session_id, wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut spec = AcpPlaneSpec::antigravity();
+    spec.fixed_executable = Some((exe.clone(), fake_entry_args()));
+    spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "acp_full".into())];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(AcpPlane::new(spec)));
+
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::antigravity_acp(),
+        "set-agy-1",
+    )
+    .expect("set agy plane");
+
+    // Turn 1: full round-trip + permission handshake
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-acp-1", "run-acp-turn-1");
+    let (text, saw_tool, saw_result, approved_once, done1) =
+        skarn_runtime::async_rt::block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut text = String::new();
+                let mut saw_tool = false;
+                let mut saw_result = false;
+                let mut approved_once = false;
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        match &env.payload {
+                            FrontendEvent::ChatDelta(d) if d.request_id.as_str() == "req-acp-1" => {
+                                text.push_str(&d.text);
+                            }
+                            FrontendEvent::ToolCallStarted(t)
+                                if t.request_id.as_str() == "req-acp-1" && t.call_id == "tc-1" =>
+                            {
+                                saw_tool = true;
+                            }
+                            FrontendEvent::ToolResult(r)
+                                if r.request_id.as_str() == "req-acp-1" && r.call_id == "tc-1" =>
+                            {
+                                saw_result = true;
+                            }
+                            FrontendEvent::ApprovalNeeded(a)
+                                if a.request_id.as_str() == "req-acp-1" && !approved_once =>
+                            {
+                                approved_once = true;
+                                approve_cmd(
+                                    &runtime,
+                                    &ws_id,
+                                    &session_id,
+                                    "req-acp-1",
+                                    &a.approval_id,
+                                    DecisionDto::Approve,
+                                );
+                            }
+                            FrontendEvent::AgentTurnDone(d)
+                                if d.request_id.as_str() == "req-acp-1" =>
+                            {
+                                return (text, saw_tool, saw_result, approved_once, d.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                panic!("channel closed");
+            })
+            .await
+            .expect("acp turn 1 timed out")
+        });
+    assert!(done1.completed);
+    assert!(done1.error.is_none());
+    assert!(saw_tool && saw_result && approved_once);
+    assert_eq!(done1.approved, 1);
+    assert_eq!(text, format!("acp-cwd={};approved-ok", wt_root.display()));
+
+    // Turn 2: reuses live ACP session and cancels cleanly via `session/cancel`.
+    let mut rx2 = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-acp-2", "run-acp-turn-2");
+    let done2 = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut sent_cancel = false;
+            while let Ok(ev) = rx2.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-acp-2"
+                                && d.text == "turn2-waiting"
+                                && !sent_cancel =>
+                        {
+                            sent_cancel = true;
+                            stop_cmd(&runtime, &ws_id, &session_id, "req-acp-2");
+                        }
+                        FrontendEvent::AgentTurnDone(d) if d.request_id.as_str() == "req-acp-2" => {
+                            return d.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("acp cancel timed out")
+    });
+    assert!(!done2.completed);
+    assert!(done2.error.is_none());
+    assert_eq!(done2.end_message, "Stopped by user");
+
+    // Hung ACP server ignoring `session/cancel` must escalate to process-tree kill.
+    let mut hang_spec = AcpPlaneSpec::custom(
+        PlaneId::new("acp_hang_test").unwrap(),
+        "Hung ACP",
+        "ignored",
+        Vec::new(),
+        "n/a",
+    );
+    hang_spec.fixed_executable = Some((exe, fake_entry_args()));
+    hang_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "acp_hang_ignore_cancel".into())];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(AcpPlane::new(hang_spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::new("acp_hang_test").unwrap(),
+        "set-acp-hang",
+    )
+    .expect("set hang plane");
+
+    let mut rx3 = runtime.subscribe();
+    let started = Instant::now();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-acp-hang", "hang");
+    let done3 = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut sent_cancel = false;
+            while let Ok(ev) = rx3.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-acp-hang"
+                                && d.text == "hanging"
+                                && !sent_cancel =>
+                        {
+                            sent_cancel = true;
+                            stop_cmd(&runtime, &ws_id, &session_id, "req-acp-hang");
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-acp-hang" =>
+                        {
+                            return d.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("acp hang escalation timed out")
+    });
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!done3.completed);
+    assert!(done3.error.is_none());
+}
+
+#[test]
+fn acp_auth_required_minus_32000_surfaces_agy_login_guidance() {
+    let (_tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut spec = AcpPlaneSpec::antigravity();
+    spec.fixed_executable = Some((exe, fake_entry_args()));
+    spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "acp_auth_err".into())];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(AcpPlane::new(spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::antigravity_acp(),
+        "set-agy-auth",
+    )
+    .expect("set agy auth plane");
+
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-acp-auth", "hello");
+    let done = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::AgentTurnDone(d) = &env.payload {
+                        if d.request_id.as_str() == "req-acp-auth" {
+                            return d.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("acp auth err timed out")
+    });
+    assert!(!done.completed);
+    let err = done.error.expect("expected auth error");
+    assert!(err.is_auth_error);
+    assert!(!err.retryable);
+    assert!(err.message.contains("agy acp --login"));
+}
+
+#[test]
+fn codex_app_server_round_trip_worktree_approval_and_interrupt() {
+    let (_tmp, runtime, ws_id, session_id, wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut spec = CodexAppServerSpec::codex();
+    spec.fixed_executable = Some(exe);
+    spec.base_args = fake_entry_args();
+    spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "codex_full".into())];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(CodexAppServerPlane::new(spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::codex_app_server(),
+        "set-codex-1",
+    )
+    .expect("set codex plane");
+
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-codex-1", "hi");
+    let (text, saw_tool, saw_result, approved_once, done1) =
+        skarn_runtime::async_rt::block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut text = String::new();
+                let mut saw_tool = false;
+                let mut saw_result = false;
+                let mut approved_once = false;
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        match &env.payload {
+                            FrontendEvent::ChatDelta(d)
+                                if d.request_id.as_str() == "req-codex-1" =>
+                            {
+                                text.push_str(&d.text);
+                            }
+                            FrontendEvent::ToolCallStarted(t)
+                                if t.request_id.as_str() == "req-codex-1"
+                                    && t.call_id == "cmd-1" =>
+                            {
+                                saw_tool = true;
+                            }
+                            FrontendEvent::ToolResult(r)
+                                if r.request_id.as_str() == "req-codex-1"
+                                    && r.call_id == "cmd-1" =>
+                            {
+                                saw_result = true;
+                            }
+                            FrontendEvent::ApprovalNeeded(a)
+                                if a.request_id.as_str() == "req-codex-1" && !approved_once =>
+                            {
+                                approved_once = true;
+                                approve_cmd(
+                                    &runtime,
+                                    &ws_id,
+                                    &session_id,
+                                    "req-codex-1",
+                                    &a.approval_id,
+                                    DecisionDto::Approve,
+                                );
+                            }
+                            FrontendEvent::AgentTurnDone(d)
+                                if d.request_id.as_str() == "req-codex-1" =>
+                            {
+                                return (text, saw_tool, saw_result, approved_once, d.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                panic!("channel closed");
+            })
+            .await
+            .expect("codex turn 1 timed out")
+        });
+    assert!(done1.completed);
+    assert!(done1.error.is_none());
+    assert!(saw_tool && saw_result && approved_once);
+    assert_eq!(done1.approved, 1);
+    assert_eq!(
+        text,
+        format!("codex-cwd={};codex-approved", wt_root.display())
+    );
+
+    // Turn 2: `turn/interrupt` cancel handshake.
+    let mut rx2 = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-codex-2", "cancel-me");
+    let done2 = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut sent_cancel = false;
+            while let Ok(ev) = rx2.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-codex-2"
+                                && d.text == "codex-turn2-waiting"
+                                && !sent_cancel =>
+                        {
+                            sent_cancel = true;
+                            stop_cmd(&runtime, &ws_id, &session_id, "req-codex-2");
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-codex-2" =>
+                        {
+                            return d.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("codex cancel timed out")
+    });
+    assert!(!done2.completed);
+    assert!(done2.error.is_none());
+    assert_eq!(done2.end_message, "Stopped by user");
+}
+
+struct UnavailableTestPlane;
+
+impl ExecutionPlane for UnavailableTestPlane {
+    fn descriptor(&self) -> PlaneDescriptor {
+        PlaneDescriptor {
+            id: PlaneId::new("test_unavailable").unwrap(),
+            kind: PlaneKind::CustomAcp,
+            display_name: "Test Unavailable".into(),
+            capabilities: PlaneCapabilities::default(),
+            available: false,
+        }
+    }
+
+    fn start_turn(
+        &self,
+        _engine: &Arc<SessionEngine>,
+        _request: PlaneTurnRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        panic!("unavailable plane must never start");
+    }
+
+    fn cancel_turn(
+        &self,
+        _engine: &SessionEngine,
+        _request: PlaneCancelRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        Ok(())
+    }
+
+    fn respond_approval(
+        &self,
+        _engine: &SessionEngine,
+        _request: PlaneApprovalRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        Ok(())
+    }
+}
+
+#[test]
+fn set_session_plane_persists_rejects_midstream_and_rejects_unavailable() {
+    let (tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    // Unavailable and unregistered planes are rejected without mutating state.
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(UnavailableTestPlane));
+    let unavail_err = set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::new("test_unavailable").unwrap(),
+        "set-unavail",
+    )
+    .expect_err("unavailable plane must be rejected");
+    assert_eq!(unavail_err.code, "execution_plane_unavailable");
+
+    let missing_err = set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::new("nonexistent_plane").unwrap(),
+        "set-missing",
+    )
+    .expect_err("unregistered plane must be rejected");
+    assert_eq!(missing_err.code, "execution_plane_unavailable");
+    assert_eq!(
+        runtime.session_plane(&session_id).id,
+        PlaneId::native_skarn()
+    );
+
+    // Register an available hanging fake plane and switch to it.
+    let mut hang_spec = ExternalCliSpec::claude_agent();
+    hang_spec.fixed_executable = Some(exe);
+    hang_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_hang".into())];
+    hang_spec.build_args = Arc::new(|_| fake_entry_args());
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(hang_spec)));
+
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-valid",
+    )
+    .expect("switch to available plane");
+
+    // Verify both live (`AgentsSnapshotDto`) and disk summary DTOs reflect persisted plane_id.
+    let live_snap = runtime.agents_snapshot();
+    let live = live_snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .expect("live session");
+    assert_eq!(live.plane_id, PlaneId::claude_agent_cli());
+    let snap = runtime.bootstrap();
+    let summary = snap
+        .agent_sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .expect("durable summary");
+    assert_eq!(summary.plane_id, PlaneId::claude_agent_cli());
+
+    // Start a streaming turn and verify SetSessionPlane refuses mid-stream switch.
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-busy-switch", "wait");
+    skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::ChatDelta(d) = &env.payload {
+                        if d.request_id.as_str() == "req-busy-switch" {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("waiting for streaming delta timed out");
+    });
+
+    let busy_err = set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::native_skarn(),
+        "set-during-stream",
+    )
+    .expect_err("mid-stream switch must be rejected");
+    assert_eq!(busy_err.code, "session_busy");
+    assert_eq!(
+        runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .unwrap()
+            .plane_id,
+        PlaneId::claude_agent_cli()
+    );
+
+    // Stop the turn and verify a fresh runtime reloads the persisted plane_id from disk.
+    stop_cmd(&runtime, &ws_id, &session_id, "req-busy-switch");
+    skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::AgentTurnDone(d) = &env.payload {
+                        if d.request_id.as_str() == "req-busy-switch" {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("stop wait timed out");
+    });
+
+    let repo_dir = tmp.path().join("repo");
+    let reloaded = SkarnRuntime::from_settings_path_without_keyring(
+        tmp.path().join("app-data").join("settings.json"),
+    );
+    let open_env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(WorkspaceId::new("no-workspace").unwrap()),
+        core_instance_id: Some(reloaded.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-reopen").unwrap(),
+        session_id: None,
+        payload: FrontendCommand::OpenFolderAt {
+            root: repo_dir.to_string_lossy().into_owned(),
+        },
+    };
+    reloaded.dispatch_result(open_env).expect("reopen repo");
+    let reloaded_summary = reloaded
+        .bootstrap()
+        .agent_sessions
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .expect("reloaded summary");
+    assert_eq!(reloaded_summary.plane_id, PlaneId::claude_agent_cli());
+}
