@@ -35,6 +35,7 @@ pub const SKARN_RELEASE_MINISIGN_PUBKEY: &str = skarn_ai::updates::SKARN_RELEASE
 ///
 /// Remains `false` (log-only) while SignPath Foundation approval is pending;
 /// Minisign verification of `SHA256SUMS.txt.minisig` is mandatory regardless.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const REQUIRE_AUTHENTICODE: bool = false;
 
 /// Running build version from the workspace manifest.
@@ -90,7 +91,7 @@ fn current_linux_install_kind() -> LinuxInstallKind {
 
 /// Outcome of applying a Minisign-verified update package.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)]
 pub enum InstallOutcome {
     /// Installer was spawned (Windows); app should exit so it can complete and reopen.
     ExitToComplete,
