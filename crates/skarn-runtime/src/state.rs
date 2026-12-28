@@ -2671,6 +2671,8 @@ pub struct SkarnRuntime {
     host_services: Arc<std::sync::RwLock<Arc<dyn HostPlatformServices>>>,
     /// Process-authoritative agent preferences shared across surfaces.
     agent_preferences: Arc<AgentPreferencesState>,
+    /// Non-blocking startup version checker & explicit CLI updater for external planes.
+    plane_updater: Arc<crate::plane_updater::PlaneUpdater>,
 }
 
 /// How [`SkarnRuntime::launch_workflow`] should open the durable run.
@@ -3057,6 +3059,7 @@ impl SkarnRuntime {
             persist_settings,
             host_services: Arc::new(std::sync::RwLock::new(Arc::new(NoopHostPlatformServices))),
             agent_preferences: Arc::new(AgentPreferencesState::default()),
+            plane_updater: Arc::new(crate::plane_updater::PlaneUpdater::new()),
         }
     }
 
@@ -4125,6 +4128,17 @@ impl SkarnRuntime {
     ) -> skarn_protocol::PlaneUsageSnapshotDto {
         self.sessions.plane_usage(plane_id)
     }
+    /// Access the external plane CLI updater (used by offline tests to inject fake CLIs/URLs).
+    pub fn plane_updater(&self) -> Arc<crate::plane_updater::PlaneUpdater> {
+        Arc::clone(&self.plane_updater)
+    }
+    /// Return the current cached external plane CLI version/update status map.
+    pub fn plane_updates_map(
+        &self,
+    ) -> std::collections::BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>
+    {
+        self.plane_updater.snapshot()
+    }
     /// Resolve a plane descriptor by id, falling back to `NativeSkarn` when unavailable.
     pub fn resolve_plane(
         &self,
@@ -5037,6 +5051,7 @@ impl SkarnRuntime {
             last_active_surface: self.last_active_surface(),
             keep_running_in_tray: self.keep_running_in_tray(),
             plane_usage: self.plane_usage_map(),
+            plane_updates: self.plane_updates_map(),
         }
     }
     pub fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -5363,6 +5378,19 @@ impl SkarnRuntime {
                     &plane_id,
                     true,
                     self.workspace_root_path(),
+                )?;
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::CheckPlaneUpdates => {
+                self.plane_updater
+                    .check_all_updates(self.event_log(), self.trust.effective_local_only());
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::UpdatePlaneCli { plane_id } => {
+                self.plane_updater.start_plane_update(
+                    &self.sessions,
+                    self.event_log(),
+                    &plane_id,
                 )?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }

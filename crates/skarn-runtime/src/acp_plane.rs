@@ -204,6 +204,9 @@ impl AcpSessionConn {
                     .await;
         }
         drop(self.stdin);
+        // Give the peer a brief grace window to process `session/close` / EOF
+        // and exit cleanly before forcing process-tree teardown.
+        let _ = tokio::time::timeout(SESSION_CLOSE_GRACE, self.child.wait()).await;
         self.child.terminate_tree().await;
         let _ = finish_stderr_drain(self.stderr_task, &self.stderr_ring).await;
     }
@@ -792,6 +795,24 @@ impl ExecutionPlane for AcpPlane {
                 crate::async_rt::block_on(conn.close_gracefully());
             }
         }
+    }
+
+    fn close_all_sessions(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let conns: Vec<AcpSessionConn> = {
+            let mut guard = self
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        Box::pin(async move {
+            for conn in conns {
+                conn.close_gracefully().await;
+            }
+        })
     }
 
     fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {

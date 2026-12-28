@@ -488,6 +488,87 @@ fn run_fake_subprocess(mode: &str) {
                 "params": { "turn": { "id": "turn-2", "status": "interrupted" } }
             }));
         }
+        "updater_fake_agy_acp" => {
+            let close_marker = std::env::var("SKARN_FAKE_CLOSE_MARKER").ok();
+            let mut initialized = false;
+            let mut session_open = false;
+            while let Some(frame) = read_json_stdin_line() {
+                let id = frame.get("id").cloned();
+                let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        initialized = true;
+                        if let Some(id) = id {
+                            write_json_stdout(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {}
+                                }
+                            }));
+                        }
+                    }
+                    "session/new" => {
+                        assert!(initialized);
+                        session_open = true;
+                        if let Some(id) = id {
+                            write_json_stdout(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "acp-upd-sess-1" }
+                            }));
+                        }
+                    }
+                    "session/prompt" => {
+                        assert!(session_open);
+                        write_json_stdout(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-upd-sess-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "idle-ready" }
+                                }
+                            }
+                        }));
+                        if let Some(id) = id {
+                            write_json_stdout(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }));
+                        }
+                    }
+                    "session/close" => {
+                        if let Some(ref marker) = close_marker {
+                            let _ = std::fs::write(marker, "closed");
+                        }
+                        if let Some(id) = id {
+                            write_json_stdout(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            }));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref marker) = close_marker {
+                if !Path::new(marker).exists() {
+                    let _ = std::fs::write(marker, "eof");
+                }
+            }
+        }
+        "updater_fake_claude_hang" => {
+            if let Ok(marker) = std::env::var("SKARN_FAKE_UPDATE_MARKER") {
+                let _ = std::fs::write(marker, "started");
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
         other => panic!("unknown fake plane mode: {other}"),
     }
 }
@@ -2169,4 +2250,431 @@ fn write_fake_agy_usage_shim(dir: &Path, count_file: &Path) -> PathBuf {
         std::fs::set_permissions(&shim, perms).unwrap();
         shim
     }
+}
+
+fn write_fake_updater_agy_shim(
+    dir: &Path,
+    version_file: &Path,
+    close_marker: &Path,
+    update_marker: &Path,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("fake-agy-upd.cmd");
+        let body = format!(
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" (\r\n\
+               set /p VER=<\"{ver}\"\r\n\
+               call echo v%%VER%%\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"%~1\"==\"update\" (\r\n\
+               if not exist \"{close}\" (\r\n\
+                 echo idle subprocess was not closed before update 1>&2\r\n\
+                 exit /b 9\r\n\
+               )\r\n\
+               >\"{ver}\" <nul set /p =1.6.4\r\n\
+               >\"{upd}\" echo updated\r\n\
+               echo Updated to v1.6.4\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             exit /b 2\r\n",
+            ver = version_file.display(),
+            close = close_marker.display(),
+            upd = update_marker.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-agy-upd.cmd");
+        shim
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("fake-agy-upd");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               VER=$(cat \"{ver}\")\n\
+               printf 'v%s\\n' \"$VER\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ]; then\n\
+               if [ ! -f \"{close}\" ]; then\n\
+                 echo 'idle subprocess was not closed before update' >&2\n\
+                 exit 9\n\
+               fi\n\
+               printf '1.6.4' > \"{ver}\"\n\
+               printf 'updated' > \"{upd}\"\n\
+               echo 'Updated to v1.6.4'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            ver = version_file.display(),
+            close = close_marker.display(),
+            upd = update_marker.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-agy-upd");
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+        shim
+    }
+}
+
+fn write_fake_claude_version_only_shim(dir: &Path, forbidden_update_marker: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("fake-claude-ver.cmd");
+        let body = format!(
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" (\r\n\
+               echo 2.1.358 ^(Claude Code^)\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             >\"{marker}\" echo forbidden\r\n\
+             exit /b 9\r\n",
+            marker = forbidden_update_marker.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-claude-ver.cmd");
+        shim
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("fake-claude-ver");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo '2.1.358 (Claude Code)'\n\
+               exit 0\n\
+             fi\n\
+             echo 'forbidden' > \"{marker}\"\n\
+             exit 9\n",
+            marker = forbidden_update_marker.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-claude-ver");
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+        shim
+    }
+}
+
+#[test]
+fn plane_updater_e2e_checks_closes_idle_subprocess_updates_and_reprobes() {
+    let (tmp, runtime, ws_id, sid, _repo_dir) = setup_worktree_runtime();
+    let version_file = tmp.path().join("agy.version");
+    let close_marker = tmp.path().join("agy.closed");
+    let update_marker = tmp.path().join("agy.updated");
+    std::fs::write(&version_file, "1.6.3").expect("write initial version");
+
+    let fake_cli_shim =
+        write_fake_updater_agy_shim(tmp.path(), &version_file, &close_marker, &update_marker);
+
+    // Register a persistent fake ACP plane so an idle subprocess is open before updating.
+    let mut spec = AcpPlaneSpec::antigravity();
+    spec.fixed_executable = Some((std::env::current_exe().unwrap(), fake_entry_args()));
+    spec.fixed_env = vec![
+        (FAKE_MODE_ENV.to_owned(), "updater_fake_agy_acp".to_owned()),
+        (
+            "SKARN_FAKE_CLOSE_MARKER".to_owned(),
+            close_marker.to_string_lossy().into_owned(),
+        ),
+    ];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(AcpPlane::new(spec)));
+
+    let mut rx = runtime.subscribe();
+    let set_plane = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-upd-set-agy").unwrap(),
+        session_id: Some(sid.clone()),
+        payload: FrontendCommand::SetSessionPlane {
+            session_id: sid.clone(),
+            plane_id: PlaneId::antigravity_acp(),
+        },
+    };
+    runtime.dispatch_result(set_plane).expect("set plane");
+
+    // Complete one turn so the persistent ACP subprocess stays open & idle.
+    let send = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-upd-warm-agy").unwrap(),
+        session_id: Some(sid.clone()),
+        payload: FrontendCommand::SendAgent {
+            request_id: RequestId::new("req-upd-warm-agy").unwrap(),
+            request: AgentRequestDto {
+                session_id: sid.clone(),
+                prompt: "warm up".into(),
+                model_id: None,
+                mode: AgentModeDto::AskBeforeChanges,
+                reasoning_effort: None,
+                system_instructions: None,
+                temperature: None,
+                editor_context: None,
+                attachments: Vec::new(),
+                context_mentions: Vec::new(),
+            },
+        },
+    };
+    runtime.dispatch_result(send).expect("send warm-up turn");
+
+    skarn_runtime::async_rt::block_on(async {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/repos/google-antigravity/antigravity-cli/releases/latest",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "tag_name": "v1.6.4",
+                "html_url": "https://example.invalid/release"
+            })))
+            .mount(&server)
+            .await;
+
+        // Wait for the warm-up turn to finish so the ACP subprocess is idle.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if matches!(env.payload, FrontendEvent::AgentTurnDone(_)) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("warm-up turn timed out");
+        assert!(
+            !close_marker.exists(),
+            "ACP subprocess should still be idle before update"
+        );
+
+        let mut cfg = skarn_runtime::PlaneUpdaterConfig {
+            only_overridden_planes: true,
+            allow_loopback_http: true,
+            ..Default::default()
+        };
+        cfg.overrides.insert(
+            PlaneId::antigravity_acp(),
+            skarn_runtime::PlaneCliOverride {
+                executable: Some(fake_cli_shim),
+                metadata_url: Some(format!(
+                    "{}/repos/google-antigravity/antigravity-cli/releases/latest",
+                    server.uri()
+                )),
+                ..Default::default()
+            },
+        );
+        runtime.plane_updater().set_config(cfg);
+
+        // 1. Trigger version check -> detects 1.6.3 < 1.6.4 (UpdateAvailable), zero toasts.
+        runtime
+            .dispatch_result(RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                workspace_id: Some(ws_id.clone()),
+                core_instance_id: Some(runtime.event_log().core_instance_id()),
+                request_id: RequestId::new("cmd-check-updates").unwrap(),
+                session_id: None,
+                payload: FrontendCommand::CheckPlaneUpdates,
+            })
+            .expect("check updates");
+
+        let saw_available = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    assert!(
+                        !matches!(env.payload, FrontendEvent::Toast(_)),
+                        "version check must not emit startup/background toasts"
+                    );
+                    if let FrontendEvent::PlaneUpdatesChanged { updates } = &env.payload {
+                        if let Some(info) = updates.get(&PlaneId::antigravity_acp()) {
+                            if info.state == skarn_protocol::PlaneUpdateState::UpdateAvailable {
+                                assert_eq!(info.installed_version.as_deref(), Some("1.6.3"));
+                                assert_eq!(info.latest_version.as_deref(), Some("1.6.4"));
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("check update event timed out");
+        assert!(saw_available);
+        assert!(!update_marker.exists(), "check must never run update");
+
+        // 2. Click Update -> closes idle subprocess FIRST, runs fake update, re-probes -> UpToDate (1.6.4).
+        runtime
+            .dispatch_result(RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                workspace_id: Some(ws_id.clone()),
+                core_instance_id: Some(runtime.event_log().core_instance_id()),
+                request_id: RequestId::new("cmd-run-agy-update").unwrap(),
+                session_id: None,
+                payload: FrontendCommand::UpdatePlaneCli {
+                    plane_id: PlaneId::antigravity_acp(),
+                },
+            })
+            .expect("start update");
+
+        let saw_up_to_date = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUpdatesChanged { updates } = &env.payload {
+                        if let Some(info) = updates.get(&PlaneId::antigravity_acp()) {
+                            if info.state == skarn_protocol::PlaneUpdateState::UpToDate {
+                                assert_eq!(info.installed_version.as_deref(), Some("1.6.4"));
+                                return true;
+                            }
+                            if info.state == skarn_protocol::PlaneUpdateState::Failed {
+                                panic!("unexpected update failure: {:?}", info.message);
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("update completion event timed out");
+        assert!(saw_up_to_date);
+        assert!(close_marker.exists(), "idle ACP subprocess must be closed");
+        assert!(update_marker.exists(), "fake update must have executed");
+    });
+}
+
+#[test]
+fn plane_updater_e2e_terminates_hung_claude_update_on_timeout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let runtime =
+        SkarnRuntime::from_settings_path_without_keyring(tmp.path().join("settings.json"));
+    let forbidden_marker = tmp.path().join("claude-forbidden.marker");
+    let hang_marker = tmp.path().join("claude-hang.started");
+    let fake_claude_ver = write_fake_claude_version_only_shim(tmp.path(), &forbidden_marker);
+    let mut rx = runtime.subscribe();
+
+    skarn_runtime::async_rt::block_on(async {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/claude/latest"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("2.1.359\n"))
+            .mount(&server)
+            .await;
+
+        let mut cfg = skarn_runtime::PlaneUpdaterConfig {
+            only_overridden_planes: true,
+            allow_loopback_http: true,
+            update_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        cfg.overrides.insert(
+            PlaneId::claude_agent_cli(),
+            skarn_runtime::PlaneCliOverride {
+                executable: Some(fake_claude_ver),
+                update_program: Some(std::env::current_exe().unwrap()),
+                update_args: Some(fake_entry_args()),
+                extra_env: vec![
+                    (
+                        FAKE_MODE_ENV.to_owned(),
+                        "updater_fake_claude_hang".to_owned(),
+                    ),
+                    (
+                        "SKARN_FAKE_UPDATE_MARKER".to_owned(),
+                        hang_marker.to_string_lossy().into_owned(),
+                    ),
+                ],
+                metadata_url: Some(format!("{}/claude/latest", server.uri())),
+                ..Default::default()
+            },
+        );
+        runtime.plane_updater().set_config(cfg);
+
+        // Version check must ONLY call `--version`, never `update`.
+        runtime
+            .dispatch_result(RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                workspace_id: None,
+                core_instance_id: Some(runtime.event_log().core_instance_id()),
+                request_id: RequestId::new("cmd-claude-check").unwrap(),
+                session_id: None,
+                payload: FrontendCommand::CheckPlaneUpdates,
+            })
+            .expect("check claude updates");
+
+        let saw_available = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUpdatesChanged { updates } = &env.payload {
+                        if let Some(info) = updates.get(&PlaneId::claude_agent_cli()) {
+                            if info.state == skarn_protocol::PlaneUpdateState::UpdateAvailable {
+                                assert_eq!(info.installed_version.as_deref(), Some("2.1.358"));
+                                assert_eq!(info.latest_version.as_deref(), Some("2.1.359"));
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .expect("claude check timed out");
+        assert!(saw_available);
+        assert!(
+            !forbidden_marker.exists(),
+            "claude update must never run during version check"
+        );
+
+        let started = Instant::now();
+        runtime
+            .dispatch_result(RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                workspace_id: None,
+                core_instance_id: Some(runtime.event_log().core_instance_id()),
+                request_id: RequestId::new("cmd-claude-hang-upd").unwrap(),
+                session_id: None,
+                payload: FrontendCommand::UpdatePlaneCli {
+                    plane_id: PlaneId::claude_agent_cli(),
+                },
+            })
+            .expect("dispatch hung claude update");
+
+        let msg = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUpdatesChanged { updates } = &env.payload {
+                        if let Some(info) = updates.get(&PlaneId::claude_agent_cli()) {
+                            if info.state == skarn_protocol::PlaneUpdateState::Failed {
+                                return info.message.clone().unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+            }
+            panic!("did not observe Failed state on hung claude update");
+        })
+        .await
+        .expect("timeout event took too long");
+
+        assert!(
+            hang_marker.exists(),
+            "hung update process should have started"
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(
+            msg.contains("Claude Agent"),
+            "must preserve Claude Agent branding: {msg}"
+        );
+        assert!(
+            !msg.contains("Claude Code"),
+            "must not leak Claude Code branding: {msg}"
+        );
+        assert!(msg.contains("timed out"), "expected timeout wording: {msg}");
+    });
 }

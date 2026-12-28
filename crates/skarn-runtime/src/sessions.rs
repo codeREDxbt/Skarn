@@ -2110,6 +2110,33 @@ impl SessionEngine {
             .refresh_usage(plane_id, log, force, workspace_root)
     }
 
+    /// Atomically ensure no session has an active turn on `plane_id` and claim
+    /// the exclusive CLI update slot on [`PlaneRegistry`].
+    pub(crate) fn try_claim_plane_update(
+        &self,
+        plane_id: &PlaneId,
+    ) -> Result<bool, ProtocolErrorDto> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session_busy_on_plane = inner
+            .sessions
+            .values()
+            .any(|s| s.plane_id == *plane_id && s.active_request.is_some())
+            || inner.active.values().any(|req| {
+                inner
+                    .sessions
+                    .get(req.session_id())
+                    .is_some_and(|s| s.plane_id == *plane_id)
+            });
+        if session_busy_on_plane {
+            return Err(ProtocolErrorDto::new(
+                "session_busy",
+                "A turn is currently running on this plane. Wait for it to finish before updating.",
+                true,
+            ));
+        }
+        self.planes.try_claim_plane_update(plane_id)
+    }
+
     /// Resolve the active execution plane for `session_id`, falling back to
     /// `NativeSkarn` if the session's saved plane is missing or unavailable.
     pub fn resolve_session_plane(
@@ -5335,7 +5362,7 @@ impl SessionEngine {
         let effective_workspace_root =
             self.effective_workspace_root_for_session(&payload.session_id);
         self.planes
-            .record_active_request(request_id.clone(), resolved_plane_id);
+            .try_record_active_request(request_id.clone(), resolved_plane_id)?;
         if let Err(err) = resolution.plane.start_turn(
             self,
             PlaneTurnRequest {
