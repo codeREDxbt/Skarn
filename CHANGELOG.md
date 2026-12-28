@@ -7,11 +7,12 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [0.2.0] - 2026-12-28
 
-Multi-plane coding-agent release covering PRs #27–#32 (`Skarn-Setup-0.2.0.exe`,
+Multi-plane coding-agent release covering PRs #27–#42 (`Skarn-Setup-0.2.0.exe`,
 `skarn-0.2.0-x86_64-linux.tar.gz`, and `skarn_0.2.0_amd64.deb`). Separate
-`Skarn — Agents` and `Skarn — Editor` windows are preserved, and auto-update
-checks remain disabled (`UPDATES_ENABLED = false`) pending SignPath Foundation
-code signing.
+`Skarn — Agents` and `Skarn — Editor` windows are preserved, and the in-app
+updater is enabled (`UPDATES_ENABLED = true`) with fail-closed Minisign Ed25519
+signature verification over `SHA256SUMS.txt.minisig` (Windows Authenticode
+remains log-only while SignPath Foundation approval is pending).
 
 ### Added
 
@@ -33,6 +34,26 @@ code signing.
 - **Composer Workspace HUD & Active Task Peak (`d7d500d`, #30)**: Added the
   Composer Workspace HUD plane/worktree switcher and Active Task Peak popover
   in `apps/skarn-gpui`, preserving `0 idle` draw at rest.
+- **Usage HUD (`2fe7c13`, #33)**: Added 5-hour and weekly remaining usage
+  windows for Codex, Claude Agent, and Antigravity in the Composer Workspace HUD
+  with a `<= 20%` progressive pill indicator.
+- **Cold-Start Launch Emblems (`6dba8df`, #34)**: Added `Launching` lifecycle
+  tracking and pure-GPUI per-agent `AgentLaunchEmblem` animations with
+  `reduce_motion` support and strict `0 idle` GPU telemetry.
+- **CLI Plane Updater (`9a9bb76`, #35 / #36)**: Added startup CLI version
+  checks and one-click in-app vendor CLI updaters (`agy`, `codex`, `claude`,
+  and verified `gemini`).
+- **Minisign Ed25519 Verified In-App Updater (`6b094c1`, #37)**: Enabled
+  (`UPDATES_ENABLED = true`) with fail-closed `SHA256SUMS.txt.minisig` +
+  `tag:`/`repo:` trusted-comment verification, live download progress,
+  Windows/Linux install handoff, and an isolated `sign-release` GitHub
+  Environment workflow.
+- **Branded Two-Panel Plane & Model Switcher (`a9ff3c8`, #38)**: Added a
+  zero-pill composer trigger, Level 1 (`Plane & Provider`) / Level 2 (`Models`
+  with `>10` quick search and inline `Thinking Effort`), 24 bundled official
+  64×64 PNG company logos (`@lobehub/icons-static-png`, light/dark monochrome
+  pairs, `THIRD_PARTY_NOTICES.md`), atomic plane+model switching, and
+  model/effort forwarding in `cli_plane`, `codex_plane`, and `acp_plane`.
 
 ### Fixed
 
@@ -49,6 +70,15 @@ code signing.
   `.selora/` workspace directories (with primary `.skarn/` shadowing and unit
   tests covering both paths). Added `/.skarn/` and `**/.skarn/workflow-runs/`
   to `.gitignore` alongside existing legacy ignores.
+- **Design System & Craft Overhaul (`48b49b5`, `157f0c7`, `bdb1490`, #40–#42)**:
+  Enforced WCAG 2.1 AA contrast across Basalt Dark, Alabaster Daylight, and
+  Cordierite Galaxy; unified `SPACE_*`, `TYPE_*` (`>= 10px`), `LH_*`, `ICON_*`,
+  `CONTROL_H_*`, and concentric `RADIUS_*` tokens; standardized `1.5px` icons
+  and `tabular_nums()` mono metrics; refined single-sided `grid_minor` seams,
+  collapsed double headers, unified matte popovers, nine-state controls, full
+  tooltips, narrow-width text-collapse protection (fixing the Linux
+  `"No project open"` wrap bug), background Git worktree creation, and
+  `0 idle` / `reduce_motion` hardening.
 
 ## [0.1.3] - 2026-12-27
 
