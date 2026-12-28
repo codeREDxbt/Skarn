@@ -4001,6 +4001,17 @@ impl RuntimeBridge {
                     }
                     needs_snapshot = true;
                 }
+                RuntimeEvent::PlaneLaunchStateChanged { envelope } => {
+                    self.projection.apply(envelope);
+                    if let FrontendEvent::PlaneLaunchStateChanged { launch_state, .. } =
+                        &envelope.payload
+                    {
+                        if launch_state.is_some() {
+                            turn_activity_seen = true;
+                        }
+                    }
+                    needs_snapshot = true;
+                }
                 RuntimeEvent::ApprovalRequested { envelope } => {
                     let already_resolved = matches!(
                         &envelope.payload,
@@ -4853,6 +4864,13 @@ impl RuntimeBridge {
         (self.work_mode as u8).hash(&mut h);
         std::mem::discriminant(&self.permission_mode).hash(&mut h);
         self.is_active_turn_running().hash(&mut h);
+        if let Some((_, launch)) = self.active_session_launch_state() {
+            1u8.hash(&mut h);
+            launch.plane_id.as_str().hash(&mut h);
+            launch.stage.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
         self.rich_composer_enabled.hash(&mut h);
         self.local_only.hash(&mut h);
         self.effective_model_id().hash(&mut h);
@@ -5229,6 +5247,20 @@ impl RuntimeBridge {
             return self.runtime.resolve_plane(&session.plane_id);
         }
         self.runtime.session_plane(session_id)
+    }
+
+    /// Return the active session's resolved plane descriptor and active cold-start
+    /// launch state, if currently launching.
+    pub fn active_session_launch_state(
+        &self,
+    ) -> Option<(
+        skarn_protocol::PlaneDescriptor,
+        skarn_protocol::PlaneLaunchStateDto,
+    )> {
+        let session = self.active_session()?;
+        let launch = session.launch_state.clone()?;
+        let plane = self.runtime.resolve_plane(&launch.plane_id);
+        Some((plane, launch))
     }
 
     /// Assign the active session's execution plane (rejects mid-stream
@@ -8196,6 +8228,7 @@ impl RuntimeBridge {
 
     fn session_is_turn_running(session: &AgentSessionLiveDto) -> bool {
         session.active_request_id.is_some()
+            || session.launch_state.is_some()
             || matches!(
                 session.state.as_ref().map(|st| st.state),
                 Some(AgentPhase::Thinking | AgentPhase::RunningTool)
@@ -9321,6 +9354,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         }
     }
 

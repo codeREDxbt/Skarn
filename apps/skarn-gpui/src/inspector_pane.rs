@@ -1479,6 +1479,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         }
     }
 

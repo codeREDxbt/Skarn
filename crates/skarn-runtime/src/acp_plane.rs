@@ -19,7 +19,7 @@
 //!   (or `agy auth login`) and retry.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,8 +27,9 @@ use serde_json::{json, Value};
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
     ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
-    PlaneId, PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ProtocolErrorDto, RequestId,
-    SessionId, ToolCallStartedDto, ToolResultDto, TurnId, UsageGroupDto, UsageWindowDto,
+    PlaneId, PlaneKind, PlaneLaunchStage, PlaneUsageSnapshotDto, PlaneUsageStatus,
+    ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto, TurnId,
+    UsageGroupDto, UsageWindowDto,
 };
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -41,7 +42,9 @@ use crate::cli_process::{
     run_bounded_cli_probe, sanitize_diagnostic_text, spawn_stderr_drain, write_json_line,
     BoundedLine, JsonRpcFrame, ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
-use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane::{
+    emit_launch_state, ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
+};
 use crate::plane_usage::{
     classify_window_name, format_credits_label, now_epoch_secs, parse_timestamp_epoch_secs,
     window_short_label, window_sort_rank, MAX_USAGE_PROBE_BYTES, USAGE_CACHE_TTL,
@@ -957,47 +960,89 @@ pub fn build_acp_permission_response(
     }
 }
 
+enum AcpConnResult {
+    Ready {
+        conn: Box<AcpSessionConn>,
+        was_cold: bool,
+    },
+    Cancelled,
+    Failed(ProtocolErrorDto),
+}
+
 async fn ensure_acp_conn(
-    spec: &AcpPlaneSpec,
-    executable: &Path,
-    base_args: &[String],
-    cwd: &Path,
+    ctx: &AcpTurnCtx,
     existing: Option<AcpSessionConn>,
     buf: &mut Vec<u8>,
-) -> Result<AcpSessionConn, ProtocolErrorDto> {
+    cancel_rx: &mut watch::Receiver<bool>,
+    launch_started_at_ms: u64,
+) -> AcpConnResult {
+    let spec = &ctx.spec;
+    let executable = &ctx.executable;
+    let base_args = &ctx.base_args;
+    let cwd = &ctx.cwd;
     let cwd_str = canonical_cwd_string(cwd);
     if let Some(mut conn) = existing {
         if conn.is_healthy_for(&cwd_str) {
-            return Ok(conn);
+            // Warm reuse of an alive subprocess + acp_session_id: emit ZERO launch stages.
+            return AcpConnResult::Ready {
+                conn: Box::new(conn),
+                was_cold: false,
+            };
         }
         conn.close_gracefully().await;
     }
+
+    if *cancel_rx.borrow() {
+        return AcpConnResult::Cancelled;
+    }
+
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::Spawning),
+        launch_started_at_ms,
+    );
 
     let env_refs: Vec<(&str, &str)> = spec
         .fixed_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let mut child = ManagedChild::spawn(
+    let mut child = match ManagedChild::spawn(
         executable,
         base_args,
         &canonical_cwd_path(cwd),
         &env_refs,
         true,
-    )
-    .map_err(|err| {
-        ProtocolErrorDto::new(
-            "acp_spawn_failed",
-            format!("Failed to launch {}: {err}", spec.display_name),
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            return AcpConnResult::Failed(ProtocolErrorDto::new(
+                "acp_spawn_failed",
+                format!("Failed to launch {}: {err}", spec.display_name),
+                false,
+            ));
+        }
+    };
+    let Some(stdin) = child.take_stdin() else {
+        child.terminate_tree().await;
+        return AcpConnResult::Failed(ProtocolErrorDto::new(
+            "acp_pipe_error",
+            "ACP stdin pipe unavailable.",
             false,
-        )
-    })?;
-    let stdin = child.take_stdin().ok_or_else(|| {
-        ProtocolErrorDto::new("acp_pipe_error", "ACP stdin pipe unavailable.", false)
-    })?;
-    let stdout = child.take_stdout().ok_or_else(|| {
-        ProtocolErrorDto::new("acp_pipe_error", "ACP stdout pipe unavailable.", false)
-    })?;
+        ));
+    };
+    let Some(stdout) = child.take_stdout() else {
+        drop(stdin);
+        child.terminate_tree().await;
+        return AcpConnResult::Failed(ProtocolErrorDto::new(
+            "acp_pipe_error",
+            "ACP stdout pipe unavailable.",
+            false,
+        ));
+    };
     let (stderr_ring, stderr_task) = match child.take_stderr() {
         Some(stderr) => spawn_stderr_drain(stderr),
         None => (StderrRing::new(), tokio::spawn(async {})),
@@ -1014,7 +1059,20 @@ async fn ensure_acp_conn(
         next_rpc_id: 1,
     };
 
+    if *cancel_rx.borrow() {
+        conn.close_gracefully().await;
+        return AcpConnResult::Cancelled;
+    }
+
     // 1. initialize (protocolVersion: 1, conservative clientCapabilities: {})
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::Initializing),
+        launch_started_at_ms,
+    );
     let init_id = conn.next_id();
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -1032,7 +1090,7 @@ async fn ensure_acp_conn(
     if let Err(err) = write_json_line(&mut conn.stdin, &init_req).await {
         let stderr = finish_stderr_drain(conn.stderr_task, &conn.stderr_ring).await;
         conn.child.terminate_tree().await;
-        return Err(ProtocolErrorDto::new(
+        return AcpConnResult::Failed(ProtocolErrorDto::new(
             "acp_init_failed",
             format!("Failed sending ACP initialize: {err} {stderr}")
                 .trim()
@@ -1040,12 +1098,32 @@ async fn ensure_acp_conn(
             false,
         ));
     }
-    if let Err(err) = wait_acp_response(&mut conn, spec, init_id, buf).await {
+    match wait_acp_response(&mut conn, spec, init_id, buf, Some(cancel_rx)).await {
+        Ok(_) => {}
+        Err(err) if err.code == "acp_cancelled" => {
+            conn.close_gracefully().await;
+            return AcpConnResult::Cancelled;
+        }
+        Err(err) => {
+            conn.close_gracefully().await;
+            return AcpConnResult::Failed(err);
+        }
+    }
+
+    if *cancel_rx.borrow() {
         conn.close_gracefully().await;
-        return Err(err);
+        return AcpConnResult::Cancelled;
     }
 
     // 2. session/new with canonical cwd (no `\\?\` prefix) and empty mcpServers.
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::OpeningSession),
+        launch_started_at_ms,
+    );
     let session_req_id = conn.next_id();
     let session_req = json!({
         "jsonrpc": "2.0",
@@ -1058,19 +1136,24 @@ async fn ensure_acp_conn(
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &session_req).await {
         conn.close_gracefully().await;
-        return Err(ProtocolErrorDto::new(
+        return AcpConnResult::Failed(ProtocolErrorDto::new(
             "acp_session_failed",
             format!("Failed sending ACP session/new: {err}"),
             false,
         ));
     }
-    let session_result = match wait_acp_response(&mut conn, spec, session_req_id, buf).await {
-        Ok(val) => val,
-        Err(err) => {
-            conn.close_gracefully().await;
-            return Err(err);
-        }
-    };
+    let session_result =
+        match wait_acp_response(&mut conn, spec, session_req_id, buf, Some(cancel_rx)).await {
+            Ok(val) => val,
+            Err(err) if err.code == "acp_cancelled" => {
+                conn.close_gracefully().await;
+                return AcpConnResult::Cancelled;
+            }
+            Err(err) => {
+                conn.close_gracefully().await;
+                return AcpConnResult::Failed(err);
+            }
+        };
     let Some(acp_session_id) = session_result
         .get("sessionId")
         .and_then(Value::as_str)
@@ -1078,14 +1161,17 @@ async fn ensure_acp_conn(
         .map(str::to_owned)
     else {
         conn.close_gracefully().await;
-        return Err(ProtocolErrorDto::new(
+        return AcpConnResult::Failed(ProtocolErrorDto::new(
             "acp_session_failed",
             "ACP session/new response did not include a sessionId.",
             false,
         ));
     };
     conn.acp_session_id = acp_session_id;
-    Ok(conn)
+    AcpConnResult::Ready {
+        conn: Box::new(conn),
+        was_cold: true,
+    }
 }
 
 async fn wait_acp_response(
@@ -1093,9 +1179,26 @@ async fn wait_acp_response(
     spec: &AcpPlaneSpec,
     expected_id: u64,
     buf: &mut Vec<u8>,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<Value, ProtocolErrorDto> {
     loop {
-        match read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await {
+        let line_res = if let Some(rx) = cancel_rx.as_deref_mut() {
+            if *rx.borrow() {
+                return Err(ProtocolErrorDto::new("acp_cancelled", "Cancelled", false));
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_ok() && *rx.borrow() {
+                        return Err(ProtocolErrorDto::new("acp_cancelled", "Cancelled", false));
+                    }
+                    continue;
+                }
+                res = read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES) => res,
+            }
+        } else {
+            read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await
+        };
+        match line_res {
             Ok(BoundedLine::Eof) => {
                 let stderr = conn.stderr_ring.snapshot_sanitized();
                 if looks_like_auth_error(&stderr) {
@@ -1149,34 +1252,71 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
     let mut approved: u32 = 0;
     let mut denied: u32 = 0;
     let mut buf = Vec::new();
+    let launch_started_at_ms = skarn_ai::now_millis();
+    let existing_conn = ctx.existing_conn.take();
+    let mut cancel_rx = ctx.cancel_rx.clone();
 
-    ctx.log.record_session(
-        FrontendEvent::AgentStateChanged(AgentStateDto {
-            request_id: ctx.request_id.clone(),
-            session_id: ctx.session_id.clone(),
-            turn_id: ctx.turn_id.clone(),
-            state: AgentPhase::Thinking,
-            tool_name: None,
-        }),
-        Some(ctx.request_id.clone()),
-        ctx.session_id.clone(),
-    );
-
-    let mut conn = match ensure_acp_conn(
-        &ctx.spec,
-        &ctx.executable,
-        &ctx.base_args,
-        &ctx.cwd,
-        ctx.existing_conn,
+    let (mut conn, was_cold) = match ensure_acp_conn(
+        &ctx,
+        existing_conn,
         &mut buf,
+        &mut cancel_rx,
+        launch_started_at_ms,
     )
     .await
     {
-        Ok(conn) => conn,
-        Err(err) => {
+        AcpConnResult::Ready { conn, was_cold } => (*conn, was_cold),
+        AcpConnResult::Cancelled => {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
+            return (
+                AcpTurnOutcome {
+                    assistant_message: None,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: false,
+                    end_message: "Stopped by user".to_owned(),
+                    error: None,
+                },
+                None,
+            );
+        }
+        AcpConnResult::Failed(err) => {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
             return (error_outcome(message_id, streamed_text, 0, 0, 0, err), None);
         }
     };
+    ctx.cancel_rx = cancel_rx;
+
+    // Warm follow-up turns skip straight to `Thinking` without emitting any launch stage.
+    // Cold starts remain in `OpeningSession` until the first chunk/thought/tool/permission/error/done.
+    if !was_cold {
+        ctx.log.record_session(
+            FrontendEvent::AgentStateChanged(AgentStateDto {
+                request_id: ctx.request_id.clone(),
+                session_id: ctx.session_id.clone(),
+                turn_id: ctx.turn_id.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            Some(ctx.request_id.clone()),
+            ctx.session_id.clone(),
+        );
+    }
 
     // Send strictly the raw user prompt text block (zero system-prompt override,
     // zero synthetic tool definitions, zero replayed cross-model transcripts).
@@ -1192,6 +1332,16 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &prompt_req).await {
         conn.close_gracefully().await;
+        if was_cold {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
+        }
         return (
             error_outcome(
                 message_id,

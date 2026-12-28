@@ -355,6 +355,19 @@ fn run_fake_subprocess(mode: &str) {
             }));
             std::thread::sleep(Duration::from_secs(30));
         }
+        "acp_launch_hang_init" | "codex_launch_hang_init" => {
+            // Read initialize request and block forever so tests can verify mid-handshake Stop.
+            let _ = read_json_stdin_line();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "codex_init_err" => {
+            let init = read_json_stdin_line().expect("codex init");
+            write_json_stdout(&json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "error": { "code": -32000, "message": "Authentication required" }
+            }));
+        }
         "acp_auth_err" => {
             let init = read_json_stdin_line().expect("init");
             write_json_stdout(
@@ -1679,6 +1692,437 @@ fn agy_usage_probe_respects_ttl_cache_and_explicit_refresh_bypass_and_claude_per
         runtime.plane_usage(&PlaneId::gemini_cli_acp()).status,
         skarn_protocol::PlaneUsageStatus::Unsupported
     );
+}
+
+#[test]
+fn cold_vs_warm_launch_stages_mid_handshake_cancel_and_init_error() {
+    use skarn_protocol::PlaneLaunchStage;
+
+    // 1. Fake `codex app-server`: Turn 1 emits Spawning -> Initializing -> OpeningSession and
+    //    clears on first event; Turn 2 on the same alive subprocess emits ZERO launch stages.
+    {
+        let (_dir, runtime, ws_id, sid, _wt_root) = setup_worktree_runtime();
+        let mut spec = CodexAppServerSpec::codex();
+        spec.fixed_executable = Some(std::env::current_exe().unwrap());
+        spec.base_args = fake_entry_args();
+        spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "codex_full".into())];
+        runtime
+            .sessions()
+            .planes()
+            .register(Arc::new(CodexAppServerPlane::new(spec)));
+        set_plane_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            PlaneId::codex_app_server(),
+            "set-codex-launch",
+        )
+        .expect("set codex plane");
+
+        let mut rx = runtime.subscribe();
+        send_agent_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            "req-codex-launch-1",
+            "run-codex-turn-1",
+        );
+        let turn1_stages = skarn_runtime::async_rt::block_on(async {
+            let mut stages = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged {
+                                launch_state: Some(s),
+                                ..
+                            } => stages.push(s.stage),
+                            FrontendEvent::ApprovalNeeded(a) => {
+                                approve_cmd(
+                                    &runtime,
+                                    &ws_id,
+                                    &sid,
+                                    "req-codex-launch-1",
+                                    &a.approval_id,
+                                    DecisionDto::Approve,
+                                );
+                            }
+                            FrontendEvent::AgentTurnDone(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("codex turn 1 timed out");
+            stages
+        });
+        assert_eq!(
+            turn1_stages,
+            vec![
+                PlaneLaunchStage::Spawning,
+                PlaneLaunchStage::Initializing,
+                PlaneLaunchStage::OpeningSession,
+            ]
+        );
+        assert!(runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap()
+            .launch_state
+            .is_none());
+
+        // Turn 2 on the same alive subprocess: ZERO launch stages emitted (warm turn).
+        let mut rx2 = runtime.subscribe();
+        send_agent_cmd(&runtime, &ws_id, &sid, "req-codex-launch-2", "cancel-me");
+        let turn2_stages = skarn_runtime::async_rt::block_on(async {
+            let mut stages = Vec::new();
+            let mut sent_cancel = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(ev) = rx2.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged {
+                                launch_state: Some(s),
+                                ..
+                            } => stages.push(s.stage),
+                            FrontendEvent::ChatDelta(d)
+                                if d.request_id.as_str() == "req-codex-launch-2"
+                                    && !sent_cancel =>
+                            {
+                                sent_cancel = true;
+                                stop_cmd(&runtime, &ws_id, &sid, "req-codex-launch-2");
+                            }
+                            FrontendEvent::AgentTurnDone(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("codex turn 2 timed out");
+            stages
+        });
+        assert!(
+            turn2_stages.is_empty(),
+            "warm Codex turn must emit zero launch stages, got {turn2_stages:?}"
+        );
+    }
+
+    // 2. Fake `agy acp`: Turn 1 cold stages -> Turn 2 warm (zero launch stages).
+    {
+        let (_dir, runtime, ws_id, sid, _wt_root) = setup_worktree_runtime();
+        let mut spec = AcpPlaneSpec::antigravity();
+        spec.fixed_executable = Some((std::env::current_exe().unwrap(), fake_entry_args()));
+        spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "acp_full".into())];
+        runtime
+            .sessions()
+            .planes()
+            .register(Arc::new(AcpPlane::new(spec)));
+        set_plane_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            PlaneId::antigravity_acp(),
+            "set-acp-launch",
+        )
+        .expect("set acp plane");
+
+        let mut rx = runtime.subscribe();
+        send_agent_cmd(&runtime, &ws_id, &sid, "req-acp-launch-1", "run-acp-turn-1");
+        let turn1_stages = skarn_runtime::async_rt::block_on(async {
+            let mut stages = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged {
+                                launch_state: Some(s),
+                                ..
+                            } => stages.push(s.stage),
+                            FrontendEvent::ApprovalNeeded(a) => {
+                                approve_cmd(
+                                    &runtime,
+                                    &ws_id,
+                                    &sid,
+                                    "req-acp-launch-1",
+                                    &a.approval_id,
+                                    DecisionDto::Approve,
+                                );
+                            }
+                            FrontendEvent::AgentTurnDone(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("acp turn 1 timed out");
+            stages
+        });
+        assert_eq!(
+            turn1_stages,
+            vec![
+                PlaneLaunchStage::Spawning,
+                PlaneLaunchStage::Initializing,
+                PlaneLaunchStage::OpeningSession,
+            ]
+        );
+        assert!(runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap()
+            .launch_state
+            .is_none());
+
+        let mut rx2 = runtime.subscribe();
+        send_agent_cmd(&runtime, &ws_id, &sid, "req-acp-launch-2", "run-acp-turn-2");
+        let turn2_stages = skarn_runtime::async_rt::block_on(async {
+            let mut stages = Vec::new();
+            let mut sent_cancel = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(ev) = rx2.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged {
+                                launch_state: Some(s),
+                                ..
+                            } => stages.push(s.stage),
+                            FrontendEvent::ChatDelta(d)
+                                if d.request_id.as_str() == "req-acp-launch-2"
+                                    && d.text == "turn2-waiting"
+                                    && !sent_cancel =>
+                            {
+                                sent_cancel = true;
+                                stop_cmd(&runtime, &ws_id, &sid, "req-acp-launch-2");
+                            }
+                            FrontendEvent::AgentTurnDone(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("acp turn 2 timed out");
+            stages
+        });
+        assert!(
+            turn2_stages.is_empty(),
+            "warm ACP turn must emit zero launch stages, got {turn2_stages:?}"
+        );
+    }
+
+    // 3. Cancel mid-handshake (`initialize` hangs): kills child cleanly and clears launch_state.
+    for is_codex in [true, false] {
+        let (_dir, runtime, ws_id, sid, _wt_root) = setup_worktree_runtime();
+        let pid = if is_codex {
+            let mut spec = CodexAppServerSpec::codex();
+            spec.fixed_executable = Some(std::env::current_exe().unwrap());
+            spec.base_args = fake_entry_args();
+            spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "codex_launch_hang_init".into())];
+            runtime
+                .sessions()
+                .planes()
+                .register(Arc::new(CodexAppServerPlane::new(spec)));
+            PlaneId::codex_app_server()
+        } else {
+            let mut spec = AcpPlaneSpec::antigravity();
+            spec.fixed_executable = Some((std::env::current_exe().unwrap(), fake_entry_args()));
+            spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "acp_launch_hang_init".into())];
+            runtime
+                .sessions()
+                .planes()
+                .register(Arc::new(AcpPlane::new(spec)));
+            PlaneId::antigravity_acp()
+        };
+        set_plane_cmd(&runtime, &ws_id, &sid, pid, "set-cancel-init-launch")
+            .expect("set cancel plane");
+
+        let mut rx = runtime.subscribe();
+        let req_id = if is_codex {
+            "req-codex-cancel-init"
+        } else {
+            "req-acp-cancel-init"
+        };
+        send_agent_cmd(&runtime, &ws_id, &sid, req_id, "hang-me");
+
+        let done = skarn_runtime::async_rt::block_on(async {
+            let mut sent_stop = false;
+            let mut done_ev = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged {
+                                launch_state: Some(s),
+                                ..
+                            } if s.stage == PlaneLaunchStage::Initializing && !sent_stop => {
+                                sent_stop = true;
+                                stop_cmd(&runtime, &ws_id, &sid, req_id);
+                            }
+                            FrontendEvent::AgentTurnDone(d) => {
+                                done_ev = Some(d.clone());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("mid-handshake cancel must terminate quickly");
+            done_ev.expect("AgentTurnDone")
+        });
+        assert!(!done.completed);
+        assert!(runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap()
+            .launch_state
+            .is_none());
+    }
+
+    // 4. Error during `initialize` clears `launch_state` atomically (never stranded).
+    {
+        let (_dir, runtime, ws_id, sid, _wt_root) = setup_worktree_runtime();
+        let mut spec = CodexAppServerSpec::codex();
+        spec.fixed_executable = Some(std::env::current_exe().unwrap());
+        spec.base_args = fake_entry_args();
+        spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "codex_init_err".into())];
+        runtime
+            .sessions()
+            .planes()
+            .register(Arc::new(CodexAppServerPlane::new(spec)));
+        set_plane_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            PlaneId::codex_app_server(),
+            "set-codex-launch",
+        )
+        .expect("set codex plane");
+
+        let mut rx = runtime.subscribe();
+        send_agent_cmd(&runtime, &ws_id, &sid, "req-codex-init-err", "fail-init");
+        let done = skarn_runtime::async_rt::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        if let FrontendEvent::AgentTurnDone(d) = &env.payload {
+                            return d.clone();
+                        }
+                    }
+                }
+                panic!("channel closed");
+            })
+            .await
+            .expect("codex init err timed out")
+        });
+        assert!(!done.completed);
+        assert!(done.error.is_some());
+        assert!(runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap()
+            .launch_state
+            .is_none());
+    }
+
+    // 5. ExternalCliPlane (Claude Agent) emits `Spawning` and clears on first `stream-json` frame.
+    {
+        let (_dir, runtime, ws_id, sid, _wt_root) = setup_worktree_runtime();
+        let mut spec = ExternalCliSpec::claude_agent();
+        spec.fixed_executable = Some(std::env::current_exe().unwrap());
+        spec.build_args = Arc::new(|_| fake_entry_args());
+        spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_ok".into())];
+        runtime
+            .sessions()
+            .planes()
+            .register(Arc::new(ExternalCliPlane::new(spec)));
+        set_plane_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            PlaneId::claude_agent_cli(),
+            "set-claude-launch",
+        )
+        .expect("set claude plane");
+
+        let mut rx = runtime.subscribe();
+        send_agent_cmd(
+            &runtime,
+            &ws_id,
+            &sid,
+            "req-claude-launch",
+            "SKARN_STDIN_MARKER hi",
+        );
+        let (stages, saw_clear) = skarn_runtime::async_rt::block_on(async {
+            let mut stages = Vec::new();
+            let mut saw_clear = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Ok(ev) = rx.recv().await {
+                    if let Some(env) = ev.envelope() {
+                        if env.session_id.as_ref() != Some(&sid) {
+                            continue;
+                        }
+                        match &env.payload {
+                            FrontendEvent::PlaneLaunchStateChanged { launch_state, .. } => {
+                                if let Some(s) = launch_state {
+                                    stages.push(s.stage);
+                                } else {
+                                    saw_clear = true;
+                                }
+                            }
+                            FrontendEvent::AgentTurnDone(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("claude launch test timed out");
+            (stages, saw_clear)
+        });
+        assert_eq!(stages, vec![PlaneLaunchStage::Spawning]);
+        assert!(
+            saw_clear,
+            "Claude Agent launch state must clear on first frame"
+        );
+        assert!(runtime
+            .agents_snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .unwrap()
+            .launch_state
+            .is_none());
+    }
 }
 
 fn write_fake_agy_usage_shim(dir: &Path, count_file: &Path) -> PathBuf {

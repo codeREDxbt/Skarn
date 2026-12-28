@@ -4693,6 +4693,7 @@ impl SessionEngine {
                         .base_repo_root
                         .as_deref()
                         .map(skarn_fs::display_path),
+                    launch_state: None,
                 }
             })
             .collect()
@@ -5355,6 +5356,8 @@ impl SessionEngine {
     pub(crate) fn send_native_agent_turn(
         self: &Arc<Self>,
         request: PlaneTurnRequest,
+        is_cold_start: bool,
+        warm_sessions: Arc<Mutex<std::collections::BTreeSet<SessionId>>>,
     ) -> Result<(), ProtocolErrorDto> {
         let PlaneTurnRequest {
             log,
@@ -5751,6 +5754,16 @@ impl SessionEngine {
         }
 
         self.ensure_subagent_relay(Arc::clone(&log));
+        if is_cold_start {
+            crate::plane::emit_launch_state(
+                &log,
+                &payload.session_id,
+                &request_id,
+                &skarn_protocol::PlaneId::native_skarn(),
+                Some(skarn_protocol::PlaneLaunchStage::Connecting),
+                skarn_ai::now_millis(),
+            );
+        }
         crate::async_rt::spawn(agent_relay(AgentRelayCtx {
             log,
             engine: Arc::clone(self),
@@ -5762,6 +5775,8 @@ impl SessionEngine {
             events_rx,
             join,
             initial_conv_len,
+            is_cold_start,
+            warm_sessions,
         }));
         Ok(())
     }
@@ -7371,6 +7386,8 @@ struct AgentRelayCtx {
     events_rx: mpsc::UnboundedReceiver<skarn_ai::AgentEvent>,
     join: tokio::task::JoinHandle<skarn_ai::AgentTurnReport>,
     initial_conv_len: usize,
+    is_cold_start: bool,
+    warm_sessions: Arc<Mutex<std::collections::BTreeSet<SessionId>>>,
 }
 
 /// Extract completed `(assistant tool_calls, matching tool_results)` pairs from
@@ -7440,6 +7457,8 @@ async fn agent_relay(ctx: AgentRelayCtx) {
         mut events_rx,
         join,
         initial_conv_len,
+        is_cold_start,
+        warm_sessions,
     } = ctx;
 
     let mut current_message: Option<MessageId> = None;
@@ -7450,6 +7469,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
     let mut final_text = String::new();
     let mut delta_buffer = SubagentDeltaBuffer::default();
     let mut failure = None;
+    let mut waiting_cold_first_event = is_cold_start;
 
     while let Some(event) = events_rx.recv().await {
         if engine.fetch_api_key().is_err() {
@@ -7502,6 +7522,13 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 if state == AgentTurnState::Thinking {
                     current_message = Some(fresh_message_id());
                     delta_seq = 0;
+                    // On cold start, keep `Connecting` visible until the first stream chunk,
+                    // tool call, approval request, error, cancel, or turn completion arrives.
+                    if waiting_cold_first_event {
+                        continue;
+                    }
+                } else {
+                    waiting_cold_first_event = false;
                 }
                 let (phase, tool_name) = map_state(&state);
                 log.record_session(
@@ -7521,6 +7548,24 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 if delta.is_empty() {
                     continue;
                 }
+                if waiting_cold_first_event {
+                    waiting_cold_first_event = false;
+                    warm_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session_id.clone());
+                    log.record_session(
+                        FrontendEvent::AgentStateChanged(AgentStateDto {
+                            request_id: request_id.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: turn_id.clone(),
+                            state: AgentPhase::Thinking,
+                            tool_name: None,
+                        }),
+                        Some(request_id.clone()),
+                        session_id.clone(),
+                    );
+                }
                 final_text.push_str(&delta);
                 delta_seq += 1;
                 let message_id = current_message.get_or_insert_with(fresh_message_id).clone();
@@ -7538,6 +7583,13 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 );
             }
             skarn_ai::AgentEvent::ToolCallStarted(call) => {
+                if waiting_cold_first_event {
+                    waiting_cold_first_event = false;
+                    warm_sessions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session_id.clone());
+                }
                 match engine.record_tool_calls(&session_id, vec![call.clone()]) {
                     // The keyring is temporarily unreadable: the record is
                     // queued and retried, so the turn continues.
@@ -11627,6 +11679,8 @@ mod tests {
                     events_rx: rx,
                     join,
                     initial_conv_len: 0,
+                    is_cold_start: false,
+                    warm_sessions: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
                 })
                 .await;
             });
@@ -11694,6 +11748,8 @@ mod tests {
                 events_rx: rx,
                 join,
                 initial_conv_len: 0,
+                is_cold_start: false,
+                warm_sessions: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             })
             .await;
         });
@@ -11761,6 +11817,8 @@ mod tests {
                     events_rx: rx,
                     join,
                     initial_conv_len: 0,
+                    is_cold_start: false,
+                    warm_sessions: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
                 })
                 .await;
             });
@@ -17696,6 +17754,8 @@ mod tests {
                 events_rx: rx,
                 join,
                 initial_conv_len,
+                is_cold_start: false,
+                warm_sessions: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             })
             .await;
         });

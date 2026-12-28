@@ -3358,6 +3358,7 @@ impl ComposerView {
             diff_stats,
             todos,
             is_streaming,
+            launch_info,
             inspector_open,
             inspector_tab,
             available_planes,
@@ -3381,6 +3382,7 @@ impl ComposerView {
                 b.git_diff_stats,
                 todos,
                 b.is_active_turn_running(),
+                b.active_session_launch_state(),
                 b.inspector_open,
                 b.inspector_tab,
                 b.available_planes(),
@@ -3399,12 +3401,13 @@ impl ComposerView {
         let tasks_open = self.active_popover == Some(ActivePopover::Tasks);
         let tasks_inspector_open = inspector_open && inspector_tab == InspectorTab::Tasks;
         let has_todos = !todos.is_empty();
-        let show_task_peak = should_show_task_peak_pill(has_todos, is_streaming);
+        let is_launching = launch_info.is_some();
+        let show_task_peak = should_show_task_peak_pill(has_todos, is_streaming || is_launching);
         let todo_summary = summarize_todos(&todos);
         let animate_task_peak = should_animate_task_peak(
             has_todos,
             todo_summary.has_in_progress,
-            is_streaming,
+            is_streaming || is_launching,
             reduce_motion,
         );
         let anim_progress = self.popover_spring.value.clamp(0.0, 1.0);
@@ -3702,6 +3705,12 @@ impl ComposerView {
             .when(show_task_peak, |strip| {
                 let count_label = if tasks_inspector_open && has_todos {
                     format!("{}/{}", todo_summary.completed, todo_summary.total)
+                } else if !has_todos {
+                    if let Some((ref plane, _)) = launch_info {
+                        crate::ui::launch_title(plane)
+                    } else {
+                        format_task_peak_count_label(&todo_summary, is_streaming)
+                    }
                 } else {
                     format_task_peak_count_label(&todo_summary, is_streaming)
                 };
@@ -8144,6 +8153,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         }
     }
 
@@ -9160,6 +9170,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
         let session_2 = skarn_protocol::AgentSessionLiveDto {
             session_id: sid_2.clone(),

@@ -18,15 +18,16 @@
 //! - Never runs background auto-titling or silent retry loops.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
     ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
-    PlaneId, PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ProtocolErrorDto, RequestId,
-    SessionId, ToolCallStartedDto, ToolResultDto, TurnId, UsageGroupDto, UsageWindowDto,
+    PlaneId, PlaneKind, PlaneLaunchStage, PlaneUsageSnapshotDto, PlaneUsageStatus,
+    ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto, TurnId,
+    UsageGroupDto, UsageWindowDto,
 };
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -39,7 +40,9 @@ use crate::cli_process::{
     spawn_stderr_drain, write_json_line, BoundedLine, JsonRpcFrame, ManagedChild, StderrRing,
     CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
-use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane::{
+    emit_launch_state, ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
+};
 use crate::plane_usage::{
     classify_window_kind, format_credits_label, now_epoch_secs, parse_timestamp_epoch_secs,
     window_short_label, window_sort_rank, USAGE_CACHE_TTL, USAGE_PROBE_TIMEOUT,
@@ -852,7 +855,7 @@ async fn probe_codex_rate_limits(
     }
     let init_res = tokio::time::timeout(
         USAGE_PROBE_TIMEOUT,
-        wait_rpc_response(&mut conn, spec, init_id, &mut buf, None),
+        wait_rpc_response(&mut conn, spec, init_id, &mut buf, None, None),
     )
     .await;
     if !matches!(init_res, Ok(Ok(_))) {
@@ -990,47 +993,88 @@ pub fn codex_approval_decision_payload(decision: DecisionDto) -> Value {
     json!({ "decision": decision_str })
 }
 
+enum CodexConnResult {
+    Ready {
+        conn: Box<CodexSessionConn>,
+        was_cold: bool,
+    },
+    Cancelled,
+    Failed(ProtocolErrorDto),
+}
+
 async fn ensure_codex_conn(
-    spec: &CodexAppServerSpec,
-    executable: &Path,
-    cwd: &Path,
+    ctx: &CodexTurnCtx,
     existing: Option<CodexSessionConn>,
     buf: &mut Vec<u8>,
-    usage_ctx: Option<(&CodexShared, &crate::state::EventLog)>,
-) -> Result<CodexSessionConn, ProtocolErrorDto> {
+    cancel_rx: &mut watch::Receiver<bool>,
+    launch_started_at_ms: u64,
+) -> CodexConnResult {
+    let spec = &ctx.spec;
+    let executable = &ctx.executable;
+    let cwd = &ctx.cwd;
     let cwd_str = canonical_cwd_string(cwd);
     if let Some(mut conn) = existing {
         if conn.is_healthy_for(&cwd_str) {
-            return Ok(conn);
+            // Warm reuse of an alive subprocess + thread_id: emit ZERO launch stages.
+            return CodexConnResult::Ready {
+                conn: Box::new(conn),
+                was_cold: false,
+            };
         }
         conn.close().await;
     }
+
+    if *cancel_rx.borrow() {
+        return CodexConnResult::Cancelled;
+    }
+
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::Spawning),
+        launch_started_at_ms,
+    );
 
     let env_refs: Vec<(&str, &str)> = spec
         .fixed_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let mut child = ManagedChild::spawn(
+    let mut child = match ManagedChild::spawn(
         executable,
         &spec.base_args,
         &canonical_cwd_path(cwd),
         &env_refs,
         true,
-    )
-    .map_err(|err| {
-        ProtocolErrorDto::new(
-            "codex_spawn_failed",
-            format!("Failed to launch {}: {err}", spec.display_name),
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            return CodexConnResult::Failed(ProtocolErrorDto::new(
+                "codex_spawn_failed",
+                format!("Failed to launch {}: {err}", spec.display_name),
+                false,
+            ));
+        }
+    };
+    let Some(stdin) = child.take_stdin() else {
+        child.terminate_tree().await;
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
+            "codex_pipe_error",
+            "Codex stdin pipe unavailable.",
             false,
-        )
-    })?;
-    let stdin = child.take_stdin().ok_or_else(|| {
-        ProtocolErrorDto::new("codex_pipe_error", "Codex stdin pipe unavailable.", false)
-    })?;
-    let stdout = child.take_stdout().ok_or_else(|| {
-        ProtocolErrorDto::new("codex_pipe_error", "Codex stdout pipe unavailable.", false)
-    })?;
+        ));
+    };
+    let Some(stdout) = child.take_stdout() else {
+        drop(stdin);
+        child.terminate_tree().await;
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
+            "codex_pipe_error",
+            "Codex stdout pipe unavailable.",
+            false,
+        ));
+    };
     let (stderr_ring, stderr_task) = match child.take_stderr() {
         Some(stderr) => spawn_stderr_drain(stderr),
         None => (StderrRing::new(), tokio::spawn(async {})),
@@ -1048,7 +1092,20 @@ async fn ensure_codex_conn(
         pending_rate_limits_ids: BTreeSet::new(),
     };
 
-    // 1. initialize
+    if *cancel_rx.borrow() {
+        conn.close().await;
+        return CodexConnResult::Cancelled;
+    }
+
+    // 1. initialize -> initialized
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::Initializing),
+        launch_started_at_ms,
+    );
     let init_id = conn.next_id();
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -1065,7 +1122,7 @@ async fn ensure_codex_conn(
     if let Err(err) = write_json_line(&mut conn.stdin, &init_req).await {
         let stderr = finish_stderr_drain(conn.stderr_task, &conn.stderr_ring).await;
         conn.child.terminate_tree().await;
-        return Err(ProtocolErrorDto::new(
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
             "codex_init_failed",
             format!("Failed sending Codex initialize: {err} {stderr}")
                 .trim()
@@ -1073,9 +1130,25 @@ async fn ensure_codex_conn(
             false,
         ));
     }
-    if let Err(err) = wait_rpc_response(&mut conn, spec, init_id, buf, usage_ctx).await {
-        conn.close().await;
-        return Err(err);
+    match wait_rpc_response(
+        &mut conn,
+        spec,
+        init_id,
+        buf,
+        Some((&ctx.shared, &ctx.log)),
+        Some(cancel_rx),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(err) if err.code == "codex_cancelled" => {
+            conn.close().await;
+            return CodexConnResult::Cancelled;
+        }
+        Err(err) => {
+            conn.close().await;
+            return CodexConnResult::Failed(err);
+        }
     }
 
     // 2. initialized notification
@@ -1086,7 +1159,7 @@ async fn ensure_codex_conn(
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &initialized).await {
         conn.close().await;
-        return Err(ProtocolErrorDto::new(
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
             "codex_init_failed",
             format!("Failed sending Codex initialized notification: {err}"),
             false,
@@ -1106,7 +1179,20 @@ async fn ensure_codex_conn(
         conn.pending_rate_limits_ids.insert(rl_id);
     }
 
+    if *cancel_rx.borrow() {
+        conn.close().await;
+        return CodexConnResult::Cancelled;
+    }
+
     // 3. thread/start with effective workspace root (direct or Git worktree)
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &spec.id,
+        Some(PlaneLaunchStage::OpeningSession),
+        launch_started_at_ms,
+    );
     let thread_req_id = conn.next_id();
     let thread_req = json!({
         "jsonrpc": "2.0",
@@ -1118,20 +1204,32 @@ async fn ensure_codex_conn(
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &thread_req).await {
         conn.close().await;
-        return Err(ProtocolErrorDto::new(
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
             "codex_thread_failed",
             format!("Failed sending Codex thread/start: {err}"),
             false,
         ));
     }
-    let thread_result =
-        match wait_rpc_response(&mut conn, spec, thread_req_id, buf, usage_ctx).await {
-            Ok(val) => val,
-            Err(err) => {
-                conn.close().await;
-                return Err(err);
-            }
-        };
+    let thread_result = match wait_rpc_response(
+        &mut conn,
+        spec,
+        thread_req_id,
+        buf,
+        Some((&ctx.shared, &ctx.log)),
+        Some(cancel_rx),
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) if err.code == "codex_cancelled" => {
+            conn.close().await;
+            return CodexConnResult::Cancelled;
+        }
+        Err(err) => {
+            conn.close().await;
+            return CodexConnResult::Failed(err);
+        }
+    };
     let thread_id = thread_result
         .get("thread")
         .and_then(|t| t.get("id"))
@@ -1140,14 +1238,17 @@ async fn ensure_codex_conn(
         .map(str::to_owned);
     let Some(thread_id) = thread_id.filter(|s| !s.is_empty()) else {
         conn.close().await;
-        return Err(ProtocolErrorDto::new(
+        return CodexConnResult::Failed(ProtocolErrorDto::new(
             "codex_thread_failed",
             "Codex thread/start response did not include a thread id.",
             false,
         ));
     };
     conn.thread_id = thread_id;
-    Ok(conn)
+    CodexConnResult::Ready {
+        conn: Box::new(conn),
+        was_cold: true,
+    }
 }
 
 async fn wait_rpc_response(
@@ -1156,9 +1257,26 @@ async fn wait_rpc_response(
     expected_id: u64,
     buf: &mut Vec<u8>,
     usage_ctx: Option<(&CodexShared, &crate::state::EventLog)>,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<Value, ProtocolErrorDto> {
     loop {
-        match read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await {
+        let line_res = if let Some(rx) = cancel_rx.as_deref_mut() {
+            if *rx.borrow() {
+                return Err(ProtocolErrorDto::new("codex_cancelled", "Cancelled", false));
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_ok() && *rx.borrow() {
+                        return Err(ProtocolErrorDto::new("codex_cancelled", "Cancelled", false));
+                    }
+                    continue;
+                }
+                res = read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES) => res,
+            }
+        } else {
+            read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await
+        };
+        match line_res {
             Ok(BoundedLine::Eof) => {
                 let stderr = conn.stderr_ring.snapshot_sanitized();
                 if looks_like_auth_error(&stderr) {
@@ -1230,34 +1348,71 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     let mut approved: u32 = 0;
     let mut denied: u32 = 0;
     let mut buf = Vec::new();
+    let launch_started_at_ms = skarn_ai::now_millis();
+    let existing_conn = ctx.existing_conn.take();
+    let mut cancel_rx = ctx.cancel_rx.clone();
 
-    ctx.log.record_session(
-        FrontendEvent::AgentStateChanged(AgentStateDto {
-            request_id: ctx.request_id.clone(),
-            session_id: ctx.session_id.clone(),
-            turn_id: ctx.turn_id.clone(),
-            state: AgentPhase::Thinking,
-            tool_name: None,
-        }),
-        Some(ctx.request_id.clone()),
-        ctx.session_id.clone(),
-    );
-
-    let mut conn = match ensure_codex_conn(
-        &ctx.spec,
-        &ctx.executable,
-        &ctx.cwd,
-        ctx.existing_conn,
+    let (mut conn, was_cold) = match ensure_codex_conn(
+        &ctx,
+        existing_conn,
         &mut buf,
-        Some((&ctx.shared, &ctx.log)),
+        &mut cancel_rx,
+        launch_started_at_ms,
     )
     .await
     {
-        Ok(conn) => conn,
-        Err(err) => {
+        CodexConnResult::Ready { conn, was_cold } => (*conn, was_cold),
+        CodexConnResult::Cancelled => {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
+            return (
+                CodexTurnOutcome {
+                    assistant_message: None,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: false,
+                    end_message: "Stopped by user".to_owned(),
+                    error: None,
+                },
+                None,
+            );
+        }
+        CodexConnResult::Failed(err) => {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
             return (error_outcome(message_id, streamed_text, 0, 0, 0, err), None);
         }
     };
+    ctx.cancel_rx = cancel_rx;
+
+    // Warm follow-up turns skip straight to `Thinking` without emitting any launch stage.
+    // Cold starts remain in `OpeningSession` until the first delta/thinking/tool/approval/error/done.
+    if !was_cold {
+        ctx.log.record_session(
+            FrontendEvent::AgentStateChanged(AgentStateDto {
+                request_id: ctx.request_id.clone(),
+                session_id: ctx.session_id.clone(),
+                turn_id: ctx.turn_id.clone(),
+                state: AgentPhase::Thinking,
+                tool_name: None,
+            }),
+            Some(ctx.request_id.clone()),
+            ctx.session_id.clone(),
+        );
+    }
 
     let turn_rpc_id = conn.next_id();
     let turn_req = json!({
@@ -1271,6 +1426,16 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &turn_req).await {
         conn.close().await;
+        if was_cold {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.spec.id,
+                None,
+                launch_started_at_ms,
+            );
+        }
         return (
             error_outcome(
                 message_id,

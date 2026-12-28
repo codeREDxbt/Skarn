@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ChatDeltaDto, FrontendEvent, MessageId,
-    PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, PlaneUsageSnapshotDto,
-    PlaneUsageStatus, ProtocolErrorDto, RequestId, ToolCallStartedDto, ToolResultDto, TurnId,
-    UsageGroupDto, UsageWindowDto, UsageWindowKind,
+    PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, PlaneLaunchStage,
+    PlaneUsageSnapshotDto, PlaneUsageStatus, ProtocolErrorDto, RequestId, ToolCallStartedDto,
+    ToolResultDto, TurnId, UsageGroupDto, UsageWindowDto, UsageWindowKind,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::watch;
@@ -28,7 +28,9 @@ use crate::cli_process::{
     read_bounded_line, sanitize_diagnostic_text, spawn_stderr_drain, BoundedLine, ManagedChild,
     MAX_STDIO_LINE_BYTES,
 };
-use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane::{
+    emit_launch_state, ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
+};
 use crate::plane_usage::{
     classify_window_name, claude_usage_cache_path, load_cached_usage, now_epoch_secs,
     parse_timestamp_epoch_secs, save_cached_usage, window_short_label, window_sort_rank,
@@ -464,17 +466,18 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
     let mut cost_usd: f64 = 0.0;
     let mut result_text: Option<String> = None;
     let mut result_error: Option<ProtocolErrorDto> = None;
+    let launch_started_at_ms = skarn_ai::now_millis();
+    let mut launch_cleared = false;
 
-    ctx.log.record_session(
-        FrontendEvent::AgentStateChanged(AgentStateDto {
-            request_id: ctx.request_id.clone(),
-            session_id: ctx.session_id.clone(),
-            turn_id: ctx.turn_id.clone(),
-            state: AgentPhase::Thinking,
-            tool_name: None,
-        }),
-        Some(ctx.request_id.clone()),
-        ctx.session_id.clone(),
+    // ExternalCliPlane spawns a fresh subprocess per turn: emit `Spawning` until
+    // the very first `stream-json` frame arrives (or cancel/error/EOF clears it).
+    emit_launch_state(
+        &ctx.log,
+        &ctx.session_id,
+        &ctx.request_id,
+        &ctx.plane_id,
+        Some(PlaneLaunchStage::Spawning),
+        launch_started_at_ms,
     );
 
     let env_refs: Vec<(&str, &str)> = ctx
@@ -491,6 +494,14 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
     ) {
         Ok(child) => child,
         Err(err) => {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.plane_id,
+                None,
+                launch_started_at_ms,
+            );
             let msg = format!("Failed to launch {}: {err}", ctx.display_name);
             return TurnOutcome {
                 assistant_message: None,
@@ -507,6 +518,14 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
 
     let Some(mut stdin) = child.take_stdin() else {
         child.terminate_tree().await;
+        emit_launch_state(
+            &ctx.log,
+            &ctx.session_id,
+            &ctx.request_id,
+            &ctx.plane_id,
+            None,
+            launch_started_at_ms,
+        );
         let msg = format!("{} did not expose stdin pipe.", ctx.display_name);
         return TurnOutcome {
             assistant_message: None,
@@ -522,6 +541,14 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
     let Some(stdout) = child.take_stdout() else {
         drop(stdin);
         child.terminate_tree().await;
+        emit_launch_state(
+            &ctx.log,
+            &ctx.session_id,
+            &ctx.request_id,
+            &ctx.plane_id,
+            None,
+            launch_started_at_ms,
+        );
         let msg = format!("{} did not expose stdout pipe.", ctx.display_name);
         return TurnOutcome {
             assistant_message: None,
@@ -578,6 +605,17 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
                             continue;
                         }
                         for ev in parse_claude_stream_line(trimmed) {
+                            if !launch_cleared {
+                                launch_cleared = true;
+                                emit_launch_state(
+                                    &ctx.log,
+                                    &ctx.session_id,
+                                    &ctx.request_id,
+                                    &ctx.plane_id,
+                                    None,
+                                    launch_started_at_ms,
+                                );
+                            }
                             match ev {
                                 ClaudeStreamEvent::Model(m) => {
                                     if model_id.is_none() {
@@ -745,6 +783,16 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
         stdin_task.abort();
         child.terminate_tree().await;
         let _ = finish_stderr_drain(stderr_task, &stderr_ring).await;
+        if !launch_cleared {
+            emit_launch_state(
+                &ctx.log,
+                &ctx.session_id,
+                &ctx.request_id,
+                &ctx.plane_id,
+                None,
+                launch_started_at_ms,
+            );
+        }
         let assistant_message = if streamed_text.trim().is_empty() {
             None
         } else {
@@ -771,6 +819,16 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
         // descendant still holds the read end of the pipe.
     }
     let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+    if !launch_cleared {
+        emit_launch_state(
+            &ctx.log,
+            &ctx.session_id,
+            &ctx.request_id,
+            &ctx.plane_id,
+            None,
+            launch_started_at_ms,
+        );
+    }
 
     if let Some(err) = result_error {
         let assistant_message = if streamed_text.trim().is_empty() {
