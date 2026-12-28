@@ -204,6 +204,9 @@ impl AcpSessionConn {
                     .await;
         }
         drop(self.stdin);
+        // Give the peer a brief grace window to process `session/close` / EOF
+        // and exit cleanly before forcing process-tree teardown.
+        let _ = tokio::time::timeout(SESSION_CLOSE_GRACE, self.child.wait()).await;
         self.child.terminate_tree().await;
         let _ = finish_stderr_drain(self.stderr_task, &self.stderr_ring).await;
     }
