@@ -1,7 +1,7 @@
 use skarn_protocol::{
     AgentSessionLiveDto, AgentStateDto, AgentTimelineEntryDto, AgentTimelineEventDto, ApprovalId,
-    ApprovalNeededDto, RequestId, SessionId, SubagentActivityDto, SubagentPolicyDto,
-    SubagentRunState, SubagentSnapshotDto, SubagentTerminalStatus,
+    ApprovalNeededDto, PlaneLaunchStateDto, RequestId, SessionId, SubagentActivityDto,
+    SubagentPolicyDto, SubagentRunState, SubagentSnapshotDto, SubagentTerminalStatus,
 };
 use skarn_protocol::{EventEnvelope, FrontendEvent};
 use std::collections::BTreeMap;
@@ -37,6 +37,10 @@ pub enum RuntimeEvent {
     },
     /// Agent phase/state transition (`AgentStateChanged`).
     AgentStateChanged {
+        envelope: EventEnvelope<FrontendEvent>,
+    },
+    /// Cold-start execution plane launch stage update (`PlaneLaunchStateChanged`).
+    PlaneLaunchStateChanged {
         envelope: EventEnvelope<FrontendEvent>,
     },
     /// Binary/plan/workflow tool approval request (`ApprovalNeeded` without a question prompt).
@@ -100,6 +104,9 @@ impl RuntimeEvent {
             | FrontendEvent::ChatFailed(_) => Self::TurnDone { envelope },
             FrontendEvent::SessionModelHandedOff(_) => Self::ModelHandoff { envelope },
             FrontendEvent::AgentStateChanged(_) => Self::AgentStateChanged { envelope },
+            FrontendEvent::PlaneLaunchStateChanged { .. } => {
+                Self::PlaneLaunchStateChanged { envelope }
+            }
             FrontendEvent::ApprovalNeeded(dto) if dto.prompt.is_some() => {
                 Self::UserQuestionPrompt { envelope }
             }
@@ -120,6 +127,7 @@ impl RuntimeEvent {
             | Self::TurnDone { envelope }
             | Self::ModelHandoff { envelope }
             | Self::AgentStateChanged { envelope }
+            | Self::PlaneLaunchStateChanged { envelope }
             | Self::ApprovalRequested { envelope }
             | Self::UserQuestionPrompt { envelope }
             | Self::SessionUpdated { envelope }
@@ -137,6 +145,7 @@ impl RuntimeEvent {
             | Self::TurnDone { envelope }
             | Self::ModelHandoff { envelope }
             | Self::AgentStateChanged { envelope }
+            | Self::PlaneLaunchStateChanged { envelope }
             | Self::ApprovalRequested { envelope }
             | Self::UserQuestionPrompt { envelope }
             | Self::SessionUpdated { envelope }
@@ -159,6 +168,7 @@ pub struct AgentsProjection {
 struct SessionProjection {
     timeline: Vec<AgentTimelineEntryDto>,
     state: Option<AgentStateDto>,
+    launch_state: Option<PlaneLaunchStateDto>,
     approvals: BTreeMap<ApprovalId, ApprovalNeededDto>,
     questions: BTreeMap<ApprovalId, ApprovalNeededDto>,
     children: BTreeMap<String, SubagentSnapshotDto>,
@@ -213,6 +223,7 @@ impl AgentsProjection {
             },
             SubagentCompleted(dto) => Some(&dto.parent_session_id),
             SubagentCancelled(dto) => Some(&dto.parent_session_id),
+            PlaneLaunchStateChanged { session_id, .. } => Some(session_id),
             _ => envelope.session_id.as_ref(),
         };
         let Some(id) = id else {
@@ -220,7 +231,13 @@ impl AgentsProjection {
         };
         let session = self.sessions.entry(id.clone()).or_default();
         let timeline_event = match &envelope.payload {
+            PlaneLaunchStateChanged { launch_state, .. } => {
+                session.launch_state = launch_state.clone();
+                None
+            }
             ChatDelta(delta) => {
+                // Atomic invariant: the very first assistant text delta clears `launch_state`.
+                session.launch_state = None;
                 if let Some(previous) =
                     session
                         .timeline
@@ -242,9 +259,13 @@ impl AgentsProjection {
                 }
                 Some(AgentTimelineEventDto::Message(delta.clone()))
             }
-            ToolCallStarted(dto) => Some(AgentTimelineEventDto::ToolCallStarted(dto.clone())),
+            ToolCallStarted(dto) => {
+                session.launch_state = None;
+                Some(AgentTimelineEventDto::ToolCallStarted(dto.clone()))
+            }
             ToolResult(dto) => Some(AgentTimelineEventDto::ToolResult(dto.clone())),
             ChatCompleted(dto) => {
+                session.launch_state = None;
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
@@ -258,6 +279,7 @@ impl AgentsProjection {
                 Some(AgentTimelineEventDto::ChatCompleted(dto.clone()))
             }
             ChatFailed(dto) => {
+                session.launch_state = None;
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
@@ -271,6 +293,7 @@ impl AgentsProjection {
                 Some(AgentTimelineEventDto::ChatFailed(dto.clone()))
             }
             AgentTurnDone(dto) => {
+                session.launch_state = None;
                 session.approvals.retain(|_, approval| {
                     approval.request_id != dto.request_id || approval.subagent_id.is_some()
                 });
@@ -284,6 +307,7 @@ impl AgentsProjection {
                 Some(AgentTimelineEventDto::AgentTurnDone(dto.clone()))
             }
             AgentStateChanged(dto) => {
+                session.launch_state = None;
                 if matches!(dto.state, skarn_protocol::AgentPhase::Done) {
                     session
                         .approvals
@@ -296,6 +320,7 @@ impl AgentsProjection {
                 None
             }
             ApprovalNeeded(dto) => {
+                session.launch_state = None;
                 if dto.prompt.is_some() {
                     session
                         .questions
@@ -305,6 +330,10 @@ impl AgentsProjection {
                         .approvals
                         .insert(dto.approval_id.clone(), dto.clone());
                 }
+                None
+            }
+            Error(_) => {
+                session.launch_state = None;
                 None
             }
             QuestionCountdownUpdated(dto) => {
@@ -416,6 +445,7 @@ impl AgentsProjection {
             if let Some(projection) = self.sessions.get(&session.session_id) {
                 session.timeline = projection.timeline.clone();
                 session.state = projection.state.clone();
+                session.launch_state = projection.launch_state.clone();
                 session.subagents = projection.children.values().cloned().collect();
                 for approval in projection.approvals.values() {
                     if !session
@@ -511,6 +541,124 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
+        }
+    }
+
+    #[test]
+    fn projection_atomically_clears_launch_state_on_every_response_or_terminal_event() {
+        use skarn_protocol::{
+            ChatFailedDto, PlaneId, PlaneLaunchStage, PlaneLaunchStateDto, ProtocolErrorDto,
+            ToolCallStartedDto,
+        };
+
+        let sid = SessionId::new("sess_launch_clear").unwrap();
+        let req = RequestId::new("req_1").unwrap();
+        let turn = TurnId::new("turn_1").unwrap();
+        let launch_ev = |seq: u64, stage: PlaneLaunchStage| {
+            envelope(
+                seq,
+                &sid,
+                FrontendEvent::PlaneLaunchStateChanged {
+                    session_id: sid.clone(),
+                    request_id: Some(req.clone()),
+                    launch_state: Some(PlaneLaunchStateDto {
+                        plane_id: PlaneId::codex_app_server(),
+                        stage,
+                        started_at_ms: 1_000,
+                    }),
+                },
+            )
+        };
+
+        let clear_events: Vec<EventEnvelope<FrontendEvent>> = vec![
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::ChatDelta(ChatDeltaDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    message_id: MessageId::new("m1").unwrap(),
+                    sequence: 1,
+                    text: "hi".into(),
+                }),
+            ),
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::ToolCallStarted(ToolCallStartedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    call_id: "c1".into(),
+                    tool_name: "read_file".into(),
+                    args_json: "{}".into(),
+                }),
+            ),
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::AgentStateChanged(AgentStateDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    state: AgentPhase::Thinking,
+                    tool_name: None,
+                }),
+            ),
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: false,
+                    end_message: "stopped".into(),
+                    model_id: None,
+                    error: None,
+                    context_usage: None,
+                }),
+            ),
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::ChatFailed(ChatFailedDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: turn.clone(),
+                    error: ProtocolErrorDto::new("err", "boom", false),
+                }),
+            ),
+            envelope(
+                2,
+                &sid,
+                FrontendEvent::Error(ProtocolErrorDto::new("err", "boom", false)),
+            ),
+        ];
+
+        for clear_ev in clear_events {
+            let mut proj = AgentsProjection::default();
+            let mut sessions = vec![live_session(&sid)];
+            proj.apply(&launch_ev(1, PlaneLaunchStage::Initializing));
+            proj.hydrate(&mut sessions);
+            assert_eq!(
+                sessions[0].launch_state.as_ref().map(|s| s.stage),
+                Some(PlaneLaunchStage::Initializing)
+            );
+            proj.apply(&clear_ev);
+            proj.hydrate(&mut sessions);
+            assert!(
+                sessions[0].launch_state.is_none(),
+                "event {:?} must clear launch_state atomically",
+                clear_ev.payload
+            );
         }
     }
 

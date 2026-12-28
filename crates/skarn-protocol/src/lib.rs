@@ -213,6 +213,36 @@ impl PlaneDescriptor {
     }
 }
 
+/// Cold-start handshake stage for an execution plane before the first live response event.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneLaunchStage {
+    Spawning,
+    Initializing,
+    OpeningSession,
+    Connecting,
+}
+
+impl PlaneLaunchStage {
+    /// Human-readable status label for the active launch stage.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spawning => "Spawning…",
+            Self::Initializing => "Initializing…",
+            Self::OpeningSession => "Opening session…",
+            Self::Connecting => "Connecting…",
+        }
+    }
+}
+
+/// Active cold-start launch telemetry attached to a session strictly while launching.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneLaunchStateDto {
+    pub plane_id: PlaneId,
+    pub stage: PlaneLaunchStage,
+    pub started_at_ms: u64,
+}
+
 /// Duration window kind for an execution plane's structured usage quota.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1830,6 +1860,9 @@ pub struct AgentSessionLiveDto {
     /// Main repository root from which the session's worktree was branched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_repo_root: Option<String>,
+    /// Active cold-start launch phase (`None` once the first response event, error, cancel, or turn completion arrives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_state: Option<PlaneLaunchStateDto>,
 }
 
 impl AgentSessionLiveDto {
@@ -3925,6 +3958,14 @@ pub enum FrontendEvent {
     // v0.2.0 — Passive or user-refreshed plane usage window update.
     PlaneUsageUpdated {
         snapshot: PlaneUsageSnapshotDto,
+    },
+    // v0.2.0 — Cold-start execution plane launch phase transition (`None` clears atomically).
+    PlaneLaunchStateChanged {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<RequestId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_state: Option<PlaneLaunchStateDto>,
     },
     Error(ProtocolErrorDto),
 }
@@ -6849,5 +6890,34 @@ mod tests {
         val.as_object_mut().unwrap().remove("plane_usage");
         let decoded: BootstrapState = serde_json::from_value(val).unwrap();
         assert!(decoded.plane_usage.is_empty());
+    }
+
+    #[test]
+    fn plane_launch_state_round_trips_and_omits_when_none() {
+        let state = PlaneLaunchStateDto {
+            plane_id: PlaneId::codex_app_server(),
+            stage: PlaneLaunchStage::OpeningSession,
+            started_at_ms: 1_766_910_000_000,
+        };
+        let ev = FrontendEvent::PlaneLaunchStateChanged {
+            session_id: SessionId::new("sess_launch").unwrap(),
+            request_id: Some(RequestId::new("req_launch").unwrap()),
+            launch_state: Some(state.clone()),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("opening_session"));
+        assert_eq!(serde_json::from_str::<FrontendEvent>(&json).unwrap(), ev);
+
+        let clear = FrontendEvent::PlaneLaunchStateChanged {
+            session_id: SessionId::new("sess_launch").unwrap(),
+            request_id: None,
+            launch_state: None,
+        };
+        let clear_json = serde_json::to_string(&clear).unwrap();
+        assert!(!clear_json.contains("\"launch_state\""));
+        assert_eq!(
+            serde_json::from_str::<FrontendEvent>(&clear_json).unwrap(),
+            clear
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod context_menu;
 pub mod icons;
+pub mod launch_emblem;
 pub mod motion;
 pub mod primitives;
 
@@ -9,6 +10,9 @@ pub mod primitives;
 pub use context_menu::register_context_menu_keybindings;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 pub use icons::{icon, StudioAssetSource, StudioIcon};
+pub use launch_emblem::{
+    elapsed_secs_since_ms, format_launch_meta, launch_title, AgentLaunchEmblem,
+};
 pub use primitives::{
     ButtonVariant, CalloutTone, MonolithIndicator, MonolithState, StudioButton, StudioCallout,
     StudioEmptyState, StudioModal, StudioPopover, StudioTextInput, StudioToggleRow,

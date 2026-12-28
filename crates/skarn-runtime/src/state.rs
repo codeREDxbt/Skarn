@@ -5254,8 +5254,20 @@ impl SkarnRuntime {
             FrontendCommand::StopChat {
                 request_id: command_request,
             } => {
+                let target_session = envelope.session_id.clone();
                 self.sessions
                     .stop_chat(&command_request, envelope.session_id)?;
+                if let Some(session_id) = target_session {
+                    self.event_log().record_session(
+                        FrontendEvent::PlaneLaunchStateChanged {
+                            session_id: session_id.clone(),
+                            request_id: Some(command_request),
+                            launch_state: None,
+                        },
+                        None,
+                        session_id,
+                    );
+                }
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::SendAgent {

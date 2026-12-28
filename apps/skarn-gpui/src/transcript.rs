@@ -51,7 +51,8 @@ use crate::theme::{
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
+    elapsed_secs_since_ms, format_launch_meta, icon, launch_title, AgentLaunchEmblem,
+    ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
     MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
 };
 
@@ -417,6 +418,8 @@ pub struct TranscriptView {
     expanded_thinking_follow_tail: bool,
     status_sweep_phase: f32,
     status_sweep_active: bool,
+    launch_phase_secs: f32,
+    launch_anim_active: bool,
     #[cfg(test)]
     pub(crate) splice_count: usize,
     #[cfg(test)]
@@ -617,6 +620,8 @@ impl TranscriptView {
             expanded_thinking_follow_tail: true,
             status_sweep_phase: 0.0,
             status_sweep_active: false,
+            launch_phase_secs: 0.0,
+            launch_anim_active: false,
             #[cfg(test)]
             splice_count: 0,
             #[cfg(test)]
@@ -2405,12 +2410,31 @@ impl TranscriptView {
         }
         self.status_sweep_active = status_sweep_active;
 
+        // 7. Advance per-agent cold-start launch emblem strictly while `launch_state.is_some()`
+        //    and `!reduce_motion`. Drops strictly to 0 idle once launch clears or reduce_motion is on.
+        let is_launching = self.bridge.read(cx).active_session_launch_state().is_some();
+        let launch_anim_active = is_launching && !reduce_motion;
+        if launch_anim_active {
+            if dt_secs > 0.0 {
+                let clamped_dt = dt_secs.clamp(
+                    crate::ui::motion::MIN_DT_SECS,
+                    crate::ui::motion::MAX_DT_SECS,
+                );
+                self.launch_phase_secs = (self.launch_phase_secs + clamped_dt)
+                    .rem_euclid(crate::ui::launch_emblem::LAUNCH_EMBLEM_PERIOD_SECS);
+            }
+        } else {
+            self.launch_phase_secs = 0.0;
+        }
+        self.launch_anim_active = launch_anim_active;
+
         let active_count = usize::from(tail_active)
             + usize::from(think_active)
             + usize::from(wheel_active)
             + group_active_count
             + self.block_entrance_ages.len()
-            + usize::from(status_sweep_active);
+            + usize::from(status_sweep_active)
+            + usize::from(launch_anim_active);
         self.bridge
             .read(cx)
             .frame_telemetry
@@ -2483,6 +2507,12 @@ impl TranscriptView {
                 .count()
             + self.block_entrance_ages.len()
             + usize::from(self.status_sweep_active)
+            + usize::from(self.launch_anim_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn launch_anim_snapshot(&self) -> (bool, f32) {
+        (self.launch_anim_active, self.launch_phase_secs)
     }
 
     #[cfg(test)]
@@ -2679,6 +2709,8 @@ impl TranscriptView {
             self._copy_reset_task = Task::ready(());
             self.status_sweep_phase = 0.0;
             self.status_sweep_active = false;
+            self.launch_phase_secs = 0.0;
+            self.launch_anim_active = false;
             self.list_state.reset(new_count);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.last_session_id = sid;
@@ -5317,23 +5349,29 @@ impl TranscriptView {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
                     .when_some(file_change_strip, |el, strip| el.child(strip))
-                    .when(*is_streaming && full_prose.is_empty() && !*has_work, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.5))
-                                .text_color(self.active_status_color(t))
-                                .child(MonolithIndicator::render(
-                                    format!("footer-monolith-{id}"),
-                                    t,
-                                    24.0,
-                                    MonolithState::Working,
-                                ))
-                                .child("Thinking…"),
-                        )
-                    })
+                    .when(
+                        *is_streaming
+                            && full_prose.is_empty()
+                            && !*has_work
+                            && self.bridge.read(cx).active_session_launch_state().is_none(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.5))
+                                    .text_color(self.active_status_color(t))
+                                    .child(MonolithIndicator::render(
+                                        format!("footer-monolith-{id}"),
+                                        t,
+                                        24.0,
+                                        MonolithState::Working,
+                                    ))
+                                    .child("Thinking…"),
+                            )
+                        },
+                    )
                     .when_some(error.as_ref(), |el, err| {
                         el.child(StudioCallout::render(
                             t,
@@ -5645,23 +5683,29 @@ impl TranscriptView {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
                     .when_some(file_change_strip, |el, strip| el.child(strip))
-                    .when(*is_streaming && prose.is_empty() && work.is_none(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.5))
-                                .text_color(self.active_status_color(t))
-                                .child(MonolithIndicator::render(
-                                    format!("turn-monolith-{id}"),
-                                    t,
-                                    24.0,
-                                    MonolithState::Working,
-                                ))
-                                .child("Thinking…"),
-                        )
-                    })
+                    .when(
+                        *is_streaming
+                            && prose.is_empty()
+                            && work.is_none()
+                            && self.bridge.read(cx).active_session_launch_state().is_none(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.5))
+                                    .text_color(self.active_status_color(t))
+                                    .child(MonolithIndicator::render(
+                                        format!("turn-monolith-{id}"),
+                                        t,
+                                        24.0,
+                                        MonolithState::Working,
+                                    ))
+                                    .child("Thinking…"),
+                            )
+                        },
+                    )
                     .when_some(error.as_ref(), |el, err| {
                         el.child(StudioCallout::render(
                             t,
@@ -5842,8 +5886,10 @@ impl Render for TranscriptView {
         let t = self.theme(cx);
         let (_, mode, items) = self.current_items(cx);
         let has_provider = self.bridge.read(cx).has_configured_provider();
+        let launch_info = self.bridge.read(cx).active_session_launch_state();
+        let reduce_motion = self.motion_reduce;
 
-        if items.is_empty() {
+        if items.is_empty() && launch_info.is_none() {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -6023,6 +6069,108 @@ impl Render for TranscriptView {
                         .min_h_0()
                         .w_full(),
                     )
+                    .when_some(launch_info.clone(), |col, (plane, launch)| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(launch.started_at_ms);
+                        let elapsed = elapsed_secs_since_ms(launch.started_at_ms, now_ms);
+                        let title = launch_title(&plane);
+                        let meta = format_launch_meta(launch.stage, elapsed);
+                        let phase_secs = self.launch_phase_secs;
+                        col.child(
+                            div()
+                                .id("transcript-agent-launch-row")
+                                .debug_selector(|| "transcript-agent-launch-row".into())
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(20.0))
+                                .py(px(10.0))
+                                .border_t_1()
+                                .border_color(t.grid_minor)
+                                .bg(t.surface)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(760.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .min_w_0()
+                                                .child(AgentLaunchEmblem::render(
+                                                    "transcript-launch",
+                                                    plane.kind,
+                                                    t,
+                                                    20.0,
+                                                    phase_secs,
+                                                    reduce_motion,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.ink_primary)
+                                                                .truncate()
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .font_family(FONT_MONO)
+                                                                .font_features(tabular_nums())
+                                                                .text_size(px(11.0))
+                                                                .text_color(t.ink_muted)
+                                                                .child(meta),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("transcript-launch-stop-btn")
+                                                .debug_selector(|| {
+                                                    "transcript-launch-stop-btn".into()
+                                                })
+                                                .h(px(22.0))
+                                                .px(px(8.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err.alpha(0.45))
+                                                .hover(|s| s.bg(t.tint_err))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.err)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.stop_active_turn(cx);
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(StudioIcon::Stop, 9.5, t.err))
+                                                .child("Stop"),
+                                        ),
+                                ),
+                        )
+                    })
                     // Discrete mouse-wheel (`ScrollDelta::Lines`) smoothing interceptor.
                     // Painted immediately after `list(...)` so in reverse Bubble order it runs
                     // BEFORE `list`'s own scroll handler, while running AFTER overlays/receipts
@@ -6452,6 +6600,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let sid_for_open = sid.clone();
@@ -6667,6 +6816,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
         // Attach a pending interactive question to prove it NEVER becomes a binary ApprovalCard.
         session.approvals.push(ApprovalNeededDto {
@@ -6845,6 +6995,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7115,6 +7266,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7328,6 +7480,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7563,6 +7716,7 @@ mod tests {
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7748,6 +7902,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -7957,6 +8112,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8270,6 +8426,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = move |seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -8550,6 +8707,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
         let sid_for_open = sid.clone();
         let bounds = gpui::Bounds {
@@ -8705,6 +8863,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let sid_for_open = sid.clone();
@@ -8886,6 +9045,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let sid_for_open = sid.clone();
@@ -9049,6 +9209,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9240,6 +9401,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_approval_ev =
@@ -9534,6 +9696,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, delta_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -9738,6 +9901,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta =
@@ -10270,6 +10434,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10493,6 +10658,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10706,6 +10872,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -10906,6 +11073,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let sid_open = sid.clone();
@@ -11105,6 +11273,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
@@ -11360,6 +11529,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let sid_open = sid.clone();
@@ -11511,6 +11681,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_delta = |ev_seq: u64, text: &str| RuntimeEvent::TurnDelta {
@@ -11756,6 +11927,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
         let other_session = AgentSessionLiveDto {
             session_id: sid_other.clone(),
@@ -11934,6 +12106,7 @@ Final paragraph start";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let make_tool_pair = |seq_start: u64, cid: &str, name: &str, arg: &str, is_err: bool| {
@@ -12252,6 +12425,7 @@ Final paragraph with café — 🌍.";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let turn_id = TurnId::new("t_copy_asst").expect("t_copy_asst");
@@ -12575,6 +12749,7 @@ Final paragraph with café — 🌍.";
             worktree_path: None,
             worktree_branch: None,
             base_repo_root: None,
+            launch_state: None,
         };
 
         let session_for_stream = session.clone();
@@ -12685,5 +12860,161 @@ Final paragraph with café — 🌍.";
             "clicking Retry while streaming must not double-dispatch"
         );
         assert!(root.read_with(&vcx, |v, _| v.list_state.is_following_tail()));
+    }
+
+    #[gpui::test]
+    async fn launch_emblem_respects_reduce_motion_and_clears_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let sid = SessionId::new("sess_launch_ui").expect("sid");
+        let req = skarn_protocol::RequestId::new("req_launch_ui").expect("req");
+        let session = AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Launch Test".into(),
+            created_at: None,
+            updated_at: None,
+            model_id: None,
+            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            durable: true,
+            active_request_id: Some(req.clone()),
+            active_turn_id: None,
+            state: None,
+            messages: vec![MessageDto {
+                message_id: MessageId::new("m_u1").expect("m_u1"),
+                session_id: sid.clone(),
+                role: MessageRole::User,
+                text: "Start Codex".into(),
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+            }],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::codex_app_server(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
+            launch_state: Some(skarn_protocol::PlaneLaunchStateDto {
+                plane_id: skarn_protocol::PlaneId::codex_app_server(),
+                stage: skarn_protocol::PlaneLaunchStage::Initializing,
+                started_at_ms: 1_000,
+            }),
+        };
+
+        let session_for_open = session.clone();
+        let sid_open = sid.clone();
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(false);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                            origin: gpui::point(px(0.0), px(0.0)),
+                            size: gpui::size(px(900.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(rt, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session_for_open];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| TranscriptView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open launch test window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("transcript root");
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // 1. Active cold launch with motion enabled: emblem animates and telemetry > 0.
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("transcript-agent-launch-row").is_some());
+        assert!(vcx.debug_bounds("transcript-launch-stop-btn").is_some());
+        assert!(
+            root.read_with(&vcx, |v, _| v.launch_anim_snapshot().0),
+            "launch emblem must animate while launching and !reduce_motion"
+        );
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()) > 0,
+            "FrameTelemetry::active_animations must be > 0 while launching"
+        );
+
+        // 2. Under reduce_motion == true: zero animation frames requested (active_animations == 0).
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        draw(&mut vcx);
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.launch_anim_snapshot()),
+            (false, 0.0)
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()),
+            0,
+            "reduce_motion must keep active_animations strictly 0"
+        );
+
+        // 3. Turn motion back on, then clear launch_state: telemetry resets strictly to 0.
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        draw(&mut vcx);
+        assert!(root.read_with(&vcx, |v, _| v.launch_anim_snapshot().0));
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let mut cleared = session.clone();
+                cleared.launch_state = None;
+                cleared.active_request_id = None;
+                b.snapshot.sessions = vec![cleared];
+                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("transcript-agent-launch-row").is_none());
+        assert_eq!(
+            root.read_with(&vcx, |v, _| v.launch_anim_snapshot()),
+            (false, 0.0)
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()),
+            0,
+            "clearing launch_state must immediately reset FrameTelemetry::active_animations to 0"
+        );
     }
 }

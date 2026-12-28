@@ -5,13 +5,14 @@
 //! existing `SessionEngine` turn loop with zero behavior change while keeping
 //! the seam ready for future external CLI / ACP execution planes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use skarn_protocol::{
-    AgentDecisionResolutionDto, AgentRequestDto, ApprovalId, DecisionDto, PlaneDescriptor, PlaneId,
-    PlaneUsageSnapshotDto, ProtocolErrorDto, RequestId, SessionId,
+    AgentDecisionResolutionDto, AgentRequestDto, ApprovalId, DecisionDto, FrontendEvent,
+    PlaneDescriptor, PlaneId, PlaneLaunchStage, PlaneLaunchStateDto, PlaneUsageSnapshotDto,
+    ProtocolErrorDto, RequestId, SessionId,
 };
 
 use crate::sessions::{RetryTarget, SessionEngine};
@@ -119,7 +120,9 @@ pub trait ExecutionPlane: Send + Sync {
 
 /// Built-in execution plane wrapping Skarn's existing native agent runtime.
 #[derive(Default)]
-pub struct NativeSkarnPlane;
+pub struct NativeSkarnPlane {
+    warm_sessions: Arc<Mutex<BTreeSet<SessionId>>>,
+}
 
 impl ExecutionPlane for NativeSkarnPlane {
     fn descriptor(&self) -> PlaneDescriptor {
@@ -131,7 +134,13 @@ impl ExecutionPlane for NativeSkarnPlane {
         engine: &Arc<SessionEngine>,
         request: PlaneTurnRequest,
     ) -> Result<(), ProtocolErrorDto> {
-        engine.send_native_agent_turn(request)
+        let is_cold = !self
+            .warm_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&request.payload.session_id);
+        let warm_sessions = Arc::clone(&self.warm_sessions);
+        engine.send_native_agent_turn(request, is_cold, warm_sessions)
     }
 
     fn cancel_turn(
@@ -155,6 +164,38 @@ impl ExecutionPlane for NativeSkarnPlane {
             request.resolution,
         )
     }
+
+    fn close_session(&self, session_id: &SessionId) {
+        self.warm_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+    }
+}
+
+/// Helper to emit a cold-start launch phase transition (`None` clears atomically).
+pub(crate) fn emit_launch_state(
+    log: &EventLog,
+    session_id: &SessionId,
+    request_id: &RequestId,
+    plane_id: &PlaneId,
+    stage: Option<PlaneLaunchStage>,
+    started_at_ms: u64,
+) {
+    let launch_state = stage.map(|stage| PlaneLaunchStateDto {
+        plane_id: plane_id.clone(),
+        stage,
+        started_at_ms,
+    });
+    log.record_session(
+        FrontendEvent::PlaneLaunchStateChanged {
+            session_id: session_id.clone(),
+            request_id: Some(request_id.clone()),
+            launch_state,
+        },
+        Some(request_id.clone()),
+        session_id.clone(),
+    );
 }
 
 /// Registry of available [`ExecutionPlane`] adapters plus active request ownership.
@@ -173,7 +214,10 @@ impl PlaneRegistry {
     /// Create a registry pre-populated with [`NativeSkarnPlane`].
     pub fn with_native_skarn() -> Self {
         let mut map: BTreeMap<PlaneId, Arc<dyn ExecutionPlane>> = BTreeMap::new();
-        map.insert(PlaneId::native_skarn(), Arc::new(NativeSkarnPlane));
+        map.insert(
+            PlaneId::native_skarn(),
+            Arc::new(NativeSkarnPlane::default()),
+        );
         Self {
             planes: Mutex::new(map),
             active_requests: Mutex::new(BTreeMap::new()),
