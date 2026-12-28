@@ -24,6 +24,7 @@ pub mod hot_exit;
 pub mod lsp_bridge;
 pub mod mentions;
 pub mod plane;
+pub mod plane_usage;
 pub mod security;
 pub mod sessions;
 pub mod state;

@@ -4111,6 +4111,20 @@ impl SkarnRuntime {
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
         self.sessions.available_planes()
     }
+    /// Return the current cached, secret-free usage snapshots across all registered planes.
+    pub fn plane_usage_map(
+        &self,
+    ) -> std::collections::BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUsageSnapshotDto>
+    {
+        self.sessions.plane_usage_map()
+    }
+    /// Return the current cached, secret-free usage snapshot for a single plane.
+    pub fn plane_usage(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> skarn_protocol::PlaneUsageSnapshotDto {
+        self.sessions.plane_usage(plane_id)
+    }
     /// Resolve a plane descriptor by id, falling back to `NativeSkarn` when unavailable.
     pub fn resolve_plane(
         &self,
@@ -5022,6 +5036,7 @@ impl SkarnRuntime {
             startup_mode: self.startup_mode(),
             last_active_surface: self.last_active_surface(),
             keep_running_in_tray: self.keep_running_in_tray(),
+            plane_usage: self.plane_usage_map(),
         }
     }
     pub fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -5328,6 +5343,15 @@ impl SkarnRuntime {
             } => {
                 self.sessions.set_session_plane(&session_id, plane_id)?;
                 self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::RefreshPlaneUsage { plane_id } => {
+                self.sessions.refresh_plane_usage(
+                    self.event_log(),
+                    &plane_id,
+                    true,
+                    self.workspace_root_path(),
+                )?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::ToggleSessionTask {

@@ -3281,6 +3281,8 @@ pub struct RuntimeBridge {
     pub relinked_missing_folder_sessions: HashMap<SessionId, String>,
     pub answered_questions: HashMap<SessionId, Vec<AnsweredQuestionReceipt>>,
     pub last_error: Option<String>,
+    pub plane_usage: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUsageSnapshotDto>,
+    pub plane_usage_refreshing: HashSet<skarn_protocol::PlaneId>,
     pub git_op_in_flight: bool,
     pub last_editor_handoff_path: Option<String>,
 
@@ -3575,6 +3577,7 @@ impl RuntimeBridge {
             read_git_repo_entries(bootstrap.workspace.root.as_deref());
         let initial_grants = bootstrap.scoped_grants.clone();
         let initial_checkpoints = bootstrap.turn_checkpoints.clone();
+        let initial_plane_usage = bootstrap.plane_usage.clone();
         let initial_runs: Vec<WorkflowRunDto> = bootstrap
             .workflows
             .iter()
@@ -3689,6 +3692,8 @@ impl RuntimeBridge {
             relinked_missing_folder_sessions: HashMap::new(),
             answered_questions: HashMap::new(),
             last_error: None,
+            plane_usage: initial_plane_usage,
+            plane_usage_refreshing: HashSet::new(),
             git_op_in_flight: false,
             last_editor_handoff_path: None,
             file_tree,
@@ -4082,8 +4087,16 @@ impl RuntimeBridge {
                         FrontendEvent::BootstrapState(bs) => {
                             self.bootstrap = (**bs).clone();
                             self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
+                            for (pid, snap) in &self.bootstrap.plane_usage {
+                                self.plane_usage.insert(pid.clone(), snap.clone());
+                            }
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
+                        }
+                        FrontendEvent::PlaneUsageUpdated { snapshot } => {
+                            self.plane_usage_refreshing.remove(&snapshot.plane_id);
+                            self.plane_usage
+                                .insert(snapshot.plane_id.clone(), snapshot.clone());
                         }
                         FrontendEvent::FileTreeChanged(tree) => {
                             self.file_tree = tree.clone();
@@ -4669,6 +4682,9 @@ impl RuntimeBridge {
     pub fn resync_from_runtime(&mut self) {
         self.bootstrap = self.runtime.bootstrap();
         self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
+        for (pid, snap) in &self.bootstrap.plane_usage {
+            self.plane_usage.insert(pid.clone(), snap.clone());
+        }
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
         self.sync_workspace_from_bootstrap();
@@ -4920,6 +4936,33 @@ impl RuntimeBridge {
         self.inspector_open.hash(&mut h);
         (self.inspector_tab as u8).hash(&mut h);
         self.active_effective_workspace_root().hash(&mut h);
+        let active_plane_id = self.active_session_plane().id;
+        active_plane_id.as_str().hash(&mut h);
+        self.plane_usage_refreshing
+            .contains(&active_plane_id)
+            .hash(&mut h);
+        if let Some(usage) = self.plane_usage.get(&active_plane_id) {
+            1u8.hash(&mut h);
+            usage.status.hash(&mut h);
+            usage.credits_label.hash(&mut h);
+            usage.plan_label.hash(&mut h);
+            usage.updated_at_epoch_secs.hash(&mut h);
+            usage.note.hash(&mut h);
+            usage.groups.len().hash(&mut h);
+            for g in &usage.groups {
+                g.name.hash(&mut h);
+                g.windows.len().hash(&mut h);
+                for w in &g.windows {
+                    w.kind.hash(&mut h);
+                    w.label.hash(&mut h);
+                    w.remaining_percent.to_bits().hash(&mut h);
+                    w.resets_at_epoch_secs.hash(&mut h);
+                    w.status.hash(&mut h);
+                }
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
         if let Some(sid) = self.active_session_id.as_ref() {
             if let Some(notes) = self.steering_notes.get(sid) {
                 notes.len().hash(&mut h);
@@ -5117,6 +5160,57 @@ impl RuntimeBridge {
     /// Composer Workspace HUD popover.
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
         self.runtime.available_planes()
+    }
+
+    /// Read-only cached usage snapshot for `plane_id`.
+    pub fn plane_usage(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> skarn_protocol::PlaneUsageSnapshotDto {
+        self.plane_usage
+            .get(plane_id)
+            .cloned()
+            .unwrap_or_else(|| self.runtime.plane_usage(plane_id))
+    }
+
+    /// Whether an explicit `RefreshPlaneUsage` request is currently in flight for `plane_id`.
+    pub fn is_plane_usage_refreshing(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
+        self.plane_usage_refreshing.contains(plane_id)
+    }
+
+    /// Request an explicit usage refresh for `plane_id` (bypasses TTL cache).
+    pub fn refresh_plane_usage_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        if self.plane_usage_refreshing.contains(&plane_id) {
+            return Ok(());
+        }
+        self.plane_usage_refreshing.insert(plane_id.clone());
+        let env = self.envelope(
+            FrontendCommand::RefreshPlaneUsage {
+                plane_id: plane_id.clone(),
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if res.is_err() {
+            self.plane_usage_refreshing.remove(&plane_id);
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plane_usage_for_test(
+        &mut self,
+        snapshot: skarn_protocol::PlaneUsageSnapshotDto,
+        cx: &mut Context<Self>,
+    ) {
+        self.plane_usage_refreshing.remove(&snapshot.plane_id);
+        self.plane_usage.insert(snapshot.plane_id.clone(), snapshot);
+        cx.notify();
     }
 
     /// Read-only descriptor for the active session's execution plane, falling

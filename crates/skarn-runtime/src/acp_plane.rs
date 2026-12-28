@@ -27,8 +27,8 @@ use serde_json::{json, Value};
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
     ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
-    PlaneId, PlaneKind, ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto,
-    TurnId,
+    PlaneId, PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ProtocolErrorDto, RequestId,
+    SessionId, ToolCallStartedDto, ToolResultDto, TurnId, UsageGroupDto, UsageWindowDto,
 };
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -38,10 +38,15 @@ use uuid::Uuid;
 use crate::cli_process::{
     agy_fallback_paths, canonical_cwd_path, canonical_cwd_string, find_executable_candidate,
     finish_stderr_drain, looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line,
-    sanitize_diagnostic_text, spawn_stderr_drain, write_json_line, BoundedLine, JsonRpcFrame,
-    ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
+    run_bounded_cli_probe, sanitize_diagnostic_text, spawn_stderr_drain, write_json_line,
+    BoundedLine, JsonRpcFrame, ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane_usage::{
+    classify_window_name, format_credits_label, now_epoch_secs, parse_timestamp_epoch_secs,
+    window_short_label, window_sort_rank, MAX_USAGE_PROBE_BYTES, USAGE_CACHE_TTL,
+    USAGE_PROBE_TIMEOUT,
+};
 use crate::sessions::SessionEngine;
 
 /// Grace period for `session/close` before terminating the child process tree.
@@ -207,10 +212,17 @@ struct PendingAcpApproval {
     tx: oneshot::Sender<DecisionDto>,
 }
 
+struct AgyUsageState {
+    last_snapshot: Option<PlaneUsageSnapshotDto>,
+    last_probed_at: Option<std::time::Instant>,
+    in_flight: bool,
+}
+
 struct AcpShared {
     sessions: Mutex<BTreeMap<SessionId, AcpSessionConn>>,
     cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
     approvals: Mutex<BTreeMap<ApprovalId, PendingAcpApproval>>,
+    usage: Mutex<AgyUsageState>,
 }
 
 /// Execution plane speaking standard ACP v1 JSON-RPC 2.0 over stdio.
@@ -227,6 +239,11 @@ impl AcpPlane {
                 sessions: Mutex::new(BTreeMap::new()),
                 cancels: Mutex::new(BTreeMap::new()),
                 approvals: Mutex::new(BTreeMap::new()),
+                usage: Mutex::new(AgyUsageState {
+                    last_snapshot: None,
+                    last_probed_at: None,
+                    in_flight: false,
+                }),
             }),
         }
     }
@@ -238,6 +255,315 @@ impl AcpPlane {
     pub fn gemini_cli() -> Self {
         Self::new(AcpPlaneSpec::gemini_cli())
     }
+}
+
+/// Parse the JSON stdout emitted by unmodified `agy usage --json`.
+///
+/// Handles `remaining_percent` / `used_percent` / `utilization` bucket schemas
+/// and returns `PlaneUsageStatus::Unsupported` cleanly for API-key sessions or
+/// non-JSON outputs without panicking.
+pub fn parse_antigravity_usage_json(
+    plane_id: &PlaneId,
+    stdout: &str,
+    updated_at_epoch_secs: i64,
+) -> PlaneUsageSnapshotDto {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return PlaneUsageSnapshotDto::unsupported(plane_id.clone(), "API key / external quota");
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return PlaneUsageSnapshotDto::unsupported(plane_id.clone(), "API key / external quota");
+    };
+    let Some(obj) = val.as_object() else {
+        return PlaneUsageSnapshotDto::unsupported(plane_id.clone(), "API key / external quota");
+    };
+
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        let upper = status.trim().to_ascii_uppercase();
+        if upper != "SUCCESS" {
+            let msg = obj
+                .get("message")
+                .or_else(|| obj.get("error"))
+                .or_else(|| val.pointer("/command/message"))
+                .or_else(|| val.pointer("/command/error"))
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("message").and_then(Value::as_str))
+                })
+                .unwrap_or("");
+            if matches!(upper.as_str(), "AUTH_REQUIRED" | "UNAUTHENTICATED")
+                || looks_like_auth_error(msg)
+            {
+                return PlaneUsageSnapshotDto {
+                    plane_id: plane_id.clone(),
+                    status: PlaneUsageStatus::AuthRequired,
+                    groups: Vec::new(),
+                    credits_label: None,
+                    plan_label: None,
+                    updated_at_epoch_secs: Some(updated_at_epoch_secs),
+                    note: Some("Run `agy acp --login` to view quota".to_owned()),
+                };
+            }
+            let lower_msg = msg.to_ascii_lowercase();
+            if lower_msg.contains("api key")
+                || lower_msg.contains("api_key")
+                || lower_msg.contains("unsupported")
+                || lower_msg.contains("not available")
+            {
+                return PlaneUsageSnapshotDto::unsupported(
+                    plane_id.clone(),
+                    "API key / external quota",
+                );
+            }
+            return PlaneUsageSnapshotDto {
+                plane_id: plane_id.clone(),
+                status: PlaneUsageStatus::Unavailable,
+                groups: Vec::new(),
+                credits_label: None,
+                plan_label: None,
+                updated_at_epoch_secs: Some(updated_at_epoch_secs),
+                note: Some(if msg.is_empty() {
+                    "Usage unavailable".to_owned()
+                } else {
+                    sanitize_diagnostic_text(msg)
+                }),
+            };
+        }
+    }
+
+    let data = val
+        .pointer("/command/data")
+        .or_else(|| val.get("data"))
+        .unwrap_or(&val);
+    let raw_groups = data.get("groups").and_then(Value::as_array);
+    let mut groups = Vec::new();
+    if let Some(arr) = raw_groups {
+        for group_val in arr {
+            let Some(g_obj) = group_val.as_object() else {
+                continue;
+            };
+            let name = g_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut windows = Vec::new();
+            if let Some(buckets) = g_obj.get("buckets").and_then(Value::as_array) {
+                for bucket in buckets {
+                    let Some(b_obj) = bucket.as_object() else {
+                        continue;
+                    };
+                    let remaining_percent = if let Some(rem) = b_obj
+                        .get("remaining_percent")
+                        .or_else(|| b_obj.get("remainingPercent"))
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite())
+                    {
+                        (rem as f32).clamp(0.0, 100.0)
+                    } else if let Some(used) = b_obj
+                        .get("used_percent")
+                        .or_else(|| b_obj.get("usedPercent"))
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite())
+                    {
+                        (100.0 - used as f32).clamp(0.0, 100.0)
+                    } else if let Some(util) = b_obj
+                        .get("utilization")
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite())
+                    {
+                        if util <= 1.0 {
+                            ((1.0 - util as f32) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            (100.0 - util as f32).clamp(0.0, 100.0)
+                        }
+                    } else {
+                        continue;
+                    };
+                    let window_raw = b_obj
+                        .get("window")
+                        .or_else(|| b_obj.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let duration_mins = b_obj
+                        .get("duration_mins")
+                        .or_else(|| b_obj.get("windowDurationMins"))
+                        .and_then(Value::as_u64)
+                        .map(|m| m.min(u32::MAX as u64) as u32);
+                    let kind = classify_window_name(window_raw, duration_mins);
+                    let resets_at = b_obj
+                        .get("resets_at")
+                        .or_else(|| b_obj.get("resetsAt"))
+                        .or_else(|| b_obj.get("reset_time"))
+                        .or_else(|| b_obj.get("resetTime"))
+                        .and_then(parse_timestamp_epoch_secs);
+                    let status = b_obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    windows.push(UsageWindowDto::new(
+                        kind,
+                        window_short_label(kind),
+                        remaining_percent,
+                        resets_at,
+                        status,
+                    ));
+                }
+            }
+            windows.sort_by_key(|w| window_sort_rank(w.kind));
+            if !windows.is_empty() {
+                groups.push(UsageGroupDto { name, windows });
+            }
+        }
+    }
+
+    let credits_label = data
+        .get("credits")
+        .or_else(|| data.get("ai_credits"))
+        .or_else(|| data.get("aiCredits"))
+        .and_then(format_credits_label);
+    let plan_label = data
+        .get("plan")
+        .or_else(|| data.get("plan_type"))
+        .or_else(|| data.get("planType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if groups.is_empty() {
+        return PlaneUsageSnapshotDto::unsupported(plane_id.clone(), "API key / external quota");
+    }
+
+    PlaneUsageSnapshotDto {
+        plane_id: plane_id.clone(),
+        status: PlaneUsageStatus::Available,
+        groups,
+        credits_label,
+        plan_label,
+        updated_at_epoch_secs: Some(updated_at_epoch_secs),
+        note: None,
+    }
+}
+
+fn spawn_agy_usage_probe(
+    spec: AcpPlaneSpec,
+    shared: Arc<AcpShared>,
+    log: Arc<crate::state::EventLog>,
+    force: bool,
+    workspace_root: Option<PathBuf>,
+) {
+    if spec.kind != PlaneKind::AntigravityAcp {
+        return;
+    }
+    {
+        let mut usage = shared.usage.lock().unwrap_or_else(|p| p.into_inner());
+        if !force {
+            if let Some(last) = usage.last_probed_at {
+                if last.elapsed() < USAGE_CACHE_TTL {
+                    if let Some(snap) = usage.last_snapshot.clone() {
+                        drop(usage);
+                        log.record(FrontendEvent::PlaneUsageUpdated { snapshot: snap }, None);
+                    }
+                    return;
+                }
+            }
+        }
+        if usage.in_flight {
+            return;
+        }
+        usage.in_flight = true;
+    }
+
+    // NEVER pre-check vendor OAuth token files on disk; `agy` manages its own
+    // credentials in OS Keychain / Credential Manager.
+    let Some((executable, _)) = spec.resolve_candidate() else {
+        let mut usage = shared.usage.lock().unwrap_or_else(|p| p.into_inner());
+        usage.in_flight = false;
+        let snap = PlaneUsageSnapshotDto::unavailable(
+            spec.id.clone(),
+            "Antigravity CLI not found on PATH",
+        );
+        usage.last_snapshot = Some(snap.clone());
+        drop(usage);
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot: snap }, None);
+        return;
+    };
+
+    let cwd = workspace_root
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let args = vec!["usage".to_owned(), "--json".to_owned()];
+
+    crate::async_rt::spawn(async move {
+        let env_refs: Vec<(&str, &str)> = spec
+            .fixed_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let probe_res = run_bounded_cli_probe(
+            &executable,
+            &args,
+            &canonical_cwd_path(&cwd),
+            &env_refs,
+            USAGE_PROBE_TIMEOUT,
+            MAX_USAGE_PROBE_BYTES,
+        )
+        .await;
+
+        let now = now_epoch_secs();
+        let snapshot = match probe_res {
+            Ok(out) if out.timed_out => PlaneUsageSnapshotDto {
+                plane_id: spec.id.clone(),
+                status: PlaneUsageStatus::Unavailable,
+                groups: Vec::new(),
+                credits_label: None,
+                plan_label: None,
+                updated_at_epoch_secs: Some(now),
+                note: Some("Usage check timed out".to_owned()),
+            },
+            Ok(out) if !out.success => {
+                if !out.stdout.trim().is_empty() && out.stdout.trim_start().starts_with('{') {
+                    parse_antigravity_usage_json(&spec.id, &out.stdout, now)
+                } else if looks_like_auth_error(&out.stderr) {
+                    PlaneUsageSnapshotDto {
+                        plane_id: spec.id.clone(),
+                        status: PlaneUsageStatus::AuthRequired,
+                        groups: Vec::new(),
+                        credits_label: None,
+                        plan_label: None,
+                        updated_at_epoch_secs: Some(now),
+                        note: Some("Run `agy acp --login` to view quota".to_owned()),
+                    }
+                } else {
+                    PlaneUsageSnapshotDto::unsupported(spec.id.clone(), "API key / external quota")
+                }
+            }
+            Ok(out) => parse_antigravity_usage_json(&spec.id, &out.stdout, now),
+            Err(err) => PlaneUsageSnapshotDto {
+                plane_id: spec.id.clone(),
+                status: PlaneUsageStatus::Error,
+                groups: Vec::new(),
+                credits_label: None,
+                plan_label: None,
+                updated_at_epoch_secs: Some(now),
+                note: Some(sanitize_diagnostic_text(&format!(
+                    "Usage probe failed: {err}"
+                ))),
+            },
+        };
+
+        {
+            let mut usage = shared.usage.lock().unwrap_or_else(|p| p.into_inner());
+            usage.in_flight = false;
+            usage.last_probed_at = Some(std::time::Instant::now());
+            usage.last_snapshot = Some(snapshot.clone());
+        }
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+    });
 }
 
 impl Drop for AcpPlane {
@@ -306,7 +632,9 @@ impl ExecutionPlane for AcpPlane {
             .remove(&request.payload.session_id);
 
         let spec = self.spec.clone();
+        let spec_for_usage = self.spec.clone();
         let shared = Arc::clone(&self.shared);
+        let cwd_for_usage = workspace_root.clone();
         let engine_clone = Arc::clone(engine);
         let log = request.log;
         let request_id = request.request_id;
@@ -350,6 +678,7 @@ impl ExecutionPlane for AcpPlane {
                     .insert(session_id.clone(), conn);
             }
 
+            let was_completed = outcome.completed;
             engine_clone.finish_external_turn(
                 &request_id,
                 &session_id,
@@ -375,6 +704,10 @@ impl ExecutionPlane for AcpPlane {
                 Some(request_id),
                 session_id,
             );
+            // Post-turn settle usage probe for Antigravity (TTL >= 60s).
+            if was_completed && spec_for_usage.kind == PlaneKind::AntigravityAcp {
+                spawn_agy_usage_probe(spec_for_usage, shared, log, false, Some(cwd_for_usage));
+            }
         });
 
         Ok(())
@@ -456,6 +789,51 @@ impl ExecutionPlane for AcpPlane {
                 crate::async_rt::block_on(conn.close_gracefully());
             }
         }
+    }
+
+    fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
+        if self.spec.kind != PlaneKind::AntigravityAcp {
+            return PlaneUsageSnapshotDto::unsupported(
+                self.spec.id.clone(),
+                "API key / external quota",
+            );
+        }
+        self.shared
+            .usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_snapshot
+            .clone()
+            .unwrap_or_else(|| {
+                PlaneUsageSnapshotDto::unavailable(
+                    self.spec.id.clone(),
+                    "No usage data yet · click Refresh",
+                )
+            })
+    }
+
+    fn refresh_usage(
+        &self,
+        log: Arc<crate::state::EventLog>,
+        force: bool,
+        workspace_root: Option<PathBuf>,
+    ) {
+        if self.spec.kind != PlaneKind::AntigravityAcp {
+            log.record(
+                FrontendEvent::PlaneUsageUpdated {
+                    snapshot: self.usage_snapshot(),
+                },
+                None,
+            );
+            return;
+        }
+        spawn_agy_usage_probe(
+            self.spec.clone(),
+            Arc::clone(&self.shared),
+            log,
+            force,
+            workspace_root,
+        );
     }
 }
 
@@ -1480,6 +1858,70 @@ mod tests {
         assert_eq!(
             build_acp_permission_response(&options, DecisionDto::Stop),
             json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+
+    #[test]
+    fn antigravity_usage_parser_handles_multigroup_schemas_unsupported_and_malformed() {
+        let pid = PlaneId::antigravity_acp();
+        let multi = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "credits": { "balance": 250 },
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                { "id": "b1", "window": "weekly", "used_percent": 15.0, "resets_at": "2026-12-31T09:00:00Z" },
+                                { "id": "b2", "window": "five_hour", "remaining_percent": 82.5, "resets_at": 1766920800 }
+                            ]
+                        },
+                        {
+                            "name": "Partner Models",
+                            "buckets": [
+                                { "id": "b3", "window": "five_hour", "utilization": 0.4, "status": "ok" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let snap = parse_antigravity_usage_json(&pid, multi, 1_766_910_000);
+        assert_eq!(snap.status, PlaneUsageStatus::Available);
+        assert_eq!(snap.credits_label.as_deref(), Some("250"));
+        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(snap.groups[0].name.as_deref(), Some("Gemini Models"));
+        // Sorted 5h before 7d regardless of wire order.
+        assert_eq!(snap.groups[0].windows[0].label, "5h");
+        assert!((snap.groups[0].windows[0].remaining_percent - 82.5).abs() < 0.01);
+        assert_eq!(snap.groups[0].windows[1].label, "7d");
+        assert!((snap.groups[0].windows[1].remaining_percent - 85.0).abs() < 0.01);
+        assert_eq!(snap.groups[1].name.as_deref(), Some("Partner Models"));
+        assert!((snap.groups[1].windows[0].remaining_percent - 60.0).abs() < 0.01);
+
+        // API-key / unsupported responses return Unsupported cleanly.
+        let api_key_resp =
+            r#"{"status":"ERROR","message":"Usage is not available for API key sessions"}"#;
+        let unsupported = parse_antigravity_usage_json(&pid, api_key_resp, 10);
+        assert_eq!(unsupported.status, PlaneUsageStatus::Unsupported);
+        assert!(unsupported.groups.is_empty());
+
+        // Auth required response maps to AuthRequired.
+        let auth_resp = r#"{"status":"AUTH_REQUIRED","message":"Please sign in"}"#;
+        assert_eq!(
+            parse_antigravity_usage_json(&pid, auth_resp, 10).status,
+            PlaneUsageStatus::AuthRequired
+        );
+
+        // Malformed or empty output never panics and returns Unsupported.
+        assert_eq!(
+            parse_antigravity_usage_json(&pid, "not json at all {{{", 10).status,
+            PlaneUsageStatus::Unsupported
+        );
+        assert_eq!(
+            parse_antigravity_usage_json(&pid, "   ", 10).status,
+            PlaneUsageStatus::Unsupported
         );
     }
 }

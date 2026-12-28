@@ -368,6 +368,91 @@ pub async fn finish_stderr_drain(handle: tokio::task::JoinHandle<()>, ring: &Std
     ring.snapshot_sanitized()
 }
 
+/// Output captured from a short-lived bounded CLI probe (such as `agy usage --json`).
+#[derive(Debug, Clone)]
+pub struct BoundedProbeOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+}
+
+/// Run a short-lived non-interactive CLI probe with fixed argv, bounded stdout,
+/// bounded stderr ring, strict wall-clock timeout, and guaranteed process-tree teardown.
+pub async fn run_bounded_cli_probe(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> io::Result<BoundedProbeOutput> {
+    let mut child = ManagedChild::spawn(program, args, cwd, extra_env, false)?;
+    let stdout = child.take_stdout();
+    let (stderr_ring, stderr_task) = match child.take_stderr() {
+        Some(stderr) => spawn_stderr_drain(stderr),
+        None => (StderrRing::new(), tokio::spawn(async {})),
+    };
+
+    let stdout_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(mut out) = stdout {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = max_stdout_bytes.saturating_sub(collected.len());
+                        if room > 0 {
+                            collected.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).into_owned()
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout_text = tokio::time::timeout(STDERR_DRAIN_GRACE, stdout_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+            Ok(BoundedProbeOutput {
+                stdout: stdout_text,
+                stderr: stderr_text,
+                success: status.success(),
+                exit_code: status.code(),
+                timed_out: false,
+            })
+        }
+        Ok(Err(err)) => {
+            stdout_task.abort();
+            child.terminate_tree().await;
+            let _ = finish_stderr_drain(stderr_task, &stderr_ring).await;
+            Err(err)
+        }
+        Err(_) => {
+            stdout_task.abort();
+            child.terminate_tree().await;
+            let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
+            Ok(BoundedProbeOutput {
+                stdout: String::new(),
+                stderr: stderr_text,
+                success: false,
+                exit_code: None,
+                timed_out: true,
+            })
+        }
+    }
+}
+
 /// Outcome of reading one newline-delimited frame with a strict byte bound.
 #[derive(Debug, Eq, PartialEq)]
 pub enum BoundedLine {
