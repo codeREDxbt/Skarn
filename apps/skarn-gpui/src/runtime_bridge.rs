@@ -4919,6 +4919,7 @@ impl RuntimeBridge {
         self.git_diff_stats.deletions.hash(&mut h);
         self.inspector_open.hash(&mut h);
         (self.inspector_tab as u8).hash(&mut h);
+        self.active_effective_workspace_root().hash(&mut h);
         if let Some(sid) = self.active_session_id.as_ref() {
             if let Some(notes) = self.steering_notes.get(sid) {
                 notes.len().hash(&mut h);
@@ -4928,6 +4929,10 @@ impl RuntimeBridge {
             }
         }
         if let Some(session) = self.active_session() {
+            session.plane_id.as_str().hash(&mut h);
+            std::mem::discriminant(&session.workspace_isolation).hash(&mut h);
+            session.worktree_branch.hash(&mut h);
+            session.worktree_path.hash(&mut h);
             session.queue.len().hash(&mut h);
             session.approvals.len().hash(&mut h);
             session
@@ -5132,9 +5137,8 @@ impl RuntimeBridge {
         self.runtime.session_plane(session_id)
     }
 
-    /// Assign the active session's execution plane (zero UI chrome; rejects
-    /// mid-stream switches and unavailable planes cleanly).
-    #[allow(dead_code)]
+    /// Assign the active session's execution plane (rejects mid-stream
+    /// switches and unavailable planes cleanly).
     pub fn set_session_plane(
         &mut self,
         plane_id: skarn_protocol::PlaneId,
@@ -5156,6 +5160,26 @@ impl RuntimeBridge {
         self.runtime.dispatch_result(env)?;
         self.resync_from_runtime();
         Ok(())
+    }
+
+    /// Assign the active session's execution plane and notify GPUI observers.
+    pub fn set_session_plane_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let res = self.set_session_plane(plane_id);
+        if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Warn,
+                "Could not switch execution plane",
+                Some(err.message.clone()),
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+        res
     }
 
     /// Read-only: whether the active session runs inside a Skarn-managed Git worktree.
@@ -5233,14 +5257,16 @@ impl RuntimeBridge {
         cx.notify();
     }
 
-    /// Safely remove a session's managed Git worktree (returns an error toast
-    /// on `dirty_worktree` when `force == false`).
+    /// Safely remove a session's managed Git worktree. Returns
+    /// `Err(ProtocolErrorDto)` (e.g. code `"dirty_worktree"`) when `force == false`
+    /// and uncommitted changes exist, so the Workspace HUD popover can render an
+    /// inline two-step confirmation without emitting a noisy error toast.
     pub fn cleanup_session_worktree(
         &mut self,
         session_id: SessionId,
         force: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), ProtocolErrorDto> {
         let prev_root = self.active_effective_workspace_root().map(str::to_owned);
         let env = self.envelope(
             FrontendCommand::CleanupWorktree {
@@ -5250,12 +5276,31 @@ impl RuntimeBridge {
             Some(session_id),
         );
         let res = self.runtime.dispatch_result(env);
-        self.record_result(res);
+        let out = match res {
+            Ok(_) => {
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                if force || err.code != "dirty_worktree" {
+                    self.last_error = Some(err.message.clone());
+                    self.push_toast(
+                        ToastTone::Error,
+                        "Could not remove worktree",
+                        Some(err.message.clone()),
+                        Some(SoundCue::Error),
+                        cx,
+                    );
+                }
+                Err(err)
+            }
+        };
         self.resync_from_runtime();
         if self.active_effective_workspace_root() != prev_root.as_deref() {
             self.reload_git_repo_entries();
         }
         cx.notify();
+        out
     }
 
     pub fn open_lightbox(

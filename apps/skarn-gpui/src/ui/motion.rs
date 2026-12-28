@@ -286,6 +286,7 @@ pub struct FrameTelemetry {
     active_transcript: AtomicUsize,
     active_inspector: AtomicUsize,
     active_shell: AtomicUsize,
+    active_composer: AtomicUsize,
 }
 
 impl Default for FrameTelemetry {
@@ -301,6 +302,7 @@ impl FrameTelemetry {
             active_transcript: AtomicUsize::new(0),
             active_inspector: AtomicUsize::new(0),
             active_shell: AtomicUsize::new(0),
+            active_composer: AtomicUsize::new(0),
         }
     }
 
@@ -322,10 +324,15 @@ impl FrameTelemetry {
         self.active_shell.store(count, Ordering::Relaxed);
     }
 
+    pub fn set_composer_active(&self, count: usize) {
+        self.active_composer.store(count, Ordering::Relaxed);
+    }
+
     pub fn active_animations(&self) -> usize {
         self.active_transcript.load(Ordering::Relaxed)
             + self.active_inspector.load(Ordering::Relaxed)
             + self.active_shell.load(Ordering::Relaxed)
+            + self.active_composer.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> FrameTelemetrySnapshot {
