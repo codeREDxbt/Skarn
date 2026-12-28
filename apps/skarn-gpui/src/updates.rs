@@ -111,6 +111,7 @@ pub enum UpdateError {
     /// Network, verification, or signature failure.
     Failed(String),
     /// Installer was verified, but the OS blocked launching it (e.g. Smart App Control).
+    #[cfg_attr(not(windows), allow(dead_code))]
     LaunchBlocked {
         message: String,
         release_url: String,
