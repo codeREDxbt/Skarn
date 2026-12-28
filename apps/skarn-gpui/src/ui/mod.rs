@@ -1,10 +1,15 @@
 //! Reusable Studio v3 internal UI primitive layer for `skarn-gpui` (Stages G3–G6).
 
+pub mod brand_icon;
 pub mod context_menu;
 pub mod icons;
 pub mod launch_emblem;
 pub mod motion;
 pub mod primitives;
+
+pub use brand_icon::{
+    brand_for_model, brand_for_plane, brand_for_provider, render_brand_icon, BrandId,
+};
 
 #[cfg(test)]
 pub use context_menu::register_context_menu_keybindings;

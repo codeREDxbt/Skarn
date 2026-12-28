@@ -281,7 +281,18 @@ impl ExecutionPlane for ExternalCliPlane {
             .unwrap_or_else(|p| p.into_inner())
             .insert(request.request_id.clone(), cancel_tx);
 
-        let args = (self.spec.build_args)(&request.payload.prompt);
+        let mut args = (self.spec.build_args)(&request.payload.prompt);
+        if self.spec.kind == PlaneKind::ClaudeAgentCli {
+            if let Some(model_arg) = request
+                .payload
+                .model_id
+                .as_deref()
+                .and_then(sanitize_claude_model_arg)
+            {
+                args.push("--model".to_owned());
+                args.push(model_arg);
+            }
+        }
         let prompt = request.payload.prompt;
         let env_pairs = self.spec.fixed_env.clone();
         let auth_guidance = self.spec.auth_guidance.clone();
@@ -441,6 +452,28 @@ struct ClaudeTurnCtx {
     session_id: skarn_protocol::SessionId,
     turn_id: TurnId,
     cancel_rx: watch::Receiver<bool>,
+}
+
+fn sanitize_claude_model_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "default" {
+        return None;
+    }
+    if lower.starts_with("claude")
+        || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "opusplan")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 struct TurnOutcome {
@@ -1362,5 +1395,22 @@ mod tests {
         assert_eq!(loaded.plane_id, pid);
         assert_eq!(loaded.status, PlaneUsageStatus::Available);
         assert_eq!(loaded.groups[0].windows.len(), 2);
+    }
+
+    #[test]
+    fn sanitize_claude_model_arg_blocks_invalid_and_cross_plane_ids() {
+        assert_eq!(
+            sanitize_claude_model_arg("claude-sonnet-4-6").as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            sanitize_claude_model_arg("sonnet").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(sanitize_claude_model_arg("default"), None);
+        assert_eq!(sanitize_claude_model_arg("--model"), None);
+        assert_eq!(sanitize_claude_model_arg("openai/gpt-5.4"), None);
+        assert_eq!(sanitize_claude_model_arg("meta/llama-3.3-70b"), None);
+        assert_eq!(sanitize_claude_model_arg("claude sonnet"), None);
     }
 }

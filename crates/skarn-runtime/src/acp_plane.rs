@@ -175,6 +175,8 @@ struct AcpSessionConn {
     acp_session_id: String,
     cwd: String,
     next_rpc_id: u64,
+    supports_model_selection: bool,
+    active_model_id: Option<String>,
 }
 
 impl AcpSessionConn {
@@ -646,6 +648,11 @@ impl ExecutionPlane for AcpPlane {
         let request_id = request.request_id;
         let session_id = request.payload.session_id;
         let prompt = request.payload.prompt;
+        let model_id = request
+            .payload
+            .model_id
+            .as_deref()
+            .and_then(|raw| sanitize_acp_model_arg(self.spec.kind, raw));
 
         crate::async_rt::spawn(async move {
             let (outcome, reusable_conn) = run_acp_turn(AcpTurnCtx {
@@ -654,6 +661,7 @@ impl ExecutionPlane for AcpPlane {
                 base_args,
                 cwd: workspace_root,
                 prompt,
+                model_id,
                 existing_conn,
                 shared: Arc::clone(&shared),
                 engine: Arc::clone(&engine_clone),
@@ -861,12 +869,46 @@ impl ExecutionPlane for AcpPlane {
     }
 }
 
+fn sanitize_acp_model_arg(kind: PlaneKind, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.contains('/')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "default" {
+        return None;
+    }
+    match kind {
+        PlaneKind::AntigravityAcp => {
+            if lower.starts_with("gemini") || lower.starts_with("claude") {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        }
+        PlaneKind::GeminiCliAcp => {
+            if lower.starts_with("gemini") {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        }
+        _ => Some(trimmed.to_owned()),
+    }
+}
+
 struct AcpTurnCtx {
     spec: AcpPlaneSpec,
     executable: PathBuf,
     base_args: Vec<String>,
     cwd: PathBuf,
     prompt: String,
+    model_id: Option<String>,
     existing_conn: Option<AcpSessionConn>,
     shared: Arc<AcpShared>,
     engine: Arc<SessionEngine>,
@@ -1078,6 +1120,8 @@ async fn ensure_acp_conn(
         acp_session_id: String::new(),
         cwd: cwd_str.clone(),
         next_rpc_id: 1,
+        supports_model_selection: false,
+        active_model_id: None,
     };
 
     if *cancel_rx.borrow() {
@@ -1189,6 +1233,19 @@ async fn ensure_acp_conn(
         ));
     };
     conn.acp_session_id = acp_session_id;
+    if let Some(models) = session_result.get("models") {
+        let has_available = models
+            .get("availableModels")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let current = models
+            .get("currentModelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        conn.supports_model_selection = has_available || current.is_some();
+        conn.active_model_id = current;
+    }
     AcpConnResult::Ready {
         conn: Box::new(conn),
         was_cold: true,
@@ -1337,6 +1394,39 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
             Some(ctx.request_id.clone()),
             ctx.session_id.clone(),
         );
+    }
+
+    // Best-effort model selection when the ACP server advertises model support.
+    if let Some(ref target_model) = ctx.model_id {
+        if conn.supports_model_selection
+            && conn.active_model_id.as_deref() != Some(target_model.as_str())
+        {
+            let set_model_id = conn.next_id();
+            let set_model_req = json!({
+                "jsonrpc": "2.0",
+                "id": set_model_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": conn.acp_session_id,
+                    "modelId": target_model,
+                }
+            });
+            if write_json_line(&mut conn.stdin, &set_model_req)
+                .await
+                .is_ok()
+                && wait_acp_response(
+                    &mut conn,
+                    &ctx.spec,
+                    set_model_id,
+                    &mut buf,
+                    Some(&mut ctx.cancel_rx),
+                )
+                .await
+                .is_ok()
+            {
+                conn.active_model_id = Some(target_model.clone());
+            }
+        }
     }
 
     // Send strictly the raw user prompt text block (zero system-prompt override,
@@ -2093,6 +2183,42 @@ mod tests {
         assert_eq!(
             parse_antigravity_usage_json(&pid, "   ", 10).status,
             PlaneUsageStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn sanitize_acp_model_arg_blocks_invalid_and_cross_plane_ids() {
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "gemini-2.5-pro").as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "claude-sonnet-4-6").as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "nvidia/nemotron-4-340b"),
+            None
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "gpt-5.4"),
+            None
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::GeminiCliAcp, "gemini-2.5-flash").as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::GeminiCliAcp, "claude-sonnet-4-6"),
+            None
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "--bad"),
+            None
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "default"),
+            None
         );
     }
 }

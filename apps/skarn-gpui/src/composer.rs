@@ -50,8 +50,9 @@ use crate::theme::{
 use crate::toasts::ToastTone;
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    icon, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu,
-    StudioIcon, StudioPopover, StudioTextInput,
+    brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, BrandId,
+    CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu, StudioIcon,
+    StudioPopover, StudioTextInput,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -757,13 +758,247 @@ pub fn register_keybindings(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePopover {
     Model,
-    Reasoning,
     Context,
     Mention,
     Slash,
     Workspace,
     Tasks,
     PermissionMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ModelFlyoutTarget {
+    Plane(skarn_protocol::PlaneId),
+    Provider(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SwitcherModelRow {
+    id: String,
+    display_name: String,
+    tier_tag: Option<&'static str>,
+    builder_brand: BrandId,
+}
+
+const LEVEL1_WIDTH_PX: f32 = 252.0;
+const LEVEL2_WIDTH_PX: f32 = 288.0;
+const FLYOUT_GAP_PX: f32 = 6.0;
+const QUICK_SEARCH_THRESHOLD: usize = 10;
+
+const BYOK_CANONICAL_PROVIDERS: [(&str, &str); 6] = [
+    ("anthropic", "Anthropic"),
+    ("openai", "OpenAI"),
+    ("google", "Google"),
+    ("nvidia", "NVIDIA NIM"),
+    ("openrouter", "OpenRouter"),
+    ("ollama", "Ollama"),
+];
+
+fn normalize_provider_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "google".to_string(),
+        "nvidia-nim" | "nvidia_nim" | "nim" => "nvidia".to_string(),
+        "local" => "ollama".to_string(),
+        "x-ai" => "xai".to_string(),
+        "deepseek-ai" => "deepseek".to_string(),
+        "meta-llama" => "meta".to_string(),
+        "mistralai" => "mistral".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn provider_display_label(provider_id: &str) -> &'static str {
+    match normalize_provider_key(provider_id).as_str() {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "google" => "Google",
+        "nvidia" => "NVIDIA NIM",
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        "deepseek" => "DeepSeek",
+        "meta" => "Meta",
+        "qwen" => "Qwen",
+        "mistral" => "Mistral",
+        "xai" => "xAI",
+        "groq" => "Groq",
+        "cohere" => "Cohere",
+        "perplexity" => "Perplexity",
+        "custom" => "Custom",
+        _ => "Skarn Native",
+    }
+}
+
+fn canonical_byok_providers(active_gateway_pid: &str) -> Vec<(String, String)> {
+    let mut list: Vec<(String, String)> = BYOK_CANONICAL_PROVIDERS
+        .iter()
+        .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
+        .collect();
+    let norm = normalize_provider_key(active_gateway_pid);
+    if !norm.is_empty() && norm != "skarn" && !list.iter().any(|(id, _)| id == &norm) {
+        list.push((norm.clone(), provider_display_label(&norm).to_string()));
+    }
+    list
+}
+
+fn should_show_model_quick_search(model_count: usize) -> bool {
+    model_count > QUICK_SEARCH_THRESHOLD
+}
+
+fn should_use_narrow_single_panel(viewport_width_px: f32) -> bool {
+    viewport_width_px < (LEVEL1_WIDTH_PX + FLYOUT_GAP_PX + LEVEL2_WIDTH_PX + 24.0)
+}
+
+fn should_flip_flyout_left(trigger_left_px: f32, viewport_width_px: f32) -> bool {
+    trigger_left_px + LEVEL1_WIDTH_PX + FLYOUT_GAP_PX + LEVEL2_WIDTH_PX + 12.0 > viewport_width_px
+}
+
+fn effort_display_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "xhigh" | "extra high" | "extra_high" | "extra-high" => "Extra High".to_string(),
+        "low" => "Low".to_string(),
+        "medium" | "med" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "minimal" | "min" => "Minimal".to_string(),
+        "max" => "Max".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+fn infer_model_tier_tag(model_id: &str) -> Option<&'static str> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit_once('/').map(|(_, l)| l).unwrap_or(&lower);
+    if leaf.contains("flash")
+        || leaf.contains("mini")
+        || leaf.contains("haiku")
+        || leaf.contains("nano")
+    {
+        Some("Fast")
+    } else if leaf.contains("opus") || leaf.contains("ultra") {
+        Some("Deep")
+    } else if leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+        || leaf.contains("-r1")
+        || leaf.contains("reasoner")
+        || leaf.contains("thinking")
+        || leaf.ends_with("-pro")
+    {
+        Some("Reasoning")
+    } else if leaf.contains("coder")
+        || leaf.contains("codex")
+        || leaf.contains("codestral")
+        || leaf.contains("devstral")
+    {
+        Some("Coding")
+    } else {
+        None
+    }
+}
+
+fn plane_model_entries(kind: PlaneKind) -> Vec<SwitcherModelRow> {
+    let specs: &[(&str, &str, &str)] = match kind {
+        PlaneKind::AntigravityAcp => &[
+            ("gemini-2.5-pro", "Gemini 2.5 Pro", "Reasoning"),
+            ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast"),
+            ("claude-sonnet-4-6", "Claude Sonnet 4.6", "Coding"),
+            ("claude-opus-4-6", "Claude Opus 4.6", "Deep"),
+        ],
+        PlaneKind::ClaudeAgentCli => &[
+            ("claude-sonnet-4-6", "Claude Sonnet 4.6", "Coding"),
+            ("claude-opus-4-6", "Claude Opus 4.6", "Deep"),
+            ("claude-haiku-4-5", "Claude Haiku 4.5", "Fast"),
+        ],
+        PlaneKind::CodexAppServer => &[
+            ("gpt-5.4", "GPT-5.4", "Coding"),
+            ("gpt-5.4-mini", "GPT-5.4 Mini", "Fast"),
+            ("o3-mini", "o3-mini", "Reasoning"),
+        ],
+        PlaneKind::GeminiCliAcp => &[
+            ("gemini-2.5-pro", "Gemini 2.5 Pro", "Reasoning"),
+            ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast"),
+        ],
+        _ => &[],
+    };
+    let fallback = match kind {
+        PlaneKind::AntigravityAcp => Some("antigravity"),
+        PlaneKind::ClaudeAgentCli => Some("claude"),
+        PlaneKind::CodexAppServer => Some("openai"),
+        PlaneKind::GeminiCliAcp => Some("gemini"),
+        _ => None,
+    };
+    specs
+        .iter()
+        .map(|(id, name, tag)| SwitcherModelRow {
+            id: (*id).to_string(),
+            display_name: (*name).to_string(),
+            tier_tag: Some(*tag),
+            builder_brand: brand_for_model(id, fallback),
+        })
+        .collect()
+}
+
+fn scoped_models_for_target(
+    target: &ModelFlyoutTarget,
+    planes: &[PlaneDescriptor],
+    byok_models: &[skarn_protocol::ModelDto],
+    active_gateway_pid: &str,
+) -> (Vec<SwitcherModelRow>, Option<String>) {
+    match target {
+        ModelFlyoutTarget::Plane(pid) => {
+            let Some(plane) = planes.iter().find(|p| &p.id == pid) else {
+                return (
+                    Vec::new(),
+                    Some("Execution plane not registered.".to_string()),
+                );
+            };
+            if !plane.available {
+                return (Vec::new(), Some(plane_cli_hint(plane.kind).to_string()));
+            }
+            let models = plane_model_entries(plane.kind);
+            if models.is_empty() {
+                (Vec::new(), Some("Uses plane default model.".to_string()))
+            } else {
+                (models, None)
+            }
+        }
+        ModelFlyoutTarget::Provider(pid) => {
+            let norm_target = normalize_provider_key(pid);
+            let norm_active = normalize_provider_key(active_gateway_pid);
+            if norm_target == norm_active && !byok_models.is_empty() {
+                let rows = byok_models
+                    .iter()
+                    .map(|m| SwitcherModelRow {
+                        id: m.id.clone(),
+                        display_name: model_display_name_in_group(&m.id, &m.display_name),
+                        tier_tag: infer_model_tier_tag(&m.id),
+                        builder_brand: brand_for_model(&m.id, Some(&norm_target)),
+                    })
+                    .collect();
+                return (rows, None);
+            }
+            let matched: Vec<SwitcherModelRow> = byok_models
+                .iter()
+                .filter(|m| {
+                    let grp = normalize_provider_key(&model_provider_group(&m.id, &m.display_name));
+                    grp == norm_target
+                })
+                .map(|m| SwitcherModelRow {
+                    id: m.id.clone(),
+                    display_name: model_display_name_in_group(&m.id, &m.display_name),
+                    tier_tag: infer_model_tier_tag(&m.id),
+                    builder_brand: brand_for_model(&m.id, Some(&norm_target)),
+                })
+                .collect();
+            if matched.is_empty() {
+                (
+                    Vec::new(),
+                    Some("Not configured · add key in Settings".to_string()),
+                )
+            } else {
+                (matched, None)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1263,7 +1498,6 @@ pub struct ComposerFooterBounds {
     pub permission_mode: Option<Bounds<Pixels>>,
     pub row: Option<Bounds<Pixels>>,
     pub model: Option<Bounds<Pixels>>,
-    pub reasoning: Option<Bounds<Pixels>>,
     pub context: Option<Bounds<Pixels>>,
     pub attach: Option<Bounds<Pixels>>,
     pub send: Option<Bounds<Pixels>>,
@@ -1302,6 +1536,10 @@ pub struct ComposerView {
     is_selecting: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
     active_popover: Option<ActivePopover>,
+    model_flyout_target: Option<ModelFlyoutTarget>,
+    model_flyout_narrow_in_level2: bool,
+    model_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    model_list_scroll: ScrollHandle,
     model_search_input: Entity<StudioTextInput>,
     model_search_query: String,
     worktree_cleanup_state: WorktreeCleanupState,
@@ -1414,6 +1652,10 @@ impl ComposerView {
             is_selecting: false,
             context_menu: None,
             active_popover: None,
+            model_flyout_target: None,
+            model_flyout_narrow_in_level2: false,
+            model_trigger_bounds: Rc::new(Cell::new(None)),
+            model_list_scroll: ScrollHandle::new(),
             model_search_input,
             model_search_query: String::new(),
             worktree_cleanup_state: WorktreeCleanupState::Idle,
@@ -1453,6 +1695,11 @@ impl ComposerView {
     fn set_active_popover(&mut self, next: Option<ActivePopover>, reduce_motion: bool) {
         let prev = self.active_popover;
         self.active_popover = next;
+        if next != Some(ActivePopover::Model) {
+            self.model_flyout_target = None;
+            self.model_flyout_narrow_in_level2 = false;
+            self.model_search_query.clear();
+        }
         if next != Some(ActivePopover::Workspace) {
             self.worktree_cleanup_state = WorktreeCleanupState::Idle;
             self.worktree_cleanup_error = None;
@@ -2425,6 +2672,13 @@ impl ComposerView {
     }
 
     fn cancel_turn(&mut self, _: &CancelTurn, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover == Some(ActivePopover::Model) && self.model_flyout_target.is_some() {
+            self.model_flyout_target = None;
+            self.model_flyout_narrow_in_level2 = false;
+            self.model_search_query.clear();
+            cx.notify();
+            return;
+        }
         if self.active_popover.is_some() {
             self.set_active_popover(None, cx.reduce_motion());
             cx.notify();
@@ -5974,12 +6228,85 @@ impl ComposerView {
         )
     }
 
-    fn render_model_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_model_switcher_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (active_plane, active_gateway_pid, planes, byok_models) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.active_session_plane(),
+                    b.inferred_gateway_provider_id(),
+                    b.available_planes(),
+                    b.available_models(),
+                )
+            });
+        let target = if !active_plane.id.is_native_skarn() {
+            ModelFlyoutTarget::Plane(active_plane.id)
+        } else {
+            ModelFlyoutTarget::Provider(normalize_provider_key(&active_gateway_pid))
+        };
+        let (scoped, _) =
+            scoped_models_for_target(&target, &planes, &byok_models, &active_gateway_pid);
+        self.model_search_query.clear();
+        self.model_flyout_target = Some(target);
+        self.model_flyout_narrow_in_level2 = false;
+        let show_search = should_show_model_quick_search(scoped.len());
+        self.model_search_input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            if show_search {
+                inp.focus(window, cx);
+            }
+        });
+        self.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.set_active_popover(Some(ActivePopover::Model), cx.reduce_motion());
+    }
+
+    fn render_model_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme(cx);
+        let is_dark = !self.bridge.read(cx).theme_variant.is_light();
         let open = self.active_popover == Some(ActivePopover::Model);
-        let (models, active_id) = self
-            .bridge
-            .read_with(cx, |b, _| (b.available_models(), b.effective_model_id()));
+        let (
+            models,
+            active_id,
+            planes,
+            active_plane,
+            active_gateway_pid,
+            reasoning_cap,
+            active_effort,
+            plane_updates_checking,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.available_models(),
+                b.effective_model_id(),
+                b.available_planes(),
+                b.active_session_plane(),
+                b.inferred_gateway_provider_id(),
+                b.active_reasoning_capability(),
+                b.active_reasoning_effort(),
+                b.is_plane_updates_checking(),
+            )
+        });
+        let active_plane_is_external = !active_plane.id.is_native_skarn();
+        let active_plane_fallback = match active_plane.kind {
+            PlaneKind::AntigravityAcp => Some("antigravity"),
+            PlaneKind::ClaudeAgentCli => Some("claude"),
+            PlaneKind::CodexAppServer => Some("openai"),
+            PlaneKind::GeminiCliAcp => Some("gemini"),
+            _ => Some(active_gateway_pid.as_str()),
+        };
+        let trigger_brand = active_id
+            .as_deref()
+            .map(|id| brand_for_model(id, active_plane_fallback))
+            .unwrap_or_else(|| {
+                if active_plane_is_external {
+                    brand_for_plane(active_plane.kind)
+                } else {
+                    brand_for_provider(&active_gateway_pid)
+                }
+            });
+
         let full_label = active_id
             .as_deref()
             .and_then(|id| {
@@ -5987,11 +6314,55 @@ impl ComposerView {
                     .iter()
                     .find(|m| m.id == id)
                     .map(|m| m.display_name.clone())
+                    .or_else(|| {
+                        if active_plane_is_external {
+                            plane_model_entries(active_plane.kind)
+                                .into_iter()
+                                .find(|m| m.id == id)
+                                .map(|m| m.display_name)
+                        } else {
+                            None
+                        }
+                    })
             })
             .or_else(|| active_id.clone())
             .unwrap_or_else(|| "Select model".to_string());
         let trigger_label = leaf_model_label(&full_label).to_string();
 
+        let reasoning_options = if reasoning_cap.kind != ReasoningKindDto::None {
+            visible_reasoning_levels(&reasoning_cap)
+        } else {
+            Vec::new()
+        };
+        let secondary_label: Option<String> = if !reasoning_options.is_empty() {
+            active_effort
+                .as_deref()
+                .and_then(|id| {
+                    reasoning_options
+                        .iter()
+                        .find(|o| o.id.eq_ignore_ascii_case(id))
+                        .map(|o| {
+                            if self.compact {
+                                compact_reasoning_label(&o.label)
+                            } else {
+                                effort_display_label(&o.label)
+                            }
+                        })
+                })
+                .or_else(|| {
+                    if active_plane_is_external {
+                        Some(plane_display_label(&active_plane).to_string())
+                    } else {
+                        None
+                    }
+                })
+        } else if active_plane_is_external {
+            Some(plane_display_label(&active_plane).to_string())
+        } else {
+            None
+        };
+
+        let trigger_bounds_sink = self.model_trigger_bounds.clone();
         #[cfg(test)]
         let bounds_sink = self.last_footer_bounds.clone();
 
@@ -6003,89 +6374,857 @@ impl ComposerView {
             .child(
                 div()
                     .id("composer-model-trigger")
+                    .debug_selector(|| "composer-model-trigger".to_string())
                     .relative()
                     .h(px(26.0))
-                    .px(px(if self.compact { 5.0 } else { 8.0 }))
+                    .px(px(if self.compact { 5.0 } else { 7.0 }))
                     .min_w_0()
-                    .max_w(px(if self.compact { 136.0 } else { 240.0 }))
+                    .max_w(px(if self.compact { 176.0 } else { 300.0 }))
                     .overflow_hidden()
                     .rounded(px(RADIUS_SM))
-                    .bg(if open { t.surface_3 } else { t.surface })
-                    .border_1()
-                    .border_color(if open { t.pyrite } else { t.grid_minor })
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                    .when(open, |el| el.bg(t.surface_hover))
+                    .hover(|s| s.bg(t.surface_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .text_size(px(11.5))
                     .text_color(t.ink_primary)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let reduce = cx.reduce_motion();
-                        let opening = this.active_popover != Some(ActivePopover::Model);
-                        if opening {
-                            this.model_search_query.clear();
-                            this.model_search_input.update(cx, |inp, cx| {
-                                inp.set_value("", cx);
-                                inp.focus(window, cx);
-                            });
-                            this.set_active_popover(Some(ActivePopover::Model), reduce);
+                        cx.stop_propagation();
+                        if this.active_popover != Some(ActivePopover::Model) {
+                            this.open_model_switcher_default(window, cx);
                         } else {
-                            this.set_active_popover(None, reduce);
+                            this.set_active_popover(None, cx.reduce_motion());
                         }
                         cx.notify();
                     }))
-                    .when(cfg!(test), |el| {
-                        #[cfg(test)]
-                        {
-                            el.child(
-                                gpui::canvas(
-                                    move |b, _, _| {
-                                        bounds_sink.borrow_mut().model = Some(b);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0()
-                                .size_full(),
-                            )
-                        }
-                        #[cfg(not(test))]
-                        {
-                            el
-                        }
-                    })
-                    .child(div().min_w_0().flex_1().truncate().child(trigger_label))
+                    .child(
+                        gpui::canvas(
+                            move |b, _, _| {
+                                trigger_bounds_sink.set(Some(b));
+                                #[cfg(test)]
+                                {
+                                    bounds_sink.borrow_mut().model = Some(b);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .child(render_brand_icon(trigger_brand, 15.0, is_dark))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .text_size(px(9.0))
-                            .text_color(t.ink_muted)
-                            .child(if open { "▲" } else { "▼" }),
-                    ),
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.ink_primary)
+                            .child(trigger_label),
+                    )
+                    .when_some(secondary_label, |el, sec| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(t.ink_muted)
+                                .child(sec),
+                        )
+                    })
+                    .child(div().flex_shrink_0().flex().items_center().child(icon(
+                        if open {
+                            StudioIcon::ChevronUp
+                        } else {
+                            StudioIcon::ChevronDown
+                        },
+                        11.0,
+                        t.ink_muted,
+                    ))),
             )
             .when(open, |el| {
-                let query = self.model_search_query.trim().to_ascii_lowercase();
-                let filtered: Vec<_> = models
-                    .into_iter()
-                    .filter(|m| {
-                        if query.is_empty() {
-                            return true;
-                        }
-                        m.id.to_ascii_lowercase().contains(&query)
-                            || m.display_name.to_ascii_lowercase().contains(&query)
-                    })
+                let viewport_w = f32::from(window.viewport_size().width);
+                let narrow = should_use_narrow_single_panel(viewport_w);
+                let trigger_left = self
+                    .model_trigger_bounds
+                    .get()
+                    .map(|b| f32::from(b.left()))
+                    .unwrap_or(0.0);
+                let flip_left = !narrow && should_flip_flyout_left(trigger_left, viewport_w);
+
+                let coding_planes: Vec<PlaneDescriptor> = planes
+                    .iter()
+                    .filter(|p| !p.id.is_native_skarn())
+                    .cloned()
                     .collect();
-                let mut groups: Vec<(String, Vec<_>)> = Vec::new();
-                for model in filtered {
-                    let group_label = model_provider_group(&model.id, &model.display_name);
-                    if let Some((_, bucket)) = groups.iter_mut().find(|(g, _)| *g == group_label) {
-                        bucket.push(model);
+                let byok_providers = canonical_byok_providers(&active_gateway_pid);
+                let norm_active_gateway = normalize_provider_key(&active_gateway_pid);
+                let focused_target = self.model_flyout_target.clone();
+                let show_level1 = !narrow || !self.model_flyout_narrow_in_level2;
+                let show_level2 =
+                    focused_target.is_some() && (!narrow || self.model_flyout_narrow_in_level2);
+
+                let active_plane_id_for_refresh = active_plane.id.clone();
+
+                let level1_panel = div()
+                    .id("composer-model-level1")
+                    .debug_selector(|| "composer-model-level1".to_string())
+                    .w(px(LEVEL1_WIDTH_PX))
+                    .rounded(px(RADIUS_MD))
+                    .bg(t.surface_floating)
+                    .border_1()
+                    .border_color(t.grid_minor)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    // Header: Plane & Provider + Refresh
+                    .child(
+                        div()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .border_b_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_secondary)
+                                    .child("Plane & Provider"),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-model-refresh-btn")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(!plane_updates_checking, |b| {
+                                        b.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                                    })
+                                    .when(plane_updates_checking, |b| b.opacity(0.5))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let pid = active_plane_id_for_refresh.clone();
+                                        this.bridge.update(cx, |b, cx| {
+                                            let _ = b.refresh_plane_usage_with_cx(pid, cx);
+                                            let _ = b.check_plane_updates_with_cx(cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(StudioIcon::Refresh, 11.5, t.ink_muted)),
+                            ),
+                    )
+                    // Group 1: Coding Planes
+                    .child(div().p(px(4.0)).flex().flex_col().gap(px(1.0)).children(
+                        coding_planes.into_iter().enumerate().map(|(idx, plane)| {
+                            let is_active_plane = plane.id == active_plane.id;
+                            let is_focused = focused_target.as_ref()
+                                == Some(&ModelFlyoutTarget::Plane(plane.id.clone()));
+                            let label = plane_display_label(&plane).to_string();
+                            let brand = brand_for_plane(plane.kind);
+                            let pid_hover = plane.id.clone();
+                            let pid_click = plane.id.clone();
+                            let available = plane.available;
+                            div()
+                                .id(("switcher-plane-row", idx))
+                                .debug_selector(move || {
+                                    format!("switcher-plane-{}", plane.id.as_str())
+                                })
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(if is_focused {
+                                    t.surface_active
+                                } else {
+                                    gpui::rgba(0x0000_0000)
+                                })
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .when(!narrow, |row| {
+                                    row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            let next = ModelFlyoutTarget::Plane(pid_hover.clone());
+                                            if this.model_flyout_target.as_ref() != Some(&next) {
+                                                this.model_flyout_target = Some(next);
+                                                this.model_search_query.clear();
+                                                this.model_search_input
+                                                    .update(cx, |inp, cx| inp.set_value("", cx));
+                                                this.model_list_scroll
+                                                    .set_offset(point(px(0.0), px(0.0)));
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let next = ModelFlyoutTarget::Plane(pid_click.clone());
+                                    this.model_flyout_target = Some(next);
+                                    this.model_flyout_narrow_in_level2 = true;
+                                    this.model_search_query.clear();
+                                    this.model_search_input
+                                        .update(cx, |inp, cx| inp.set_value("", cx));
+                                    this.model_list_scroll.set_offset(point(px(0.0), px(0.0)));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(render_brand_icon(brand, 16.0, is_dark))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_active_plane {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active_plane {
+                                                    t.ink_bright
+                                                } else if available {
+                                                    t.ink_primary
+                                                } else {
+                                                    t.ink_muted
+                                                })
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .flex_shrink_0()
+                                        .when(is_active_plane, |r| {
+                                            r.child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(t.pyrite),
+                                            )
+                                        })
+                                        .when(!is_active_plane && !available, |r| {
+                                            r.child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.0))
+                                                    .text_color(t.ink_disabled)
+                                                    .child("Setup"),
+                                            )
+                                        })
+                                        .child(icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)),
+                                )
+                        }),
+                    ))
+                    // Hairline + Section label
+                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.ink_muted)
+                            .child("BYOK · Skarn Native"),
+                    )
+                    // Group 2: BYOK Providers
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .pb(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .children(byok_providers.into_iter().enumerate().map(
+                                |(idx, (pid, label))| {
+                                    let is_active_provider = active_plane.id.is_native_skarn()
+                                        && pid == norm_active_gateway;
+                                    let is_focused = focused_target.as_ref()
+                                        == Some(&ModelFlyoutTarget::Provider(pid.clone()));
+                                    let brand = brand_for_provider(&pid);
+                                    let (prov_models, _) = scoped_models_for_target(
+                                        &ModelFlyoutTarget::Provider(pid.clone()),
+                                        &planes,
+                                        &models,
+                                        &active_gateway_pid,
+                                    );
+                                    let count = prov_models.len();
+                                    let pid_hover = pid.clone();
+                                    let pid_click = pid.clone();
+                                    div()
+                                        .id(("switcher-provider-row", idx))
+                                        .debug_selector(move || format!("switcher-provider-{pid}"))
+                                        .h(px(29.0))
+                                        .px(px(8.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(if is_focused {
+                                            t.surface_active
+                                        } else {
+                                            gpui::rgba(0x0000_0000)
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .when(!narrow, |row| {
+                                            row.on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    if *hovered {
+                                                        let next = ModelFlyoutTarget::Provider(
+                                                            pid_hover.clone(),
+                                                        );
+                                                        if this.model_flyout_target.as_ref()
+                                                            != Some(&next)
+                                                        {
+                                                            this.model_flyout_target = Some(next);
+                                                            this.model_search_query.clear();
+                                                            this.model_search_input
+                                                                .update(cx, |inp, cx| {
+                                                                    inp.set_value("", cx)
+                                                                });
+                                                            this.model_list_scroll.set_offset(
+                                                                point(px(0.0), px(0.0)),
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let next =
+                                                ModelFlyoutTarget::Provider(pid_click.clone());
+                                            this.model_flyout_target = Some(next);
+                                            this.model_flyout_narrow_in_level2 = true;
+                                            this.model_search_query.clear();
+                                            this.model_search_input
+                                                .update(cx, |inp, cx| inp.set_value("", cx));
+                                            this.model_list_scroll
+                                                .set_offset(point(px(0.0), px(0.0)));
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(render_brand_icon(brand, 16.0, is_dark))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(if is_active_provider {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_active_provider {
+                                                            t.ink_bright
+                                                        } else if count > 0 {
+                                                            t.ink_primary
+                                                        } else {
+                                                            t.ink_muted
+                                                        })
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .flex_shrink_0()
+                                                .when(count > 0, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .font_family(FONT_MONO)
+                                                            .font_features(tabular_nums())
+                                                            .text_size(px(9.5))
+                                                            .text_color(if is_active_provider {
+                                                                t.pyrite
+                                                            } else {
+                                                                t.ink_disabled
+                                                            })
+                                                            .child(format!("{count}")),
+                                                    )
+                                                })
+                                                .child(icon(
+                                                    StudioIcon::ChevronRight,
+                                                    11.0,
+                                                    t.ink_muted,
+                                                )),
+                                        )
+                                },
+                            )),
+                    )
+                    // Hairline footer: View Usage & Configure Providers
+                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                    .child(
+                        div()
+                            .p(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .id("composer-model-view-usage")
+                                    .h(px(27.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_active_popover(
+                                            Some(ActivePopover::Workspace),
+                                            cx.reduce_motion(),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("View Usage")
+                                    .child(icon(StudioIcon::ChevronRight, 11.0, t.ink_muted)),
+                            )
+                            .child(
+                                div()
+                                    .id("composer-model-configure-providers")
+                                    .h(px(27.0))
+                                    .px(px(8.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(t.ink_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_active_popover(None, cx.reduce_motion());
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_settings(SettingsTab::Providers, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Configure Providers…"),
+                            ),
+                    );
+
+                let level2_panel = focused_target.as_ref().map(|target| {
+                    let (target_brand, target_title, target_plane_id, is_plane_target) =
+                        match target {
+                            ModelFlyoutTarget::Plane(pid) => {
+                                let desc = planes.iter().find(|p| &p.id == pid);
+                                let brand = desc
+                                    .map(|p| brand_for_plane(p.kind))
+                                    .unwrap_or(BrandId::Skarn);
+                                let title = desc
+                                    .map(plane_display_label)
+                                    .unwrap_or(pid.as_str())
+                                    .to_string();
+                                (brand, title, pid.clone(), true)
+                            }
+                            ModelFlyoutTarget::Provider(pid) => (
+                                brand_for_provider(pid),
+                                provider_display_label(pid).to_string(),
+                                skarn_protocol::PlaneId::native_skarn(),
+                                false,
+                            ),
+                        };
+
+                    let (all_scoped, empty_note) =
+                        scoped_models_for_target(target, &planes, &models, &active_gateway_pid);
+                    let show_search = should_show_model_quick_search(all_scoped.len());
+                    let query = if show_search {
+                        self.model_search_query.trim().to_ascii_lowercase()
                     } else {
-                        groups.push((group_label, vec![model]));
-                    }
-                }
-                let has_matches = !groups.is_empty();
+                        String::new()
+                    };
+                    let filtered: Vec<SwitcherModelRow> = all_scoped
+                        .into_iter()
+                        .filter(|m| {
+                            if query.is_empty() {
+                                true
+                            } else {
+                                m.id.to_ascii_lowercase().contains(&query)
+                                    || m.display_name.to_ascii_lowercase().contains(&query)
+                            }
+                        })
+                        .collect();
+                    let has_rows = !filtered.is_empty();
+                    let target_plane_for_refresh = target_plane_id.clone();
+
+                    div()
+                        .id("composer-model-level2")
+                        .debug_selector(|| "composer-model-level2".to_string())
+                        .w(px(if narrow { 268.0 } else { LEVEL2_WIDTH_PX }))
+                        .rounded(px(RADIUS_MD))
+                        .bg(t.surface_floating)
+                        .border_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        // Header: optional Back + logo + title + optional refresh
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .border_b_1()
+                                .border_color(t.grid_minor)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .when(narrow, |hdr| {
+                                            hdr.child(
+                                                div()
+                                                    .id("composer-model-level2-back")
+                                                    .h(px(22.0))
+                                                    .px(px(4.0))
+                                                    .rounded(px(RADIUS_SM))
+                                                    .hover(|s| s.bg(t.surface_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.ink_secondary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.model_flyout_narrow_in_level2 = false;
+                                                        this.model_search_query.clear();
+                                                        cx.notify();
+                                                    }))
+                                                    .child("‹ Back"),
+                                            )
+                                        })
+                                        .child(render_brand_icon(target_brand, 15.0, is_dark))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.ink_primary)
+                                                .child(target_title),
+                                        ),
+                                )
+                                .when(is_plane_target, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id("composer-model-level2-refresh")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let pid = target_plane_for_refresh.clone();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    let _ = b.refresh_plane_usage_with_cx(pid, cx);
+                                                    let _ = b.check_plane_updates_with_cx(cx);
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(StudioIcon::Refresh, 11.0, t.ink_muted)),
+                                    )
+                                }),
+                        )
+                        // Quick search ONLY when scoped target has > 10 models
+                        .when(show_search, |panel| {
+                            panel.child(
+                                div()
+                                    .id("composer-model-quick-search")
+                                    .debug_selector(|| "composer-model-quick-search".to_string())
+                                    .p(px(6.0))
+                                    .border_b_1()
+                                    .border_color(t.grid_minor)
+                                    .flex_shrink_0()
+                                    .child(self.model_search_input.clone()),
+                            )
+                        })
+                        // Scrollable model list
+                        .child(
+                            div()
+                                .id("composer-model-popover-list")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(264.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.model_list_scroll)
+                                .p(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .when(!has_rows, |list| {
+                                    list.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(10.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.ink_muted)
+                                                    .child(if !query.is_empty() {
+                                                        "No matching models.".to_string()
+                                                    } else {
+                                                        empty_note.unwrap_or_else(|| {
+                                                            "No models available.".to_string()
+                                                        })
+                                                    }),
+                                            )
+                                            .when(!is_plane_target && query.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .id("composer-model-open-settings-link")
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.pyrite)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.85))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.set_active_popover(
+                                                                None,
+                                                                cx.reduce_motion(),
+                                                            );
+                                                            this.bridge.update(cx, |b, cx| {
+                                                                b.open_settings(
+                                                                    SettingsTab::Providers,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Open Settings →"),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .children(filtered.into_iter().map(|model| {
+                                    let is_selected = active_plane.id == target_plane_id
+                                        && active_id.as_deref() == Some(model.id.as_str());
+                                    let model_id = model.id.clone();
+                                    let plane_id = target_plane_id.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "model-option-{}-{}",
+                                            plane_id.as_str(),
+                                            model.id
+                                        )))
+                                        .w_full()
+                                        .min_h(px(29.0))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(if is_selected {
+                                            t.surface_active
+                                        } else {
+                                            gpui::rgba(0x0000_0000)
+                                        })
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_size(px(12.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let chosen_plane = plane_id.clone();
+                                            let chosen_model = model_id.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.select_plane_and_model(
+                                                    chosen_plane,
+                                                    chosen_model,
+                                                    cx,
+                                                )
+                                            });
+                                            this.model_search_query.clear();
+                                            this.model_search_input
+                                                .update(cx, |inp, cx| inp.set_value("", cx));
+                                            this.set_active_popover(None, cx.reduce_motion());
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(render_brand_icon(
+                                                    model.builder_brand,
+                                                    15.0,
+                                                    is_dark,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(if is_selected {
+                                                            t.ink_bright
+                                                        } else {
+                                                            t.ink_primary
+                                                        })
+                                                        .child(model.display_name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .flex_shrink_0()
+                                                .when_some(model.tier_tag, |r, tag| {
+                                                    r.child(
+                                                        div()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.5))
+                                                            .text_color(t.ink_muted)
+                                                            .child(tag),
+                                                    )
+                                                })
+                                                .when(is_selected, |row| {
+                                                    row.child(icon(
+                                                        StudioIcon::Check,
+                                                        11.5,
+                                                        t.pyrite,
+                                                    ))
+                                                }),
+                                        )
+                                })),
+                        )
+                        // Inline Thinking Effort bar at bottom of Level 2
+                        .when(!reasoning_options.is_empty(), |panel| {
+                            panel
+                                .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                                .child(
+                                    div()
+                                        .id("composer-model-effort-bar")
+                                        .debug_selector(|| "composer-model-effort-bar".to_string())
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(t.ink_muted)
+                                                .child("Thinking Effort"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .children(reasoning_options.iter().map(|opt| {
+                                                    let selected =
+                                                        active_effort.as_deref().is_some_and(|e| {
+                                                            e.eq_ignore_ascii_case(&opt.id)
+                                                        });
+                                                    let opt_id = opt.id.clone();
+                                                    let label = effort_display_label(&opt.label);
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "effort-opt-{}",
+                                                            opt.id
+                                                        )))
+                                                        .h(px(22.0))
+                                                        .px(px(6.5))
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(if selected {
+                                                            t.surface_active
+                                                        } else {
+                                                            t.surface
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            t.pyrite
+                                                        } else {
+                                                            t.grid_minor
+                                                        })
+                                                        .hover(|s| s.bg(t.surface_hover))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(10.5))
+                                                        .text_color(if selected {
+                                                            t.ink_bright
+                                                        } else {
+                                                            t.ink_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let chosen = opt_id.clone();
+                                                                this.bridge.update(cx, |b, cx| {
+                                                                    b.set_reasoning_effort(
+                                                                        Some(chosen),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(label)
+                                                })),
+                                        ),
+                                )
+                        })
+                });
+
                 el.child(
                     div().absolute().top_0().left_0().child(
                         deferred(
@@ -6097,342 +7236,25 @@ impl ComposerView {
                                     div()
                                         .id("composer-model-popover")
                                         .debug_selector(|| "composer-model-popover".to_string())
-                                        .w(px(340.0))
-                                        .max_h(px(340.0))
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(t.surface_floating)
-                                        .border_1()
-                                        .border_color(t.grid_major)
                                         .flex()
-                                        .flex_col()
-                                        .overflow_hidden()
-                                        .occlude()
-                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                        .flex_row()
+                                        .when(flip_left, |row| row.flex_row_reverse())
+                                        .items_end()
+                                        .gap(px(FLYOUT_GAP_PX))
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            this.active_popover = None;
+                                            this.set_active_popover(None, cx.reduce_motion());
                                             cx.notify();
                                         }))
-                                        .child(
-                                            div()
-                                                .p(px(6.0))
-                                                .border_b_1()
-                                                .border_color(t.grid_minor)
-                                                .flex_shrink_0()
-                                                .child(self.model_search_input.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("composer-model-popover-list")
-                                                .flex_1()
-                                                .min_h_0()
-                                                .max_h(px(286.0))
-                                                .overflow_y_scroll()
-                                                .p(px(4.0))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
-                                                .when(!has_matches, |pop| {
-                                                    pop.child(
-                                                        div()
-                                                            .px(px(8.0))
-                                                            .py(px(8.0))
-                                                            .text_size(px(12.0))
-                                                            .text_color(t.ink_muted)
-                                                            .child(if query.is_empty() {
-                                                                "No models configured in settings."
-                                                            } else {
-                                                                "No matching models."
-                                                            }),
-                                                    )
-                                                })
-                                                .children(groups.into_iter().map(
-                                                    |(group_name, group_models)| {
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(1.0))
-                                                            .child(
-                                                                div()
-                                                                    .px(px(8.0))
-                                                                    .pt(px(4.0))
-                                                                    .pb(px(2.0))
-                                                                    .font_family(FONT_MONO)
-                                                                    .text_size(px(9.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(t.ink_muted)
-                                                                    .child(
-                                                                        group_name
-                                                                            .to_ascii_uppercase(),
-                                                                    ),
-                                                            )
-                                                            .children(group_models.into_iter().map(
-                                                                |model| {
-                                                                    let is_selected = active_id
-                                                                        .as_deref()
-                                                                        == Some(model.id.as_str());
-                                                                    let model_id = model.id.clone();
-                                                                    let label =
-                                                                        model_display_name_in_group(
-                                                                            &model.id,
-                                                                            &model.display_name,
-                                                                        );
-                                                                    div()
-                                                                        .id(SharedString::from(
-                                                                            format!(
-                                                                                "model-option-{}",
-                                                                                model.id
-                                                                            ),
-                                                                        ))
-                                                                        .w_full()
-                                                                        .min_h(px(28.0))
-                                                                        .px(px(8.0))
-                                                                        .py(px(4.0))
-                                                                        .rounded(px(RADIUS_SM))
-                                                                        .bg(if is_selected {
-                                                                            t.surface_active
-                                                                        } else {
-                                                                            t.surface_floating
-                                                                        })
-                                                                        .hover(|s| {
-                                                                            s.bg(t.surface_hover)
-                                                                        })
-                                                                        .cursor_pointer()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_between()
-                                                                        .gap(px(8.0))
-                                                                        .text_size(px(12.0))
-                                                                        .text_color(if is_selected {
-                                                                            t.ink_bright
-                                                                        } else {
-                                                                            t.ink_primary
-                                                                        })
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, _, cx| {
-                                                                                let chosen =
-                                                                                    model_id
-                                                                                        .clone();
-                                                                                this.bridge.update(
-                                                                                    cx,
-                                                                                    |b, cx| {
-                                                                                        b.select_model(chosen, cx);
-                                                                                    },
-                                                                                );
-                                                                                this.model_search_query.clear();
-                                                                                this.model_search_input.update(cx, |inp, cx| {
-                                                                                    inp.set_value("", cx);
-                                                                                });
-                                                                                this.active_popover = None;
-                                                                                cx.notify();
-                                                                            },
-                                                                        ))
-                                                                        .child(
-                                                                            div()
-                                                                                .flex_1()
-                                                                                .min_w_0()
-                                                                                .child(label),
-                                                                        )
-                                                                        .when(is_selected, |row| {
-                                                                            row.child(
-                                                                                div()
-                                                                                    .flex_shrink_0()
-                                                                                    .text_size(px(
-                                                                                        11.0,
-                                                                                    ))
-                                                                                    .text_color(
-                                                                                        t.pyrite,
-                                                                                    )
-                                                                                    .child("✓"),
-                                                                            )
-                                                                        })
-                                                                },
-                                                            ))
-                                                    },
-                                                )),
-                                        ),
+                                        .when(show_level1, |row| row.child(level1_panel))
+                                        .when(show_level2, |row| {
+                                            row.when_some(level2_panel, |r, p| r.child(p))
+                                        }),
                                 ),
                         )
                         .priority(10),
                     ),
                 )
             })
-    }
-
-    fn render_reasoning_picker(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let t = self.theme(cx);
-        let (cap, active_effort) = self.bridge.read_with(cx, |b, _| {
-            (b.active_reasoning_capability(), b.active_reasoning_effort())
-        });
-        if cap.kind == ReasoningKindDto::None {
-            return None;
-        }
-        let options = visible_reasoning_levels(&cap);
-        if options.is_empty() {
-            return None;
-        }
-
-        let open = self.active_popover == Some(ActivePopover::Reasoning);
-        let raw_label = active_effort
-            .as_deref()
-            .and_then(|id| options.iter().find(|o| o.id.eq_ignore_ascii_case(id)))
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| "Reasoning".to_string());
-        let trigger_label = if self.compact {
-            compact_reasoning_label(&raw_label)
-        } else {
-            format!("Thinking: {raw_label}")
-        };
-
-        #[cfg(test)]
-        let bounds_sink = self.last_footer_bounds.clone();
-
-        Some(
-            div()
-                .id("composer-reasoning-picker-root")
-                .relative()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("composer-reasoning-trigger")
-                        .relative()
-                        .h(px(26.0))
-                        .px(px(if self.compact { 5.0 } else { 8.0 }))
-                        .rounded(px(RADIUS_SM))
-                        .bg(if open { t.surface_3 } else { t.surface })
-                        .border_1()
-                        .border_color(if open { t.pyrite } else { t.grid_minor })
-                        .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .text_color(t.ink_secondary)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let reduce = cx.reduce_motion();
-                            let next = if this.active_popover == Some(ActivePopover::Reasoning) {
-                                None
-                            } else {
-                                Some(ActivePopover::Reasoning)
-                            };
-                            this.set_active_popover(next, reduce);
-                            cx.notify();
-                        }))
-                        .when(cfg!(test), |el| {
-                            #[cfg(test)]
-                            {
-                                el.child(
-                                    gpui::canvas(
-                                        move |b, _, _| {
-                                            bounds_sink.borrow_mut().reasoning = Some(b);
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full(),
-                                )
-                            }
-                            #[cfg(not(test))]
-                            {
-                                el
-                            }
-                        })
-                        .child(trigger_label)
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .text_color(t.ink_muted)
-                                .child(if open { "▲" } else { "▼" }),
-                        ),
-                )
-                .when(open, |el| {
-                    el.child(
-                        div().absolute().top_0().left_0().child(
-                            deferred(
-                                anchored()
-                                    .anchor(Anchor::BottomLeft)
-                                    .offset(point(px(0.0), px(-6.0)))
-                                    .snap_to_window_with_margin(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("composer-reasoning-popover")
-                                            .w(px(180.0))
-                                            .p(px(4.0))
-                                            .rounded(px(RADIUS_MD))
-                                            .bg(t.surface_floating)
-                                            .border_1()
-                                            .border_color(t.grid_major)
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .occlude()
-                                            .on_scroll(|_, _, cx| cx.stop_propagation())
-                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                                this.active_popover = None;
-                                                cx.notify();
-                                            }))
-                                            .children(options.into_iter().map(|opt| {
-                                                let selected =
-                                                    active_effort.as_deref().is_some_and(|e| {
-                                                        e.eq_ignore_ascii_case(&opt.id)
-                                                    });
-                                                let opt_id = opt.id.clone();
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "reasoning-opt-{}",
-                                                        opt.id
-                                                    )))
-                                                    .h(px(28.0))
-                                                    .px(px(8.0))
-                                                    .rounded(px(RADIUS_SM))
-                                                    .bg(if selected {
-                                                        t.surface_active
-                                                    } else {
-                                                        t.surface_floating
-                                                    })
-                                                    .hover(|s| s.bg(t.surface_hover))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .text_size(px(12.0))
-                                                    .text_color(if selected {
-                                                        t.ink_bright
-                                                    } else {
-                                                        t.ink_primary
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let chosen = opt_id.clone();
-                                                        this.bridge.update(cx, |b, cx| {
-                                                            b.set_reasoning_effort(
-                                                                Some(chosen),
-                                                                cx,
-                                                            );
-                                                        });
-                                                        this.active_popover = None;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(opt.label)
-                                                    .when(selected, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(t.pyrite)
-                                                                .child("✓"),
-                                                        )
-                                                    })
-                                            })),
-                                    ),
-                            )
-                            .priority(10),
-                        ),
-                    )
-                }),
-        )
     }
 
     fn render_recovery_bar(
@@ -6592,12 +7414,7 @@ impl ComposerView {
                     .child(
                         action_btn("composer-recovery-switch-model", "Switch model", false, t)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.model_search_query.clear();
-                                this.model_search_input.update(cx, |inp, cx| {
-                                    inp.set_value("", cx);
-                                    inp.focus(window, cx);
-                                });
-                                this.active_popover = Some(ActivePopover::Model);
+                                this.open_model_switcher_default(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -7246,8 +8063,7 @@ impl Render for ComposerView {
         } else {
             self.placeholder.clone()
         };
-        let reasoning_picker = self.render_reasoning_picker(cx);
-        let model_picker = self.render_model_picker(cx);
+        let model_picker = self.render_model_picker(window, cx);
         let context_indicator = self.render_context_indicator(cx);
         let permission_mode_picker = self.render_permission_mode_picker(t, cx);
         let mention_popover = self.render_mention_popover(t, cx);
@@ -7641,7 +8457,6 @@ impl Render for ComposerView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(model_picker)
-                                    .when_some(reasoning_picker, |row, picker| row.child(picker))
                                     .child(context_indicator),
                             )
                             .child(
@@ -7949,22 +8764,15 @@ mod tests {
 
         let row = captured.row.expect("footer row bounds");
         let model = captured.model.expect("model bounds");
-        let reasoning = captured.reasoning.expect("reasoning bounds");
         let context = captured.context.expect("context bounds");
         let attach = captured.attach.expect("attach image bounds");
         let send = captured.send.expect("send bounds");
 
         // All controls must sit cleanly inside the 360px row with zero horizontal collision.
         assert!(
-            f32::from(model.right()) <= f32::from(reasoning.left()) + 0.5,
-            "model {:?} overlapped reasoning {:?}",
+            f32::from(model.right()) <= f32::from(context.left()) + 0.5,
+            "model {:?} overlapped context {:?}",
             model,
-            reasoning
-        );
-        assert!(
-            f32::from(reasoning.right()) <= f32::from(context.left()) + 0.5,
-            "reasoning {:?} overlapped context {:?}",
-            reasoning,
             context
         );
         assert!(
@@ -9077,7 +9885,6 @@ mod tests {
         let card = cap.card.expect("card bounds");
         let perm = cap.permission_mode.expect("permission mode bounds");
         let model = cap.model.expect("model bounds");
-        let reasoning = cap.reasoning.expect("reasoning bounds");
         let context = cap.context.expect("context bounds");
         let attach = cap.attach.expect("attach bounds");
         let send = cap.send.expect("send bounds");
@@ -9085,7 +9892,6 @@ mod tests {
         for (name, b) in [
             ("permission", perm),
             ("model", model),
-            ("reasoning", reasoning),
             ("context", context),
             ("attach", attach),
             ("send", send),
@@ -9098,9 +9904,9 @@ mod tests {
             );
         }
         assert!(
-            f32::from(model.right()) <= f32::from(reasoning.left()) + 0.5
-                || f32::from(model.bottom()) <= f32::from(reasoning.top()) + 0.5,
-            "model {model:?} overlapped reasoning {reasoning:?}"
+            f32::from(model.right()) <= f32::from(context.left()) + 0.5
+                || f32::from(model.bottom()) <= f32::from(context.top()) + 0.5,
+            "model {model:?} overlapped context {context:?}"
         );
         assert!(
             f32::from(attach.right()) <= f32::from(send.left()) + 0.5,
@@ -9898,9 +10704,6 @@ mod tests {
                 v.set_active_popover(Some(ActivePopover::Model), true);
                 assert_eq!(v.active_popover, Some(ActivePopover::Model));
 
-                v.set_active_popover(Some(ActivePopover::Reasoning), true);
-                assert_eq!(v.active_popover, Some(ActivePopover::Reasoning));
-
                 v.set_active_popover(Some(ActivePopover::Context), true);
                 assert_eq!(v.active_popover, Some(ActivePopover::Context));
 
@@ -10252,6 +11055,230 @@ mod tests {
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0,
             "plane updater HUD must settle to 0 idle animations"
+        );
+    }
+
+    #[test]
+    fn two_panel_switcher_scopes_planes_providers_and_quick_search_threshold() {
+        assert!(!should_show_model_quick_search(0));
+        assert!(!should_show_model_quick_search(10));
+        assert!(should_show_model_quick_search(11));
+        assert!(should_use_narrow_single_panel(500.0));
+        assert!(!should_use_narrow_single_panel(900.0));
+        assert!(should_flip_flyout_left(500.0, 900.0));
+        assert!(!should_flip_flyout_left(20.0, 900.0));
+
+        // Coding plane labels strictly use "Claude Agent" (never legacy name).
+        let claude_desc = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::claude_agent_cli(),
+            kind: PlaneKind::ClaudeAgentCli,
+            display_name: "Claude Agent".into(),
+            capabilities: PlaneCapabilities::default(),
+            available: true,
+        };
+        assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
+        assert!(!plane_cli_hint(PlaneKind::ClaudeAgentCli).contains("Claude Code"));
+
+        // Uninstalled coding plane exposes ZERO fabricated models and an honest hint.
+        let agy_missing = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::antigravity_acp(),
+            kind: PlaneKind::AntigravityAcp,
+            display_name: "Antigravity".into(),
+            capabilities: PlaneCapabilities::default(),
+            available: false,
+        };
+        let (rows, note) = scoped_models_for_target(
+            &ModelFlyoutTarget::Plane(agy_missing.id.clone()),
+            std::slice::from_ref(&agy_missing),
+            &[],
+            "nvidia",
+        );
+        assert!(rows.is_empty());
+        assert!(note.is_some_and(|n| n.contains("agy acp --login")));
+
+        // Installed multi-model plane resolves true maker logos per row.
+        let agy_ready = PlaneDescriptor {
+            available: true,
+            ..agy_missing
+        };
+        let (agy_rows, agy_note) = scoped_models_for_target(
+            &ModelFlyoutTarget::Plane(agy_ready.id.clone()),
+            &[agy_ready],
+            &[],
+            "nvidia",
+        );
+        assert!(agy_note.is_none());
+        assert!(agy_rows.iter().any(|r| r.builder_brand == BrandId::Gemini));
+        assert!(agy_rows.iter().any(|r| r.builder_brand == BrandId::Claude));
+
+        // Aggregator BYOK provider (NVIDIA NIM) resolves exact model-builder logos.
+        let byok_models = vec![
+            skarn_protocol::ModelDto {
+                id: "meta/llama-3.3-70b".into(),
+                display_name: "meta/llama-3.3-70b".into(),
+                available: true,
+                context_window: Some(128_000),
+                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                supports_vision: false,
+                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                reasoning_capability: skarn_protocol::ReasoningCapabilityDto::default(),
+            },
+            skarn_protocol::ModelDto {
+                id: "nvidia/nemotron-4-340b".into(),
+                display_name: "nvidia/nemotron-4-340b".into(),
+                available: true,
+                context_window: Some(128_000),
+                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                supports_vision: false,
+                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                reasoning_capability: skarn_protocol::ReasoningCapabilityDto::default(),
+            },
+        ];
+        let (nim_rows, nim_note) = scoped_models_for_target(
+            &ModelFlyoutTarget::Provider("nvidia".into()),
+            &[],
+            &byok_models,
+            "nvidia",
+        );
+        assert!(nim_note.is_none());
+        assert_eq!(nim_rows[0].builder_brand, BrandId::Meta);
+        assert_eq!(nim_rows[1].builder_brand, BrandId::Nvidia);
+
+        // Unconfigured BYOK provider yields zero fabricated models.
+        let (ollama_rows, ollama_note) = scoped_models_for_target(
+            &ModelFlyoutTarget::Provider("ollama".into()),
+            &[],
+            &byok_models,
+            "nvidia",
+        );
+        assert!(ollama_rows.is_empty());
+        assert!(ollama_note.is_some());
+    }
+
+    #[gpui::test]
+    async fn two_panel_switcher_atomic_switch_quick_search_and_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        // Seed 12 OpenRouter models to confirm quick search renders ONLY when > 10.
+        let many_models: Vec<skarn_protocol::ModelDto> = (0..12)
+            .map(|i| skarn_protocol::ModelDto {
+                id: format!("openai/gpt-test-{i}"),
+                display_name: format!("GPT Test {i}"),
+                available: true,
+                context_window: Some(128_000),
+                tool_capability: skarn_protocol::ToolCapabilityDto::Supported,
+                supports_vision: false,
+                tool_support_status: skarn_protocol::ToolSupportStatusDto::Verified,
+                model_category: skarn_protocol::ModelCategoryDto::Chat,
+                reasoning_capability: skarn_protocol::ReasoningCapabilityDto {
+                    kind: ReasoningKindDto::Levels,
+                    supported_levels: vec!["low".into(), "medium".into(), "high".into()],
+                    default_level: Some("medium".into()),
+                    mandatory: false,
+                    supports_custom_passthrough: false,
+                },
+            })
+            .collect();
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.bootstrap.active_provider_id = Some("openrouter".into());
+                b.bootstrap.models = many_models;
+                cx.notify();
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Open Level 1 + Level 2 scoped to OpenRouter (12 models -> quick search visible).
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.open_model_switcher_default(window, cx);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-level1").is_some());
+        assert!(vcx.debug_bounds("composer-model-level2").is_some());
+        assert!(vcx.debug_bounds("composer-model-quick-search").is_some());
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_some());
+
+        // Focus a coding plane (<= 10 models -> quick search MUST be hidden).
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(
+                    skarn_protocol::PlaneId::claude_agent_cli(),
+                ));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-model-quick-search").is_none());
+
+        // First Escape closes Level 2 while keeping Level 1 open; second closes Level 1.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.cancel_turn(&CancelTurn, window, cx);
+                assert_eq!(v.active_popover, Some(ActivePopover::Model));
+                assert!(v.model_flyout_target.is_none());
+                v.cancel_turn(&CancelTurn, window, cx);
+                assert_eq!(v.active_popover, None);
+            });
+        });
+
+        // Atomic plane + model selection: switching to unavailable external plane leaves model untouched.
+        let before_model = bridge.read_with(&vcx, |b, _| b.effective_model_id());
+        let bad_res = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.select_plane_and_model(
+                    skarn_protocol::PlaneId::new("nonexistent_plane").unwrap(),
+                    "should-not-stick".into(),
+                    cx,
+                )
+            })
+        });
+        assert!(bad_res.is_err());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.effective_model_id()),
+            before_model
+        );
+
+        // Selecting a valid model on NativeSkarn succeeds atomically.
+        let ok_res = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.select_plane_and_model(
+                    skarn_protocol::PlaneId::native_skarn(),
+                    "openai/gpt-test-3".into(),
+                    cx,
+                )
+            })
+        });
+        assert!(ok_res.is_ok());
+        assert_eq!(
+            bridge
+                .read_with(&vcx, |b, _| b.effective_model_id())
+                .as_deref(),
+            Some("openai/gpt-test-3")
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_session_plane().id),
+            skarn_protocol::PlaneId::native_skarn()
+        );
+
+        // Strict 0 idle animations once settled.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "two-panel switcher must settle to 0 idle animations"
         );
     }
 }
