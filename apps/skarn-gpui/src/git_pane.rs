@@ -437,6 +437,7 @@ impl GitPaneView {
                                             t.ink_muted,
                                             t.surface_active,
                                         )
+                                        .tooltip(crate::ui::studio_tooltip(t, "Discard changes"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -462,6 +463,14 @@ impl GitPaneView {
                                         if staged_flag { t.ink_secondary } else { t.ok },
                                         t.surface_active,
                                     )
+                                    .tooltip(crate::ui::studio_tooltip(
+                                        t,
+                                        if staged_flag {
+                                            "Unstage file"
+                                        } else {
+                                            "Stage file"
+                                        },
+                                    ))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -657,6 +666,7 @@ impl Render for GitPaneView {
                             t.ink_muted,
                             t.surface_hover,
                         )
+                        .tooltip(crate::ui::studio_tooltip(t, "Refresh Git status"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.refresh_git(cx));
                         })),

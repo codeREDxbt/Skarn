@@ -31,7 +31,8 @@ use crate::theme::{
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    icon, spinner_icon, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon, ICON_SM, ICON_XS,
+    icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon,
+    ICON_SM, ICON_XS,
 };
 
 /// Returns `true` strictly when an active todo row should pulse opacity.
@@ -401,18 +402,8 @@ impl InspectorPaneView {
                     .h(px(26.0))
                     .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
-                    .bg(if active {
-                        t.elevated
-                    } else {
-                        t.surface.alpha(0.0)
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        t.grid_minor
-                    } else {
-                        t.surface.alpha(0.0)
-                    })
                     .hover(|s| s.bg(t.surface_hover))
+                    .active(|s| s.bg(t.surface_active))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -513,13 +504,17 @@ impl InspectorPaneView {
             .gap(px(SPACE_1))
             .child(
                 div()
+                    .id("inspector-tab-strip-scroll")
                     .relative()
+                    .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_HALF))
                     .min_w_0()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -604,6 +599,7 @@ impl InspectorPaneView {
                             t.ink_muted,
                             t.surface_hover,
                         )
+                        .tooltip(studio_tooltip(t, "Close inspector (Ctrl+Shift+I)"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.close_inspector(cx));
                         })),
@@ -754,6 +750,8 @@ impl InspectorPaneView {
                                     ))
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .flex_1()
                                             .truncate()
                                             .text_size(px(TYPE_UI))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -761,15 +759,16 @@ impl InspectorPaneView {
                                             .child(card.mission.clone()),
                                     ),
                             )
-                            .when(running && !card.stop_requested, |row| {
+                            .when(running, |row| {
+                                let stopping = card.stop_requested;
                                 row.child(
                                     StudioButton::new(
                                         SharedString::from(format!("agent-card-stop-{}", card.id)),
-                                        "Stop",
+                                        if stopping { "Stopping…" } else { "Stop" },
                                         t,
                                         ButtonVariant::Danger,
                                         Some(StudioIcon::Stop),
-                                        false,
+                                        stopping,
                                     )
                                     .h(px(20.0))
                                     .px(px(SPACE_2))
@@ -777,6 +776,9 @@ impl InspectorPaneView {
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            if stopping {
+                                                return;
+                                            }
                                             this.bridge.update(cx, |b, cx| {
                                                 let _ = b.cancel_subagent(&card_id_stop, cx);
                                             });
@@ -875,6 +877,9 @@ impl InspectorPaneView {
                             |body, summary| {
                                 body.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .p(px(SPACE_2))
                                         .rounded(px(RADIUS_2))
                                         .bg(t.faint)
@@ -937,6 +942,9 @@ impl InspectorPaneView {
                                 .when_some(entry.detail.as_ref(), |col, detail| {
                                     col.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .pl(px(SPACE_3))
                                             .font_family(FONT_MONO)
                                             .text_size(px(TYPE_BADGE))
@@ -1136,6 +1144,8 @@ impl InspectorPaneView {
                                             ))
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .truncate()
                                                     .font_family(FONT_MONO)
                                                     .text_size(px(TYPE_META))
@@ -1145,6 +1155,7 @@ impl InspectorPaneView {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
                                             .text_size(px(TYPE_BADGE))
@@ -1159,8 +1170,12 @@ impl InspectorPaneView {
     }
 
     fn render_changes_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
-        let has_preview = self.bridge.read_with(cx, |b, _| b.file_preview.is_some());
-        if has_preview {
+        let has_diff_preview = self.bridge.read_with(cx, |b, _| {
+            b.file_preview
+                .as_ref()
+                .is_some_and(|p| p.mode == crate::runtime_bridge::FilePreviewMode::Diff || p.staged)
+        });
+        if has_diff_preview {
             return self.file_preview_pane.clone().into_any_element();
         }
         let selected_diff = self.bridge.read_with(cx, |b, _| {

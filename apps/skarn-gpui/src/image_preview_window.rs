@@ -156,6 +156,9 @@ impl ImagePreviewWindow {
     }
 
     fn toggle_pin_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
         self.pinned_on_top = !self.pinned_on_top;
         apply_topmost(window, self.pinned_on_top);
         cx.notify();
@@ -381,20 +384,30 @@ impl Render for ImagePreviewWindow {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.copy_image(cx))),
                             )
-                            .child(
-                                self.titlebar_button(
-                                    "preview-pin-btn",
-                                    Some("Pin"),
-                                    Some(StudioIcon::Pin),
-                                    self.pinned_on_top,
-                                    t,
+                            .when(cfg!(windows), |row| {
+                                row.child(
+                                    self.titlebar_button(
+                                        "preview-pin-btn",
+                                        Some(if self.pinned_on_top { "Pinned" } else { "Pin" }),
+                                        Some(StudioIcon::Pin),
+                                        self.pinned_on_top,
+                                        t,
+                                    )
+                                    .tooltip(crate::ui::studio_tooltip(
+                                        t,
+                                        if self.pinned_on_top {
+                                            "Unpin from top"
+                                        } else {
+                                            "Pin window on top"
+                                        },
+                                    ))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.toggle_pin_on_top(window, cx);
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_pin_on_top(window, cx);
-                                    },
-                                )),
-                            )
+                            })
                             .child(
                                 self.titlebar_button(
                                     "preview-close-btn",
@@ -403,6 +416,7 @@ impl Render for ImagePreviewWindow {
                                     false,
                                     t,
                                 )
+                                .tooltip(crate::ui::studio_tooltip(t, "Close preview (Esc)"))
                                 .on_click(cx.listener(
                                     |_, _, window, _| {
                                         window.remove_window();

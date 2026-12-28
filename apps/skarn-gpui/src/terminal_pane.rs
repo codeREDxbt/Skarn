@@ -307,7 +307,7 @@ impl TerminalPaneView {
 
         let entries = vec![
             ContextMenuEntry::Action(
-                ContextMenuItem::new("term-copy", "Copy", move |w, cx| {
+                ContextMenuItem::new("term-copy", "Copy Screen", move |w, cx| {
                     this_copy.update(cx, |v, cx| v.on_copy(&TerminalCopy, w, cx));
                 })
                 .with_icon(StudioIcon::Copy)
@@ -592,10 +592,11 @@ impl TerminalPaneView {
                                             ))),
                                             t,
                                             StudioIcon::Close,
-                                            14.0,
+                                            20.0,
                                             t.ink_muted,
                                             t.surface_active,
                                         )
+                                        .tooltip(crate::ui::studio_tooltip(t, "Close terminal"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -624,6 +625,7 @@ impl TerminalPaneView {
                                 t.ink_muted,
                                 t.surface_hover,
                             )
+                            .tooltip(crate::ui::studio_tooltip(t, "Clear terminal screen"))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.clear_active_terminal(cx);
@@ -640,6 +642,7 @@ impl TerminalPaneView {
                                 t.ink_muted,
                                 t.surface_hover,
                             )
+                            .tooltip(crate::ui::studio_tooltip(t, "Restart terminal"))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.restart_active_terminal(cx);

@@ -247,13 +247,17 @@ impl WorkflowsPaneView {
             // Header
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(SPACE_2))
                             .min_w_0()
@@ -261,6 +265,8 @@ impl WorkflowsPaneView {
                             .child(icon(StudioIcon::Workflow, ICON_MD, t.pyrite))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .truncate()
                                     .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -269,6 +275,7 @@ impl WorkflowsPaneView {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(SPACE_1))
                                     .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_1))
@@ -303,7 +310,10 @@ impl WorkflowsPaneView {
             // Usage telemetry
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(SPACE_3))
                     .font_family(FONT_MONO)
@@ -562,12 +572,16 @@ impl Render for WorkflowsPaneView {
                                         }))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(px(SPACE_2))
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .flex_1()
                                                         .truncate()
                                                         .font_family(FONT_MONO)
                                                         .text_size(px(TYPE_META))
@@ -668,6 +682,8 @@ impl Render for WorkflowsPaneView {
                                         }))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .flex_1()
                                                 .truncate()
                                                 .text_size(px(TYPE_META))
                                                 .text_color(if is_selected {

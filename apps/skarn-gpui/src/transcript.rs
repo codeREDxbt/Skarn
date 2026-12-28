@@ -52,10 +52,10 @@ use crate::theme::{
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    elapsed_secs_since_ms, format_launch_meta, icon, launch_title, AgentLaunchEmblem,
-    ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem, MonolithIndicator,
-    MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon, StudioTextInput,
-    ICON_MD, ICON_SM, ICON_XL, ICON_XS,
+    elapsed_secs_since_ms, format_launch_meta, icon, launch_title, studio_tooltip,
+    AgentLaunchEmblem, ButtonVariant, CalloutTone, ContextMenuEntry, ContextMenuItem,
+    MonolithIndicator, MonolithState, StudioButton, StudioCallout, StudioContextMenu, StudioIcon,
+    StudioTextInput, ICON_MD, ICON_SM, ICON_XL, ICON_XS,
 };
 
 actions!(transcript_search, [SearchPrev, SearchNext, SearchClose]);
@@ -1505,9 +1505,10 @@ impl TranscriptView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(SPACE_1))
-                .opacity(if always_visible { 1.0 } else { 0.0 })
+                .opacity(if always_visible { 1.0 } else { 0.72 })
                 .when(!always_visible, |el| {
                     el.group_hover(group_name, |s| s.opacity(1.0))
+                        .focus_visible(|s| s.opacity(1.0))
                 })
                 .when(has_text, |row| {
                     row.child(
@@ -2062,18 +2063,21 @@ impl TranscriptView {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("tx-popout-{id}")))
-                                        .opacity(0.0)
+                                        .opacity(0.75)
                                         .group_hover(group_name, |s| s.opacity(1.0))
+                                        .focus_visible(|s| s.opacity(1.0).border_color(t.pyrite))
                                         .absolute()
                                         .top(px(3.0))
                                         .right(px(3.0))
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded(px(RADIUS_1))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(RADIUS_2))
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(t.grid_major)
                                         .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                                        .active(|s| s.bg(t.surface_active))
+                                        .tooltip(studio_tooltip(t, "Pop out image preview"))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
@@ -2872,6 +2876,8 @@ impl TranscriptView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .truncate()
                                     .font_family(FONT_MONO)
                                     .text_size(px(TYPE_META))
@@ -2886,7 +2892,7 @@ impl TranscriptView {
                             .text_size(px(TYPE_BADGE))
                             .text_color(status_color)
                             .when(tool.finished && !is_error, |el| {
-                                el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0))
+                                el.opacity(0.72).group_hover(group_name, |s| s.opacity(1.0))
                             })
                             .child(status_label),
                     ),
@@ -3725,27 +3731,50 @@ impl TranscriptView {
         }
 
         if mode == TranscriptViewMode::Summary {
+            let in_editor = self.in_editor;
             return div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))
                 .when(!work.modified_files.is_empty(), |el| {
-                    el.child(div().flex().flex_wrap().gap(px(SPACE_2)).children(
-                        work.modified_files.iter().map(|path| {
-                            div()
-                                .px(px(SPACE_2))
-                                .py(px(SPACE_1))
-                                .rounded(px(RADIUS_2))
-                                .bg(t.elevated)
-                                .border_1()
-                                .border_color(t.grid_minor)
-                                .font_family(FONT_MONO)
-                                .text_size(px(TYPE_META))
-                                .text_color(t.ink_primary)
-                                .child(path.clone())
-                        }),
-                    ))
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(SPACE_2))
+                            .children(work.modified_files.iter().enumerate().map(|(i, path)| {
+                                let target_path = path.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "summary-file-pill-{turn_id}-{i}"
+                                    )))
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_1))
+                                    .rounded(px(RADIUS_2))
+                                    .bg(t.elevated)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                                    .active(|s| s.bg(t.surface_active))
+                                    .cursor_pointer()
+                                    .tooltip(studio_tooltip(t, format!("View diff for {path}")))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(TYPE_META))
+                                    .text_color(t.ink_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_turn_file_diff(&target_path, in_editor, cx);
+                                        });
+                                    }))
+                                    .child(div().min_w_0().truncate().child(path.clone()))
+                            })),
+                    )
                 })
                 .child(self.render_disclosure_drawer(
                     &turn_id,
@@ -3976,18 +4005,25 @@ impl TranscriptView {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(SPACE_2))
                             .child(icon(StudioIcon::Shield, ICON_MD, stripe))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_bright)
@@ -4430,6 +4466,8 @@ impl TranscriptView {
                         let del = fc.deletions;
                         div()
                             .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
+                            .max_w_full()
+                            .min_w_0()
                             .h(px(22.0))
                             .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
@@ -4437,6 +4475,7 @@ impl TranscriptView {
                             .border_1()
                             .border_color(t.grid_minor)
                             .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+                            .active(|s| s.bg(t.surface_active))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -4532,10 +4571,17 @@ impl TranscriptView {
                                     this.show_context_menu(ev.position, entries, window, cx);
                                 }),
                             )
-                            .child(div().text_color(t.ink_primary).child(leaf))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.ink_primary)
+                                    .child(leaf),
+                            )
                             .when(add > 0 || del > 0, |pill| {
                                 pill.child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_1))
@@ -4604,7 +4650,14 @@ impl TranscriptView {
         let deny_payload = approval.clone();
 
         div()
+            .id(SharedString::from(format!(
+                "approval-card-{}",
+                approval.approval_id.as_str()
+            )))
+            .debug_selector(|| "transcript-approval-card".to_string())
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p(px(SPACE_3))
             .rounded(px(RADIUS_MD))
             .bg(t.elevated)
@@ -4615,13 +4668,19 @@ impl TranscriptView {
             .gap(px(SPACE_2))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(SPACE_2))
                             .child(icon(
@@ -4631,6 +4690,8 @@ impl TranscriptView {
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(FONT_MONO)
                                     .text_size(px(TYPE_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -4639,6 +4700,7 @@ impl TranscriptView {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(SPACE_2))
                                     .py(px(SPACE_HALF))
                                     .rounded(px(RADIUS_2))
@@ -4655,6 +4717,7 @@ impl TranscriptView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(TYPE_META))
                             .text_color(t.ink_muted)
                             .child("Action required"),
@@ -4662,6 +4725,9 @@ impl TranscriptView {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px(px(SPACE_3))
                     .py(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
@@ -4680,6 +4746,9 @@ impl TranscriptView {
                 };
                 el.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(SPACE_3))
                         .py(px(SPACE_2))
                         .rounded(px(RADIUS_SM))
@@ -4692,7 +4761,10 @@ impl TranscriptView {
             })
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
                     .gap(px(SPACE_2))
@@ -4867,8 +4939,10 @@ impl TranscriptView {
                                         div()
                                             .id(SharedString::from(format!("copy-user-{id}")))
                                             .debug_selector(|| "transcript-action-copy".to_string())
-                                            .opacity(if is_copied { 1.0 } else { 0.0 })
+                                            .opacity(if is_copied { 1.0 } else { 0.72 })
                                             .group_hover(group_name, |s| s.opacity(1.0))
+                                            .focus_visible(|s| s.opacity(1.0))
+                                            .tooltip(studio_tooltip(t, "Copy prompt"))
                                             .h(px(22.0))
                                             .px(px(SPACE_2))
                                             .rounded(px(RADIUS_2))
@@ -5331,6 +5405,8 @@ impl TranscriptView {
                 } else {
                     None
                 };
+                let retry_prompt_for_error = trigger_prompt.clone();
+                let is_turn_running_for_footer = self.bridge.read(cx).is_active_turn_running();
                 let action_strip = if !*is_streaming {
                     self.render_assistant_action_strip(
                         id,
@@ -5395,12 +5471,29 @@ impl TranscriptView {
                         },
                     )
                     .when_some(error.as_ref(), |el, err| {
+                        let retry_el = retry_prompt_for_error.clone().map(|rp| {
+                            let btn_id = SharedString::from(format!("footer-error-retry-{id}"));
+                            StudioButton::new(
+                                btn_id,
+                                "Retry",
+                                t,
+                                ButtonVariant::Hairline,
+                                Some(StudioIcon::Refresh),
+                                is_turn_running_for_footer,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    let _ = b.retry_prompt_for_turn(rp.clone(), cx);
+                                });
+                            }))
+                            .into_any_element()
+                        });
                         el.child(StudioCallout::render(
                             t,
                             CalloutTone::Error,
                             "Turn failed",
                             Some(err.clone().into()),
-                            None,
+                            retry_el,
                         ))
                     })
                     .when_some(action_strip, |el, strip| el.child(strip))
@@ -5426,6 +5519,8 @@ impl TranscriptView {
                 } else {
                     None
                 };
+                let retry_prompt_for_turn = trigger_prompt.clone();
+                let is_turn_running_for_turn = self.bridge.read(cx).is_active_turn_running();
                 let action_strip = if !*is_streaming {
                     self.render_assistant_action_strip(
                         id,
@@ -5520,6 +5615,7 @@ impl TranscriptView {
                               win: &mut Window,
                               app: &mut gpui::App| {
                             let _ = weak_for_code_menu.update(app, |view, cx| {
+                                let c_sel = view.selected_text().unwrap_or_else(|| code.clone());
                                 let c_plain = code.clone();
                                 let fence_lang = lang.clone().unwrap_or_default();
                                 let fenced = format!("```{fence_lang}\n{code}\n```");
@@ -5527,6 +5623,19 @@ impl TranscriptView {
                                 let p_lang = lang.clone();
                                 let bridge = view.bridge.clone();
                                 let entries = vec![
+                                    ContextMenuEntry::Action(
+                                        ContextMenuItem::new(
+                                            "code-copy-sel",
+                                            "Copy",
+                                            move |_, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    c_sel.clone(),
+                                                ));
+                                            },
+                                        )
+                                        .with_shortcut("Ctrl+C")
+                                        .with_icon(StudioIcon::Copy),
+                                    ),
                                     ContextMenuEntry::Action(
                                         ContextMenuItem::new(
                                             "code-copy",
@@ -5730,12 +5839,29 @@ impl TranscriptView {
                         },
                     )
                     .when_some(error.as_ref(), |el, err| {
+                        let retry_el = retry_prompt_for_turn.clone().map(|rp| {
+                            let btn_id = SharedString::from(format!("turn-error-retry-{id}"));
+                            StudioButton::new(
+                                btn_id,
+                                "Retry",
+                                t,
+                                ButtonVariant::Hairline,
+                                Some(StudioIcon::Refresh),
+                                is_turn_running_for_turn,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| {
+                                    let _ = b.retry_prompt_for_turn(rp.clone(), cx);
+                                });
+                            }))
+                            .into_any_element()
+                        });
                         el.child(StudioCallout::render(
                             t,
                             CalloutTone::Error,
                             "Turn failed",
                             Some(err.clone().into()),
-                            None,
+                            retry_el,
                         ))
                     })
                     .when_some(action_strip, |el, strip| el.child(strip))
@@ -5812,77 +5938,89 @@ impl TranscriptView {
         let counter = format!("{active} / {total}");
 
         div()
-            .id("transcript-search-bar")
-            .key_context("TranscriptSearch")
-            .track_focus(&self.search_focus_handle)
-            .on_action(cx.listener(Self::on_search_prev))
-            .on_action(cx.listener(Self::on_search_next))
-            .on_action(cx.listener(Self::on_search_close))
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
             .absolute()
             .top(px(10.0))
-            .right(px(16.0))
-            .w(px(320.0))
-            .h(px(34.0))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_MD))
-            .bg(t.surface_floating)
-            .border_1()
-            .border_color(t.grid_major)
+            .left(px(12.0))
+            .right(px(12.0))
             .flex()
-            .items_center()
-            .gap(px(SPACE_2))
-            .child(icon(StudioIcon::Search, ICON_SM, t.ink_muted))
-            .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+            .justify_end()
             .child(
                 div()
-                    .font_family(FONT_MONO)
-                    .font_features(tabular_nums())
-                    .text_size(px(TYPE_BADGE))
-                    .text_color(if total > 0 {
-                        t.ink_secondary
-                    } else {
-                        t.ink_muted
+                    .id("transcript-search-bar")
+                    .debug_selector(|| "transcript-search-bar".to_string())
+                    .key_context("TranscriptSearch")
+                    .track_focus(&self.search_focus_handle)
+                    .on_action(cx.listener(Self::on_search_prev))
+                    .on_action(cx.listener(Self::on_search_next))
+                    .on_action(cx.listener(Self::on_search_close))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
                     })
-                    .flex_shrink_0()
-                    .child(counter),
-            )
-            .child(
-                StudioButton::icon_only(
-                    "transcript-search-prev",
-                    t,
-                    StudioIcon::ChevronUp,
-                    22.0,
-                    t.ink_secondary,
-                    t.surface_hover,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.prev_search_match(cx))),
-            )
-            .child(
-                StudioButton::icon_only(
-                    "transcript-search-next",
-                    t,
-                    StudioIcon::ChevronDown,
-                    22.0,
-                    t.ink_secondary,
-                    t.surface_hover,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.next_search_match(cx))),
-            )
-            .child(
-                StudioButton::icon_only(
-                    "transcript-search-close",
-                    t,
-                    StudioIcon::Close,
-                    22.0,
-                    t.ink_muted,
-                    t.surface_hover,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
+                    .w(px(320.0))
+                    .max_w_full()
+                    .min_w_0()
+                    .h(px(34.0))
+                    .px(px(SPACE_2))
+                    .rounded(px(RADIUS_MD))
+                    .bg(t.surface_floating)
+                    .border_1()
+                    .border_color(t.grid_major)
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(icon(StudioIcon::Search, ICON_SM, t.ink_muted))
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(TYPE_BADGE))
+                            .text_color(if total > 0 {
+                                t.ink_secondary
+                            } else {
+                                t.ink_muted
+                            })
+                            .flex_shrink_0()
+                            .child(counter),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "transcript-search-prev",
+                            t,
+                            StudioIcon::ChevronUp,
+                            22.0,
+                            t.ink_secondary,
+                            t.surface_hover,
+                        )
+                        .tooltip(studio_tooltip(t, "Previous match (Shift+Enter)"))
+                        .on_click(cx.listener(|this, _, _, cx| this.prev_search_match(cx))),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "transcript-search-next",
+                            t,
+                            StudioIcon::ChevronDown,
+                            22.0,
+                            t.ink_secondary,
+                            t.surface_hover,
+                        )
+                        .tooltip(studio_tooltip(t, "Next match (Enter)"))
+                        .on_click(cx.listener(|this, _, _, cx| this.next_search_match(cx))),
+                    )
+                    .child(
+                        StudioButton::icon_only(
+                            "transcript-search-close",
+                            t,
+                            StudioIcon::Close,
+                            22.0,
+                            t.ink_muted,
+                            t.surface_hover,
+                        )
+                        .tooltip(studio_tooltip(t, "Close search (Esc)"))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -13031,5 +13169,189 @@ Final paragraph with café — 🌍.";
             0,
             "clearing launch_state must immediately reset FrameTelemetry::active_animations to 0"
         );
+    }
+
+    #[gpui::test]
+    async fn transcript_search_bar_stays_within_260px_and_320px_panes_with_zero_idle_anims(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for width in [260.0_f32, 320.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(420.0)),
+            };
+            let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let bridge_sink = bridge_cell.clone();
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    register_transcript_keybindings(cx);
+                    crate::ui::primitives::register_input_keybindings(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            *bridge_sink.borrow_mut() = Some(bridge.clone());
+                            cx.new(|cx| TranscriptView::new(bridge, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open transcript narrow window");
+
+            let bridge = bridge_cell.borrow().clone().expect("bridge");
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let root = window.root(&mut vcx).expect("transcript root");
+            vcx.update(|window, cx| {
+                bridge.update(cx, |b, cx| {
+                    b.new_session(cx);
+                    let sid = b.active_session_id.clone().expect("sid");
+                    if let Some(sess) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid)
+                    {
+                        sess.messages.push(MessageDto {
+                            message_id: MessageId::new("m-search-1").unwrap(),
+                            session_id: sid.clone(),
+                            role: MessageRole::User,
+                            text: "Search target line".into(),
+                            model_id: None,
+                            images: Vec::new(),
+                            context_mentions: Vec::new(),
+                        });
+                    }
+                    b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                    cx.notify();
+                });
+                root.update(cx, |v, cx| v.open_search(window, cx));
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+
+            let bar = vcx
+                .debug_bounds("transcript-search-bar")
+                .expect("search bar bounds");
+            assert!(
+                f32::from(bar.left()) >= -0.5 && f32::from(bar.right()) <= width + 0.5,
+                "transcript-search-bar@{width}: overflowed pane (bar={bar:?})"
+            );
+            assert_eq!(
+                bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()),
+                0,
+                "transcript search bar at rest must keep active_animations == 0"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn transcript_approval_and_error_cards_fit_260px_and_320px_without_collapse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for width in [260.0_f32, 320.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(520.0)),
+            };
+            let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let bridge_sink = bridge_cell.clone();
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    register_transcript_keybindings(cx);
+                    crate::ui::primitives::register_input_keybindings(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            *bridge_sink.borrow_mut() = Some(bridge.clone());
+                            cx.new(|cx| TranscriptView::new(bridge, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open transcript approval window");
+
+            let bridge = bridge_cell.borrow().clone().expect("bridge");
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let root = window.root(&mut vcx).expect("transcript root");
+            vcx.update(|_, cx| {
+                bridge.update(cx, |b, cx| {
+                    b.new_session(cx);
+                    let sid = b.active_session_id.clone().expect("sid");
+                    if let Some(sess) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid)
+                    {
+                        sess.approvals.push(ApprovalNeededDto {
+                            request_id: RequestId::new("req_ap_narrow").unwrap(),
+                            session_id: sid.clone(),
+                            turn_id: TurnId::new("turn_ap_narrow").unwrap(),
+                            approval_id: skarn_protocol::ApprovalId::new("ap-narrow").unwrap(),
+                            tool_name: "shell.exec".into(),
+                            path_or_command:
+                                "cargo clippy --workspace --all-targets -- -D warnings".into(),
+                            diff_or_input: Some("Verify clean formatting across targets.".into()),
+                            workflow: None,
+                            plan: None,
+                            prompt: None,
+                            subagent_id: None,
+                            risk: Some(RiskLevelDto::High),
+                            action_class: None,
+                            question_timeout: None,
+                        });
+                        sess.messages.push(MessageDto {
+                            message_id: MessageId::new("m-user-err").unwrap(),
+                            session_id: sid.clone(),
+                            role: MessageRole::User,
+                            text: "Run check".into(),
+                            model_id: None,
+                            images: Vec::new(),
+                            context_mentions: Vec::new(),
+                        });
+                        sess.last_error = Some(skarn_protocol::ProtocolErrorDto {
+                            code: "timeout".into(),
+                            message: "Request timed out while waiting for provider response."
+                                .into(),
+                            retryable: true,
+                            ..Default::default()
+                        });
+                    }
+                    b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                    cx.notify();
+                });
+            });
+            crate::ui::primitives::begin_row_bounds_capture();
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+            let rows = crate::ui::primitives::take_row_bounds_capture();
+            if let Some(ap) = vcx.debug_bounds("transcript-approval-card") {
+                assert!(
+                    f32::from(ap.left()) >= -0.5 && f32::from(ap.right()) <= width + 0.5,
+                    "approval@{width}: card overflowed (ap={ap:?})"
+                );
+            }
+            for row in rows.iter().filter(|r| r.label.contains("Turn failed")) {
+                let text_col = row.text_col.expect("error callout text_col");
+                assert!(
+                    f32::from(text_col.size.width) >= width - 120.0,
+                    "error@{width}: text column collapsed to {:?}",
+                    text_col.size.width
+                );
+            }
+            let _ = root;
+        }
     }
 }

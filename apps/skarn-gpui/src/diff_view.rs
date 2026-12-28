@@ -241,27 +241,77 @@ pub fn render_diff_rows_only(
             ))
             .into_any_element()
     } else {
-        let list_id = format!("{prefix}-rows");
+        let mut max_line_no: u32 = 0;
+        let mut max_chars: usize = 0;
+        for row in &rows {
+            match row {
+                DiffRow::HunkHeader(h) | DiffRow::Notice(h) => {
+                    max_chars = max_chars.max(h.chars().count());
+                }
+                DiffRow::Line {
+                    old_no,
+                    new_no,
+                    content,
+                    ..
+                } => {
+                    if let Some(n) = old_no {
+                        max_line_no = max_line_no.max(*n);
+                    }
+                    if let Some(n) = new_no {
+                        max_line_no = max_line_no.max(*n);
+                    }
+                    max_chars = max_chars.max(content.chars().count());
+                }
+            }
+        }
+        let gutter_digits = if max_line_no >= 100_000 {
+            6
+        } else if max_line_no >= 10_000 {
+            5
+        } else {
+            4
+        };
+        let gutter_w = match gutter_digits {
+            6 => 104.0,
+            5 => 92.0,
+            _ => 76.0,
+        };
+        let min_row_w = gutter_w + 18.0 + 16.0 + (max_chars as f32 * 7.6) + 24.0;
+        let list_id = SharedString::from(format!("{prefix}-rows"));
+        let scroll_id = SharedString::from(format!("{prefix}-rows-scroll"));
         div()
+            .id(scroll_id)
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 uniform_list(list_id, count, move |range: Range<usize>, _window, _cx| {
                     range
-                        .map(|idx| render_diff_row(&rows[idx], theme))
+                        .map(|idx| render_diff_row(&rows[idx], theme, gutter_digits, gutter_w))
                         .collect()
                 })
-                .size_full(),
+                .h_full()
+                .min_w_full()
+                .w(px(min_row_w)),
             )
             .into_any_element()
     }
 }
 
-fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
+fn render_diff_row(
+    row: &DiffRow,
+    t: StudioTheme,
+    gutter_digits: usize,
+    gutter_w: f32,
+) -> AnyElement {
     match row {
         DiffRow::HunkHeader(header) => div()
             .w_full()
+            .min_w_0()
             .h(px(22.0))
             .px(px(SPACE_3))
             .bg(t.diff_hunk_bg)
@@ -269,6 +319,7 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
             .border_color(t.grid_minor)
             .flex()
             .items_center()
+            .whitespace_nowrap()
             .font_family(FONT_MONO)
             .font_features(tabular_nums())
             .text_size(px(TYPE_META))
@@ -277,11 +328,13 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
             .into_any_element(),
         DiffRow::Notice(msg) => div()
             .w_full()
+            .min_w_0()
             .h(px(22.0))
             .px(px(SPACE_3))
             .bg(t.surface)
             .flex()
             .items_center()
+            .whitespace_nowrap()
             .font_family(FONT_MONO)
             .text_size(px(TYPE_META))
             .text_color(t.ink_muted)
@@ -299,11 +352,11 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
                 _ => (t.well, t.ground, t.ink_disabled, t.ink_secondary),
             };
             let old_str = old_no
-                .map(|n| format!("{n:>4}"))
-                .unwrap_or_else(|| "    ".into());
+                .map(|n| format!("{n:>width$}", width = gutter_digits))
+                .unwrap_or_else(|| " ".repeat(gutter_digits));
             let new_str = new_no
-                .map(|n| format!("{n:>4}"))
-                .unwrap_or_else(|| "    ".into());
+                .map(|n| format!("{n:>width$}", width = gutter_digits))
+                .unwrap_or_else(|| " ".repeat(gutter_digits));
             div()
                 .w_full()
                 .h(px(20.0))
@@ -313,10 +366,9 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
                 .font_family(FONT_MONO)
                 .font_features(tabular_nums())
                 .text_size(px(TYPE_UI))
-                .overflow_hidden()
                 .child(
                     div()
-                        .w(px(76.0))
+                        .w(px(gutter_w))
                         .h_full()
                         .flex_shrink_0()
                         .px(px(SPACE_2))
@@ -346,7 +398,7 @@ fn render_diff_row(row: &DiffRow, t: StudioTheme) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .pr(px(SPACE_3))
-                        .truncate()
+                        .whitespace_nowrap()
                         .text_color(text_color)
                         .child(if content.is_empty() {
                             " ".to_string()

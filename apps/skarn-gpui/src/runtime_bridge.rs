@@ -5848,6 +5848,18 @@ impl RuntimeBridge {
         cx.notify();
     }
 
+    pub fn clear_last_error(&mut self, cx: &mut Context<Self>) {
+        if self.last_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_provider_feedback(&mut self, cx: &mut Context<Self>) {
+        if self.provider_feedback.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn set_sidebar_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.sidebar_search = query;
         cx.notify();
@@ -7064,20 +7076,7 @@ impl RuntimeBridge {
             return;
         };
         let root_path = PathBuf::from(&root_str);
-        let repo = match skarn_git::GitRepo::open(&root_path) {
-            Ok(repo) => repo,
-            Err(err) => {
-                self.push_toast(
-                    ToastTone::Error,
-                    "Not a Git repository",
-                    Some(err.to_string()),
-                    Some(SoundCue::Error),
-                    cx,
-                );
-                return;
-            }
-        };
-        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let short_id = Uuid::new_v4().simple().to_string()[..6].to_string();
         let repo_name = skarn_settings::project_basename(&root_path);
         let wt_name = format!("{repo_name}-wt-{short_id}");
         let branch_name = format!("skarn/session-{short_id}");
@@ -7086,29 +7085,55 @@ impl RuntimeBridge {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| root_path.clone());
         let target_dir = parent_dir.join(".skarn-worktrees").join(&wt_name);
-        match repo.create_worktree(&wt_name, &branch_name, &target_dir) {
-            Ok(wt_path) => {
-                let display_wt = skarn_fs::display_path(&wt_path);
-                self.open_folder_at(display_wt.clone(), cx);
-                self.new_session(cx);
-                self.push_toast(
-                    ToastTone::Ok,
-                    format!("Worktree created: {branch_name}"),
-                    Some(display_wt),
-                    None,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.push_toast(
-                    ToastTone::Error,
-                    "Could not create worktree",
-                    Some(skarn_fs::scrub_verbatim_prefixes(&err.to_string())),
-                    Some(SoundCue::Error),
-                    cx,
-                );
-            }
-        }
+
+        self.push_toast(
+            ToastTone::Info,
+            "Creating worktree…",
+            Some(branch_name.clone()),
+            None,
+            cx,
+        );
+
+        let bg = cx.background_executor().clone();
+        let branch_for_task = branch_name.clone();
+        let task = bg.spawn(async move {
+            let repo = skarn_git::GitRepo::open(&root_path)
+                .map_err(|err| ("Not a Git repository", err.to_string()))?;
+            repo.create_worktree(&wt_name, &branch_for_task, &target_dir)
+                .map_err(|err| {
+                    (
+                        "Could not create worktree",
+                        skarn_fs::scrub_verbatim_prefixes(&err.to_string()),
+                    )
+                })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |bridge, cx| match result {
+                Ok(wt_path) => {
+                    let display_wt = skarn_fs::display_path(&wt_path);
+                    bridge.open_folder_at(display_wt.clone(), cx);
+                    bridge.new_session(cx);
+                    bridge.push_toast(
+                        ToastTone::Ok,
+                        format!("Worktree created: {branch_name}"),
+                        Some(display_wt),
+                        None,
+                        cx,
+                    );
+                }
+                Err((title, detail)) => {
+                    bridge.push_toast(
+                        ToastTone::Error,
+                        title,
+                        Some(detail),
+                        Some(SoundCue::Error),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {

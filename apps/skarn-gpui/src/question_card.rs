@@ -409,13 +409,15 @@ impl Render for QuestionCardView {
                                         )),
                                 )
                             })
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TYPE_BADGE))
-                                    .text_color(t.ink_muted)
-                                    .child("Needs answer"),
-                            ),
+                            .when(!show_step, |row| {
+                                row.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TYPE_BADGE))
+                                        .text_color(t.ink_muted)
+                                        .child("Needs answer"),
+                                )
+                            }),
                     ),
             )
             // Question body
@@ -558,13 +560,18 @@ impl Render for QuestionCardView {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .pt(px(SPACE_HALF))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
+                            .min_w(px(140.0))
                             .font_family(FONT_MONO)
                             .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
@@ -576,12 +583,16 @@ impl Render for QuestionCardView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .max_w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(SPACE_2))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("question-skip-{qid}")))
+                                    .debug_selector(|| "question-card-skip".to_string())
                                     .h(px(28.0))
                                     .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
@@ -589,6 +600,7 @@ impl Render for QuestionCardView {
                                     .border_1()
                                     .border_color(t.grid_major)
                                     .hover(|s| s.bg(t.surface_hover))
+                                    .active(|s| s.bg(t.surface_active))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -603,6 +615,7 @@ impl Render for QuestionCardView {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("question-submit-{qid}")))
+                                    .debug_selector(|| "question-card-submit".to_string())
                                     .h(px(28.0))
                                     .px(px(SPACE_3))
                                     .rounded(px(RADIUS_SM))
@@ -610,7 +623,9 @@ impl Render for QuestionCardView {
                                     .border_1()
                                     .border_color(if can_submit { t.pyrite } else { t.grid_minor })
                                     .when(can_submit, |btn| {
-                                        btn.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                        btn.hover(|s| s.opacity(0.92))
+                                            .active(|s| s.opacity(0.82))
+                                            .cursor_pointer()
                                     })
                                     .flex()
                                     .items_center()
@@ -877,5 +892,76 @@ mod tests {
             );
             assert!(!card.is_submitted());
         });
+    }
+
+    #[gpui::test]
+    async fn question_card_footer_stays_within_narrow_260px_and_320px_docks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for width in [260.0_f32, 320.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let q = sample_question(
+                "q_narrow",
+                "Architecture Check",
+                "Which execution strategy should we apply across Windows and Linux?",
+                vec![
+                    QuestionPromptOptionDto {
+                        id: "opt_a".into(),
+                        label: "Option A".into(),
+                        description: Some("Keep minimal footprint.".into()),
+                    },
+                    QuestionPromptOptionDto {
+                        id: "opt_b".into(),
+                        label: "Option B".into(),
+                        description: Some("Enable verbose logging.".into()),
+                    },
+                ],
+            );
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(420.0)),
+            };
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    crate::ui::primitives::register_input_keybindings(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            cx.new(|cx| QuestionCardView::new(bridge, q, 0, 2, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open narrow question card");
+
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| {
+                gpui::div()
+            });
+            let skip = vcx
+                .debug_bounds("question-card-skip")
+                .expect("skip button bounds");
+            let submit = vcx
+                .debug_bounds("question-card-submit")
+                .expect("submit button bounds");
+            assert!(
+                f32::from(skip.left()) >= -0.5 && f32::from(submit.right()) <= width + 0.5,
+                "question_card@{width}: footer actions overflowed (skip={skip:?}, submit={submit:?})"
+            );
+            assert!(
+                f32::from(skip.right()) <= f32::from(submit.left()) + 0.5
+                    || f32::from(skip.bottom()) <= f32::from(submit.top()) + 0.5,
+                "question_card@{width}: skip and submit collided (skip={skip:?}, submit={submit:?})"
+            );
+        }
     }
 }

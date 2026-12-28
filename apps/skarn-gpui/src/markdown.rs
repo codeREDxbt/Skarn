@@ -1600,9 +1600,14 @@ pub fn build_inline_spans_runs_with_pills(
             }
         };
 
+        let is_safe_link = span.link
+            && span
+                .link_dest
+                .as_deref()
+                .is_some_and(crate::ui::context_menu::is_safe_http_url);
         let color = if span.code {
             theme.ink_bright
-        } else if span.link {
+        } else if is_safe_link {
             theme.info
         } else if span.bold {
             prose_bold_color(theme, base_color)
@@ -1615,7 +1620,7 @@ pub fn build_inline_spans_runs_with_pills(
             font,
             color: color.into(),
             background_color: None,
-            underline: span.link.then_some(UnderlineStyle {
+            underline: is_safe_link.then_some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(theme.info.alpha(0.65).into()),
                 wavy: false,
@@ -1682,9 +1687,14 @@ pub fn build_inline_spans_runs(
             }
         };
 
+        let is_safe_link = span.link
+            && span
+                .link_dest
+                .as_deref()
+                .is_some_and(crate::ui::context_menu::is_safe_http_url);
         let color = if span.code {
             theme.ink_bright
-        } else if span.link {
+        } else if is_safe_link {
             theme.info
         } else if span.bold {
             prose_bold_color(theme, base_color)
@@ -1697,7 +1707,7 @@ pub fn build_inline_spans_runs(
             font,
             color: color.into(),
             background_color: span.code.then_some(theme.surface_3.into()),
-            underline: span.link.then_some(UnderlineStyle {
+            underline: is_safe_link.then_some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(theme.info.alpha(0.65).into()),
                 wavy: false,
@@ -2428,7 +2438,15 @@ impl Element for SelectableText {
                                             if range.contains(&down_idx) && range.contains(&up_idx)
                                             {
                                                 if let Some(path) = paths.get(range_ix) {
-                                                    opener(path.clone(), window, cx);
+                                                    if crate::ui::context_menu::is_safe_http_url(
+                                                        path,
+                                                    ) {
+                                                        crate::ui::context_menu::open_url_externally(
+                                                            path,
+                                                        );
+                                                    } else {
+                                                        opener(path.clone(), window, cx);
+                                                    }
                                                 }
                                                 break;
                                             }
@@ -2759,7 +2777,13 @@ fn render_inline_paragraph(
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
     let can_resolve = opts.resolve_file_path.is_some() && opts.on_open_file.is_some();
-    if !can_resolve {
+    let has_safe_http_link = spans.iter().any(|s| {
+        s.link
+            && s.link_dest
+                .as_deref()
+                .is_some_and(crate::ui::context_menu::is_safe_http_url)
+    });
+    if !can_resolve && !has_safe_http_link {
         let (full, runs, pills) =
             build_inline_spans_runs_with_pills(spans, theme, base_weight, base_color);
         return div()
@@ -2777,8 +2801,9 @@ fn render_inline_paragraph(
             .into_any_element();
     }
 
-    let resolver = opts.resolve_file_path.expect("checked");
-    let opener = opts.on_open_file.expect("checked");
+    let resolver = opts.resolve_file_path;
+    let noop_opener: OpenFileChipCallback = Arc::new(|_, _, _| {});
+    let opener = opts.on_open_file.unwrap_or(&noop_opener);
 
     let mut full = String::new();
     let mut runs = Vec::new();
@@ -2800,7 +2825,15 @@ fn render_inline_paragraph(
         } else {
             None
         };
-        let resolved = candidate.and_then(|c| resolver(c));
+        let resolved = candidate.and_then(|c| resolver.and_then(|r| r(c)));
+        let safe_external_url = if resolved.is_none() && span.link {
+            span.link_dest
+                .as_deref()
+                .filter(|d| crate::ui::context_menu::is_safe_http_url(d))
+                .map(|d| d.trim().to_string())
+        } else {
+            None
+        };
 
         let text = if span.code {
             format!("\u{00A0}{}\u{00A0}", span.text)
@@ -2846,6 +2879,41 @@ fn render_inline_paragraph(
                     color: Some(theme.ink_muted.into()),
                 }),
             });
+        } else if let Some(url) = safe_external_url {
+            clickable_ranges.push(start..start + len);
+            clickable_paths.push(url);
+            runs.push(TextRun {
+                len,
+                font: Font {
+                    family: if span.code {
+                        FONT_MONO.into()
+                    } else {
+                        FONT_UI.into()
+                    },
+                    weight: if span.bold {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        base_weight
+                    },
+                    style: if span.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
+                    ..Default::default()
+                },
+                color: theme.info.into(),
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.info.alpha(0.65).into()),
+                    wavy: false,
+                }),
+                strikethrough: span.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.ink_muted.into()),
+                }),
+            });
         } else {
             let font = if span.code {
                 Font {
@@ -2876,8 +2944,6 @@ fn render_inline_paragraph(
             };
             let color = if span.code {
                 theme.ink_bright
-            } else if span.link {
-                theme.info
             } else if span.bold {
                 prose_bold_color(theme, base_color)
             } else {
@@ -2888,11 +2954,7 @@ fn render_inline_paragraph(
                 font,
                 color: color.into(),
                 background_color: None,
-                underline: span.link.then_some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(theme.info.alpha(0.65).into()),
-                    wavy: false,
-                }),
+                underline: None,
                 strikethrough: span.strikethrough.then_some(StrikethroughStyle {
                     thickness: px(1.0),
                     color: Some(theme.ink_muted.into()),
@@ -3118,6 +3180,7 @@ fn render_block_slice_with_color(
                 let mut body = div()
                     .id(SharedString::from(format!("code-scroll-{block_key}")))
                     .w_full()
+                    .min_w_0()
                     .px(px(SPACE_3))
                     .py(px(SPACE_3))
                     .bg(theme.well)
@@ -3126,12 +3189,16 @@ fn render_block_slice_with_color(
                     .line_height(lh_ui(TYPE_UI))
                     .child(highlighted);
                 if !is_wrapped {
-                    body = body.overflow_x_scroll();
+                    body = body
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .on_scroll(|_, _, cx| cx.stop_propagation());
                 }
 
                 container = container.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .mb(px(if is_last_block { 0.0 } else { 12.0 }))
                         .rounded(px(RADIUS_SM))
                         .bg(theme.elevated)
@@ -3161,6 +3228,7 @@ fn render_block_slice_with_color(
                             div()
                                 .h(px(30.0))
                                 .w_full()
+                                .min_w_0()
                                 .px(px(SPACE_3))
                                 .bg(theme.surface)
                                 .border_b_1()
@@ -3168,13 +3236,18 @@ fn render_block_slice_with_color(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(SPACE_2))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_2))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(TYPE_META))
                                                 .text_color(theme.ink_muted)

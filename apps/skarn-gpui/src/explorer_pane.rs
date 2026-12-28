@@ -12,14 +12,14 @@ use std::rc::Rc;
 use gpui::{
     actions, div, prelude::*, px, uniform_list, Anchor, App, Bounds, ClipboardItem, Context,
     Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Render,
-    SharedString, Window,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 use skarn_protocol::{FileTreeNodeDto, FileTreeNodeKind};
 
 use crate::runtime_bridge::{EditorTabKind, FilePreviewMode, RuntimeBridge};
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_1, RADIUS_2, RADIUS_SM, SIDEBAR_ACCENT_PX,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+    tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
 };
 use crate::toasts::ToastTone;
 use crate::ui::{
@@ -892,6 +892,7 @@ impl ExplorerPaneView {
                     t.ink_muted,
                     t.surface_hover,
                 )
+                .tooltip(crate::ui::studio_tooltip(t, "Refresh file tree"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.bridge.update(cx, |b, cx| b.refresh_tree(cx));
                 })),
@@ -1256,6 +1257,7 @@ impl Render for ExplorerPaneView {
             .child(if !has_root {
                 div()
                     .id("explorer-empty-callout-scroll")
+                    .debug_selector(|| "explorer-empty-callout-scroll".to_string())
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1450,6 +1452,7 @@ pub struct QuickOpenModal {
     input: Entity<StudioTextInput>,
     query: String,
     selected_idx: usize,
+    scroll_handle: UniformListScrollHandle,
     cached_tree_rev: Cell<Option<u64>>,
     cached_all_files: RefCell<Vec<(PathBuf, String)>>,
     focus_handle: FocusHandle,
@@ -1515,6 +1518,7 @@ impl QuickOpenModal {
             input,
             query: String::new(),
             selected_idx: 0,
+            scroll_handle: UniformListScrollHandle::new(),
             cached_tree_rev: Cell::new(None),
             cached_all_files: RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
@@ -1568,6 +1572,8 @@ impl QuickOpenModal {
 
     fn on_up(&mut self, _: &QuickOpenUp, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_idx = self.selected_idx.saturating_sub(1);
+        self.scroll_handle
+            .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -1575,6 +1581,8 @@ impl QuickOpenModal {
         let len = self.filtered_matches(cx).len();
         if len > 0 {
             self.selected_idx = (self.selected_idx + 1).min(len - 1);
+            self.scroll_handle
+                .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
         }
         cx.notify();
     }
@@ -1621,19 +1629,17 @@ impl Render for QuickOpenModal {
                     .items_center()
                     .gap(px(SPACE_2))
                     .child(icon(StudioIcon::Search, ICON_MD, t.ink_muted))
-                    .child(div().flex_1().child(self.input.clone()))
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
                     .child(
                         div()
-                            .px(px(SPACE_2))
-                            .py(px(SPACE_HALF))
-                            .rounded(px(RADIUS_1))
-                            .bg(t.elevated)
-                            .border_1()
-                            .border_color(t.grid_minor)
-                            .font_family(FONT_MONO)
-                            .text_size(px(TYPE_BADGE))
-                            .text_color(t.ink_muted)
-                            .child("ESC"),
+                            .id("quick-open-esc-btn")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.close_quick_open(cx));
+                            }))
+                            .child(StudioKeycap::render(t, "ESC")),
                     ),
             )
             .child(if matches.is_empty() {
@@ -1699,6 +1705,8 @@ impl Render for QuickOpenModal {
                                         ))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(TYPE_UI))
                                                 .font_weight(if is_selected {
                                                     FontWeight::MEDIUM
@@ -1729,6 +1737,7 @@ impl Render for QuickOpenModal {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.scroll_handle)
                     .size_full(),
                 )
             });
@@ -1957,5 +1966,58 @@ mod tests {
             last_text_idx < first_binary_idx,
             "all text matches must rank above binary assets: {fuzzy_ranked:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn explorer_empty_state_callout_never_collapses_at_260px_and_320px(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for width in [260.0_f32, 320.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(420.0)),
+            };
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            cx.new(|cx| ExplorerPaneView::new(bridge, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open narrow explorer window");
+
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            crate::ui::primitives::begin_row_bounds_capture();
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+            let rows = crate::ui::primitives::take_row_bounds_capture();
+            let callout = rows
+                .iter()
+                .find(|r| r.label.contains("No project open"))
+                .expect("explorer empty callout captured");
+            let card = callout.card.expect("card bounds");
+            let text_col = callout.text_col.expect("text_col bounds");
+            assert!(
+                f32::from(card.right()) <= width + 0.5,
+                "explorer@{width}: callout overflowed (card={card:?})"
+            );
+            assert!(
+                f32::from(text_col.size.width) >= width - 96.0,
+                "explorer@{width}: text column collapsed to {:?}",
+                text_col.size.width
+            );
+        }
     }
 }

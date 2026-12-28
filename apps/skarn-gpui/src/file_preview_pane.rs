@@ -467,6 +467,7 @@ impl FilePreviewPaneView {
                                     t.ink_secondary,
                                     t.surface_hover,
                                 )
+                                .tooltip(crate::ui::studio_tooltip(t, "Back to pane"))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| b.close_file_preview(cx));
@@ -483,16 +484,18 @@ impl FilePreviewPaneView {
                                     .overflow_hidden()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(FONT_MONO)
                                             .text_size(px(TYPE_META))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_bright)
-                                            .flex_shrink_0()
                                             .child(leaf.to_string()),
                                     )
                                     .when_some(dir, |el, d| {
                                         el.child(
                                             div()
+                                                .min_w_0()
                                                 .truncate()
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(TYPE_BADGE))
@@ -635,6 +638,14 @@ impl FilePreviewPaneView {
                                     if copied_path { t.ok } else { t.ink_muted },
                                     t.surface_hover,
                                 )
+                                .tooltip(crate::ui::studio_tooltip(
+                                    t,
+                                    if copied_path {
+                                        "Path copied"
+                                    } else {
+                                        "Copy file path"
+                                    },
+                                ))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.copy_with_feedback(

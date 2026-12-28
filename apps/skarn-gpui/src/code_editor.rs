@@ -1504,16 +1504,17 @@ impl Render for CodeEditorView {
                 (
                     t,
                     Some(doc.path.clone()),
-                    doc.language.clone(),
+                    Some(doc.language.clone()),
                     doc.is_dirty(),
                     doc.cursor,
                     e,
                     w,
                 )
             } else {
-                (t, None, "text".to_string(), false, Position::start(), 0, 0)
+                (t, None, None, false, Position::start(), 0, 0)
             }
         };
+        let has_doc = path.is_some();
 
         let _ = UnderlineStyle::default();
 
@@ -1571,11 +1572,14 @@ impl Render for CodeEditorView {
                         editor: cx.entity().clone(),
                     }),
             )
-            // Flattened Studio v3 status strip
+            // Flattened Studio v3 status strip (truthful: hides bogus coords/encoding when no buffer is open)
             .child(
                 div()
+                    .id("code-editor-status-bar")
                     .h(px(24.0))
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex_shrink_0()
                     .px(px(SPACE_3))
                     .bg(t.surface)
@@ -1594,35 +1598,43 @@ impl Render for CodeEditorView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_3))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_1))
-                                    .text_color(if errs > 0 { t.err } else { t.ink_muted })
-                                    .child(icon(
-                                        StudioIcon::Error,
-                                        ICON_SM,
-                                        if errs > 0 { t.err } else { t.ink_muted },
-                                    ))
-                                    .child(format!("E {errs}")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_1))
-                                    .text_color(if warns > 0 { t.warn } else { t.ink_muted })
-                                    .child(icon(
-                                        StudioIcon::Warning,
-                                        ICON_SM,
-                                        if warns > 0 { t.warn } else { t.ink_muted },
-                                    ))
-                                    .child(format!("W {warns}")),
-                            )
+                            .min_w_0()
+                            .flex_1()
+                            .when(has_doc, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_1))
+                                        .text_color(if errs > 0 { t.err } else { t.ink_muted })
+                                        .child(icon(
+                                            StudioIcon::Error,
+                                            ICON_SM,
+                                            if errs > 0 { t.err } else { t.ink_muted },
+                                        ))
+                                        .child(format!("E {errs}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_1))
+                                        .text_color(if warns > 0 { t.warn } else { t.ink_muted })
+                                        .child(icon(
+                                            StudioIcon::Warning,
+                                            ICON_SM,
+                                            if warns > 0 { t.warn } else { t.ink_muted },
+                                        ))
+                                        .child(format!("W {warns}")),
+                                )
+                            })
                             .when_some(path, |row, p| {
                                 row.child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .max_w(px(300.0))
                                         .truncate()
                                         .text_color(t.ink_muted)
@@ -1630,27 +1642,31 @@ impl Render for CodeEditorView {
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_3))
-                            .when(is_dirty, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(SPACE_1))
-                                        .py(px(SPACE_HALF))
-                                        .rounded(px(RADIUS_1))
-                                        .bg(t.tint_warn)
-                                        .text_color(t.warn)
-                                        .text_size(px(TYPE_BADGE))
-                                        .child("modified"),
-                                )
-                            })
-                            .child(format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1))
-                            .child(lang)
-                            .child("UTF-8"),
-                    ),
+                    .when(has_doc, |bar| {
+                        bar.child(
+                            div()
+                                .id("code-editor-status-meta")
+                                .debug_selector(|| "code-editor-status-meta".to_string())
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_3))
+                                .when(is_dirty, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(SPACE_1))
+                                            .py(px(SPACE_HALF))
+                                            .rounded(px(RADIUS_1))
+                                            .bg(t.tint_warn)
+                                            .text_color(t.warn)
+                                            .text_size(px(TYPE_BADGE))
+                                            .child("modified"),
+                                    )
+                                })
+                                .child(format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1))
+                                .when_some(lang, |row, l| row.child(l)),
+                        )
+                    }),
             )
             .when_some(self.context_menu.clone(), |el, menu| el.child(menu))
     }
@@ -1690,5 +1706,51 @@ mod tests {
 
         doc.saved_text = doc.buffer.text();
         assert!(!doc.is_dirty());
+    }
+
+    #[gpui::test]
+    async fn code_editor_empty_buffer_hides_status_coords_and_encoding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(480.0), px(240.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                register_editor_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        cx.new(|cx| CodeEditorView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open code editor window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        assert!(
+            vcx.debug_bounds("code-editor-status-meta").is_none(),
+            "empty editor must hide Ln/Col, language, and UTF-8 metadata"
+        );
+        let prod = include_str!("code_editor.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !prod.contains("\"UTF-8\""),
+            "code_editor must not hardcode UTF-8 when encoding is unknown"
+        );
     }
 }

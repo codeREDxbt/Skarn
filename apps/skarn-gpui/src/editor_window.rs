@@ -39,7 +39,7 @@ use crate::toasts::render_toast_stack;
 use crate::transcript::TranscriptView;
 use crate::ui::{
     context_menu::open_file_externally, icon, ButtonVariant, CalloutTone, StudioButton,
-    StudioCallout, StudioEmptyState, StudioIcon, ICON_LG, ICON_MD, ICON_SM,
+    StudioCallout, StudioEmptyState, StudioIcon, ICON_LG, ICON_SM,
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
@@ -475,6 +475,7 @@ impl EditorWindow {
                         )
                         .h(px(28.0))
                         .px(px(SPACE_2))
+                        .tooltip(crate::ui::studio_tooltip(t, "Quick Open (Ctrl+P)"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
                             if this.bridge.read(cx).quick_open_visible {
@@ -539,6 +540,7 @@ impl EditorWindow {
                         } else {
                             t.surface.alpha(0.0)
                         })
+                        .tooltip(crate::ui::studio_tooltip(t, "Toggle bottom dock (Ctrl+J)"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
                             if this.bridge.read(cx).bottom_dock_open
@@ -588,6 +590,7 @@ impl EditorWindow {
                         } else {
                             t.surface.alpha(0.0)
                         })
+                        .tooltip(crate::ui::studio_tooltip(t, "Toggle Agent dock"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge
                                 .update(cx, |b, cx| b.toggle_editor_right_dock(cx));
@@ -617,6 +620,7 @@ impl EditorWindow {
                         } else {
                             t.surface.alpha(0.0)
                         })
+                        .tooltip(crate::ui::studio_tooltip(t, "Settings (Ctrl+,)"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| {
                                 if b.settings_open {
@@ -643,6 +647,7 @@ impl EditorWindow {
                             t.ink_secondary,
                             t.surface_hover,
                         )
+                        .tooltip(crate::ui::studio_tooltip(t, "Minimize"))
                         .window_control_area(WindowControlArea::Min)
                         .on_click(|_, window, _| window.minimize_window()),
                     )
@@ -659,26 +664,28 @@ impl EditorWindow {
                             t.ink_secondary,
                             t.surface_hover,
                         )
+                        .tooltip(crate::ui::studio_tooltip(
+                            t,
+                            if maximized { "Restore" } else { "Maximize" },
+                        ))
                         .window_control_area(WindowControlArea::Max)
                         .on_click(|_, window, _| window.zoom_window()),
                     )
                     .child(
-                        div()
-                            .id("editor-win-close")
-                            .window_control_area(WindowControlArea::Close)
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(RADIUS_SM))
-                            .hover(|s| s.bg(t.err_well))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(|_, window, cx| {
-                                crate::clear_editor_window_handle(cx);
-                                window.remove_window();
-                            })
-                            .child(icon(StudioIcon::Close, ICON_MD, t.ink_secondary)),
+                        StudioButton::icon_only(
+                            "editor-win-close",
+                            t,
+                            StudioIcon::Close,
+                            28.0,
+                            t.ink_secondary,
+                            t.err_well,
+                        )
+                        .tooltip(crate::ui::studio_tooltip(t, "Close editor window"))
+                        .window_control_area(WindowControlArea::Close)
+                        .on_click(|_, window, cx| {
+                            crate::clear_editor_window_handle(cx);
+                            window.remove_window();
+                        }),
                     ),
             )
     }
@@ -920,11 +927,15 @@ impl EditorWindow {
             .child(
                 div()
                     .id("editor-bottom-resize-handle")
+                    .group("editor-bottom-resize-grp")
                     .w_full()
-                    .h(px(3.0))
+                    .h(px(7.0))
+                    .my(px(-3.0))
+                    .relative()
                     .flex_shrink_0()
                     .cursor_row_resize()
-                    .hover(|s| s.bg(t.pyrite))
+                    .flex()
+                    .items_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -932,6 +943,13 @@ impl EditorWindow {
                             this.resize_drag =
                                 Some((ResizeDrag::Bottom, f32::from(ev.position.y), h));
                         }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .bg(t.grid_minor)
+                            .group_hover("editor-bottom-resize-grp", move |s| s.bg(t.pyrite)),
                     ),
             )
             .child(
@@ -963,6 +981,7 @@ impl EditorWindow {
                             t.ink_muted,
                             t.surface_hover,
                         )
+                        .tooltip(crate::ui::studio_tooltip(t, "Close bottom dock (Ctrl+J)"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_bottom_dock(cx));
                         })),
@@ -1109,6 +1128,9 @@ impl EditorWindow {
                                     ))
                                     .child(
                                         div()
+                                            .max_w(px(220.0))
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(FONT_MONO)
                                             .text_size(px(TYPE_META))
                                             .text_color(if is_active {
@@ -1121,6 +1143,7 @@ impl EditorWindow {
                                     .when(dirty, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .w(px(6.0))
                                                 .h(px(6.0))
                                                 .rounded(px(RADIUS_PILL))
@@ -1132,10 +1155,11 @@ impl EditorWindow {
                                             ("editor-tab-close", idx),
                                             t,
                                             StudioIcon::Close,
-                                            16.0,
+                                            20.0,
                                             t.ink_muted,
                                             t.surface_active,
                                         )
+                                        .tooltip(crate::ui::studio_tooltip(t, "Close tab (Ctrl+W)"))
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -1240,6 +1264,7 @@ impl EditorWindow {
                                         Some(StudioIcon::Search),
                                         false,
                                     )
+                                    .tooltip(crate::ui::studio_tooltip(t, "Quick Open (Ctrl+P)"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.bridge.update(cx, |b, cx| b.toggle_quick_open(cx));
                                         if this.bridge.read(cx).quick_open_visible {
@@ -1338,9 +1363,36 @@ impl Render for EditorWindow {
             .overflow_hidden()
             .child(self.render_titlebar(t, window, cx))
             .when_some(last_error, |el, err| {
-                el.child(div().w_full().px(px(SPACE_3)).py(px(SPACE_2)).child(
-                    StudioCallout::render(t, CalloutTone::Error, err, None, None),
-                ))
+                let bridge_clear = self.bridge.clone();
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .child(StudioCallout::render(
+                            t,
+                            CalloutTone::Error,
+                            err,
+                            None,
+                            Some(
+                                StudioButton::icon_only(
+                                    "editor-error-banner-dismiss",
+                                    t,
+                                    StudioIcon::Close,
+                                    22.0,
+                                    t.err,
+                                    t.tint_err,
+                                )
+                                .tooltip(crate::ui::studio_tooltip(t, "Dismiss error"))
+                                .on_click(move |_, _, cx| {
+                                    bridge_clear.update(cx, |b, cx| b.clear_last_error(cx));
+                                })
+                                .into_any_element(),
+                            ),
+                        )),
+                )
             })
             .child(
                 div()
@@ -1354,11 +1406,15 @@ impl Render for EditorWindow {
                         row.child(self.render_left_sidebar(t, cx)).child(
                             div()
                                 .id("editor-left-resize-handle")
-                                .w(px(3.0))
+                                .group("editor-left-resize-grp")
+                                .w(px(7.0))
+                                .mx(px(-3.0))
+                                .relative()
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
-                                .hover(|s| s.bg(t.pyrite))
+                                .flex()
+                                .justify_center()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -1366,6 +1422,15 @@ impl Render for EditorWindow {
                                         this.resize_drag =
                                             Some((ResizeDrag::Left, f32::from(ev.position.x), w));
                                     }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.0))
+                                        .h_full()
+                                        .bg(t.grid_minor)
+                                        .group_hover("editor-left-resize-grp", move |s| {
+                                            s.bg(t.pyrite)
+                                        }),
                                 ),
                         )
                     })
@@ -1374,11 +1439,15 @@ impl Render for EditorWindow {
                         row.child(
                             div()
                                 .id("editor-right-resize-handle")
-                                .w(px(3.0))
+                                .group("editor-right-resize-grp")
+                                .w(px(7.0))
+                                .mx(px(-3.0))
+                                .relative()
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
-                                .hover(|s| s.bg(t.pyrite))
+                                .flex()
+                                .justify_center()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -1386,6 +1455,15 @@ impl Render for EditorWindow {
                                         this.resize_drag =
                                             Some((ResizeDrag::Right, f32::from(ev.position.x), w));
                                     }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.0))
+                                        .h_full()
+                                        .bg(t.grid_minor)
+                                        .group_hover("editor-right-resize-grp", move |s| {
+                                            s.bg(t.pyrite)
+                                        }),
                                 ),
                         )
                         .child(

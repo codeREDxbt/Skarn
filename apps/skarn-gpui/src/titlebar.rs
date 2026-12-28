@@ -20,8 +20,8 @@ use crate::theme::{
     SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
 };
 use crate::ui::{
-    icon, spinner_icon, ButtonVariant, StudioButton, StudioIcon, StudioKeycap, StudioPopover,
-    ICON_LG, ICON_MD, ICON_SM,
+    icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioIcon, StudioKeycap,
+    StudioPopover, ICON_LG, ICON_MD, ICON_SM,
 };
 use crate::updates::UpdateStatus;
 
@@ -73,12 +73,15 @@ impl TitlebarView {
         let trigger = div()
             .id("titlebar-view-mode-trigger")
             .h(px(CONTROL_H_MD))
+            .max_w_full()
+            .min_w_0()
             .px(px(SPACE_2))
             .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(if open { t.pyrite } else { t.grid_minor })
             .bg(if open { t.surface_3 } else { t.elevated })
             .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+            .active(|s| s.bg(t.surface_active))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -89,7 +92,12 @@ impl TitlebarView {
                 this.view_menu_open = !this.view_menu_open;
                 cx.notify();
             }))
-            .child(format!("View: {}", active_mode.label()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("View: {}", active_mode.label())),
+            )
             .child(icon(
                 if open {
                     StudioIcon::ChevronUp
@@ -233,6 +241,7 @@ impl Render for TitlebarView {
             // Zone 1: Left identity + sidebar toggle
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
@@ -258,6 +267,7 @@ impl Render for TitlebarView {
                             },
                             t.surface_hover,
                         )
+                        .tooltip(studio_tooltip(t, "Toggle sidebar (Ctrl+B)"))
                         .bg(if sidebar_open {
                             t.elevated
                         } else {
@@ -281,6 +291,7 @@ impl Render for TitlebarView {
                     .window_control_area(WindowControlArea::Drag)
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .flex()
                     .items_center()
@@ -288,7 +299,10 @@ impl Render for TitlebarView {
                     .px(px(SPACE_3))
                     .child(
                         div()
+                            .w_full()
                             .max_w(px(460.0))
+                            .min_w_0()
+                            .text_center()
                             .truncate()
                             .text_size(px(TYPE_COMPACT))
                             .font_weight(FontWeight::MEDIUM)
@@ -299,6 +313,7 @@ impl Render for TitlebarView {
             // Zone 3: Changes toggle + Open Editor peer button + View mode switcher + Settings + native window controls
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
@@ -315,6 +330,7 @@ impl Render for TitlebarView {
                             },
                             t.surface_hover,
                         )
+                        .tooltip(studio_tooltip(t, "Toggle terminal drawer (Ctrl+J)"))
                         .bg(if drawer_open {
                             t.elevated
                         } else {
@@ -350,20 +366,30 @@ impl Render for TitlebarView {
                         } else {
                             icon(StudioIcon::Spark, ICON_MD, insp_fg).into_any_element()
                         };
+                        let insp_label = if changed_count > 0 {
+                            format!("Inspector ({changed_count})")
+                        } else {
+                            "Inspector".to_string()
+                        };
                         StudioButton::new_with_icon_element(
                             "titlebar-inspector-toggle",
-                            if running_subagents > 0 {
-                                format!("Agents ({running_subagents})")
-                            } else if changed_count > 0 {
-                                format!("Inspector ({changed_count})")
-                            } else {
-                                "Inspector".to_string()
-                            },
+                            insp_label,
                             t,
                             ButtonVariant::Ghost,
                             insp_icon,
                             false,
                         )
+                        .tooltip(studio_tooltip(
+                            t,
+                            if running_subagents > 0 {
+                                format!(
+                                    "Toggle inspector — {running_subagents} subagent{} running (Ctrl+Shift+I)",
+                                    if running_subagents == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Toggle inspector (Ctrl+Shift+I)".to_string()
+                            },
+                        ))
                         .font_features(tabular_nums())
                         .h(px(CONTROL_H_MD))
                         .px(px(SPACE_2))
@@ -378,6 +404,19 @@ impl Render for TitlebarView {
                             t.surface.alpha(0.0)
                         })
                         .text_color(insp_fg)
+                        .when(running_subagents > 0, |btn| {
+                            btn.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_1))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.tint_accent)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_META))
+                                    .text_color(t.pyrite)
+                                    .child(running_subagents.to_string()),
+                            )
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
                         }))
@@ -415,6 +454,14 @@ impl Render for TitlebarView {
                                     },
                                     t.surface_hover,
                                 )
+                                .tooltip(studio_tooltip(
+                                    t,
+                                    if has_pending_update {
+                                        "Settings — update available (Ctrl+,)"
+                                    } else {
+                                        "Settings (Ctrl+,)"
+                                    },
+                                ))
                                 .bg(if settings_open {
                                     t.elevated
                                 } else {
@@ -477,6 +524,7 @@ impl Render for TitlebarView {
                             t.ink_secondary,
                             t.surface_hover,
                         )
+                        .tooltip(studio_tooltip(t, "Minimize"))
                         .window_control_area(WindowControlArea::Min)
                         .on_click(|_, window, _| window.minimize_window()),
                     )
@@ -493,26 +541,28 @@ impl Render for TitlebarView {
                             t.ink_secondary,
                             t.surface_hover,
                         )
+                        .tooltip(studio_tooltip(
+                            t,
+                            if maximized { "Restore" } else { "Maximize" },
+                        ))
                         .window_control_area(WindowControlArea::Max)
                         .on_click(|_, window, _| window.zoom_window()),
                     )
                     .child(
-                        div()
-                            .id("win-ctrl-close")
-                            .window_control_area(WindowControlArea::Close)
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(RADIUS_SM))
-                            .hover(|s| s.bg(t.err_well))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(|_, window, cx| {
-                                crate::clear_agents_window_handle(cx);
-                                window.remove_window();
-                            })
-                            .child(icon(StudioIcon::Close, ICON_MD, t.ink_secondary)),
+                        StudioButton::icon_only(
+                            "win-ctrl-close",
+                            t,
+                            StudioIcon::Close,
+                            28.0,
+                            t.ink_secondary,
+                            t.err_well,
+                        )
+                        .tooltip(studio_tooltip(t, "Close window"))
+                        .window_control_area(WindowControlArea::Close)
+                        .on_click(|_, window, cx| {
+                            crate::clear_agents_window_handle(cx);
+                            window.remove_window();
+                        }),
                     ),
             )
     }
