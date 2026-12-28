@@ -1455,11 +1455,11 @@ impl SettingsModalView {
                 CalloutTone::Info,
                 format!("Update available: {}", info.latest_tag),
                 Some(if info.installer_available {
-                    "Signed/checksummed Windows installer is ready. Download & Install verifies SHA-256 before launching."
+                    "Signed release is ready. Download & Install verifies the Ed25519 Minisign signature and SHA-256 before installing."
                         .to_string()
                 } else {
                     format!(
-                        "Release found at {}, but no Skarn-Setup installer + .sha256 pair is attached.",
+                        "Release found at {}, but a signed package + SHA256SUMS.txt.minisig pair is not attached.",
                         info.release_url
                     )
                 }),
@@ -1473,7 +1473,7 @@ impl SettingsModalView {
                 };
                 Some((
                     CalloutTone::Info,
-                    "Downloading & verifying installer…".to_string(),
+                    "Downloading & verifying signature…".to_string(),
                     Some(detail),
                 ))
             }
@@ -1481,6 +1481,18 @@ impl SettingsModalView {
                 CalloutTone::Ok,
                 "Launching installer…".to_string(),
                 Some("Skarn will reopen automatically after the upgrade completes.".into()),
+            )),
+            UpdateStatus::RestartRequired { tag } => Some((
+                CalloutTone::Ok,
+                "Restart to finish update".to_string(),
+                Some(format!(
+                    "Skarn {tag} has been verified and staged. Restart to apply it."
+                )),
+            )),
+            UpdateStatus::ManualInstall { path, command, .. } => Some((
+                CalloutTone::Info,
+                "Verified update downloaded".to_string(),
+                Some(format!("Verified at {}. Run: {command}", path.display())),
             )),
             UpdateStatus::BlockedLocalOnly => Some((
                 CalloutTone::Warn,
@@ -1497,12 +1509,27 @@ impl SettingsModalView {
                 "Update error".to_string(),
                 Some(msg.clone()),
             )),
+            UpdateStatus::FailedWithReleaseUrl { message, .. } => Some((
+                CalloutTone::Error,
+                "Update error".to_string(),
+                Some(message.clone()),
+            )),
         };
 
         let installable_release = match &status {
             UpdateStatus::UpdateAvailable(info) if info.newer && info.installer_available => {
                 Some(info.latest_tag.clone())
             }
+            _ => None,
+        };
+        let restart_ready = matches!(&status, UpdateStatus::RestartRequired { .. });
+        let copy_manual_cmd = match &status {
+            UpdateStatus::ManualInstall { command, .. } => Some(command.clone()),
+            _ => None,
+        };
+        let fallback_release_url = match &status {
+            UpdateStatus::FailedWithReleaseUrl { release_url, .. }
+            | UpdateStatus::ManualInstall { release_url, .. } => Some(release_url.clone()),
             _ => None,
         };
 
@@ -1569,6 +1596,62 @@ impl SettingsModalView {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
+                    .when(restart_ready, |row| {
+                        row.child(
+                            StudioButton::new(
+                                "settings-restart-update-btn",
+                                "Restart to finish update",
+                                t,
+                                ButtonVariant::Accent,
+                                Some(StudioIcon::Refresh),
+                                false,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = std::process::Command::new(exe)
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .spawn();
+                                }
+                                cx.quit();
+                            })),
+                        )
+                    })
+                    .when_some(copy_manual_cmd, |row, cmd| {
+                        row.child(
+                            StudioButton::new(
+                                "settings-copy-update-cmd-btn",
+                                "Copy install command",
+                                t,
+                                ButtonVariant::Hairline,
+                                Some(StudioIcon::Copy),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        cmd.clone(),
+                                    ));
+                                },
+                            )),
+                        )
+                    })
+                    .when_some(fallback_release_url, |row, url| {
+                        row.child(
+                            StudioButton::new(
+                                "settings-open-release-url-btn",
+                                "Open Release Page",
+                                t,
+                                ButtonVariant::Hairline,
+                                Some(StudioIcon::Globe),
+                                false,
+                            )
+                            .on_click(move |_, _, _| {
+                                crate::ui::context_menu::open_url_externally(&url);
+                            }),
+                        )
+                    })
                     .when_some(installable_release, |row, tag| {
                         row.child(
                             StudioButton::new(
@@ -1958,20 +2041,26 @@ mod tests {
         bridge.update(&mut vcx, |b, cx| {
             b.set_local_only(false, cx);
             b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
-                current_version: "0.1.0".into(),
-                latest_tag: "v0.1.1".into(),
+                current_version: "0.2.0".into(),
+                latest_tag: "v0.2.1".into(),
                 newer: true,
-                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
+                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.2.1"),
                 installer_available: true,
                 installer: Some(ReleaseAsset {
-                    name: "Skarn-Setup-0.1.1.exe".into(),
-                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe".into(),
+                    name: "Skarn-Setup-0.2.1.exe".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.2.1.exe".into(),
                     size: 1024,
                 }),
-                checksum: Some(ReleaseAsset {
-                    name: "Skarn-Setup-0.1.1.exe.sha256".into(),
-                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe.sha256".into(),
-                    size: 64,
+                checksum: None,
+                checksums_manifest: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                    size: 128,
+                }),
+                checksums_signature: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt.minisig".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
+                    size: 256,
                 }),
             });
             cx.notify();
@@ -2224,20 +2313,26 @@ mod tests {
         // 4. Updates tab (UpdateAvailable with both action buttons)
         bridge.update(&mut vcx, |b, cx| {
             b.update_status = UpdateStatus::UpdateAvailable(UpdateCheckResult {
-                current_version: "0.1.0".into(),
-                latest_tag: "v0.1.1".into(),
+                current_version: "0.2.0".into(),
+                latest_tag: "v0.2.1".into(),
                 newer: true,
-                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
+                release_url: format!("{REPOSITORY_URL}/releases/tag/v0.2.1"),
                 installer_available: true,
                 installer: Some(ReleaseAsset {
-                    name: "Skarn-Setup-0.1.1.exe".into(),
-                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe".into(),
+                    name: "Skarn-Setup-0.2.1.exe".into(),
+                    download_url: "https://example.invalid/Skarn-Setup-0.2.1.exe".into(),
                     size: 1024,
                 }),
-                checksum: Some(ReleaseAsset {
-                    name: "Skarn-Setup-0.1.1.exe.sha256".into(),
-                    download_url: "https://example.invalid/Skarn-Setup-0.1.1.exe.sha256".into(),
-                    size: 64,
+                checksum: None,
+                checksums_manifest: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                    size: 128,
+                }),
+                checksums_signature: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt.minisig".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
+                    size: 256,
                 }),
             });
             cx.notify();

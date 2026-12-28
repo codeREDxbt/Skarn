@@ -1,9 +1,10 @@
 # Skarn - pure-Rust GPUI release pipeline.
 #
 # Trigger: push a tag matching v*.*.*. Builds Windows (Inno Setup) and Linux
-# (x86_64 .tar.gz + .deb on ubuntu-22.04) in parallel, then produces a DRAFT
-# GitHub Release with all assets, the Windows .sha256 sidecar, and a unified
-# SHA256SUMS.txt; the owner smoke-tests and publishes manually.
+# (x86_64 .tar.gz + .deb on ubuntu-22.04) in parallel, signs unified
+# SHA256SUMS.txt in an isolated `release-signing` job (producing
+# SHA256SUMS.txt.minisig), then publishes a DRAFT GitHub Release with all 6
+# assets for owner smoke-testing.
 
 name: Release
 
@@ -546,18 +547,20 @@ jobs:
         if: always() && steps.sccache.outcome == 'success'
         run: sccache --show-stats
 
-  publish-release:
-    name: Publish draft GitHub release
+  sign-release:
+    name: Sign SHA256SUMS.txt (Minisign)
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release-signing
+    permissions: {}
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
+    env:
+      MINISIGN_VERSION: '2.0.1'
+      MINISIGN_SHA256: 'a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d'
+      SKARN_RELEASE_MINISIGN_PUBKEY: 'RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: Resolve release version
         id: version
         shell: bash
@@ -606,6 +609,165 @@ jobs:
           sha256sum "$win_exe" "$linux_tar" "$linux_deb" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           echo "==> SHA256SUMS.txt"
+          cat SHA256SUMS.txt
+
+      - name: Install pinned Minisign 2.0.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ms_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$ms_dir"' EXIT
+          url="https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz"
+          curl -fsSL "$url" -o "$ms_dir/minisign.tar.gz"
+          echo "${MINISIGN_SHA256}  $ms_dir/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$ms_dir/minisign.tar.gz" -C "$ms_dir"
+          ms_bin="$(find "$ms_dir" -type f -path '*/x86_64/minisign' | head -n 1)"
+          if [[ -z "$ms_bin" ]]; then
+            echo "::error::Could not locate x86_64/minisign inside minisign-${MINISIGN_VERSION}-linux.tar.gz."
+            exit 1
+          fi
+          sudo install -m 0755 "$ms_bin" /usr/local/bin/minisign
+          minisign -v
+
+      - name: Sign and verify SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MINISIGN_SECRET_KEY" ]]; then
+            echo "::error::MINISIGN_SECRET_KEY environment secret is empty."
+            exit 1
+          fi
+          if [[ -z "$MINISIGN_PASSWORD" ]]; then
+            echo "::error::MINISIGN_PASSWORD environment secret is empty."
+            exit 1
+          fi
+
+          key_file="$(mktemp)"
+          trap 'rm -f -- "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file"
+
+          comment="tag:${TAG_NAME} repo:coderedxbt/skarn"
+          # Note: minisign 2.0.1 rejects -E alongside -s; algorithm is detected from the key file.
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key_file" \
+            -t "$comment" \
+            -m release-assets/SHA256SUMS.txt \
+            -x release-assets/SHA256SUMS.txt.minisig
+
+          # Verify pre-hashed signature (-H) against the pinned public key and exact trusted comment.
+          verified_comment="$(minisign -V -H -Q \
+            -P "$SKARN_RELEASE_MINISIGN_PUBKEY" \
+            -m release-assets/SHA256SUMS.txt \
+            -x release-assets/SHA256SUMS.txt.minisig)"
+          echo "Verified trusted comment: $verified_comment"
+          if [[ "$verified_comment" != "$comment" ]]; then
+            echo "::error::Trusted comment mismatch (expected '$comment', got '$verified_comment')."
+            exit 1
+          fi
+
+      - name: Upload signed checksum manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: skarn-checksums-${{ steps.version.outputs.VERSION }}
+          path: |
+            release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.minisig
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish draft GitHub release
+    needs: [build-windows, build-linux, sign-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MINISIGN_VERSION: '2.0.1'
+      MINISIGN_SHA256: 'a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d'
+      SKARN_RELEASE_MINISIGN_PUBKEY: 'RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.build-linux.outputs.version }}
+          SIGN_VERSION: ${{ needs.sign-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' does not match vX.Y.Z."
+            exit 1
+          fi
+          if [[ "$WIN_VERSION" != "$version" || "$LINUX_VERSION" != "$version" || "$SIGN_VERSION" != "$version" ]]; then
+            echo "::error::Build version mismatch (tag=$version, win=$WIN_VERSION, linux=$LINUX_VERSION, sign=$SIGN_VERSION)."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows, Linux, and signed checksum artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Install pinned Minisign 2.0.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ms_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$ms_dir"' EXIT
+          url="https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz"
+          curl -fsSL "$url" -o "$ms_dir/minisign.tar.gz"
+          echo "${MINISIGN_SHA256}  $ms_dir/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$ms_dir/minisign.tar.gz" -C "$ms_dir"
+          ms_bin="$(find "$ms_dir" -type f -path '*/x86_64/minisign' | head -n 1)"
+          if [[ -z "$ms_bin" ]]; then
+            echo "::error::Could not locate x86_64/minisign inside minisign-${MINISIGN_VERSION}-linux.tar.gz."
+            exit 1
+          fi
+          sudo install -m 0755 "$ms_bin" /usr/local/bin/minisign
+          minisign -v
+
+      - name: Verify signed SHA256SUMS.txt and artifacts
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          set -euo pipefail
+          win_exe="Skarn-Setup-${VERSION}.exe"
+          win_sha="${win_exe}.sha256"
+          linux_tar="skarn-${VERSION}-x86_64-linux.tar.gz"
+          linux_deb="skarn_${VERSION}_amd64.deb"
+
+          cd release-assets
+          for f in "$win_exe" "$win_sha" "$linux_tar" "$linux_deb" "SHA256SUMS.txt" "SHA256SUMS.txt.minisig"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing downloaded release asset: $f"
+              exit 1
+            fi
+          done
+
+          expected_comment="tag:${TAG_NAME} repo:coderedxbt/skarn"
+          verified_comment="$(minisign -V -H -Q -P "$SKARN_RELEASE_MINISIGN_PUBKEY" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig)"
+          if [[ "$verified_comment" != "$expected_comment" ]]; then
+            echo "::error::Trusted comment mismatch (expected '$expected_comment', got '$verified_comment')."
+            exit 1
+          fi
+          tr -d '\r' < "$win_sha" | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          echo "==> SHA256SUMS.txt (Minisign verified)"
           cat SHA256SUMS.txt
 
       - name: Refuse to update a published release
@@ -672,7 +834,7 @@ jobs:
 
           Requires a Wayland or X11 display server, Vulkan driver (\`libvulkan1\`), and glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch).
 
-          > **Note:** Release binaries are not yet Authenticode-signed, so Windows SmartScreen may display an "Unknown publisher" prompt. In-app auto-updates remain disabled until release signing is enabled.
+          > **Note:** Release checksums (`SHA256SUMS.txt`) are signed with Ed25519 Minisign (`SHA256SUMS.txt.minisig`) and verified automatically by the in-app updater (public key: `RWSPUSkEXyMLHsSHQDxachHHzZ45tlakVEOV0eW9WK/N79UVFRqw4ZlI`). Windows binaries are not yet Authenticode-signed, so SmartScreen may display an "Unknown publisher" prompt.
           > See [CODE_SIGNING.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING.md) for the SignPath Foundation code-signing policy and status.
           EOF
             if [[ -n "$prev_tag" ]]; then
@@ -696,6 +858,7 @@ jobs:
             "release-assets/skarn-${VERSION}-x86_64-linux.tar.gz"
             "release-assets/skarn_${VERSION}_amd64.deb"
             "release-assets/SHA256SUMS.txt"
+            "release-assets/SHA256SUMS.txt.minisig"
           )
 
           if view_out="$(gh release view "$tag" --json isDraft,name 2>&1)"; then
@@ -734,8 +897,9 @@ jobs:
           linux_tar="skarn-${VERSION}-x86_64-linux.tar.gz"
           linux_deb="skarn_${VERSION}_amd64.deb"
           sums="SHA256SUMS.txt"
+          minisig="SHA256SUMS.txt.minisig"
 
-          for expected in "$win_exe" "$win_sha" "$linux_tar" "$linux_deb" "$sums"; do
+          for expected in "$win_exe" "$win_sha" "$linux_tar" "$linux_deb" "$sums" "$minisig"; do
             remote_size="$(printf '%s' "$json" | jq -r --arg n "$expected" '.assets[] | select(.name == $n) | .size')"
             if [[ -z "$remote_size" ]]; then
               echo "::error::Draft release is missing '$expected'."
@@ -755,10 +919,12 @@ jobs:
             --pattern "$win_sha" \
             --pattern "$linux_tar" \
             --pattern "$linux_deb" \
-            --pattern "$sums"
+            --pattern "$sums" \
+            --pattern "$minisig"
           (
             cd "$verify_dir"
+            minisign -V -H -P "$SKARN_RELEASE_MINISIGN_PUBKEY" -m "$sums" -x "$minisig"
             tr -d '\r' < "$win_sha" | sha256sum -c -
             sha256sum -c "$sums"
           )
-          echo "Verified draft release '$tag': all 5 assets present, sizes and SHA-256 checksums match."
+          echo "Verified draft release '$tag': all 6 assets present, Minisign signature, sizes, and SHA-256 checksums match."

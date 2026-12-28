@@ -36,8 +36,8 @@ use crate::theme::{
 };
 use crate::toasts::{ToastQueue, ToastTone};
 use crate::updates::{
-    check_for_update, download_and_verify_update, launch_installer, UpdateCheckResult, UpdateError,
-    UpdateStatus,
+    check_for_update, download_and_verify_update, install_verified_update, InstallOutcome,
+    UpdateCheckResult, UpdateError, UpdateStatus,
 };
 
 /// Strip optional trailing `:line` or `:line:col` suffixes (preserving Windows drive letters `C:\`).
@@ -9108,7 +9108,7 @@ impl RuntimeBridge {
                             bridge.push_toast(
                                 ToastTone::Info,
                                 format!("Update available: {tag}"),
-                                Some("Ready to download & verify SHA-256 in Settings.".into()),
+                                Some("Ready to download & verify signature in Settings.".into()),
                                 None,
                                 cx,
                             );
@@ -9123,6 +9123,22 @@ impl RuntimeBridge {
                     }
                     Ok(Err(UpdateError::Disabled(msg))) => {
                         bridge.update_status = UpdateStatus::Disabled(msg);
+                    }
+                    Ok(Err(UpdateError::LaunchBlocked {
+                        message,
+                        release_url,
+                    })) => {
+                        bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                            message: message.clone(),
+                            release_url,
+                        };
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update check failed",
+                            Some(message),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
                     }
                     Ok(Err(UpdateError::Failed(msg))) => {
                         bridge.update_status = UpdateStatus::Failed(msg.clone());
@@ -9177,6 +9193,8 @@ impl RuntimeBridge {
         cx.notify();
 
         let local_only = self.local_only;
+        let release_tag = release.latest_tag.clone();
+        let release_url = release.release_url.clone();
         self._update_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let outcome = skarn_runtime::async_rt::spawn(async move {
                 download_and_verify_update(&release, local_only, &|_, _| {}).await
@@ -9186,24 +9204,76 @@ impl RuntimeBridge {
                 match outcome {
                     Ok(Ok(setup_path)) => {
                         bridge.update_status = UpdateStatus::Installing;
-                        if let Err(err) = launch_installer(&setup_path) {
-                            let msg = err.message().to_string();
-                            bridge.update_status = UpdateStatus::Failed(msg.clone());
-                            bridge.push_toast(
-                                ToastTone::Error,
-                                "Installer launch failed",
-                                Some(msg),
-                                Some(SoundCue::Error),
-                                cx,
-                            );
-                        } else {
-                            bridge.push_toast(
-                                ToastTone::Ok,
-                                "Installer started",
-                                Some("Skarn will restart once the upgrade finishes.".into()),
-                                None,
-                                cx,
-                            );
+                        match install_verified_update(&setup_path, &release_url) {
+                            Ok(InstallOutcome::ExitToComplete) => {
+                                bridge.push_toast(
+                                    ToastTone::Ok,
+                                    "Installer started",
+                                    Some("Skarn will restart once the upgrade finishes.".into()),
+                                    None,
+                                    cx,
+                                );
+                                cx.quit();
+                            }
+                            Ok(InstallOutcome::RestartRequired) => {
+                                bridge.update_status = UpdateStatus::RestartRequired {
+                                    tag: release_tag.clone(),
+                                };
+                                bridge.push_toast(
+                                    ToastTone::Ok,
+                                    "Update ready",
+                                    Some("Restart Skarn to finish updating.".into()),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            Ok(InstallOutcome::ManualInstall { path, command }) => {
+                                bridge.update_status = UpdateStatus::ManualInstall {
+                                    path,
+                                    command,
+                                    release_url: release_url.clone(),
+                                };
+                                bridge.push_toast(
+                                    ToastTone::Info,
+                                    "Verified update downloaded",
+                                    Some(
+                                        "Run the install command shown in Settings -> Updates."
+                                            .into(),
+                                    ),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            Err(UpdateError::LaunchBlocked {
+                                message,
+                                release_url,
+                            }) => {
+                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                    message: message.clone(),
+                                    release_url,
+                                };
+                                bridge.push_toast(
+                                    ToastTone::Error,
+                                    "Installer launch blocked",
+                                    Some(message),
+                                    Some(SoundCue::Error),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.message().to_string();
+                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                    message: msg.clone(),
+                                    release_url: release_url.clone(),
+                                };
+                                bridge.push_toast(
+                                    ToastTone::Error,
+                                    "Installer launch failed",
+                                    Some(msg),
+                                    Some(SoundCue::Error),
+                                    cx,
+                                );
+                            }
                         }
                     }
                     Ok(Err(UpdateError::LocalOnly)) => {
@@ -9212,11 +9282,30 @@ impl RuntimeBridge {
                     Ok(Err(UpdateError::Disabled(msg))) => {
                         bridge.update_status = UpdateStatus::Disabled(msg);
                     }
-                    Ok(Err(UpdateError::Failed(msg))) => {
-                        bridge.update_status = UpdateStatus::Failed(msg.clone());
+                    Ok(Err(UpdateError::LaunchBlocked {
+                        message,
+                        release_url,
+                    })) => {
+                        bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                            message: message.clone(),
+                            release_url,
+                        };
                         bridge.push_toast(
                             ToastTone::Error,
-                            "Update download failed",
+                            "Update launch blocked",
+                            Some(message),
+                            Some(SoundCue::Error),
+                            cx,
+                        );
+                    }
+                    Ok(Err(UpdateError::Failed(msg))) => {
+                        bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                            message: msg.clone(),
+                            release_url: release_url.clone(),
+                        };
+                        bridge.push_toast(
+                            ToastTone::Error,
+                            "Update verification failed",
                             Some(msg),
                             Some(SoundCue::Error),
                             cx,
