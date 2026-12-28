@@ -14,6 +14,8 @@ installer/output/
 # Agent tooling (local session state - never published)
 .claude/
 .zcode/
+.zcodeignore
+.mcp.json
 graphify-out/
 
 # MSYS shell redirect artifacts (`> nul` creates a real file on Windows)
