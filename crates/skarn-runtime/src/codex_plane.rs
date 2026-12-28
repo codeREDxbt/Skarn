@@ -341,6 +341,18 @@ impl ExecutionPlane for CodexAppServerPlane {
         let request_id = request.request_id;
         let session_id = request.payload.session_id;
         let prompt = request.payload.prompt;
+        let model_id = request
+            .payload
+            .model_id
+            .as_deref()
+            .and_then(sanitize_codex_model_arg);
+        let reasoning_effort = request
+            .payload
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 32 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
 
         crate::async_rt::spawn(async move {
             let (outcome, reusable_conn) = run_codex_turn(CodexTurnCtx {
@@ -348,6 +360,8 @@ impl ExecutionPlane for CodexAppServerPlane {
                 executable,
                 cwd: workspace_root,
                 prompt,
+                model_id,
+                reasoning_effort,
                 existing_conn,
                 shared: Arc::clone(&shared),
                 engine: Arc::clone(&engine_clone),
@@ -932,11 +946,39 @@ async fn probe_codex_rate_limits(
     }
 }
 
+fn sanitize_codex_model_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "default" {
+        return None;
+    }
+    let leaf = lower.rsplit_once('/').map(|(_, l)| l).unwrap_or(&lower);
+    if leaf.starts_with("gpt")
+        || leaf.starts_with("codex")
+        || leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 struct CodexTurnCtx {
     spec: CodexAppServerSpec,
     executable: PathBuf,
     cwd: PathBuf,
     prompt: String,
+    model_id: Option<String>,
+    reasoning_effort: Option<String>,
     existing_conn: Option<CodexSessionConn>,
     shared: Arc<CodexShared>,
     engine: Arc<SessionEngine>,
@@ -1433,14 +1475,23 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     }
 
     let turn_rpc_id = conn.next_id();
+    let mut turn_params = json!({
+        "threadId": conn.thread_id,
+        "input": [{ "type": "text", "text": ctx.prompt }],
+    });
+    if let Some(obj) = turn_params.as_object_mut() {
+        if let Some(ref model) = ctx.model_id {
+            obj.insert("model".to_owned(), json!(model));
+        }
+        if let Some(ref effort) = ctx.reasoning_effort {
+            obj.insert("effort".to_owned(), json!(effort));
+        }
+    }
     let turn_req = json!({
         "jsonrpc": "2.0",
         "id": turn_rpc_id,
         "method": "turn/start",
-        "params": {
-            "threadId": conn.thread_id,
-            "input": [{ "type": "text", "text": ctx.prompt }],
-        }
+        "params": turn_params
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &turn_req).await {
         conn.close().await;
@@ -2260,5 +2311,25 @@ mod tests {
             parse_codex_notification("account/rateLimits/updated", &weekly_only),
             CodexEvent::RateLimitsUpdated(_)
         ));
+    }
+
+    #[test]
+    fn sanitize_codex_model_arg_blocks_invalid_and_cross_plane_ids() {
+        assert_eq!(
+            sanitize_codex_model_arg("gpt-5.4").as_deref(),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            sanitize_codex_model_arg("o3-mini").as_deref(),
+            Some("o3-mini")
+        );
+        assert_eq!(
+            sanitize_codex_model_arg("openai/gpt-5.4-mini").as_deref(),
+            Some("openai/gpt-5.4-mini")
+        );
+        assert_eq!(sanitize_codex_model_arg("default"), None);
+        assert_eq!(sanitize_codex_model_arg("--model"), None);
+        assert_eq!(sanitize_codex_model_arg("claude-sonnet-4-6"), None);
+        assert_eq!(sanitize_codex_model_arg("nvidia/nemotron-4-340b"), None);
     }
 }

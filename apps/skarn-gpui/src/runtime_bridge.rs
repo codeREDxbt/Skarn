@@ -4925,8 +4925,13 @@ impl RuntimeBridge {
         } else {
             0u8.hash(&mut h);
         }
+        self.bootstrap.active_provider_id.hash(&mut h);
         self.bootstrap.models.len().hash(&mut h);
         self.bootstrap.discovered_models.len().hash(&mut h);
+        for p in self.available_planes() {
+            p.id.as_str().hash(&mut h);
+            p.available.hash(&mut h);
+        }
         self.bootstrap.available_skills.len().hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
         self.is_active_workspace_trusted().hash(&mut h);
@@ -5206,6 +5211,51 @@ impl RuntimeBridge {
         } else {
             self.bootstrap.discovered_models.clone()
         }
+    }
+
+    pub fn active_provider_id(&self) -> Option<String> {
+        self.bootstrap
+            .active_provider_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Infer the canonical BYOK provider id from the connected gateway base URL
+    /// (extending `skarn_ai::infer_provider_id` with NVIDIA NIM & Google Gemini).
+    pub fn inferred_gateway_provider_id(&self) -> String {
+        let raw_base_url = self.api_key_status().base_url;
+        let base_url = raw_base_url.to_ascii_lowercase();
+        if base_url.contains("integrate.api.nvidia.com") || base_url.contains("nvidia.com") {
+            return "nvidia".to_string();
+        }
+        if base_url.contains("generativelanguage.googleapis.com") {
+            return "google".to_string();
+        }
+        if base_url.contains("openrouter.ai") {
+            return "openrouter".to_string();
+        }
+        if base_url.contains("api.groq.com") {
+            return "groq".to_string();
+        }
+        if base_url.contains("api.x.ai") {
+            return "xai".to_string();
+        }
+        if base_url.contains("api.cohere.") {
+            return "cohere".to_string();
+        }
+        if base_url.contains("api.perplexity.ai") {
+            return "perplexity".to_string();
+        }
+        if base_url.contains("api.mistral.ai") {
+            return "mistral".to_string();
+        }
+        if let Some(pid) = self.active_provider_id() {
+            if pid != "custom" {
+                return pid;
+            }
+        }
+        skarn_ai::infer_provider_id(&raw_base_url).to_string()
     }
 
     pub fn active_model(&self) -> Option<ModelDto> {
@@ -6509,6 +6559,92 @@ impl RuntimeBridge {
         }
         self.resync_from_runtime();
         cx.notify();
+    }
+
+    /// Atomically switch both execution plane and active model.
+    ///
+    /// If the target plane switch fails (e.g. mid-stream turn running or plane
+    /// unavailable), `model_id` is left untouched. If `set_active_model` fails
+    /// after switching planes, the previous plane is restored.
+    pub fn select_plane_and_model(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let prev_plane_id = self.active_session_plane().id;
+        let switching_plane = prev_plane_id != plane_id;
+        let has_session = self.active_session_id.is_some();
+
+        if switching_plane {
+            if !has_session {
+                if !plane_id.is_native_skarn() {
+                    let err = ProtocolErrorDto::new(
+                        "session_not_found",
+                        "No active session is selected.",
+                        false,
+                    );
+                    self.push_toast(
+                        ToastTone::Warn,
+                        "Could not switch execution plane",
+                        Some(err.message.clone()),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return Err(err);
+                }
+            } else if let Err(err) = self.set_session_plane(plane_id.clone()) {
+                self.push_toast(
+                    ToastTone::Warn,
+                    "Could not switch execution plane",
+                    Some(err.message.clone()),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return Err(err);
+            }
+        }
+
+        match self.runtime.set_active_model(&model_id) {
+            Ok(canonical) => {
+                self.selected_model_id = Some(canonical.clone());
+                self.last_error = None;
+                if plane_id.is_native_skarn() {
+                    if let Some(sid) = self.active_session_id.clone() {
+                        let has_turns = self
+                            .active_session()
+                            .is_some_and(|s| !s.messages.is_empty() || !s.timeline.is_empty());
+                        if has_turns {
+                            let env = self.envelope(
+                                FrontendCommand::HandoffSessionModel {
+                                    session_id: sid.clone(),
+                                    target_model_id: canonical,
+                                    compact: false,
+                                },
+                                Some(sid),
+                            );
+                            let res = self.runtime.dispatch_result(env);
+                            self.record_result(res);
+                        }
+                    }
+                }
+                self.resync_from_runtime();
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => {
+                // Roll back plane switch so plane_id and model_id remain atomic.
+                if switching_plane && has_session {
+                    let _ = self.set_session_plane(prev_plane_id);
+                }
+                self.last_error = Some(err.message.clone());
+                self.resync_from_runtime();
+                cx.notify();
+                Err(err)
+            }
+        }
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
