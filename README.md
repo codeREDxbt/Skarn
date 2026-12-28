@@ -16,14 +16,15 @@
 
 Skarn is a **100% pure-Rust, native GPUI** desktop coding-agent workstation built for speed, tactile restraint, and deterministic control. File mutations, shell commands, and model handoffs flow through an explicit Rust decision kernel (`skarn-decision`), content-addressed turn checkpoints, and dual peer surfaces (`AgentsWindow` + `EditorWindow`) without an Electron or WebView2 runtime tax.
 
-- **~80 MB idle RAM** and a **~10.97 MB Windows installer** (no Chromium / WebView2 bootstrapper)
+- **~80 MB idle RAM** and compact native Windows &amp; Linux installers (`v0.1.3` baseline: 11.09 MiB Windows installer; no Chromium / WebView2 bootstrapper)
+- **Multi-plane execution &amp; per-session Git worktrees** supporting native Skarn alongside `Claude Agent`, `codex app-server`, `Antigravity` (`agy acp`), `Gemini CLI` (`gemini --acp`), and custom ACP planes using native CLI auth (zero credential proxying), with opt-in isolated worktrees
 - **Studio v3 Craft mineral themes** (`Basalt Dark`, `Alabaster Daylight`, `Cordierite Galaxy`) with bundled `Schibsted Grotesk` and `CommitMono` (`tabular-nums`) typography
 - **Per-block virtualized streaming** with non-hijacking sticky scroll and native GPUI **Cleavage Shear** monolith activity indicator
-- **Workspace HUD** with active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
+- **Workspace HUD** with plane/worktree switcher, active task peek popover, live context-window telemetry, and explicit permission modes (`Read-only`, `Ask before changes`, `Auto-edit`, `Full access`)
 - **Multi-block native text selection** across streamed prose, diffs, and code blocks
-- **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY terminal and built-in `git2` workbench
+- **Lazy on-demand Live Browser** (`wry`, initialized only when opened) alongside a Windows ConPTY / Unix PTY terminal and built-in `git2` workbench
 
-*Current release line: `v0.1.3` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
+*Current release line: `v0.2.0` (native GPUI era) — see [CHANGELOG.md](CHANGELOG.md). This project began as Selora IDE.*
 
 ---
 
@@ -46,7 +47,7 @@ Download `Skarn-Setup-<version>.exe` and its companion `.sha256` checksum from t
 Verify the downloaded installer with PowerShell before running it:
 
 ```powershell
-$installer = ".\Skarn-Setup-0.1.3.exe"
+$installer = ".\Skarn-Setup-0.2.0.exe"
 $expected  = (Get-Content "$installer.sha256" -Raw).Trim().Split()[0].ToUpper()
 $actual    = (Get-FileHash $installer -Algorithm SHA256).Hash.ToUpper()
 
@@ -56,7 +57,7 @@ if ($actual -ne $expected) {
 Write-Host "SHA-256 verified: $actual" -ForegroundColor Green
 ```
 
-> **Signing note:** Early `0.1.x` builds are unsigned (`NotSigned`). Always verify the published SHA-256 checksum above before installing. Background auto-update checks remain disabled (`UPDATES_ENABLED = false`) until Authenticode signing is enabled; see [SIGNING.md](SIGNING.md) and [SECURITY.md](SECURITY.md).
+> **Signing note:** Pre-signing `0.x` builds (including `0.2.0`) are unsigned (`NotSigned`). Always verify the published SHA-256 checksum above before installing. Background auto-update checks remain disabled (`UPDATES_ENABLED = false`) until SignPath Foundation Authenticode signing is enabled; see [CODE_SIGNING.md](CODE_SIGNING.md) and [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -69,13 +70,13 @@ Download `skarn-<version>-x86_64-linux.tar.gz` or `skarn_<version>_amd64.deb` al
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Option 1: Tarball (user-local under ~/.local, no root required)
-tar -xzf skarn-0.1.3-x86_64-linux.tar.gz && ./skarn-0.1.3-x86_64-linux/install.sh
+tar -xzf skarn-0.2.0-x86_64-linux.tar.gz && ./skarn-0.2.0-x86_64-linux/install.sh
 
 # Option 2: Debian / Ubuntu package
-sudo apt install ./skarn_0.1.3_amd64.deb
+sudo apt install ./skarn_0.2.0_amd64.deb
 ```
 
-To uninstall a tarball install, run `./skarn-0.1.3-x86_64-linux/install.sh --uninstall`.
+To uninstall a tarball install, run `./skarn-0.2.0-x86_64-linux/install.sh --uninstall`.
 
 > **Runtime note:** Requires a Wayland or X11 display server, a Vulkan driver (`libvulkan1`), and glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch).
 
@@ -135,9 +136,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, Conventional Comm
 
 | Release | Focus |
 |---|---|
-| **`v0.2.0`** | **Coding Planes**: pure-Rust `skarn-acp` transport for Antigravity & Claude Code plus per-session Git worktrees |
-| **`v0.2.1`** | **Native Codex App-Server**: direct structured app-server plane integration |
-| **`v0.2.2`** | **Verification & Terminal Polish**: raw PTY toggle, turn checkpoints UI, and LSP closed-loop verification |
+| **`v0.2.0`** | **Coding Planes & Worktrees (current)**: `ExecutionPlane` / `PlaneRegistry` / `NativeSkarnPlane`, `ExternalCliPlane` (`Claude Agent`), `CodexAppServerPlane` (`codex app-server`), `AcpPlane` (`Antigravity`, `Gemini CLI`, & custom ACP), opt-in per-session Git worktrees, Composer Workspace HUD, and `.skarn` workspace path migration |
+| **`v0.2.1`** | **Verification & Terminal Polish**: raw PTY toggle, turn checkpoints UI, and LSP closed-loop verification |
 
 ---
 

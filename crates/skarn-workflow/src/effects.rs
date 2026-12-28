@@ -60,7 +60,7 @@
 //!
 //! # Format
 //!
-//! `.selora/workflow-runs/{run_id}/tool-effects.jsonl`, one JSON object per // skarn-v1-migration-compat
+//! `.skarn/workflow-runs/{run_id}/tool-effects.jsonl`, one JSON object per
 //! line, contiguous `seq` starting at 1. Records of one attempt share
 //! `effect_id` and `attempt`; `call_id` is the model's tool-call id. `step`
 //! names the durable step/ask when the host knows it. `args` is a redacted

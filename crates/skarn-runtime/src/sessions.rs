@@ -780,7 +780,7 @@ struct ChatSession {
     /// transcript. Tool-call/tool-result records are appended live and are
     /// not part of this count.
     durable_entries: usize,
-    /// `true` for an agent session (persisted under `.selora/agent-sessions`). // skarn-v1-migration-compat
+    /// `true` for an agent session (persisted under `.skarn/agent-sessions`).
     /// Plain chat sessions stay in memory.
     durable: bool,
     /// The last successful compaction cursor (full transcript stays on disk).
@@ -12956,7 +12956,7 @@ mod tests {
         state
             .dispatch(envelope(&state, delete_session_command("sess-disk")))
             .expect("delete disk-only");
-        assert!(!root.join(".selora/agent-sessions/sess-disk").exists()); // skarn-v1-migration-compat
+        assert!(!root.join(".skarn/agent-sessions/sess-disk").exists());
         let after_disk = state.bootstrap();
         assert!(!after_disk
             .agent_sessions
@@ -12973,7 +12973,7 @@ mod tests {
         state
             .dispatch(envelope(&state, delete_session_command("sess-open")))
             .expect("delete open");
-        assert!(!root.join(".selora/agent-sessions/sess-open").exists()); // skarn-v1-migration-compat
+        assert!(!root.join(".skarn/agent-sessions/sess-open").exists());
         let after_open = state.bootstrap();
         assert!(after_open.chat.sessions.is_empty());
         assert!(after_open.agent_sessions.is_empty());
@@ -13741,7 +13741,7 @@ mod tests {
                 .expect("session")
                 .auto_approve
         );
-        let name = ".selora/agent-sessions/sess-a/state.json"; // skarn-v1-migration-compat
+        let name = ".skarn/agent-sessions/sess-a/state.json";
         let text = std::fs::read_to_string(root.join(name)).expect("state file");
         assert!(!text.contains("auto_approve"), "{name} persisted trust");
         assert!(
@@ -14074,7 +14074,7 @@ mod tests {
             ..Default::default()
         });
         assert!(engine.store().is_none());
-        assert!(!root.join(".selora/agent-sessions").exists()); // skarn-v1-migration-compat
+        assert!(!root.join(".skarn/agent-sessions").exists());
         *key.lock().unwrap() = Ok(Some("new-secret".into()));
         let store = engine.store().unwrap();
         store
@@ -14086,7 +14086,7 @@ mod tests {
             )
             .unwrap();
         let state =
-            std::fs::read_to_string(root.join(".selora/agent-sessions/session-1/state.json")) // skarn-v1-migration-compat
+            std::fs::read_to_string(root.join(".skarn/agent-sessions/session-1/state.json"))
                 .unwrap();
         assert!(!state.contains("old-secret") && !state.contains("new-secret"));
         let _ = std::fs::remove_dir_all(root);
@@ -14148,7 +14148,7 @@ mod tests {
             .collect();
         assert_eq!(order, vec!["call", "result"]);
         let transcript = std::fs::read_to_string(
-            root.join(".selora/agent-sessions") // skarn-v1-migration-compat
+            root.join(".skarn/agent-sessions")
                 .join(session_id.as_str())
                 .join("transcript.jsonl"),
         )
@@ -14179,7 +14179,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let dir = root.join(".selora/agent-sessions").join(session.as_str()); // skarn-v1-migration-compat
+        let dir = root.join(".skarn/agent-sessions").join(session.as_str());
         let state_json = std::fs::read_to_string(dir.join("state.json")).expect("state");
         assert!(!state_json.contains("sk-gw-desktop-test-key"));
         assert!(state_json.contains("[REDACTED]"));

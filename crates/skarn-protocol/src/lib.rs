@@ -869,7 +869,7 @@ pub enum FrontendCommand {
         session_id: SessionId,
     },
     /// Delete a session: remove it from the dock and, for a durable agent
-    /// session, remove its `.selora/agent-sessions/{id}` store. // skarn-v1-migration-compat
+    /// session, remove its `.skarn/agent-sessions/{id}` store.
     /// When `cleanup_worktree` is true, also removes the session's managed
     /// Git worktree (refusing dirty worktrees unless `force_worktree` is true).
     DeleteSession {
@@ -1797,7 +1797,7 @@ pub struct NewSessionResultDto {
 // ---------------------------------------------------------------------------
 // Phase 9d — durable agent sessions (ARCHITECTURE §19.1).
 //
-// The resume picker's data comes from `.selora/agent-sessions/{id}/`. It is a // skarn-v1-migration-compat
+// The resume picker's data comes from `.skarn/agent-sessions/{id}/`. It is a
 // read-only projection: a switch/resume restores the transcript, todos, plan,
 // model, mode and parked cards; the session auto-approve flag has no wire
 // field because it must never survive a process or a switch.
@@ -2418,7 +2418,8 @@ pub struct CommandAckDto {
     pub session_id: Option<SessionId>,
 }
 
-/// One durable run discovered under `.selora/workflow-runs/` at bootstrap. // skarn-v1-migration-compat
+/// One durable run discovered under `.skarn/workflow-runs/` at bootstrap
+/// (with read-only fallback to legacy `.selora/workflow-runs/`). // skarn-v1-migration-compat
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowPersistedRunDto {
     pub run_id: String,

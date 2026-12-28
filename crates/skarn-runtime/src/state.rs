@@ -866,19 +866,31 @@ fn workflow_terminal_status(
 /// omitted: the panel must never offer to resume something the engine cannot
 /// prove it owns.
 fn persisted_workflow_runs(root: &std::path::Path) -> Vec<skarn_protocol::WorkflowPersistedRunDto> {
-    let dir = root.join(skarn_workflow::journal::JOURNAL_DIR);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut runs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut run_ids = Vec::new();
+    for rel in [
+        skarn_workflow::journal::JOURNAL_DIR,
+        skarn_workflow::journal::LEGACY_JOURNAL_DIR,
+    ] {
+        let dir = root.join(rel);
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        if !kind.is_dir() {
-            continue;
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if seen_ids.insert(name.clone()) {
+                run_ids.push(name);
+            }
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+    }
+    let mut runs = Vec::new();
+    for name in run_ids {
         let id = skarn_workflow::RunId::from(name);
         let Ok(spec) = skarn_workflow::load_workflow_spec(root, &id) else {
             continue;
@@ -12255,7 +12267,7 @@ mod tests {
     fn p8_workflow_persistence_failure_is_visible_and_executes_nothing() {
         let state = SkarnRuntime::with_settings(skarn_settings::Settings::default());
         let dir = open_workspace(&state);
-        std::fs::write(dir.path().join(".selora"), "not a directory").unwrap(); // skarn-v1-migration-compat
+        std::fs::write(dir.path().join(".skarn"), "not a directory").unwrap();
         let host = Arc::new(FakeWorkflowHost::default());
         state.install_workflow_host_factory(fake_workflow_factory(Arc::clone(&host)));
         state

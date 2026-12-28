@@ -2,7 +2,7 @@
 //!
 //! The journal is the run's memory: every step, `ask` result, `world.run`
 //! outcome and world read appends a line to
-//! `.selora/workflow-runs/{run_id}/journal.jsonl` **before** the run proceeds, // skarn-v1-migration-compat
+//! `.skarn/workflow-runs/{run_id}/journal.jsonl` **before** the run proceeds,
 //! so a crash or Stop leaves an inspectable, resumable run.
 //!
 //! Two layers live here:
@@ -10,7 +10,7 @@
 //! * [`Journal`] — the in-memory buffer 8a records into while the engine runs
 //!   (the stub's shape, unchanged: `seq` + `kind` + opaque `payload`).
 //! * [`JournalWriter`] — the durable append handle: [`Journal::open`] creates
-//!   the run directory, seeds `.selora/.gitignore`, continues an existing // skarn-v1-migration-compat
+//!   the run directory, seeds `.skarn/.gitignore`, continues an existing
 //!   run's sequence, and writes one line per [`JournalEvent`] with a single
 //!   write + flush + `sync_data`.
 //!
@@ -42,7 +42,15 @@ use serde_json::Value;
 use crate::RunId;
 
 /// Workspace-relative directory holding every run (ROADMAP.md Phase 8).
-pub const JOURNAL_DIR: &str = ".selora/workflow-runs"; // skarn-v1-migration-compat
+pub const JOURNAL_DIR: &str = ".skarn/workflow-runs";
+/// Legacy v1 workflow runs directory kept for non-destructive read fallback.
+pub const LEGACY_JOURNAL_DIR: &str = ".selora/workflow-runs"; // skarn-v1-migration-compat
+/// Primary workspace dot-directory name.
+const SKARN_DOT_DIR: &str = ".skarn";
+/// Legacy v1 workspace dot-directory name (read-only fallback).
+const LEGACY_DOT_DIR: &str = ".selora"; // skarn-v1-migration-compat
+/// Subdirectory under the workspace dot-directory holding workflow runs.
+const WORKFLOW_RUNS_SUBDIR: &str = "workflow-runs";
 /// The journal file inside one run's directory.
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
@@ -51,7 +59,7 @@ const MAX_RUN_ID_LEN: usize = 128;
 /// How much of a damaged line the report keeps.
 const CORRUPT_PREVIEW_CHARS: usize = 160;
 
-/// The directory of one run: `{workspace}/.selora/workflow-runs/{run_id}`. // skarn-v1-migration-compat
+/// The directory of one run: `{workspace}/.skarn/workflow-runs/{run_id}`.
 #[must_use]
 pub fn run_dir(workspace: &Path, run_id: &RunId) -> PathBuf {
     workspace.join(JOURNAL_DIR).join(run_id.as_str())
@@ -794,12 +802,12 @@ fn validate_run_id(run_id: &str) -> Result<(), JournalError> {
     }
 }
 
-/// Seed `.selora/.gitignore` with `*` when the workspace has none. // skarn-v1-migration-compat
+/// Seed `.skarn/.gitignore` with `*` when the workspace has none.
 ///
 /// Best effort: failing the append because an ignore file could not be
 /// created would be the wrong trade — the journal itself is the contract.
 fn ensure_skarn_gitignored(workspace: &Path) {
-    let dir = workspace.join(".selora"); // skarn-v1-migration-compat
+    let dir = workspace.join(SKARN_DOT_DIR);
     let ignore = dir.join(".gitignore");
     if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(ignore) {
         let _ = file.write_all(b"*\n");
@@ -807,6 +815,10 @@ fn ensure_skarn_gitignored(workspace: &Path) {
 }
 
 /// Resolve only beneath the canonical workspace, rejecting symlinks and reparse points.
+///
+/// Writes (`create == true`) always target `.skarn/workflow-runs`. Reads
+/// (`create == false`) check `.skarn/workflow-runs` first and fall back
+/// non-destructively to legacy `.selora/workflow-runs` when present. // skarn-v1-migration-compat
 pub(crate) fn checked_run_dir(
     workspace: &Path,
     run_id: &RunId,
@@ -817,8 +829,28 @@ pub(crate) fn checked_run_dir(
         path: workspace.to_path_buf(),
         source,
     })?;
-    let mut dir = root.clone();
-    let segments = [".selora", "workflow-runs", run_id.as_str()]; // skarn-v1-migration-compat
+    let primary = checked_run_dir_under(&root, SKARN_DOT_DIR, run_id, create)?;
+    if create || primary.is_dir() {
+        return Ok(primary);
+    }
+    let legacy_candidate = root
+        .join(LEGACY_DOT_DIR)
+        .join(WORKFLOW_RUNS_SUBDIR)
+        .join(run_id.as_str());
+    if fs::symlink_metadata(&legacy_candidate).is_ok() {
+        return checked_run_dir_under(&root, LEGACY_DOT_DIR, run_id, false);
+    }
+    Ok(primary)
+}
+
+fn checked_run_dir_under(
+    root: &Path,
+    dot_dir: &str,
+    run_id: &RunId,
+    create: bool,
+) -> Result<PathBuf, JournalError> {
+    let mut dir = root.to_path_buf();
+    let segments = [dot_dir, WORKFLOW_RUNS_SUBDIR, run_id.as_str()];
     for name in segments {
         dir.push(name);
         if create && !dir.exists() {
@@ -836,7 +868,7 @@ pub(crate) fn checked_run_dir(
                             path: dir.clone(),
                             source,
                         })?
-                        .starts_with(&root)
+                        .starts_with(root)
                 {
                     return Err(JournalError::Unsafe(format!(
                         "untrusted directory {}",
@@ -1504,11 +1536,12 @@ mod tests {
     fn open_gitignores_the_compat_dot_dir() {
         let workspace = TempWorkspace::new();
         let _journal = Journal::open(workspace.path(), "run-ignore").expect("open");
-        let ignore = workspace.path().join(".selora").join(".gitignore"); // skarn-v1-migration-compat
+        let ignore = workspace.path().join(".skarn").join(".gitignore");
         assert_eq!(
-            fs::read_to_string(ignore).expect("read .selora/.gitignore"), // skarn-v1-migration-compat
+            fs::read_to_string(ignore).expect("read .skarn/.gitignore"),
             "*\n"
         );
+        assert!(!workspace.path().join(".selora").exists()); // skarn-v1-migration-compat
     }
 
     #[test]
@@ -1517,12 +1550,54 @@ mod tests {
         let run = RunId::from("abc");
         assert_eq!(
             journal_path(workspace, &run),
-            Path::new("C:/project/.selora/workflow-runs/abc/journal.jsonl") // skarn-v1-migration-compat
+            Path::new("C:/project/.skarn/workflow-runs/abc/journal.jsonl")
         );
         assert_eq!(
             run_dir(workspace, &run),
-            Path::new("C:/project/.selora/workflow-runs/abc") // skarn-v1-migration-compat
+            Path::new("C:/project/.skarn/workflow-runs/abc")
         );
+    }
+
+    #[test]
+    fn legacy_workflow_journal_remains_readable_without_mutation() {
+        let workspace = TempWorkspace::new();
+        let legacy_dir = workspace.path().join(LEGACY_JOURNAL_DIR).join("run-legacy");
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let entry = JournalEntry {
+            seq: 1,
+            kind: "phase_started".to_owned(),
+            payload: serde_json::json!({ "phase": "legacy-plan" }),
+        };
+        let legacy_file = legacy_dir.join(JOURNAL_FILE);
+        fs::write(
+            &legacy_file,
+            format!("{}\n", serde_json::to_string(&entry).unwrap()),
+        )
+        .expect("write legacy journal");
+
+        // Fresh write lands strictly in `.skarn/workflow-runs`.
+        let mut fresh = Journal::open(workspace.path(), "run-fresh").expect("open fresh");
+        fresh
+            .append(JournalEvent::PhaseStarted {
+                phase: "fresh-plan".to_owned(),
+            })
+            .expect("append fresh");
+        drop(fresh);
+        assert!(workspace.journal_file("run-fresh").is_file());
+        assert!(!workspace
+            .path()
+            .join(LEGACY_JOURNAL_DIR)
+            .join("run-fresh")
+            .exists());
+
+        // Legacy run loads read-only and stays intact on disk.
+        let loaded = Journal::load(workspace.path(), "run-legacy").expect("load legacy");
+        assert!(loaded.corrupt.is_empty());
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].payload["phase"], "legacy-plan");
+        assert_eq!(loaded.path, fs::canonicalize(&legacy_file).expect("canon"));
+        assert!(legacy_file.is_file());
+        assert!(!workspace.journal_file("run-legacy").exists());
     }
 
     #[test]

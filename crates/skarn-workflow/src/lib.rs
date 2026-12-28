@@ -74,7 +74,7 @@ pub use sandbox::{
 pub use schema::{Schema, SchemaError};
 
 /// Identifier of one workflow run. Also the directory name under
-/// `.selora/workflow-runs/` (ARCHITECTURE.md §18.3). // skarn-v1-migration-compat
+/// `.skarn/workflow-runs/` (ARCHITECTURE.md §18.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RunId(String);

@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn current_version_matches_gpui_semver_triple() {
         let parsed = parse_semver_triple(CURRENT_VERSION).expect("valid semver triple");
-        assert_eq!(parsed, (0, 1, 3), "Current GPUI workspace version is 0.1.3");
+        assert_eq!(parsed, (0, 2, 0), "Current GPUI workspace version is 0.2.0");
         assert_eq!(
             latest_release_url(),
             "https://api.github.com/repos/codeREDxbt/Skarn/releases/latest"
