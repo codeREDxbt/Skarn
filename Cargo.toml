@@ -33,12 +33,13 @@ skarn-protocol = { path = "crates/skarn-protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
-# Installer download verification (skarn-ai::updates): the published
-# `Skarn-Setup-<version>.exe.sha256` is checked before the updater
-# hands the file to the OS. A pure-Rust digest keeps the Windows build
-# free of native crypto dependencies.
+# Installer download verification (skarn-ai::updates): `SHA256SUMS.txt` is
+# verified against the pinned Ed25519 Minisign release key before any
+# downloaded artifact's SHA-256 is trusted. Both crates are pure Rust with
+# zero native crypto dependencies.
 sha2 = "0.10"
 ed25519-dalek = "3"
+minisign-verify = "0.3.2"
 # LSP client types (skarn-lsp): PLAN.md §4.5 — thin client, no tower-lsp.
 lsp-types = "0.97"
 # Git bindings (skarn-git): PLAN.md §4.6 — vendored libgit2 so Windows

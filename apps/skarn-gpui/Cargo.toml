@@ -52,6 +52,7 @@ gpui = { version = "0.3.0", features = ["test-support"] }
 skarn-runtime = { path = "../../crates/skarn-runtime", features = ["test-support"] }
 git2.workspace = true
 tempfile = "3"
+wiremock.workspace = true
 
 [[bin]]
 name = "skarn-gpui"

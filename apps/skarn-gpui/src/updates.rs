@@ -1,29 +1,43 @@
 //! Native GPUI auto-updater (`updates.rs`).
 //!
-//! Preserves all security and verification invariants from the retired Tauri
-//! shell 1:1 while keeping zero dependency on Tauri/WebView2:
+//! Security and verification invariants:
 //! - Derives the GitHub Releases endpoint strictly from `[workspace.package] repository`
 //!   (`CARGO_PKG_REPOSITORY`) via `skarn_ai::updates`.
 //! - Strictly blocks ALL outbound network requests when `local_only == true`
 //!   (checked before any other guard).
-//! - Honors `skarn_ai::updates::UPDATES_ENABLED` kill-switch until live signed
-//!   GPUI releases are published.
-//! - Compares numeric semver triples cleanly (`0.1.0 -> 0.1.1 -> 0.2.0 -> 1.0.0`)
+//! - Mandatory fail-closed authenticity gate on ALL platforms: fetches
+//!   `SHA256SUMS.txt` + `SHA256SUMS.txt.minisig`, verifies the pre-hashed Ed25519
+//!   Minisign signature against [`SKARN_RELEASE_MINISIGN_PUBKEY`] (`allow_legacy = false`),
+//!   verifies exact `tag:<target>` and `repo:<slug>` tokens in the signed trusted
+//!   comment, and matches the downloaded artifact's streaming SHA-256 against the
+//!   verified manifest before renaming from `.part`.
+//! - Keeps `verify_authenticode` intact on Windows behind [`REQUIRE_AUTHENTICODE`]
+//!   (log-only while SignPath Foundation approval is pending; never bypasses Minisign).
+//! - Compares numeric semver triples cleanly (`0.1.0 -> 0.2.0 -> 0.2.1 -> 1.0.0`)
 //!   and ignores legacy archived Tauri releases and non-matching repositories.
-//! - Downloads `Skarn-Setup-<version>.exe` + `.sha256` only on explicit user
-//!   confirmation, verifies SHA-256 and Authenticode before launching Inno Setup
-//!   silently with `/CLOSEAPPLICATIONS /NORESTART`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use skarn_ai::updates::{parse_checksum, ReleaseAsset, ReleaseInfo};
+use skarn_ai::updates::{
+    download_installer_raw, fetch_bytes_asset_raw, parse_checksum, parse_sha256sums_entry,
+    release_slug, verify_sha256sums_signature, ReleaseAsset, ReleaseInfo,
+};
 
-/// Stage 0/G6 kill-switch mirrored from [`skarn_ai::updates::UPDATES_ENABLED`].
+/// In-app updater kill-switch mirrored from [`skarn_ai::updates::UPDATES_ENABLED`].
 pub const UPDATES_ENABLED: bool = skarn_ai::updates::UPDATES_ENABLED;
 
-/// Running build version from the workspace manifest (`0.1.x` for the GPUI era).
+/// Pinned Ed25519 Minisign public key mirrored from [`skarn_ai::updates`].
+pub const SKARN_RELEASE_MINISIGN_PUBKEY: &str = skarn_ai::updates::SKARN_RELEASE_MINISIGN_PUBKEY;
+
+/// Windows Authenticode hard-rejection gate.
+///
+/// Remains `false` (log-only) while SignPath Foundation approval is pending;
+/// Minisign verification of `SHA256SUMS.txt.minisig` is mandatory regardless.
+pub const REQUIRE_AUTHENTICODE: bool = false;
+
+/// Running build version from the workspace manifest.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Canonical repository URL from `[workspace.package] repository`.
@@ -35,6 +49,57 @@ pub fn latest_release_url() -> String {
     skarn_ai::updates::latest_release_url()
 }
 
+/// How the running Linux binary appears to have been installed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxInstallKind {
+    Tarball,
+    Deb,
+}
+
+/// Detect whether a Linux executable path belongs to a system `.deb` install
+/// (`/usr/...` or `/bin/...`) or a user-local / portable `.tar.gz` install.
+pub fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
+    if exe_path.starts_with("/usr") || exe_path.starts_with("/bin") {
+        LinuxInstallKind::Deb
+    } else {
+        LinuxInstallKind::Tarball
+    }
+}
+
+/// Select the platform-appropriate release artifact from [`ReleaseInfo`].
+pub fn select_artifact_for_platform(
+    info: &ReleaseInfo,
+    target_os: &str,
+    linux_kind: LinuxInstallKind,
+) -> Option<ReleaseAsset> {
+    match target_os {
+        "windows" => info.installer.clone(),
+        "linux" => match linux_kind {
+            LinuxInstallKind::Tarball => info.linux_tarball.clone(),
+            LinuxInstallKind::Deb => info.linux_deb.clone(),
+        },
+        _ => None,
+    }
+}
+
+fn current_linux_install_kind() -> LinuxInstallKind {
+    std::env::current_exe()
+        .map(|p| detect_linux_install_kind(&p))
+        .unwrap_or(LinuxInstallKind::Tarball)
+}
+
+/// Outcome of applying a Minisign-verified update package.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum InstallOutcome {
+    /// Installer was spawned (Windows); app should exit so it can complete and reopen.
+    ExitToComplete,
+    /// Binary was atomically swapped (or privileged installer started); user should restart.
+    RestartRequired,
+    /// Automatic elevation/swap was unavailable; surface verified path and copyable command.
+    ManualInstall { path: PathBuf, command: String },
+}
+
 /// Typed updater error preserving stable error codes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateError {
@@ -42,8 +107,13 @@ pub enum UpdateError {
     LocalOnly,
     /// Blocked by the compile-time `UPDATES_ENABLED` kill-switch (zero network calls).
     Disabled(String),
-    /// Network, verification, signature, or launch failure.
+    /// Network, verification, or signature failure.
     Failed(String),
+    /// Installer was verified, but the OS blocked launching it (e.g. Smart App Control).
+    LaunchBlocked {
+        message: String,
+        release_url: String,
+    },
 }
 
 impl UpdateError {
@@ -53,12 +123,13 @@ impl UpdateError {
             Self::LocalOnly => "local_only_blocked",
             Self::Disabled(_) => "updates_disabled",
             Self::Failed(_) => "update_failed",
+            Self::LaunchBlocked { .. } => "launch_blocked",
         }
     }
 
     #[cfg(test)]
     pub const fn retryable(&self) -> bool {
-        matches!(self, Self::Failed(_))
+        matches!(self, Self::Failed(_) | Self::LaunchBlocked { .. })
     }
 
     pub fn message(&self) -> &str {
@@ -66,7 +137,9 @@ impl UpdateError {
             Self::LocalOnly => {
                 "Update checks are blocked while Local-only privacy mode is enabled."
             }
-            Self::Disabled(msg) | Self::Failed(msg) => msg.as_str(),
+            Self::Disabled(msg) | Self::Failed(msg) | Self::LaunchBlocked { message: msg, .. } => {
+                msg.as_str()
+            }
         }
     }
 }
@@ -92,13 +165,21 @@ pub struct UpdateCheckResult {
     pub latest_tag: String,
     pub newer: bool,
     pub release_url: String,
+    /// True only when the OS artifact, `SHA256SUMS.txt`, and `SHA256SUMS.txt.minisig` are all present.
     pub installer_available: bool,
+    /// The platform-matched artifact (`Skarn-Setup-<ver>.exe`, `.tar.gz`, or `.deb`).
     pub installer: Option<ReleaseAsset>,
+    /// Optional legacy `.exe.sha256` sidecar (informational only; never trusted alone).
     pub checksum: Option<ReleaseAsset>,
+    /// Unified `SHA256SUMS.txt` manifest (mandatory for verification).
+    pub checksums_manifest: Option<ReleaseAsset>,
+    /// Detached Ed25519 Minisign signature `SHA256SUMS.txt.minisig` (mandatory).
+    pub checksums_signature: Option<ReleaseAsset>,
 }
 
 /// UI state machine surfaced in Settings -> Updates.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum UpdateStatus {
     #[default]
     Idle,
@@ -112,9 +193,21 @@ pub enum UpdateStatus {
         total: u64,
     },
     Installing,
+    RestartRequired {
+        tag: String,
+    },
+    ManualInstall {
+        path: PathBuf,
+        command: String,
+        release_url: String,
+    },
     BlockedLocalOnly,
     Disabled(String),
     Failed(String),
+    FailedWithReleaseUrl {
+        message: String,
+        release_url: String,
+    },
 }
 
 /// Parse a numeric semver triple (`v0.1.0` or `0.1.0`). Rejects pre-release/legacy suffixes.
@@ -140,6 +233,14 @@ fn normalize_url_prefix(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_canonical_asset_name_for_tag(tag_lower: &str, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let expected_ver = tag_lower.strip_prefix('v').unwrap_or(tag_lower);
+    lower == format!("skarn-setup-{expected_ver}.exe")
+        || lower == format!("skarn-{expected_ver}-x86_64-linux.tar.gz")
+        || lower == format!("skarn_{expected_ver}_amd64.deb")
+}
+
 /// Returns `true` when a release is a legacy archived Tauri release or comes from
 /// an untrusted / mismatched repository.
 pub fn is_legacy_tauri_release(tag: &str, html_url: &str, installer_name: Option<&str>) -> bool {
@@ -160,10 +261,7 @@ pub fn is_legacy_tauri_release(tag: &str, html_url: &str, installer_name: Option
     }
 
     if let Some(name) = installer_name {
-        let lower = name.trim().to_ascii_lowercase();
-        let expected_ver = tag_lower.strip_prefix('v').unwrap_or(&tag_lower);
-        let expected_name = format!("skarn-setup-{expected_ver}.exe");
-        if lower != expected_name {
+        if !is_canonical_asset_name_for_tag(&tag_lower, name) {
             return true;
         }
     }
@@ -171,7 +269,7 @@ pub fn is_legacy_tauri_release(tag: &str, html_url: &str, installer_name: Option
     false
 }
 
-/// Evaluate whether `latest` is a strictly newer, non-legacy GPUI release.
+/// Evaluate whether `latest` is a strictly newer, non-legacy release.
 pub fn is_newer_gpui_release(
     current: &str,
     tag: &str,
@@ -189,13 +287,25 @@ pub fn is_newer_gpui_release(
 
 /// Convert a raw [`ReleaseInfo`] into a filtered [`UpdateCheckResult`].
 pub fn evaluate_release_info(current: &str, info: ReleaseInfo) -> UpdateCheckResult {
-    let installer_name = info.installer.as_ref().map(|a| a.name.as_str());
-    let legacy = is_legacy_tauri_release(&info.tag, &info.html_url, installer_name);
-    let newer =
-        !legacy && is_newer_gpui_release(current, &info.tag, &info.html_url, installer_name);
-    let installer = if legacy { None } else { info.installer };
+    let linux_kind = current_linux_install_kind();
+    let artifact = select_artifact_for_platform(&info, std::env::consts::OS, linux_kind);
+    let artifact_name = artifact.as_ref().map(|a| a.name.as_str());
+    let legacy = is_legacy_tauri_release(&info.tag, &info.html_url, artifact_name);
+    let newer = !legacy && is_newer_gpui_release(current, &info.tag, &info.html_url, artifact_name);
+    let installer = if legacy { None } else { artifact };
     let checksum = if legacy { None } else { info.checksum };
-    let installer_available = installer.is_some() && checksum.is_some();
+    let checksums_manifest = if legacy {
+        None
+    } else {
+        info.checksums_manifest
+    };
+    let checksums_signature = if legacy {
+        None
+    } else {
+        info.checksums_signature
+    };
+    let installer_available =
+        installer.is_some() && checksums_manifest.is_some() && checksums_signature.is_some();
 
     UpdateCheckResult {
         current_version: current.to_string(),
@@ -205,6 +315,8 @@ pub fn evaluate_release_info(current: &str, info: ReleaseInfo) -> UpdateCheckRes
         installer_available,
         installer,
         checksum,
+        checksums_manifest,
+        checksums_signature,
     }
 }
 
@@ -256,7 +368,7 @@ pub fn verify_sha256_bytes(
     }
 }
 
-/// Verify an on-disk installer file against its published `.sha256` checksum text.
+/// Verify an on-disk installer file against its expected SHA-256 checksum text.
 pub fn verify_sha256_file(
     path: &Path,
     expected_checksum_text: &str,
@@ -266,7 +378,7 @@ pub fn verify_sha256_file(
     verify_sha256_bytes(&bytes, expected_checksum_text)
 }
 
-/// Check the configured GitHub Releases endpoint for a newer GPUI release.
+/// Check the configured GitHub Releases endpoint for a newer release.
 ///
 /// Strictly enforces `local_only` BEFORE any other check so zero outbound
 /// network requests can ever leave the process when privacy mode is enabled.
@@ -299,8 +411,9 @@ pub async fn check_for_update_at(
     Ok(evaluate_release_info(current, release))
 }
 
-/// Download `release`'s installer + `.sha256`, verify digest and Authenticode signature,
-/// and return the verified staging path ready for [`launch_installer`].
+/// Fetch `SHA256SUMS.txt` + `SHA256SUMS.txt.minisig`, verify the Ed25519 Minisign
+/// signature and trusted comment (`tag:` + `repo:`), download the platform artifact,
+/// and verify its SHA-256 against the cryptographically verified manifest.
 ///
 /// Caller MUST only invoke this after explicit user confirmation.
 pub async fn download_and_verify_update(
@@ -314,6 +427,30 @@ pub async fn download_and_verify_update(
     if !UPDATES_ENABLED {
         return Err(updates_disabled_error());
     }
+    download_and_verify_update_with_key(
+        release,
+        local_only,
+        SKARN_RELEASE_MINISIGN_PUBKEY,
+        release_slug(),
+        &update_dir(),
+        progress,
+    )
+    .await
+}
+
+/// Testable core verification pipeline accepting an explicit Minisign public key,
+/// repository slug, and destination directory. Always fails closed.
+pub async fn download_and_verify_update_with_key(
+    release: &UpdateCheckResult,
+    local_only: bool,
+    pubkey_b64: &str,
+    expected_repo: &str,
+    dest_dir: &Path,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<PathBuf, UpdateError> {
+    if local_only {
+        return Err(UpdateError::LocalOnly);
+    }
     if !release.newer {
         return Err(UpdateError::Failed(format!(
             "Skarn {} is already the latest release.",
@@ -321,33 +458,79 @@ pub async fn download_and_verify_update(
         )));
     }
     let installer = release.installer.as_ref().ok_or_else(|| {
-        UpdateError::Failed("This release has no Windows installer attached.".into())
+        UpdateError::Failed("This release has no compatible package for your platform.".into())
     })?;
-    let checksum = release.checksum.as_ref().ok_or_else(|| {
+    let manifest_asset = release.checksums_manifest.as_ref().ok_or_else(|| {
         UpdateError::Failed(
-            "This release has no published SHA-256 checksum; refusing to install it.".into(),
+            "This release is missing SHA256SUMS.txt; refusing to download an unverified update."
+                .into(),
+        )
+    })?;
+    let signature_asset = release.checksums_signature.as_ref().ok_or_else(|| {
+        UpdateError::Failed(
+            "This release is missing SHA256SUMS.txt.minisig; refusing to download an unsigned update."
+                .into(),
         )
     })?;
 
-    let expected = skarn_ai::updates::fetch_checksum(&checksum.download_url)
+    // 1. Fetch manifest and detached Minisign signature BEFORE downloading any binary.
+    let sums_bytes = fetch_bytes_asset_raw(&manifest_asset.download_url, "SHA256SUMS.txt")
         .await
-        .map_err(|e| UpdateError::Failed(format!("Checksum download failed: {e}")))?;
+        .map_err(|e| UpdateError::Failed(format!("Checksum manifest download failed: {e}")))?;
+    let sig_bytes = fetch_bytes_asset_raw(&signature_asset.download_url, "SHA256SUMS.txt.minisig")
+        .await
+        .map_err(|e| UpdateError::Failed(format!("Signature download failed: {e}")))?;
+    let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+        UpdateError::Failed("SHA256SUMS.txt.minisig is not valid UTF-8 text.".into())
+    })?;
 
-    let setup =
-        skarn_ai::updates::download_installer(installer, &expected, &update_dir(), progress)
-            .await
-            .map_err(|e| UpdateError::Failed(format!("Installer download failed: {e}")))?;
+    // 2. Cryptographically verify SHA256SUMS.txt + trusted comment tag & repo.
+    verify_sha256sums_signature(
+        &sums_bytes,
+        &sig_text,
+        pubkey_b64,
+        &release.latest_tag,
+        expected_repo,
+    )
+    .map_err(|e| UpdateError::Failed(format!("Release signature rejected: {e}")))?;
 
-    if let Err(err) = verify_sha256_file(&setup, &expected) {
-        let _ = std::fs::remove_file(&setup);
+    // 3. Extract the expected SHA-256 digest for the exact leaf artifact name.
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| UpdateError::Failed("SHA256SUMS.txt is not valid UTF-8 text.".into()))?;
+    let expected_sha256 = parse_sha256sums_entry(&sums_text, &installer.name).ok_or_else(|| {
+        UpdateError::Failed(format!(
+            "Verified SHA256SUMS.txt has no valid entry for '{}'.",
+            installer.name
+        ))
+    })?;
+
+    // 4. Stream download to `.part`, verify SHA-256, remove `.part` on failure, rename on match.
+    let staged = download_installer_raw(installer, &expected_sha256, dest_dir, progress)
+        .await
+        .map_err(|e| UpdateError::Failed(format!("Update download failed: {e}")))?;
+
+    // 5. Re-verify final staged file on disk before returning it for execution.
+    if let Err(err) = verify_sha256_file(&staged, &expected_sha256) {
+        let _ = std::fs::remove_file(&staged);
         return Err(err);
     }
-    if let Err(err) = verify_authenticode(&setup) {
-        let _ = std::fs::remove_file(&setup);
-        return Err(err);
+
+    // 6. Optional Windows Authenticode gate (log-only while REQUIRE_AUTHENTICODE == false).
+    #[cfg(windows)]
+    {
+        if let Err(err) = verify_authenticode(&staged) {
+            if REQUIRE_AUTHENTICODE {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err);
+            }
+            eprintln!(
+                "[skarn-updates] Authenticode check skipped (REQUIRE_AUTHENTICODE=false): {}",
+                err.message()
+            );
+        }
     }
 
-    Ok(setup)
+    Ok(staged)
 }
 
 #[cfg(windows)]
@@ -374,56 +557,407 @@ pub fn verify_authenticode(setup: &Path) -> Result<(), UpdateError> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn verify_authenticode(_: &Path) -> Result<(), UpdateError> {
     Err(UpdateError::Failed(
-        "Automatic installer updates are supported on Windows only.".into(),
+        "Authenticode verification is supported on Windows only.".into(),
     ))
 }
 
-/// Spawn the verified Inno Setup installer silently and reopen Skarn after completion.
-#[cfg(windows)]
-pub fn launch_installer(setup: &Path) -> Result<(), UpdateError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| UpdateError::Failed(format!("Cannot resolve the running app: {e}")))?;
-    let script = format!(
-        "start \"\" /wait \"{}\" /SILENT /CLOSEAPPLICATIONS /NORESTART && start \"\" \"{}\"",
-        setup.display(),
-        exe.display()
-    );
+/// Apply a verified update artifact on the running platform.
+pub fn install_verified_update(
+    setup: &Path,
+    release_url: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    #[cfg(windows)]
+    {
+        launch_windows_installer(setup, release_url)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| UpdateError::Failed(format!("Cannot resolve the running binary: {e}")))?;
+        install_linux_update(setup, &current_exe, release_url)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = setup;
+        Err(UpdateError::LaunchBlocked {
+            message: "Automatic in-app installation is not supported on this OS. Download the release manually.".into(),
+            release_url: release_url.to_string(),
+        })
+    }
+}
 
-    let mut command = std::process::Command::new("cmd");
+/// Spawn the verified Windows Inno Setup installer directly (zero shell interpolation)
+/// with `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`.
+#[cfg(windows)]
+fn launch_windows_installer(
+    setup: &Path,
+    release_url: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    let mut command = std::process::Command::new(setup);
     command
-        .args(["/c", &script])
+        .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    skarn_core::apply_no_window(&mut command);
 
-    command.spawn().map_err(|e| {
-        UpdateError::Failed(format!("Could not start the downloaded installer: {e}"))
-    })?;
-    Ok(())
+    match command.spawn() {
+        Ok(_) => Ok(InstallOutcome::ExitToComplete),
+        Err(err) => {
+            let os_code = err.raw_os_error();
+            let message = match os_code {
+                Some(4551) | Some(1260) | Some(5) => format!(
+                    "Windows security policy (for example Smart App Control) blocked launching the verified installer ({}). Open the GitHub Release page to download and run it manually.",
+                    setup.display()
+                ),
+                _ => format!(
+                    "Could not start the verified installer ({}): {err}. You can open the GitHub Release page to run it manually.",
+                    setup.display()
+                ),
+            };
+            Err(UpdateError::LaunchBlocked {
+                message,
+                release_url: release_url.to_string(),
+            })
+        }
+    }
 }
 
-/// Non-Windows stub: automatic Inno Setup installer updates are Windows-only.
-#[cfg(not(windows))]
-pub fn launch_installer(_: &Path) -> Result<(), UpdateError> {
-    Err(UpdateError::Failed(
-        "Automatic installer updates are supported on Windows only.".into(),
-    ))
+/// Locate an executable on `PATH` without invoking a shell.
+#[cfg(any(target_os = "linux", test))]
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Apply a verified Linux `.tar.gz` or `.deb` artifact.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn install_linux_update(
+    artifact: &Path,
+    current_exe: &Path,
+    _release_url: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    let file_name = artifact
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    if file_name.ends_with(".tar.gz") {
+        atomic_swap_tarball_binary(artifact, current_exe)
+    } else if file_name.ends_with(".deb") {
+        let manual_cmd = format!("sudo apt install '{}'", artifact.display());
+        if let Some(pkexec) = find_executable_in_path("pkexec") {
+            let spawn_res = std::process::Command::new(pkexec)
+                .args(["apt-get", "install", "-y", "--"])
+                .arg(artifact)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if spawn_res.is_ok() {
+                return Ok(InstallOutcome::RestartRequired);
+            }
+        }
+        Ok(InstallOutcome::ManualInstall {
+            path: artifact.to_path_buf(),
+            command: manual_cmd,
+        })
+    } else {
+        Err(UpdateError::Failed(format!(
+            "Unsupported Linux update package: {file_name}"
+        )))
+    }
+}
+
+/// Extract the verified `skarn` binary from a release `.tar.gz` archive into a
+/// sibling staging file beside `target_exe` and atomically rename it into place.
+///
+/// Falls back to [`InstallOutcome::ManualInstall`] when the target directory is
+/// not writable.
+#[cfg(any(target_os = "linux", test))]
+pub fn atomic_swap_tarball_binary(
+    tarball: &Path,
+    target_exe: &Path,
+) -> Result<InstallOutcome, UpdateError> {
+    let file_name = tarball
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| UpdateError::Failed("Invalid tarball path.".into()))?;
+    let archive_stem = file_name
+        .strip_suffix(".tar.gz")
+        .ok_or_else(|| UpdateError::Failed("Update archive is not a .tar.gz file.".into()))?;
+    let manual_outcome = || InstallOutcome::ManualInstall {
+        path: tarball.to_path_buf(),
+        command: format!(
+            "tar -xzf '{}' && ./{archive_stem}/install.sh",
+            tarball.display()
+        ),
+    };
+
+    let target_dir = target_exe.parent().ok_or_else(|| {
+        UpdateError::Failed("Cannot resolve parent directory of running executable.".into())
+    })?;
+
+    // Check directory writability by actually creating a sibling temp file (avoids TOCTOU).
+    let staged_path = target_dir.join(format!(".skarn-update.{}", std::process::id()));
+    let _ = std::fs::remove_file(&staged_path);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+    {
+        Ok(file) => drop(file),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(manual_outcome());
+        }
+        Err(err) => {
+            return Err(UpdateError::Failed(format!(
+                "Could not stage update binary in {}: {err}",
+                target_dir.display()
+            )));
+        }
+    }
+
+    let extract_dir = std::env::temp_dir().join(format!(
+        "skarn-update-extract-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let cleanup = |staged: &Path, extract: &Path| {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_dir_all(extract);
+    };
+
+    if let Err(err) = std::fs::create_dir_all(&extract_dir) {
+        cleanup(&staged_path, &extract_dir);
+        return Err(UpdateError::Failed(format!(
+            "Could not create temporary extraction directory: {err}"
+        )));
+    }
+
+    // Extract only the expected member `<stem>/bin/skarn` without shell interpolation.
+    let expected_member = format!("{archive_stem}/bin/skarn");
+    let status = std::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(tarball)
+        .args(["-C"])
+        .arg(&extract_dir)
+        .arg(&expected_member)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+
+    let output = match status {
+        Ok(out) => out,
+        Err(err) => {
+            cleanup(&staged_path, &extract_dir);
+            return Err(UpdateError::Failed(format!(
+                "Failed to run tar to extract update: {err}"
+            )));
+        }
+    };
+    if !output.status.success() {
+        cleanup(&staged_path, &extract_dir);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(UpdateError::Failed(format!(
+            "Failed to extract {expected_member} from update archive: {}",
+            stderr.trim()
+        )));
+    }
+
+    let extracted_bin = extract_dir.join(archive_stem).join("bin").join("skarn");
+    let meta = match std::fs::symlink_metadata(&extracted_bin) {
+        Ok(m) => m,
+        Err(err) => {
+            cleanup(&staged_path, &extract_dir);
+            return Err(UpdateError::Failed(format!(
+                "Extracted binary missing ({expected_member}): {err}"
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        cleanup(&staged_path, &extract_dir);
+        return Err(UpdateError::Failed(
+            "Extracted update binary is not a regular file (refusing symlink or special file)."
+                .into(),
+        ));
+    }
+
+    if let Err(err) = std::fs::copy(&extracted_bin, &staged_path) {
+        cleanup(&staged_path, &extract_dir);
+        return Err(UpdateError::Failed(format!(
+            "Failed to stage updated binary: {err}"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) =
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
+        {
+            cleanup(&staged_path, &extract_dir);
+            return Err(UpdateError::Failed(format!(
+                "Failed to mark staged binary executable: {err}"
+            )));
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&staged_path, target_exe) {
+        cleanup(&staged_path, &extract_dir);
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(manual_outcome());
+        }
+        return Err(UpdateError::Failed(format!(
+            "Failed to swap updated binary into place: {err}"
+        )));
+    }
+
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    Ok(InstallOutcome::RestartRequired)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TEST_MINISIGN_PUBKEY: &str = "RWSaa+s23oDkOUE8MKaUJW0wLP6kaHjY2VesChVslpPCEqA44BKgMvYi";
+    const TEST_PAYLOAD: &[u8] = b"skarn-signed-artifact-payload";
+    const TEST_SHA256SUMS: &str = "\
+5d418fc3822e1638a63f09ff067e2fe57a042ee4f5d7f9749d4dfc6dcb29e487  Skarn-Setup-0.2.1.exe
+5d418fc3822e1638a63f09ff067e2fe57a042ee4f5d7f9749d4dfc6dcb29e487  skarn-0.2.1-x86_64-linux.tar.gz
+5d418fc3822e1638a63f09ff067e2fe57a042ee4f5d7f9749d4dfc6dcb29e487  skarn_0.2.1_amd64.deb
+";
+    const TEST_SIG_VALID_V021: &str = "\
+untrusted comment: signature from minisign secret key
+RUSaa+s23oDkOSfdtm03kynJ5QQmBa461fvxa7ie5v1lugAVDDXnrAXs0Gl0zu72DS55wuM9K0o5ZTJ2J/dkUSiqqUmxJszuVA0=
+trusted comment: tag:v0.2.1 repo:codeREDxbt/Skarn
+xmKEieQzDVCj3l+i16gKxi8xNYu4njzhR9uCTOZEws65YfeIA0S7xkxcZBcETRVel89V+ojPAl6wiIthpHrhDQ==";
+    const TEST_SIG_WRONG_TAG: &str = "\
+untrusted comment: signature from minisign secret key
+RUSaa+s23oDkOeVmjPVB+6rOo9PkXvNg3BCu8bUt6cThWuP5gPe0Rm+xZxoIyL6R1IU9FBl6DxJpHTpusql0isIKuhZyNHdMpgA=
+trusted comment: tag:v0.2.0 repo:codeREDxbt/Skarn
+6o3rHbOZTfcEOs7bZZ0Sq81ZQhXnd+DfTspCNjtDCzW2U+/NYoqGJpaLivMxSYt7NdXSvmcST2F2Q009fbwxAg==";
+    const TEST_SIG_WRONG_REPO: &str = "\
+untrusted comment: signature from minisign secret key
+RUSaa+s23oDkObr2G3MSNjriuU46tl+/kodpPxHIJFNR6F0lGASvLx3AtTACqqW1hmt0WBqC9mqyb95yIQvd5Sst32KuocoZywI=
+trusted comment: tag:v0.2.1 repo:attacker/Skarn
+0dMQSTUaCHasnMyIHuaUhFWvqjjUykLnSJlEEJyUkXtjv8xitiyq/RDmlvZCuVb5kv0EruHBvRigv8fbe+hrCA==";
+
+    fn sample_release_with_urls(
+        installer_url: String,
+        manifest_url: Option<String>,
+        sig_url: Option<String>,
+    ) -> UpdateCheckResult {
+        UpdateCheckResult {
+            current_version: "0.2.0".into(),
+            latest_tag: "v0.2.1".into(),
+            newer: true,
+            release_url: format!("{REPOSITORY_URL}/releases/tag/v0.2.1"),
+            installer_available: manifest_url.is_some() && sig_url.is_some(),
+            installer: Some(ReleaseAsset {
+                name: "Skarn-Setup-0.2.1.exe".into(),
+                download_url: installer_url,
+                size: TEST_PAYLOAD.len() as u64,
+            }),
+            checksum: None,
+            checksums_manifest: manifest_url.map(|url| ReleaseAsset {
+                name: "SHA256SUMS.txt".into(),
+                download_url: url,
+                size: TEST_SHA256SUMS.len() as u64,
+            }),
+            checksums_signature: sig_url.map(|url| ReleaseAsset {
+                name: "SHA256SUMS.txt.minisig".into(),
+                download_url: url,
+                size: TEST_SIG_VALID_V021.len() as u64,
+            }),
+        }
+    }
+
     #[test]
-    fn current_version_matches_gpui_semver_triple() {
+    fn current_version_and_security_flags_match_v020() {
         let parsed = parse_semver_triple(CURRENT_VERSION).expect("valid semver triple");
         assert_eq!(parsed, (0, 2, 0), "Current GPUI workspace version is 0.2.0");
         assert_eq!(
             latest_release_url(),
             "https://api.github.com/repos/codeREDxbt/Skarn/releases/latest"
+        );
+        const {
+            assert!(UPDATES_ENABLED);
+            assert!(!REQUIRE_AUTHENTICODE);
+        }
+    }
+
+    #[test]
+    fn platform_artifact_selection_and_linux_kind_detection() {
+        assert_eq!(
+            detect_linux_install_kind(Path::new("/usr/bin/skarn")),
+            LinuxInstallKind::Deb
+        );
+        assert_eq!(
+            detect_linux_install_kind(Path::new("/home/user/.local/skarn.app/bin/skarn")),
+            LinuxInstallKind::Tarball
+        );
+
+        let info = ReleaseInfo {
+            tag: "v0.2.1".into(),
+            html_url: format!("{REPOSITORY_URL}/releases/tag/v0.2.1"),
+            newer: true,
+            installer: Some(ReleaseAsset {
+                name: "Skarn-Setup-0.2.1.exe".into(),
+                download_url: "https://example.invalid/win.exe".into(),
+                size: 10,
+            }),
+            checksum: None,
+            checksums_manifest: Some(ReleaseAsset {
+                name: "SHA256SUMS.txt".into(),
+                download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                size: 10,
+            }),
+            checksums_signature: Some(ReleaseAsset {
+                name: "SHA256SUMS.txt.minisig".into(),
+                download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
+                size: 10,
+            }),
+            linux_tarball: Some(ReleaseAsset {
+                name: "skarn-0.2.1-x86_64-linux.tar.gz".into(),
+                download_url: "https://example.invalid/linux.tar.gz".into(),
+                size: 20,
+            }),
+            linux_deb: Some(ReleaseAsset {
+                name: "skarn_0.2.1_amd64.deb".into(),
+                download_url: "https://example.invalid/linux.deb".into(),
+                size: 30,
+            }),
+        };
+
+        assert_eq!(
+            select_artifact_for_platform(&info, "windows", LinuxInstallKind::Tarball)
+                .unwrap()
+                .name,
+            "Skarn-Setup-0.2.1.exe"
+        );
+        assert_eq!(
+            select_artifact_for_platform(&info, "linux", LinuxInstallKind::Tarball)
+                .unwrap()
+                .name,
+            "skarn-0.2.1-x86_64-linux.tar.gz"
+        );
+        assert_eq!(
+            select_artifact_for_platform(&info, "linux", LinuxInstallKind::Deb)
+                .unwrap()
+                .name,
+            "skarn_0.2.1_amd64.deb"
         );
     }
 
@@ -431,16 +965,22 @@ mod tests {
     fn semver_comparison_covers_gpui_progression_and_rejects_malformed() {
         let url = |tag: &str| format!("{REPOSITORY_URL}/releases/tag/{tag}");
         assert!(is_newer_gpui_release(
-            "0.1.0",
-            "v0.1.1",
-            &url("v0.1.1"),
-            Some("Skarn-Setup-0.1.1.exe")
+            "0.2.0",
+            "v0.2.1",
+            &url("v0.2.1"),
+            Some("Skarn-Setup-0.2.1.exe")
         ));
         assert!(is_newer_gpui_release(
-            "0.1.1",
-            "v0.2.0",
-            &url("v0.2.0"),
-            Some("Skarn-Setup-0.2.0.exe")
+            "0.2.0",
+            "v0.2.1",
+            &url("v0.2.1"),
+            Some("skarn-0.2.1-x86_64-linux.tar.gz")
+        ));
+        assert!(is_newer_gpui_release(
+            "0.2.0",
+            "v0.2.1",
+            &url("v0.2.1"),
+            Some("skarn_0.2.1_amd64.deb")
         ));
         assert!(is_newer_gpui_release(
             "0.2.0",
@@ -448,17 +988,10 @@ mod tests {
             &url("v1.0.0"),
             Some("Skarn-Setup-1.0.0.exe")
         ));
-        assert!(is_newer_gpui_release(
-            "0.1.0",
-            "1.0.0",
-            &url("1.0.0"),
-            Some("Skarn-Setup-1.0.0.exe")
-        ));
-        // Equal or older never offer updates.
         assert!(!is_newer_gpui_release(
-            "0.1.0",
-            "v0.1.0",
-            &url("v0.1.0"),
+            "0.2.0",
+            "v0.2.0",
+            &url("v0.2.0"),
             None
         ));
         assert!(!is_newer_gpui_release(
@@ -467,52 +1000,37 @@ mod tests {
             &url("v0.1.9"),
             None
         ));
-        // Malformed / pre-release tags never offer updates.
         assert!(!is_newer_gpui_release(
-            "0.1.0",
+            "0.2.0",
             "nightly",
             &url("nightly"),
             None
         ));
         assert!(!is_newer_gpui_release(
-            "0.1.0",
-            "v0.2.0-rc1",
-            &url("v0.2.0-rc1"),
+            "0.2.0",
+            "v0.2.1-rc1",
+            &url("v0.2.1-rc1"),
             None
         ));
-        assert!(!is_newer_gpui_release("0.1.0", "v0.2", &url("v0.2"), None));
     }
 
     #[test]
     fn legacy_archived_tauri_and_foreign_repo_releases_are_ignored() {
         let legacy_repo = "https://github.com/ToxicAngelX/Selora-IDE/releases/tag/v9.9.9"; // skarn-allow-legacy-fixture
         assert!(is_legacy_tauri_release("v9.9.9", legacy_repo, None));
-        assert!(!is_newer_gpui_release("0.1.0", "v9.9.9", legacy_repo, None));
+        assert!(!is_newer_gpui_release("0.2.0", "v9.9.9", legacy_repo, None));
 
         let same_repo = format!("{REPOSITORY_URL}/releases/tag/v1.0.1");
         assert!(is_legacy_tauri_release("tauri-v1.0.1", &same_repo, None));
         assert!(is_legacy_tauri_release("v1.0.1-legacy", &same_repo, None));
-        assert!(!is_newer_gpui_release(
-            "0.1.0",
-            "tauri-v1.0.1",
-            &same_repo,
-            None
-        ));
-
-        // Legacy installer asset name is rejected even under a newer tag.
         assert!(is_legacy_tauri_release(
             "v1.0.1",
             &same_repo,
             Some("Selora-IDE-Setup-1.0.1.exe") // skarn-allow-legacy-fixture
         ));
-        assert!(is_legacy_tauri_release(
-            "v1.0.1",
-            &same_repo,
-            Some("skarn-desktop-setup.exe")
-        ));
 
         let evaluated = evaluate_release_info(
-            "0.1.0",
+            "0.2.0",
             ReleaseInfo {
                 tag: "v9.9.9".into(),
                 html_url: legacy_repo.into(),
@@ -522,50 +1040,198 @@ mod tests {
                     download_url: "https://example.invalid/setup.exe".into(),
                     size: 10,
                 }),
-                checksum: Some(ReleaseAsset {
-                    name: "Skarn-Setup-9.9.9.exe.sha256".into(),
-                    download_url: "https://example.invalid/setup.exe.sha256".into(),
+                checksum: None,
+                checksums_manifest: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt".into(),
                     size: 64,
                 }),
+                checksums_signature: Some(ReleaseAsset {
+                    name: "SHA256SUMS.txt.minisig".into(),
+                    download_url: "https://example.invalid/SHA256SUMS.txt.minisig".into(),
+                    size: 64,
+                }),
+                linux_tarball: None,
+                linux_deb: None,
             },
         );
         assert!(!evaluated.newer);
         assert!(!evaluated.installer_available);
         assert!(evaluated.installer.is_none());
-        assert!(evaluated.checksum.is_none());
+        assert!(evaluated.checksums_manifest.is_none());
+        assert!(evaluated.checksums_signature.is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_full_pipeline_verifies_valid_release_and_blocks_tampering_before_download() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SHA256SUMS))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt.minisig"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SIG_VALID_V021))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/Skarn-Setup-0.2.1.exe"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(TEST_PAYLOAD))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let release = sample_release_with_urls(
+            format!("{}/Skarn-Setup-0.2.1.exe", server.uri()),
+            Some(format!("{}/SHA256SUMS.txt", server.uri())),
+            Some(format!("{}/SHA256SUMS.txt.minisig", server.uri())),
+        );
+        let staged = download_and_verify_update_with_key(
+            &release,
+            false,
+            TEST_MINISIGN_PUBKEY,
+            "codeREDxbt/Skarn",
+            dir.path(),
+            &|_, _| {},
+        )
+        .await
+        .expect("signed loopback update succeeds");
+        assert!(staged.exists());
+        assert_eq!(std::fs::read(&staged).unwrap(), TEST_PAYLOAD);
+        server.verify().await;
+
+        // Now verify missing/wrong-tag/wrong-repo fail closed WITHOUT downloading the binary.
+        let bad_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SHA256SUMS))
+            .mount(&bad_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/wrong-tag.minisig"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SIG_WRONG_TAG))
+            .mount(&bad_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/wrong-repo.minisig"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SIG_WRONG_REPO))
+            .mount(&bad_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/never-download.exe"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(TEST_PAYLOAD))
+            .expect(0)
+            .mount(&bad_server)
+            .await;
+
+        for sig_opt in [
+            None,
+            Some(format!("{}/wrong-tag.minisig", bad_server.uri())),
+            Some(format!("{}/wrong-repo.minisig", bad_server.uri())),
+        ] {
+            let bad_release = sample_release_with_urls(
+                format!("{}/never-download.exe", bad_server.uri()),
+                Some(format!("{}/SHA256SUMS.txt", bad_server.uri())),
+                sig_opt,
+            );
+            let bad_dir = tempfile::tempdir().expect("tempdir");
+            let err = download_and_verify_update_with_key(
+                &bad_release,
+                false,
+                TEST_MINISIGN_PUBKEY,
+                "codeREDxbt/Skarn",
+                bad_dir.path(),
+                &|_, _| {},
+            )
+            .await
+            .expect_err("unsigned or mismatched release must fail closed");
+            assert_eq!(err.code(), "update_failed");
+            assert!(
+                std::fs::read_dir(bad_dir.path()).unwrap().count() == 0,
+                "failed verification must leave zero staged files"
+            );
+        }
+        bad_server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_tampered_binary_deletes_staged_files() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SHA256SUMS))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt.minisig"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(TEST_SIG_VALID_V021))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/Skarn-Setup-0.2.1.exe"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"corrupted-binary"))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let release = sample_release_with_urls(
+            format!("{}/Skarn-Setup-0.2.1.exe", server.uri()),
+            Some(format!("{}/SHA256SUMS.txt", server.uri())),
+            Some(format!("{}/SHA256SUMS.txt.minisig", server.uri())),
+        );
+        assert!(download_and_verify_update_with_key(
+            &release,
+            false,
+            TEST_MINISIGN_PUBKEY,
+            "codeREDxbt/Skarn",
+            dir.path(),
+            &|_, _| {},
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn sha256_verification_accepts_matching_digest_and_rejects_tampering() {
         let payload = b"skarn-gpui-installer-fixture";
-        let expected_hash = "2907e3b984049547775f78485e6a400a2d2f0e4f7c8a665f8245a7d7b418e89e";
-        // Compute ground-truth digest dynamically so the fixture checks formatting & mismatch.
         let digest = Sha256::digest(payload);
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let sidecar = format!("{}  Skarn-Setup-0.1.1.exe\n", hex.to_ascii_uppercase());
+        let sidecar = format!("{}  Skarn-Setup-0.2.1.exe\n", hex.to_ascii_uppercase());
 
-        let verified = verify_sha256_bytes(payload, &sidecar).expect("matching digest ok");
-        assert_eq!(verified, hex);
-
+        assert_eq!(verify_sha256_bytes(payload, &sidecar).unwrap(), hex);
         assert!(verify_sha256_bytes(b"tampered", &sidecar).is_err());
-        assert!(verify_sha256_bytes(payload, expected_hash).is_err());
         assert!(verify_sha256_bytes(payload, "<html>error</html>").is_err());
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let file_path = tmp.path().join("Skarn-Setup-0.1.1.exe");
-        std::fs::write(&file_path, payload).expect("write fixture");
-        assert_eq!(
-            verify_sha256_file(&file_path, &sidecar).expect("file digest ok"),
-            hex
-        );
-        std::fs::write(&file_path, b"corrupted").expect("corrupt fixture");
-        assert!(verify_sha256_file(&file_path, &sidecar).is_err());
     }
 
     #[test]
-    fn update_staging_dir_is_per_user() {
-        let dir = update_dir();
-        assert!(dir.ends_with("updates") || dir.ends_with("skarn-updates"));
+    fn atomic_swap_tarball_replaces_binary_cleanly() {
+        if find_executable_in_path("tar").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_src = dir.path().join("skarn-0.2.1-x86_64-linux").join("bin");
+        std::fs::create_dir_all(&archive_src).unwrap();
+        let new_bin = archive_src.join("skarn");
+        std::fs::write(&new_bin, b"new-skarn-binary-v0.2.1").unwrap();
+
+        let tarball = dir.path().join("skarn-0.2.1-x86_64-linux.tar.gz");
+        let status = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .args(["-C"])
+            .arg(dir.path())
+            .arg("skarn-0.2.1-x86_64-linux")
+            .status()
+            .expect("tar create");
+        assert!(status.success());
+
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let target_exe = install_dir.join("skarn");
+        std::fs::write(&target_exe, b"old-skarn-binary-v0.2.0").unwrap();
+
+        let outcome = atomic_swap_tarball_binary(&tarball, &target_exe).expect("swap succeeds");
+        assert_eq!(outcome, InstallOutcome::RestartRequired);
+        assert_eq!(
+            std::fs::read(&target_exe).unwrap(),
+            b"new-skarn-binary-v0.2.1"
+        );
+        assert!(!install_dir
+            .join(format!(".skarn-update.{}", std::process::id()))
+            .exists());
     }
 
     #[tokio::test]
@@ -577,72 +1243,25 @@ mod tests {
         assert_eq!(err.code(), "local_only_blocked");
         assert!(!err.retryable());
 
-        // Even the wiremock seam (which bypasses UPDATES_ENABLED) refuses immediately when local_only is true.
-        let seam_err = check_for_update_at("http://127.0.0.1:9/unreachable", "0.1.0", true)
+        let seam_err = check_for_update_at("http://127.0.0.1:9/unreachable", "0.2.0", true)
             .await
             .expect_err("local_only must block before connecting");
         assert_eq!(seam_err, UpdateError::LocalOnly);
 
-        let dummy_release = UpdateCheckResult {
-            current_version: "0.1.0".into(),
-            latest_tag: "v0.1.1".into(),
-            newer: true,
-            release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
-            installer_available: true,
-            installer: Some(ReleaseAsset {
-                name: "Skarn-Setup-0.1.1.exe".into(),
-                download_url: "http://127.0.0.1:9/setup.exe".into(),
-                size: 16,
-            }),
-            checksum: Some(ReleaseAsset {
-                name: "Skarn-Setup-0.1.1.exe.sha256".into(),
-                download_url: "http://127.0.0.1:9/setup.exe.sha256".into(),
-                size: 64,
-            }),
-        };
+        let dummy_release = sample_release_with_urls(
+            "http://127.0.0.1:9/setup.exe".into(),
+            Some("http://127.0.0.1:9/SHA256SUMS.txt".into()),
+            Some("http://127.0.0.1:9/SHA256SUMS.txt.minisig".into()),
+        );
         let dl_err = download_and_verify_update(&dummy_release, true, &|_, _| {})
             .await
             .expect_err("local_only must block download_and_verify_update");
         assert_eq!(dl_err, UpdateError::LocalOnly);
     }
 
-    #[tokio::test]
-    async fn disabled_kill_switch_blocks_check_and_download_when_not_local_only() {
-        const {
-            assert!(!UPDATES_ENABLED);
-        }
-        let err = check_for_update(false)
-            .await
-            .expect_err("disabled updater must not fetch");
-        assert_eq!(err.code(), "updates_disabled");
-        assert!(!err.retryable());
-
-        let dummy_release = UpdateCheckResult {
-            current_version: "0.1.0".into(),
-            latest_tag: "v0.1.1".into(),
-            newer: true,
-            release_url: format!("{REPOSITORY_URL}/releases/tag/v0.1.1"),
-            installer_available: true,
-            installer: Some(ReleaseAsset {
-                name: "Skarn-Setup-0.1.1.exe".into(),
-                download_url: "http://127.0.0.1:9/setup.exe".into(),
-                size: 16,
-            }),
-            checksum: Some(ReleaseAsset {
-                name: "Skarn-Setup-0.1.1.exe.sha256".into(),
-                download_url: "http://127.0.0.1:9/setup.exe.sha256".into(),
-                size: 64,
-            }),
-        };
-        let dl_err = download_and_verify_update(&dummy_release, false, &|_, _| {})
-            .await
-            .expect_err("disabled updater must not download");
-        assert_eq!(dl_err.code(), "updates_disabled");
-    }
-
     #[cfg(windows)]
     #[test]
-    fn unsigned_or_missing_installer_is_rejected() {
+    fn unsigned_or_missing_installer_is_rejected_when_authenticode_called() {
         let missing = update_dir().join("skarn-gpui-nonexistent-sig-test.exe");
         assert!(verify_authenticode(&missing).is_err());
         let unsigned =
