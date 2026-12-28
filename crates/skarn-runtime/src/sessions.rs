@@ -638,17 +638,25 @@ enum ActiveRequest {
         turn_id: TurnId,
         decisions: mpsc::UnboundedSender<skarn_ai::TurnDecision>,
     },
+    External {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
 }
 
 impl ActiveRequest {
     fn session_id(&self) -> &SessionId {
         match self {
-            Self::Chat { session_id, .. } | Self::Agent { session_id, .. } => session_id,
+            Self::Chat { session_id, .. }
+            | Self::Agent { session_id, .. }
+            | Self::External { session_id, .. } => session_id,
         }
     }
     fn turn_id(&self) -> &TurnId {
         match self {
-            Self::Chat { turn_id, .. } | Self::Agent { turn_id, .. } => turn_id,
+            Self::Chat { turn_id, .. }
+            | Self::Agent { turn_id, .. }
+            | Self::External { turn_id, .. } => turn_id,
         }
     }
 }
@@ -1097,7 +1105,7 @@ impl SessionEngine {
             subagent_cards: Mutex::new(BTreeMap::new()),
             subagent_redaction_keys: Mutex::new(initial_key.into_iter().collect()),
             pending_transcript: Mutex::new(Vec::new()),
-            planes: PlaneRegistry::with_native_skarn(),
+            planes: PlaneRegistry::with_builtin_planes(),
         }
     }
 
@@ -1829,8 +1837,10 @@ impl SessionEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *current != root {
+            let mut external_to_cancel: Vec<(RequestId, SessionId)> = Vec::new();
+            let mut sessions_to_close: Vec<(SessionId, PlaneId)> = Vec::new();
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            for active in inner.active.values() {
+            for (req_id, active) in &inner.active {
                 match active {
                     ActiveRequest::Chat { cancel, .. } => {
                         let _ = cancel.send(true);
@@ -1839,11 +1849,38 @@ impl SessionEngine {
                         let _ = decisions.send((Uuid::nil(), skarn_ai::AgentDecision::Stop));
                         self.subagents.cancel_parent(active.session_id().as_str());
                     }
+                    ActiveRequest::External { session_id, .. } => {
+                        external_to_cancel.push((req_id.clone(), session_id.clone()));
+                    }
+                }
+            }
+            for (sid, sess) in &inner.sessions {
+                if !sess.plane_id.is_native_skarn() {
+                    sessions_to_close.push((sid.clone(), sess.plane_id.clone()));
                 }
             }
             inner.sessions.clear();
             inner.active.clear();
             inner.active_session = None;
+            drop(inner);
+            for (req_id, sid) in external_to_cancel {
+                if let Some(plane_id) = self.planes.plane_for_request(&req_id) {
+                    if let Some(plane) = self.planes.get(&plane_id) {
+                        let _ = plane.cancel_turn(
+                            self,
+                            PlaneCancelRequest {
+                                request_id: req_id,
+                                envelope_session: Some(sid),
+                            },
+                        );
+                    }
+                }
+            }
+            for (sid, plane_id) in sessions_to_close {
+                if let Some(plane) = self.planes.get(&plane_id) {
+                    plane.close_session(&sid);
+                }
+            }
             self.turn_checkpoints
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2049,20 +2086,327 @@ impl SessionEngine {
         self.planes.resolve_for_session(&requested)
     }
 
-    /// Assign a session's preferred execution plane (in memory immediately;
-    /// persists to durable session state on next flush).
+    /// Assign a session's execution plane, rejecting mid-stream switches and
+    /// unregistered/unavailable planes without mutating state. Persists the
+    /// choice to durable `AgentSessionState` and closes any persistent session
+    /// owned by the previous plane.
     pub fn set_session_plane(
         &self,
         session_id: &SessionId,
         plane_id: PlaneId,
     ) -> Result<(), ProtocolErrorDto> {
+        let Some(target_plane) = self.planes.get(&plane_id) else {
+            return Err(ProtocolErrorDto::new(
+                "execution_plane_unavailable",
+                format!("Execution plane '{}' is not registered.", plane_id.as_str()),
+                false,
+            ));
+        };
+        let target_desc = target_plane.descriptor();
+        if !target_desc.available {
+            return Err(ProtocolErrorDto::new(
+                "execution_plane_unavailable",
+                format!(
+                    "Execution plane '{}' is not installed or available on this system.",
+                    target_desc.display_name
+                ),
+                false,
+            ));
+        }
+
+        let _operation = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        let _metadata = self.metadata_io.lock().unwrap_or_else(|p| p.into_inner());
+        let store = self.store_with_keys().map_err(|_| ProtocolErrorDto {
+            code: "keyring_unavailable".into(),
+            message: "Credential store unavailable.".into(),
+            retryable: true,
+            ..Default::default()
+        })?;
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let session = inner
+        if let Some(session) = inner.sessions.get(session_id) {
+            if session.active_request.is_some()
+                || inner
+                    .active
+                    .values()
+                    .any(|request| request.session_id() == session_id)
+            {
+                return Err(session_busy());
+            }
+        }
+        let previous_plane_id = inner
             .sessions
-            .get_mut(session_id)
-            .ok_or_else(|| unknown_session(session_id))?;
-        session.plane_id = plane_id;
+            .get(session_id)
+            .map(|session| session.plane_id.clone());
+        let durable = inner
+            .sessions
+            .get(session_id)
+            .is_none_or(|session| session.durable);
+        if durable {
+            if let Some(store) = store {
+                let mut state = if let Some(session) = inner.sessions.get(session_id) {
+                    session_state(session_id, session)
+                } else {
+                    store
+                        .load_state(session_id.as_str())
+                        .map_err(|e| session_persistence_error(&e))?
+                        .ok_or_else(|| unknown_session(session_id))?
+                };
+                state.plane_id = plane_id.as_str().to_owned();
+                state.updated_at = skarn_ai::now_millis();
+                store
+                    .save_state(&state)
+                    .map_err(|e| session_persistence_error(&e))?;
+            } else if !inner.sessions.contains_key(session_id) {
+                return Err(no_workspace());
+            }
+        } else if !inner.sessions.contains_key(session_id) {
+            return Err(unknown_session(session_id));
+        }
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.plane_id = plane_id.clone();
+            session.updated_at = skarn_ai::now_millis();
+        }
+        drop(inner);
+        if let Some(prev) = previous_plane_id {
+            if prev != plane_id {
+                if let Some(old_plane) = self.planes.get(&prev) {
+                    old_plane.close_session(session_id);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Effective workspace root for an external plane turn, falling back to
+    /// Skarn's isolated scratch workspace directory (never `/` or `System32`).
+    pub(crate) fn effective_or_scratch_workspace_root(
+        &self,
+        session_id: &SessionId,
+        requested: Option<&Path>,
+    ) -> Result<PathBuf, ProtocolErrorDto> {
+        if let Some(root) = requested {
+            return Ok(root.to_path_buf());
+        }
+        if let Some(root) = self.effective_workspace_root_for_session(session_id) {
+            return Ok(root);
+        }
+        let scratch = self
+            .app_data_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .join("scratch-workspace");
+        std::fs::create_dir_all(&scratch).map_err(|err| {
+            ProtocolErrorDto::new(
+                "workspace_unavailable",
+                format!("Could not prepare scratch workspace directory: {err}"),
+                false,
+            )
+        })?;
+        Ok(scratch)
+    }
+
+    /// Begin a single interactive turn on an external execution plane.
+    /// Does NOT invoke LLM auto-titling, does NOT touch API keys, and does
+    /// NOT inject system prompt overrides or cross-model transcripts.
+    pub(crate) fn begin_external_turn(
+        &self,
+        request_id: &RequestId,
+        session_id: &SessionId,
+        envelope_session: Option<&SessionId>,
+        turn_id: &TurnId,
+        prompt: &str,
+    ) -> Result<(), ProtocolErrorDto> {
+        if envelope_session.is_some_and(|owner| owner != session_id) {
+            return Err(stale_session());
+        }
+        let project_meta = self.current_project_metadata();
+        let branch_name = self
+            .effective_workspace_root_for_session(session_id)
+            .and_then(|root| skarn_git::open_repo(&root).ok())
+            .and_then(|repo| repo.current_branch());
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let session = begin_turn(
+                &mut inner,
+                request_id,
+                session_id,
+                prompt,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            session.durable = true;
+            session.updated_at = skarn_ai::now_millis();
+            if session.project_path.is_none() && project_meta.0.is_some() {
+                session.project_path = project_meta.0;
+                session.project_name = project_meta.1;
+            }
+            if session.branch_name.is_none() {
+                session.branch_name = branch_name;
+            }
+            if session.restored_park {
+                session.pending_approval = None;
+                session.pending_card = None;
+                session.pending_tool_name = None;
+                session.pending_question = None;
+                session.pending_question_card = None;
+                session.pending_question_tool_name = None;
+                session.restored_park = false;
+            }
+            inner.active.insert(
+                request_id.clone(),
+                ActiveRequest::External {
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                },
+            );
+        }
+        self.flush_session(session_id);
+        Ok(())
+    }
+
+    /// Park a single-use approval card originating from an external plane (ACP / Codex).
+    pub(crate) fn park_external_approval(
+        &self,
+        session_id: &SessionId,
+        approval: ApprovalDto,
+        tool_name: String,
+    ) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(session) = inner.sessions.get_mut(session_id) {
+                session.pending_approval = Some(approval);
+                session.pending_card = None;
+                session.pending_tool_name = Some(tool_name);
+                session.restored_park = false;
+                session.updated_at = skarn_ai::now_millis();
+            }
+        }
+        self.flush_session(session_id);
+    }
+
+    /// Validate and consume a parked external-plane approval card strictly once.
+    pub(crate) fn consume_external_approval(
+        &self,
+        request_id: &RequestId,
+        approval_id: &ApprovalId,
+        decision: DecisionDto,
+        envelope_session: Option<&SessionId>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let consumed_session = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((session_id, session)) = inner
+                .sessions
+                .iter_mut()
+                .find(|(_, session)| {
+                    session
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|approval| &approval.request_id == request_id)
+                })
+                .map(|(id, session)| (id.clone(), session))
+            else {
+                return Err(ProtocolErrorDto::new(
+                    "approval_not_pending",
+                    "No approval is pending for this request.",
+                    false,
+                ));
+            };
+            if envelope_session.is_some_and(|owner| owner != &session_id) {
+                return Err(stale_session());
+            }
+            let pending_turn = session
+                .pending_approval
+                .as_ref()
+                .expect("found by pending approval")
+                .turn_id
+                .clone();
+            validate_and_consume_approval(
+                &mut session.pending_approval,
+                request_id,
+                &session_id,
+                &pending_turn,
+                approval_id,
+                decision,
+            )
+            .map_err(|_| {
+                ProtocolErrorDto::new(
+                    "approval_mismatch",
+                    "The approval decision does not match the pending card.",
+                    false,
+                )
+            })?;
+            session.pending_card = None;
+            session.pending_tool_name = None;
+            session.updated_at = skarn_ai::now_millis();
+            session_id
+        };
+        self.flush_session(&consumed_session);
+        Ok(())
+    }
+
+    /// Clear a parked external approval when a turn is cancelled before the user replies.
+    pub(crate) fn clear_external_approval(&self, session_id: &SessionId, approval_id: &ApprovalId) {
+        let mut cleared = false;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(session) = inner.sessions.get_mut(session_id) {
+                if session
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| &a.approval_id == approval_id)
+                {
+                    session.pending_approval = None;
+                    session.pending_card = None;
+                    session.pending_tool_name = None;
+                    session.updated_at = skarn_ai::now_millis();
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            self.flush_session(session_id);
+        }
+    }
+
+    /// Finalize an external plane turn, persist assistant text, clear busy state,
+    /// and release active-request ownership in [`PlaneRegistry`].
+    pub(crate) fn finish_external_turn(
+        &self,
+        request_id: &RequestId,
+        session_id: &SessionId,
+        assistant: Option<(MessageId, String, Option<String>)>,
+        last_error: Option<ProtocolErrorDto>,
+    ) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.active.remove(request_id);
+            if let Some(session) = inner.sessions.get_mut(session_id) {
+                if session.active_request.as_ref() == Some(request_id) {
+                    session.active_request = None;
+                }
+                session.last_error = last_error;
+                session.pending_approval = None;
+                session.pending_card = None;
+                session.pending_tool_name = None;
+                session.restored_park = false;
+                if let Some((message_id, text, model_id)) = assistant {
+                    push_message(
+                        session,
+                        message_id,
+                        MessageRole::Assistant,
+                        text,
+                        None,
+                        model_id,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                session.updated_at = skarn_ai::now_millis();
+            }
+        }
+        self.planes.clear_active_request(request_id);
+        self.flush_session(session_id);
     }
 
     /// The resume picker's list (read-only; newest first).
@@ -2965,6 +3309,7 @@ impl SessionEngine {
             }
         }
         let known = open.is_some();
+        let closed_plane_id = open.map(|session| session.plane_id.clone());
         let durable = open.is_none_or(|session| session.durable);
         match store.as_ref() {
             Some(store) => {
@@ -3003,6 +3348,12 @@ impl SessionEngine {
             .is_some_and(|id| !inner.sessions.contains_key(id))
         {
             inner.active_session = None;
+        }
+        drop(inner);
+        if let Some(plane_id) = closed_plane_id {
+            if let Some(plane) = self.planes.get(&plane_id) {
+                plane.close_session(session_id);
+            }
         }
         Ok(())
     }
@@ -4941,7 +5292,9 @@ impl SessionEngine {
         let resolved_plane_id = resolution.resolved_id.clone();
         let effective_workspace_root =
             self.effective_workspace_root_for_session(&payload.session_id);
-        resolution.plane.start_turn(
+        self.planes
+            .record_active_request(request_id.clone(), resolved_plane_id);
+        if let Err(err) = resolution.plane.start_turn(
             self,
             PlaneTurnRequest {
                 log,
@@ -4951,9 +5304,10 @@ impl SessionEngine {
                 workspace_root: effective_workspace_root,
                 retry,
             },
-        )?;
-        self.planes
-            .record_active_request(request_id, resolved_plane_id);
+        ) {
+            self.planes.clear_active_request(&request_id);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -5520,6 +5874,7 @@ impl SessionEngine {
                     let _ = decisions.send((Uuid::nil(), skarn_ai::AgentDecision::Stop));
                     self.subagents.cancel_parent(active.session_id().as_str());
                 }
+                ActiveRequest::External { .. } => {}
             }
         }
         Ok(())

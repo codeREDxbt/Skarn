@@ -1,0 +1,1485 @@
+//! Agent Client Protocol (ACP) v1 JSON-RPC 2.0 over stdio execution plane.
+//!
+//! Powers:
+//! - [`AcpPlaneSpec::antigravity`] (`antigravity_acp` -> `agy acp` / `antigravity-acp`)
+//! - [`AcpPlaneSpec::gemini_cli`] (`gemini_cli_acp` -> `gemini --acp`)
+//! - [`AcpPlaneSpec::custom`] (`PlaneKind::CustomAcp`) for any local ACP server.
+//!
+//! Non-negotiable Google Antigravity ToS compliance invariants:
+//! - Launches ONLY the unmodified `agy acp` (or `antigravity-acp`) executable
+//!   over standard ACP JSON-RPC 2.0 stdio. NEVER wraps `agy -p`.
+//! - NEVER reads, scrapes, copies, or proxies `~/.gemini` OAuth tokens or
+//!   credential files. `agy acp` owns its own credentials and sign-in flow.
+//! - NEVER injects outer system-prompt overrides, synthetic tool definitions,
+//!   or replayed cross-model transcripts into ACP turns.
+//! - NEVER runs automated/background helper loops (auto-titling, silent retries)
+//!   against ACP planes; strictly single-user interactive turns.
+//! - Surfaces an actionable non-panicking error on authentication-required
+//!   JSON-RPC errors (e.g. `-32000`) telling the user to run `agy acp --login`
+//!   (or `agy auth login`) and retry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use skarn_protocol::{
+    AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
+    ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
+    PlaneId, PlaneKind, ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto,
+    TurnId,
+};
+use tokio::io::BufReader;
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+use crate::cli_process::{
+    agy_fallback_paths, canonical_cwd_path, canonical_cwd_string, find_executable_candidate,
+    finish_stderr_drain, looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line,
+    sanitize_diagnostic_text, spawn_stderr_drain, write_json_line, BoundedLine, JsonRpcFrame,
+    ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
+};
+use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::sessions::SessionEngine;
+
+/// Grace period for `session/close` before terminating the child process tree.
+const SESSION_CLOSE_GRACE: Duration = Duration::from_millis(250);
+
+/// Extensible specification for an ACP v1 JSON-RPC 2.0 stdio execution plane.
+#[derive(Clone)]
+pub struct AcpPlaneSpec {
+    pub id: PlaneId,
+    pub kind: PlaneKind,
+    pub display_name: String,
+    /// Ordered `(executable_name, default_args)` pairs searched on `PATH`.
+    pub candidates: Vec<(String, Vec<String>)>,
+    /// Optional user-local executable fallback paths (never credential files).
+    pub extra_fallbacks: Vec<PathBuf>,
+    /// Direct executable override (primarily for hermetic self-reexec tests).
+    pub fixed_executable: Option<(PathBuf, Vec<String>)>,
+    /// Extra environment variables (used only by hermetic self-reexec tests).
+    pub fixed_env: Vec<(String, String)>,
+    /// Actionable native CLI sign-in guidance surfaced on `-32000` / auth errors.
+    pub auth_guidance: String,
+}
+
+impl AcpPlaneSpec {
+    /// Built-in preset for unmodified Google Antigravity (`agy acp` / `antigravity-acp`).
+    pub fn antigravity() -> Self {
+        Self {
+            id: PlaneId::antigravity_acp(),
+            kind: PlaneKind::AntigravityAcp,
+            display_name: "Antigravity".to_owned(),
+            candidates: vec![
+                ("agy".to_owned(), vec!["acp".to_owned()]),
+                ("antigravity-acp".to_owned(), Vec::new()),
+            ],
+            extra_fallbacks: agy_fallback_paths(),
+            fixed_executable: None,
+            fixed_env: Vec::new(),
+            auth_guidance: "Authentication required for Antigravity. Sign in natively by \
+                            running `agy acp --login` (or `agy auth login`) in your terminal, \
+                            then retry."
+                .to_owned(),
+        }
+    }
+
+    /// Built-in preset for unmodified Gemini CLI (`gemini --acp`).
+    pub fn gemini_cli() -> Self {
+        Self {
+            id: PlaneId::gemini_cli_acp(),
+            kind: PlaneKind::GeminiCliAcp,
+            display_name: "Gemini CLI".to_owned(),
+            candidates: vec![("gemini".to_owned(), vec!["--acp".to_owned()])],
+            extra_fallbacks: Vec::new(),
+            fixed_executable: None,
+            fixed_env: Vec::new(),
+            auth_guidance: "Authentication required for Gemini CLI. Sign in natively by \
+                            running `gemini` in your terminal (or set your own GEMINI_API_KEY), \
+                            then retry."
+                .to_owned(),
+        }
+    }
+
+    /// Construct a custom local ACP v1 server specification.
+    pub fn custom(
+        id: PlaneId,
+        display_name: impl Into<String>,
+        executable: impl Into<String>,
+        args: Vec<String>,
+        auth_guidance: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            kind: PlaneKind::CustomAcp,
+            display_name: display_name.into(),
+            candidates: vec![(executable.into(), args)],
+            extra_fallbacks: Vec::new(),
+            fixed_executable: None,
+            fixed_env: Vec::new(),
+            auth_guidance: auth_guidance.into(),
+        }
+    }
+
+    pub fn resolve_candidate(&self) -> Option<(PathBuf, Vec<String>)> {
+        if let Some((ref path, ref args)) = self.fixed_executable {
+            return path.is_file().then(|| (path.clone(), args.clone()));
+        }
+        let borrowed: Vec<(&str, Vec<&str>)> = self
+            .candidates
+            .iter()
+            .map(|(name, args)| (name.as_str(), args.iter().map(String::as_str).collect()))
+            .collect();
+        let pairs: Vec<(&str, &[&str])> = borrowed
+            .iter()
+            .map(|(name, args)| (*name, args.as_slice()))
+            .collect();
+        find_executable_candidate(&pairs, &self.extra_fallbacks)
+    }
+
+    pub fn capabilities() -> PlaneCapabilities {
+        PlaneCapabilities {
+            streaming: true,
+            checkpoints: false,
+            approvals: true,
+            vision: false,
+            worktrees: true,
+        }
+    }
+}
+
+/// Option offered by an ACP `session/request_permission` prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+struct AcpSessionConn {
+    child: ManagedChild,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_ring: StderrRing,
+    stderr_task: tokio::task::JoinHandle<()>,
+    acp_session_id: String,
+    cwd: String,
+    next_rpc_id: u64,
+}
+
+impl AcpSessionConn {
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id = self.next_rpc_id.saturating_add(1);
+        id
+    }
+
+    fn is_healthy_for(&mut self, cwd: &str) -> bool {
+        self.cwd == cwd && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn close_gracefully(mut self) {
+        if !self.acp_session_id.is_empty() {
+            let close_id = self.next_id();
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": close_id,
+                "method": "session/close",
+                "params": {
+                    "sessionId": self.acp_session_id,
+                }
+            });
+            let _ =
+                tokio::time::timeout(SESSION_CLOSE_GRACE, write_json_line(&mut self.stdin, &msg))
+                    .await;
+        }
+        drop(self.stdin);
+        self.child.terminate_tree().await;
+        let _ = finish_stderr_drain(self.stderr_task, &self.stderr_ring).await;
+    }
+}
+
+struct PendingAcpApproval {
+    request_id: RequestId,
+    session_id: SessionId,
+    tx: oneshot::Sender<DecisionDto>,
+}
+
+struct AcpShared {
+    sessions: Mutex<BTreeMap<SessionId, AcpSessionConn>>,
+    cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
+    approvals: Mutex<BTreeMap<ApprovalId, PendingAcpApproval>>,
+}
+
+/// Execution plane speaking standard ACP v1 JSON-RPC 2.0 over stdio.
+pub struct AcpPlane {
+    spec: AcpPlaneSpec,
+    shared: Arc<AcpShared>,
+}
+
+impl AcpPlane {
+    pub fn new(spec: AcpPlaneSpec) -> Self {
+        Self {
+            spec,
+            shared: Arc::new(AcpShared {
+                sessions: Mutex::new(BTreeMap::new()),
+                cancels: Mutex::new(BTreeMap::new()),
+                approvals: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn antigravity() -> Self {
+        Self::new(AcpPlaneSpec::antigravity())
+    }
+
+    pub fn gemini_cli() -> Self {
+        Self::new(AcpPlaneSpec::gemini_cli())
+    }
+}
+
+impl Drop for AcpPlane {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions.clear();
+    }
+}
+
+impl ExecutionPlane for AcpPlane {
+    fn descriptor(&self) -> PlaneDescriptor {
+        PlaneDescriptor {
+            id: self.spec.id.clone(),
+            kind: self.spec.kind,
+            display_name: self.spec.display_name.clone(),
+            capabilities: AcpPlaneSpec::capabilities(),
+            available: self.spec.resolve_candidate().is_some(),
+        }
+    }
+
+    fn start_turn(
+        &self,
+        engine: &Arc<SessionEngine>,
+        request: PlaneTurnRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        let Some((executable, base_args)) = self.spec.resolve_candidate() else {
+            return Err(ProtocolErrorDto {
+                code: "execution_plane_unavailable".into(),
+                message: format!(
+                    "{} executable was not found on PATH. Install it and sign in natively, then retry.",
+                    self.spec.display_name
+                ),
+                retryable: false,
+                ..Default::default()
+            });
+        };
+        let workspace_root = engine.effective_or_scratch_workspace_root(
+            &request.payload.session_id,
+            request.workspace_root.as_deref(),
+        )?;
+        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4())).expect("uuid turn id");
+        engine.begin_external_turn(
+            &request.request_id,
+            &request.payload.session_id,
+            request.envelope_session.as_ref(),
+            &turn_id,
+            &request.payload.prompt,
+        )?;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request.request_id.clone(), cancel_tx);
+
+        let existing_conn = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request.payload.session_id);
+
+        let spec = self.spec.clone();
+        let shared = Arc::clone(&self.shared);
+        let engine_clone = Arc::clone(engine);
+        let log = request.log;
+        let request_id = request.request_id;
+        let session_id = request.payload.session_id;
+        let prompt = request.payload.prompt;
+
+        crate::async_rt::spawn(async move {
+            let (outcome, reusable_conn) = run_acp_turn(AcpTurnCtx {
+                spec,
+                executable,
+                base_args,
+                cwd: workspace_root,
+                prompt,
+                existing_conn,
+                shared: Arc::clone(&shared),
+                engine: Arc::clone(&engine_clone),
+                log: Arc::clone(&log),
+                request_id: request_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                cancel_rx,
+            })
+            .await;
+
+            shared
+                .cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&request_id);
+            shared
+                .approvals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|_, pending| pending.request_id != request_id);
+
+            if let Some(conn) = reusable_conn {
+                shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_id.clone(), conn);
+            }
+
+            engine_clone.finish_external_turn(
+                &request_id,
+                &session_id,
+                outcome.assistant_message,
+                outcome.error.clone(),
+            );
+            log.record_session(
+                FrontendEvent::AgentTurnDone(AgentTurnDoneDto {
+                    request_id: request_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id,
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    num_tools: outcome.num_tools,
+                    approved: outcome.approved,
+                    denied: outcome.denied,
+                    completed: outcome.completed,
+                    end_message: outcome.end_message,
+                    model_id: None,
+                    error: outcome.error,
+                    context_usage: None,
+                }),
+                Some(request_id),
+                session_id,
+            );
+        });
+
+        Ok(())
+    }
+
+    fn cancel_turn(
+        &self,
+        _engine: &SessionEngine,
+        request: PlaneCancelRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        if let Some(tx) = self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request.request_id)
+        {
+            let _ = tx.send(true);
+        }
+        Ok(())
+    }
+
+    fn respond_approval(
+        &self,
+        engine: &SessionEngine,
+        request: PlaneApprovalRequest,
+    ) -> Result<(), ProtocolErrorDto> {
+        engine.consume_external_approval(
+            &request.request_id,
+            &request.approval_id,
+            request.decision,
+            request.envelope_session.as_ref(),
+        )?;
+        let pending = self
+            .shared
+            .approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request.approval_id);
+        let Some(pending) = pending else {
+            return Err(ProtocolErrorDto::new(
+                "approval_expired",
+                "The ACP permission request is no longer active.",
+                false,
+            ));
+        };
+        if pending.request_id != request.request_id
+            || request
+                .envelope_session
+                .as_ref()
+                .is_some_and(|s| s != &pending.session_id)
+        {
+            return Err(ProtocolErrorDto::new(
+                "stale_session",
+                "Permission response does not match the active ACP turn.",
+                false,
+            ));
+        }
+        pending.tx.send(request.decision).map_err(|_| {
+            ProtocolErrorDto::new(
+                "approval_expired",
+                "The ACP permission waiter already closed.",
+                false,
+            )
+        })
+    }
+
+    fn close_session(&self, session_id: &SessionId) {
+        let conn = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+        if let Some(conn) = conn {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(conn.close_gracefully());
+            } else {
+                crate::async_rt::block_on(conn.close_gracefully());
+            }
+        }
+    }
+}
+
+struct AcpTurnCtx {
+    spec: AcpPlaneSpec,
+    executable: PathBuf,
+    base_args: Vec<String>,
+    cwd: PathBuf,
+    prompt: String,
+    existing_conn: Option<AcpSessionConn>,
+    shared: Arc<AcpShared>,
+    engine: Arc<SessionEngine>,
+    log: Arc<crate::state::EventLog>,
+    request_id: RequestId,
+    session_id: SessionId,
+    turn_id: TurnId,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+struct AcpTurnOutcome {
+    assistant_message: Option<(MessageId, String, Option<String>)>,
+    num_tools: u32,
+    approved: u32,
+    denied: u32,
+    completed: bool,
+    end_message: String,
+    error: Option<ProtocolErrorDto>,
+}
+
+fn error_outcome(
+    message_id: MessageId,
+    streamed: String,
+    num_tools: u32,
+    approved: u32,
+    denied: u32,
+    err: ProtocolErrorDto,
+) -> AcpTurnOutcome {
+    let assistant_message = if streamed.trim().is_empty() {
+        None
+    } else {
+        Some((message_id, streamed, None))
+    };
+    AcpTurnOutcome {
+        assistant_message,
+        num_tools,
+        approved,
+        denied,
+        completed: false,
+        end_message: err.message.clone(),
+        error: Some(err),
+    }
+}
+
+/// Map an ACP JSON-RPC error into a clear, non-panicking [`ProtocolErrorDto`].
+/// Code `-32000` (authentication required) returns actionable native login guidance.
+pub fn acp_error_dto(spec: &AcpPlaneSpec, code: i64, message: &str) -> ProtocolErrorDto {
+    let is_auth = code == -32000 || looks_like_auth_error(message);
+    ProtocolErrorDto {
+        code: if is_auth {
+            "acp_auth_required".into()
+        } else {
+            "acp_turn_failed".into()
+        },
+        message: if is_auth {
+            spec.auth_guidance.clone()
+        } else {
+            sanitize_diagnostic_text(message)
+        },
+        retryable: false,
+        is_auth_error: is_auth,
+        http_status: None,
+    }
+}
+
+/// Build the ACP v1 JSON-RPC response payload for `session/request_permission`.
+pub fn build_acp_permission_response(
+    options: &[AcpPermissionOption],
+    decision: DecisionDto,
+) -> Value {
+    match decision {
+        DecisionDto::Approve | DecisionDto::Answer => {
+            let chosen = options
+                .iter()
+                .find(|o| o.kind == "allow_once")
+                .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+                .or_else(|| options.first());
+            match chosen {
+                Some(opt) => json!({
+                    "outcome": { "outcome": "selected", "optionId": opt.option_id }
+                }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            }
+        }
+        DecisionDto::ApproveAllThisTurn => {
+            let chosen = options
+                .iter()
+                .find(|o| o.kind == "allow_always")
+                .or_else(|| options.iter().find(|o| o.kind == "allow_once"))
+                .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+                .or_else(|| options.first());
+            match chosen {
+                Some(opt) => json!({
+                    "outcome": { "outcome": "selected", "optionId": opt.option_id }
+                }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            }
+        }
+        DecisionDto::Deny | DecisionDto::Revise => {
+            let chosen = options
+                .iter()
+                .find(|o| o.kind == "reject_once")
+                .or_else(|| options.iter().find(|o| o.kind.starts_with("reject")));
+            match chosen {
+                Some(opt) => json!({
+                    "outcome": { "outcome": "selected", "optionId": opt.option_id }
+                }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            }
+        }
+        DecisionDto::Stop => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+async fn ensure_acp_conn(
+    spec: &AcpPlaneSpec,
+    executable: &Path,
+    base_args: &[String],
+    cwd: &Path,
+    existing: Option<AcpSessionConn>,
+    buf: &mut Vec<u8>,
+) -> Result<AcpSessionConn, ProtocolErrorDto> {
+    let cwd_str = canonical_cwd_string(cwd);
+    if let Some(mut conn) = existing {
+        if conn.is_healthy_for(&cwd_str) {
+            return Ok(conn);
+        }
+        conn.close_gracefully().await;
+    }
+
+    let env_refs: Vec<(&str, &str)> = spec
+        .fixed_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut child = ManagedChild::spawn(
+        executable,
+        base_args,
+        &canonical_cwd_path(cwd),
+        &env_refs,
+        true,
+    )
+    .map_err(|err| {
+        ProtocolErrorDto::new(
+            "acp_spawn_failed",
+            format!("Failed to launch {}: {err}", spec.display_name),
+            false,
+        )
+    })?;
+    let stdin = child.take_stdin().ok_or_else(|| {
+        ProtocolErrorDto::new("acp_pipe_error", "ACP stdin pipe unavailable.", false)
+    })?;
+    let stdout = child.take_stdout().ok_or_else(|| {
+        ProtocolErrorDto::new("acp_pipe_error", "ACP stdout pipe unavailable.", false)
+    })?;
+    let (stderr_ring, stderr_task) = match child.take_stderr() {
+        Some(stderr) => spawn_stderr_drain(stderr),
+        None => (StderrRing::new(), tokio::spawn(async {})),
+    };
+
+    let mut conn = AcpSessionConn {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        stderr_ring,
+        stderr_task,
+        acp_session_id: String::new(),
+        cwd: cwd_str.clone(),
+        next_rpc_id: 1,
+    };
+
+    // 1. initialize (protocolVersion: 1, conservative clientCapabilities: {})
+    let init_id = conn.next_id();
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "skarn",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    if let Err(err) = write_json_line(&mut conn.stdin, &init_req).await {
+        let stderr = finish_stderr_drain(conn.stderr_task, &conn.stderr_ring).await;
+        conn.child.terminate_tree().await;
+        return Err(ProtocolErrorDto::new(
+            "acp_init_failed",
+            format!("Failed sending ACP initialize: {err} {stderr}")
+                .trim()
+                .to_owned(),
+            false,
+        ));
+    }
+    if let Err(err) = wait_acp_response(&mut conn, spec, init_id, buf).await {
+        conn.close_gracefully().await;
+        return Err(err);
+    }
+
+    // 2. session/new with canonical cwd (no `\\?\` prefix) and empty mcpServers.
+    let session_req_id = conn.next_id();
+    let session_req = json!({
+        "jsonrpc": "2.0",
+        "id": session_req_id,
+        "method": "session/new",
+        "params": {
+            "cwd": cwd_str,
+            "mcpServers": []
+        }
+    });
+    if let Err(err) = write_json_line(&mut conn.stdin, &session_req).await {
+        conn.close_gracefully().await;
+        return Err(ProtocolErrorDto::new(
+            "acp_session_failed",
+            format!("Failed sending ACP session/new: {err}"),
+            false,
+        ));
+    }
+    let session_result = match wait_acp_response(&mut conn, spec, session_req_id, buf).await {
+        Ok(val) => val,
+        Err(err) => {
+            conn.close_gracefully().await;
+            return Err(err);
+        }
+    };
+    let Some(acp_session_id) = session_result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        conn.close_gracefully().await;
+        return Err(ProtocolErrorDto::new(
+            "acp_session_failed",
+            "ACP session/new response did not include a sessionId.",
+            false,
+        ));
+    };
+    conn.acp_session_id = acp_session_id;
+    Ok(conn)
+}
+
+async fn wait_acp_response(
+    conn: &mut AcpSessionConn,
+    spec: &AcpPlaneSpec,
+    expected_id: u64,
+    buf: &mut Vec<u8>,
+) -> Result<Value, ProtocolErrorDto> {
+    loop {
+        match read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await {
+            Ok(BoundedLine::Eof) => {
+                let stderr = conn.stderr_ring.snapshot_sanitized();
+                if looks_like_auth_error(&stderr) {
+                    return Err(acp_error_dto(spec, -32000, &stderr));
+                }
+                let msg = if stderr.is_empty() {
+                    format!(
+                        "{} closed unexpectedly before responding.",
+                        spec.display_name
+                    )
+                } else {
+                    format!("{} closed unexpectedly: {stderr}", spec.display_name)
+                };
+                return Err(ProtocolErrorDto::new("acp_eof", msg, false));
+            }
+            Ok(BoundedLine::TooLong(_)) => continue,
+            Ok(BoundedLine::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(frame) = parse_jsonrpc_frame(trimmed) else {
+                    continue;
+                };
+                if let JsonRpcFrame::Response { id, result, error } = frame {
+                    if id.as_u64() == Some(expected_id) {
+                        if let Some(err) = error {
+                            return Err(acp_error_dto(spec, err.code, &err.message));
+                        }
+                        return Ok(result.unwrap_or(Value::Null));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(ProtocolErrorDto::new(
+                    "acp_io_error",
+                    format!("Error reading from {}: {err}", spec.display_name),
+                    false,
+                ));
+            }
+        }
+    }
+}
+
+async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSessionConn>) {
+    let message_id = MessageId::new(format!("msg-{}", Uuid::new_v4())).expect("uuid msg id");
+    let mut seq: u64 = 0;
+    let mut streamed_text = String::new();
+    let mut started_tools: BTreeSet<String> = BTreeSet::new();
+    let mut num_tools: u32 = 0;
+    let mut approved: u32 = 0;
+    let mut denied: u32 = 0;
+    let mut buf = Vec::new();
+
+    ctx.log.record_session(
+        FrontendEvent::AgentStateChanged(AgentStateDto {
+            request_id: ctx.request_id.clone(),
+            session_id: ctx.session_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+            state: AgentPhase::Thinking,
+            tool_name: None,
+        }),
+        Some(ctx.request_id.clone()),
+        ctx.session_id.clone(),
+    );
+
+    let mut conn = match ensure_acp_conn(
+        &ctx.spec,
+        &ctx.executable,
+        &ctx.base_args,
+        &ctx.cwd,
+        ctx.existing_conn,
+        &mut buf,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(err) => {
+            return (error_outcome(message_id, streamed_text, 0, 0, 0, err), None);
+        }
+    };
+
+    // Send strictly the raw user prompt text block (zero system-prompt override,
+    // zero synthetic tool definitions, zero replayed cross-model transcripts).
+    let prompt_rpc_id = conn.next_id();
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": prompt_rpc_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": conn.acp_session_id,
+            "prompt": [{ "type": "text", "text": ctx.prompt }],
+        }
+    });
+    if let Err(err) = write_json_line(&mut conn.stdin, &prompt_req).await {
+        conn.close_gracefully().await;
+        return (
+            error_outcome(
+                message_id,
+                streamed_text,
+                0,
+                0,
+                0,
+                ProtocolErrorDto::new(
+                    "acp_prompt_failed",
+                    format!("Failed sending ACP session/prompt: {err}"),
+                    false,
+                ),
+            ),
+            None,
+        );
+    }
+
+    let (perm_reply_tx, mut perm_reply_rx) =
+        mpsc::unbounded_channel::<(Value, ApprovalId, Vec<AcpPermissionOption>, DecisionDto)>();
+    let mut pending_permissions: BTreeMap<ApprovalId, (Value, Vec<AcpPermissionOption>)> =
+        BTreeMap::new();
+    let mut cancelled = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let mut keep_conn = true;
+    let mut turn_error: Option<ProtocolErrorDto> = None;
+
+    loop {
+        let cancel_sleep = async {
+            if let Some(deadline) = cancel_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            changed = ctx.cancel_rx.changed(), if !cancelled => {
+                if changed.is_ok() && *ctx.cancel_rx.borrow() {
+                    cancelled = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE_WINDOW);
+                    for (approval_id, (rpc_id, options)) in std::mem::take(&mut pending_permissions) {
+                        ctx.shared
+                            .approvals
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&approval_id);
+                        ctx.engine.clear_external_approval(&ctx.session_id, &approval_id);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": build_acp_permission_response(&options, DecisionDto::Stop),
+                        });
+                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                    }
+                    let cancel_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {
+                            "sessionId": conn.acp_session_id,
+                        }
+                    });
+                    let _ = write_json_line(&mut conn.stdin, &cancel_notif).await;
+                }
+            }
+            _ = cancel_sleep, if cancelled => {
+                // Subprocess did not settle within grace window: escalate to tree kill.
+                keep_conn = false;
+                break;
+            }
+            Some((rpc_id, approval_id, options, decision)) = perm_reply_rx.recv() => {
+                pending_permissions.remove(&approval_id);
+                match decision {
+                    DecisionDto::Approve | DecisionDto::ApproveAllThisTurn | DecisionDto::Answer => {
+                        approved = approved.saturating_add(1);
+                    }
+                    DecisionDto::Deny | DecisionDto::Revise => {
+                        denied = denied.saturating_add(1);
+                    }
+                    DecisionDto::Stop => {}
+                }
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": build_acp_permission_response(&options, decision),
+                });
+                if write_json_line(&mut conn.stdin, &resp).await.is_err() {
+                    keep_conn = false;
+                    turn_error = Some(ProtocolErrorDto::new(
+                        "acp_io_error",
+                        "Failed writing ACP permission response.",
+                        false,
+                    ));
+                    break;
+                }
+                ctx.log.record_session(
+                    FrontendEvent::AgentStateChanged(AgentStateDto {
+                        request_id: ctx.request_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        turn_id: ctx.turn_id.clone(),
+                        state: AgentPhase::Thinking,
+                        tool_name: None,
+                    }),
+                    Some(ctx.request_id.clone()),
+                    ctx.session_id.clone(),
+                );
+            }
+            line_res = read_bounded_line(&mut conn.stdout, &mut buf, MAX_STDIO_LINE_BYTES) => {
+                match line_res {
+                    Ok(BoundedLine::Eof) => {
+                        keep_conn = false;
+                        if !cancelled {
+                            let stderr = conn.stderr_ring.snapshot_sanitized();
+                            if looks_like_auth_error(&stderr) {
+                                turn_error = Some(acp_error_dto(&ctx.spec, -32000, &stderr));
+                            } else {
+                                let msg = if stderr.is_empty() {
+                                    format!("{} exited unexpectedly.", ctx.spec.display_name)
+                                } else {
+                                    format!("{} exited unexpectedly: {stderr}", ctx.spec.display_name)
+                                };
+                                turn_error = Some(ProtocolErrorDto::new("acp_eof", msg, false));
+                            }
+                        }
+                        break;
+                    }
+                    Ok(BoundedLine::TooLong(_)) => continue,
+                    Ok(BoundedLine::Line(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(frame) = parse_jsonrpc_frame(trimmed) else {
+                            continue;
+                        };
+                        match frame {
+                            JsonRpcFrame::Response { id, result, error } => {
+                                if id.as_u64() == Some(prompt_rpc_id) {
+                                    if let Some(err) = error {
+                                        turn_error = Some(acp_error_dto(&ctx.spec, err.code, &err.message));
+                                    } else if let Some(stop_reason) = result
+                                        .as_ref()
+                                        .and_then(|v| v.get("stopReason"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        if stop_reason == "cancelled" {
+                                            cancelled = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            JsonRpcFrame::Request { id, method, params } => {
+                                if method == "session/request_permission" {
+                                    let (tool_name, path_or_command, diff_or_input, options) =
+                                        parse_acp_permission_request(&params);
+                                    if cancelled {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": build_acp_permission_response(&options, DecisionDto::Stop),
+                                        });
+                                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                                        continue;
+                                    }
+                                    let approval_id = ApprovalId::new(Uuid::new_v4().to_string())
+                                        .expect("uuid approval id");
+                                    let (tx, rx) = oneshot::channel();
+                                    ctx.shared.approvals.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                                        approval_id.clone(),
+                                        PendingAcpApproval {
+                                            request_id: ctx.request_id.clone(),
+                                            session_id: ctx.session_id.clone(),
+                                            tx,
+                                        },
+                                    );
+                                    pending_permissions.insert(approval_id.clone(), (id.clone(), options.clone()));
+                                    ctx.engine.park_external_approval(
+                                        &ctx.session_id,
+                                        ApprovalDto {
+                                            approval_id: approval_id.clone(),
+                                            request_id: ctx.request_id.clone(),
+                                            turn_id: ctx.turn_id.clone(),
+                                            session_id: ctx.session_id.clone(),
+                                            summary: path_or_command.clone(),
+                                            can_approve_all_this_turn: options
+                                                .iter()
+                                                .any(|o| o.kind == "allow_always"),
+                                            plan: None,
+                                            decision_prompt: None,
+                                        },
+                                        tool_name.clone(),
+                                    );
+                                    ctx.log.record_session(
+                                        FrontendEvent::AgentStateChanged(AgentStateDto {
+                                            request_id: ctx.request_id.clone(),
+                                            session_id: ctx.session_id.clone(),
+                                            turn_id: ctx.turn_id.clone(),
+                                            state: AgentPhase::AwaitingApproval,
+                                            tool_name: Some(tool_name.clone()),
+                                        }),
+                                        Some(ctx.request_id.clone()),
+                                        ctx.session_id.clone(),
+                                    );
+                                    ctx.log.record_session(
+                                        FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
+                                            request_id: ctx.request_id.clone(),
+                                            session_id: ctx.session_id.clone(),
+                                            turn_id: ctx.turn_id.clone(),
+                                            approval_id: approval_id.clone(),
+                                            tool_name,
+                                            path_or_command,
+                                            diff_or_input,
+                                            workflow: None,
+                                            plan: None,
+                                            prompt: None,
+                                            subagent_id: None,
+                                            risk: None,
+                                            action_class: None,
+                                            question_timeout: None,
+                                        }),
+                                        Some(ctx.request_id.clone()),
+                                        ctx.session_id.clone(),
+                                    );
+                                    let reply_tx = perm_reply_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(decision) = rx.await {
+                                            let _ = reply_tx.send((id, approval_id, options, decision));
+                                        }
+                                    });
+                                } else {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32601,
+                                            "message": "Method not supported by Skarn ACP client"
+                                        }
+                                    });
+                                    let _ = write_json_line(&mut conn.stdin, &resp).await;
+                                }
+                            }
+                            JsonRpcFrame::Notification { method, params } => {
+                                if method == "session/update" {
+                                    match parse_acp_session_update(&params) {
+                                        AcpUpdateEvent::MessageChunk(text) => {
+                                            if !text.is_empty() {
+                                                streamed_text.push_str(&text);
+                                                seq += 1;
+                                                ctx.log.record_session(
+                                                    FrontendEvent::ChatDelta(ChatDeltaDto {
+                                                        request_id: ctx.request_id.clone(),
+                                                        session_id: ctx.session_id.clone(),
+                                                        turn_id: ctx.turn_id.clone(),
+                                                        message_id: message_id.clone(),
+                                                        sequence: seq,
+                                                        text,
+                                                    }),
+                                                    Some(ctx.request_id.clone()),
+                                                    ctx.session_id.clone(),
+                                                );
+                                            }
+                                        }
+                                        AcpUpdateEvent::ThoughtChunk => {
+                                            ctx.log.record_session(
+                                                FrontendEvent::AgentStateChanged(AgentStateDto {
+                                                    request_id: ctx.request_id.clone(),
+                                                    session_id: ctx.session_id.clone(),
+                                                    turn_id: ctx.turn_id.clone(),
+                                                    state: AgentPhase::Thinking,
+                                                    tool_name: None,
+                                                }),
+                                                Some(ctx.request_id.clone()),
+                                                ctx.session_id.clone(),
+                                            );
+                                        }
+                                        AcpUpdateEvent::ToolCall { call_id, tool_name, args_json } => {
+                                            if started_tools.insert(call_id.clone()) {
+                                                num_tools = num_tools.saturating_add(1);
+                                                ctx.log.record_session(
+                                                    FrontendEvent::AgentStateChanged(AgentStateDto {
+                                                        request_id: ctx.request_id.clone(),
+                                                        session_id: ctx.session_id.clone(),
+                                                        turn_id: ctx.turn_id.clone(),
+                                                        state: AgentPhase::RunningTool,
+                                                        tool_name: Some(tool_name.clone()),
+                                                    }),
+                                                    Some(ctx.request_id.clone()),
+                                                    ctx.session_id.clone(),
+                                                );
+                                                ctx.log.record_session(
+                                                    FrontendEvent::ToolCallStarted(ToolCallStartedDto {
+                                                        request_id: ctx.request_id.clone(),
+                                                        session_id: ctx.session_id.clone(),
+                                                        turn_id: ctx.turn_id.clone(),
+                                                        call_id,
+                                                        tool_name,
+                                                        args_json,
+                                                    }),
+                                                    Some(ctx.request_id.clone()),
+                                                    ctx.session_id.clone(),
+                                                );
+                                            }
+                                        }
+                                        AcpUpdateEvent::ToolCallUpdate { call_id, status, summary } => {
+                                            if matches!(status.as_str(), "completed" | "failed" | "error") {
+                                                ctx.log.record_session(
+                                                    FrontendEvent::ToolResult(ToolResultDto {
+                                                        request_id: ctx.request_id.clone(),
+                                                        session_id: ctx.session_id.clone(),
+                                                        turn_id: ctx.turn_id.clone(),
+                                                        call_id,
+                                                        result_summary: sanitize_diagnostic_text(&summary),
+                                                        is_err: matches!(status.as_str(), "failed" | "error"),
+                                                        policy_blocked: false,
+                                                    }),
+                                                    Some(ctx.request_id.clone()),
+                                                    ctx.session_id.clone(),
+                                                );
+                                            } else {
+                                                ctx.log.record_session(
+                                                    FrontendEvent::AgentStateChanged(AgentStateDto {
+                                                        request_id: ctx.request_id.clone(),
+                                                        session_id: ctx.session_id.clone(),
+                                                        turn_id: ctx.turn_id.clone(),
+                                                        state: AgentPhase::RunningTool,
+                                                        tool_name: None,
+                                                    }),
+                                                    Some(ctx.request_id.clone()),
+                                                    ctx.session_id.clone(),
+                                                );
+                                            }
+                                        }
+                                        AcpUpdateEvent::Ignore => {}
+                                    }
+                                }
+                            }
+                            JsonRpcFrame::Unknown => {}
+                        }
+                    }
+                    Err(err) => {
+                        keep_conn = false;
+                        turn_error = Some(ProtocolErrorDto::new(
+                            "acp_io_error",
+                            format!("Error reading from {}: {err}", ctx.spec.display_name),
+                            false,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for (approval_id, _) in pending_permissions {
+        ctx.engine
+            .clear_external_approval(&ctx.session_id, &approval_id);
+    }
+
+    let reusable = if keep_conn && turn_error.is_none() {
+        Some(conn)
+    } else {
+        conn.close_gracefully().await;
+        None
+    };
+
+    let assistant_message = if streamed_text.trim().is_empty() {
+        None
+    } else {
+        Some((message_id, streamed_text, None))
+    };
+
+    let outcome = if cancelled {
+        AcpTurnOutcome {
+            assistant_message,
+            num_tools,
+            approved,
+            denied,
+            completed: false,
+            end_message: "Stopped by user".to_owned(),
+            error: None,
+        }
+    } else if let Some(err) = turn_error {
+        AcpTurnOutcome {
+            assistant_message,
+            num_tools,
+            approved,
+            denied,
+            completed: false,
+            end_message: err.message.clone(),
+            error: Some(err),
+        }
+    } else {
+        AcpTurnOutcome {
+            assistant_message,
+            num_tools,
+            approved,
+            denied,
+            completed: true,
+            end_message: "Done".to_owned(),
+            error: None,
+        }
+    };
+
+    (outcome, reusable)
+}
+
+/// Normalized ACP v1 `session/update` notification variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpUpdateEvent {
+    MessageChunk(String),
+    ThoughtChunk,
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        args_json: String,
+    },
+    ToolCallUpdate {
+        call_id: String,
+        status: String,
+        summary: String,
+    },
+    Ignore,
+}
+
+/// Parse an ACP v1 `session/update` notification payload. Unknown variants return `Ignore`.
+pub fn parse_acp_session_update(params: &Value) -> AcpUpdateEvent {
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            let text = update
+                .get("content")
+                .and_then(|c| c.as_str().or_else(|| c.get("text").and_then(Value::as_str)))
+                .unwrap_or_default()
+                .to_owned();
+            AcpUpdateEvent::MessageChunk(text)
+        }
+        "agent_thought_chunk" => AcpUpdateEvent::ThoughtChunk,
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("acp-tool")
+                .to_owned();
+            let tool_name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("acp.tool")
+                .to_owned();
+            let args_json = update
+                .get("rawInput")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "{}".to_owned());
+            AcpUpdateEvent::ToolCall {
+                call_id,
+                tool_name,
+                args_json,
+            }
+        }
+        "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("acp-tool")
+                .to_owned();
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("in_progress")
+                .to_owned();
+            let summary = update
+                .get("rawOutput")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .or_else(|| {
+                    update.get("content").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                item.get("content")
+                                    .and_then(|c| c.get("text"))
+                                    .and_then(Value::as_str)
+                                    .or_else(|| item.get("text").and_then(Value::as_str))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                })
+                .unwrap_or_else(|| status.clone());
+            AcpUpdateEvent::ToolCallUpdate {
+                call_id,
+                status,
+                summary,
+            }
+        }
+        _ => AcpUpdateEvent::Ignore,
+    }
+}
+
+/// Parse an ACP v1 `session/request_permission` request into
+/// `(tool_name, path_or_command, diff_or_input, options)`.
+pub fn parse_acp_permission_request(
+    params: &Value,
+) -> (String, String, Option<String>, Vec<AcpPermissionOption>) {
+    let tool = params.get("toolCall");
+    let tool_name = tool
+        .and_then(|t| t.get("kind").or_else(|| t.get("title")))
+        .and_then(Value::as_str)
+        .unwrap_or("acp.permission")
+        .to_owned();
+    let path_or_command = tool
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Permission requested")
+        .to_owned();
+    let diff_or_input = tool.and_then(|t| t.get("rawInput")).map(Value::to_string);
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let option_id = opt.get("optionId")?.as_str()?.to_owned();
+                    let name = opt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&option_id)
+                        .to_owned();
+                    let kind = opt
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("allow_once")
+                        .to_owned();
+                    Some(AcpPermissionOption {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (tool_name, path_or_command, diff_or_input, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_presets_and_auth_error_guidance_match_tos_invariants() {
+        let agy = AcpPlaneSpec::antigravity();
+        assert_eq!(agy.id.as_str(), "antigravity_acp");
+        assert_eq!(agy.kind, PlaneKind::AntigravityAcp);
+        assert_eq!(agy.candidates[0].0, "agy");
+        assert_eq!(agy.candidates[0].1, vec!["acp"]);
+        assert!(!agy.candidates[0].1.iter().any(|a| a == "-p"));
+        assert_eq!(agy.candidates[1].0, "antigravity-acp");
+
+        let auth_err = acp_error_dto(&agy, -32000, "Authentication required");
+        assert!(auth_err.is_auth_error);
+        assert!(!auth_err.retryable);
+        assert!(auth_err.message.contains("agy acp --login"));
+        assert!(auth_err.message.contains("agy auth login"));
+
+        let gem = AcpPlaneSpec::gemini_cli();
+        assert_eq!(gem.id.as_str(), "gemini_cli_acp");
+        assert_eq!(gem.kind, PlaneKind::GeminiCliAcp);
+        assert_eq!(gem.candidates[0].0, "gemini");
+        assert_eq!(gem.candidates[0].1, vec!["--acp"]);
+
+        let custom = AcpPlaneSpec::custom(
+            PlaneId::new("my_local_acp").unwrap(),
+            "My ACP",
+            "my-acp-bin",
+            vec!["--stdio".into()],
+            "Run my-acp-bin login.",
+        );
+        assert_eq!(custom.kind, PlaneKind::CustomAcp);
+    }
+
+    #[test]
+    fn acp_update_parser_and_permission_response_round_trip() {
+        assert_eq!(
+            parse_acp_session_update(&json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "hello " }
+                }
+            })),
+            AcpUpdateEvent::MessageChunk("hello ".into())
+        );
+        assert_eq!(
+            parse_acp_session_update(&json!({
+                "update": { "sessionUpdate": "agent_thought_chunk", "content": { "text": "hmm" } }
+            })),
+            AcpUpdateEvent::ThoughtChunk
+        );
+        assert_eq!(
+            parse_acp_session_update(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc1",
+                    "title": "read_file",
+                    "rawInput": { "path": "src/main.rs" }
+                }
+            })),
+            AcpUpdateEvent::ToolCall {
+                call_id: "tc1".into(),
+                tool_name: "read_file".into(),
+                args_json: r#"{"path":"src/main.rs"}"#.into(),
+            }
+        );
+        assert_eq!(
+            parse_acp_session_update(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc1",
+                    "status": "completed",
+                    "rawOutput": "file contents"
+                }
+            })),
+            AcpUpdateEvent::ToolCallUpdate {
+                call_id: "tc1".into(),
+                status: "completed".into(),
+                summary: "file contents".into(),
+            }
+        );
+        assert_eq!(
+            parse_acp_session_update(&json!({
+                "update": { "sessionUpdate": "future_acp_update_v9" }
+            })),
+            AcpUpdateEvent::Ignore
+        );
+
+        let (_name, target, _input, options) = parse_acp_permission_request(&json!({
+            "toolCall": { "toolCallId": "tc2", "title": "Run cargo test", "kind": "execute" },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "allow-all", "name": "Always allow", "kind": "allow_always" },
+                { "optionId": "deny-1", "name": "Reject", "kind": "reject_once" }
+            ]
+        }));
+        assert_eq!(target, "Run cargo test");
+        assert_eq!(
+            build_acp_permission_response(&options, DecisionDto::Approve),
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow-1" } })
+        );
+        assert_eq!(
+            build_acp_permission_response(&options, DecisionDto::ApproveAllThisTurn),
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow-all" } })
+        );
+        assert_eq!(
+            build_acp_permission_response(&options, DecisionDto::Deny),
+            json!({ "outcome": { "outcome": "selected", "optionId": "deny-1" } })
+        );
+        assert_eq!(
+            build_acp_permission_response(&options, DecisionDto::Stop),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+}

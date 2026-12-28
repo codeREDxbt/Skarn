@@ -12,6 +12,10 @@ use url::Url;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ID_LENGTH: usize = 128;
 pub const NATIVE_SKARN_PLANE_ID: &str = "native_skarn";
+pub const CLAUDE_AGENT_PLANE_ID: &str = "claude_agent_cli";
+pub const CODEX_APP_SERVER_PLANE_ID: &str = "codex_app_server";
+pub const ANTIGRAVITY_ACP_PLANE_ID: &str = "antigravity_acp";
+pub const GEMINI_CLI_ACP_PLANE_ID: &str = "gemini_cli_acp";
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -95,6 +99,22 @@ impl PlaneId {
         Self(NATIVE_SKARN_PLANE_ID.to_owned())
     }
 
+    pub fn claude_agent_cli() -> Self {
+        Self(CLAUDE_AGENT_PLANE_ID.to_owned())
+    }
+
+    pub fn codex_app_server() -> Self {
+        Self(CODEX_APP_SERVER_PLANE_ID.to_owned())
+    }
+
+    pub fn antigravity_acp() -> Self {
+        Self(ANTIGRAVITY_ACP_PLANE_ID.to_owned())
+    }
+
+    pub fn gemini_cli_acp() -> Self {
+        Self(GEMINI_CLI_ACP_PLANE_ID.to_owned())
+    }
+
     pub fn is_native_skarn(&self) -> bool {
         self.0 == NATIVE_SKARN_PLANE_ID
     }
@@ -120,6 +140,11 @@ impl fmt::Display for PlaneId {
 pub enum PlaneKind {
     #[default]
     NativeSkarn,
+    ClaudeAgentCli,
+    CodexAppServer,
+    AntigravityAcp,
+    GeminiCliAcp,
+    CustomAcp,
     #[serde(other)]
     Unknown,
 }
@@ -1131,6 +1156,10 @@ pub enum FrontendCommand {
         session_id: SessionId,
         #[serde(default)]
         branch_name: Option<String>,
+    },
+    SetSessionPlane {
+        session_id: SessionId,
+        plane_id: PlaneId,
     },
     ToggleSessionTask {
         session_id: SessionId,
@@ -6562,7 +6591,7 @@ mod tests {
             "project_path": "E:/repo"
         }"#;
         let live: AgentSessionLiveDto = serde_json::from_str(legacy_live_json).unwrap();
-        assert_eq!(live.workspace_isolation, WorkspaceIsolation::Direct);
+        assert!(live.workspace_isolation == WorkspaceIsolation::Direct);
         assert_eq!(live.worktree_path, None);
         assert_eq!(live.worktree_branch, None);
         assert_eq!(live.base_repo_root, None);
@@ -6577,5 +6606,46 @@ mod tests {
             isolated.effective_workspace_root(),
             Some("C:/data/worktrees/abc/s1")
         );
+    }
+
+    #[test]
+    fn v020_pr3_plane_kinds_constants_and_set_session_plane_serde() {
+        assert_eq!(CLAUDE_AGENT_PLANE_ID, "claude_agent_cli");
+        assert_eq!(CODEX_APP_SERVER_PLANE_ID, "codex_app_server");
+        assert_eq!(ANTIGRAVITY_ACP_PLANE_ID, "antigravity_acp");
+        assert_eq!(GEMINI_CLI_ACP_PLANE_ID, "gemini_cli_acp");
+
+        assert_eq!(PlaneId::claude_agent_cli().as_str(), CLAUDE_AGENT_PLANE_ID);
+        assert_eq!(
+            PlaneId::codex_app_server().as_str(),
+            CODEX_APP_SERVER_PLANE_ID
+        );
+        assert_eq!(
+            PlaneId::antigravity_acp().as_str(),
+            ANTIGRAVITY_ACP_PLANE_ID
+        );
+        assert_eq!(PlaneId::gemini_cli_acp().as_str(), GEMINI_CLI_ACP_PLANE_ID);
+
+        for (kind, wire) in [
+            (PlaneKind::NativeSkarn, r#""native_skarn""#),
+            (PlaneKind::ClaudeAgentCli, r#""claude_agent_cli""#),
+            (PlaneKind::CodexAppServer, r#""codex_app_server""#),
+            (PlaneKind::AntigravityAcp, r#""antigravity_acp""#),
+            (PlaneKind::GeminiCliAcp, r#""gemini_cli_acp""#),
+            (PlaneKind::CustomAcp, r#""custom_acp""#),
+        ] {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, wire);
+            let decoded: PlaneKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+        }
+
+        let cmd = FrontendCommand::SetSessionPlane {
+            session_id: SessionId::new("sess-1").unwrap(),
+            plane_id: PlaneId::antigravity_acp(),
+        };
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        let decoded: FrontendCommand = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cmd);
     }
 }
