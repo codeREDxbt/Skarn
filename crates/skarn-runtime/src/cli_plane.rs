@@ -18,7 +18,7 @@ use skarn_protocol::{
     PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, ProtocolErrorDto, RequestId,
     ToolCallStartedDto, ToolResultDto, TurnId,
 };
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -63,10 +63,9 @@ impl ExternalCliSpec {
                             running `claude auth login` in your terminal (or set your own \
                             ANTHROPIC_API_KEY), then retry."
                 .to_owned(),
-            build_args: Arc::new(|prompt| {
+            build_args: Arc::new(|_| {
                 vec![
                     "-p".to_owned(),
-                    prompt.to_owned(),
                     "--output-format".to_owned(),
                     "stream-json".to_owned(),
                     "--verbose".to_owned(),
@@ -161,6 +160,7 @@ impl ExecutionPlane for ExternalCliPlane {
             .insert(request.request_id.clone(), cancel_tx);
 
         let args = (self.spec.build_args)(&request.payload.prompt);
+        let prompt = request.payload.prompt;
         let env_pairs = self.spec.fixed_env.clone();
         let auth_guidance = self.spec.auth_guidance.clone();
         let display_name = self.spec.display_name.clone();
@@ -173,6 +173,7 @@ impl ExecutionPlane for ExternalCliPlane {
             let outcome = run_claude_ndjson_turn(ClaudeTurnCtx {
                 executable,
                 args,
+                prompt,
                 cwd: workspace_root,
                 env_pairs,
                 auth_guidance,
@@ -251,6 +252,7 @@ impl ExecutionPlane for ExternalCliPlane {
 struct ClaudeTurnCtx {
     executable: PathBuf,
     args: Vec<String>,
+    prompt: String,
     cwd: PathBuf,
     env_pairs: Vec<(String, String)>,
     auth_guidance: String,
@@ -308,7 +310,7 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
         &ctx.args,
         &canonical_cwd_path(&ctx.cwd),
         &env_refs,
-        false,
+        true,
     ) {
         Ok(child) => child,
         Err(err) => {
@@ -326,7 +328,22 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
         }
     };
 
+    let Some(mut stdin) = child.take_stdin() else {
+        child.terminate_tree().await;
+        let msg = format!("{} did not expose stdin pipe.", ctx.display_name);
+        return TurnOutcome {
+            assistant_message: None,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            num_tools: 0,
+            completed: false,
+            end_message: msg.clone(),
+            model_id: None,
+            error: Some(ProtocolErrorDto::new("cli_pipe_error", msg, false)),
+        };
+    };
     let Some(stdout) = child.take_stdout() else {
+        drop(stdin);
         child.terminate_tree().await;
         let msg = format!("{} did not expose stdout pipe.", ctx.display_name);
         return TurnOutcome {
@@ -348,6 +365,19 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
             (ring, handle)
         }
     };
+
+    // Write the prompt on a dedicated task concurrently with draining stdout/stderr
+    // so prompts larger than the OS pipe buffer (>64 KiB) cannot deadlock, then
+    // shut down/drop stdin cleanly so `claude -p` sees EOF and starts streaming.
+    let prompt_bytes = ctx.prompt.into_bytes();
+    let stdin_task = tokio::spawn(async move {
+        let res = match stdin.write_all(&prompt_bytes).await {
+            Ok(()) => stdin.shutdown().await,
+            Err(err) => Err(err),
+        };
+        drop(stdin);
+        res
+    });
 
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
@@ -513,6 +543,7 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
     }
 
     if cancelled {
+        stdin_task.abort();
         child.terminate_tree().await;
         let _ = finish_stderr_drain(stderr_task, &stderr_ring).await;
         let assistant_message = if streamed_text.trim().is_empty() {
@@ -533,6 +564,13 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
     }
 
     let exit_status = child.wait().await;
+    if tokio::time::timeout(std::time::Duration::from_millis(500), stdin_task)
+        .await
+        .is_err()
+    {
+        // Timed out waiting for stdin writer after child exited; likely a stray
+        // descendant still holds the read end of the pipe.
+    }
     let stderr_text = finish_stderr_drain(stderr_task, &stderr_ring).await;
 
     if let Some(err) = result_error {
@@ -915,18 +953,20 @@ mod tests {
         assert_eq!(spec.display_name, "Claude Agent");
         assert!(!spec.display_name.contains("Claude Code"));
 
-        let args = (spec.build_args)("hello world");
+        let args = (spec.build_args)("line1\r\nline2 & %PATH% \"quoted\"");
         assert_eq!(
             args,
             vec![
                 "-p",
-                "hello world",
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
             ]
         );
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("line1") || a.contains('\n') || a.contains('\r')));
         assert!(!args.iter().any(|a| a == "--bare"));
 
         let caps = ExternalCliSpec::capabilities();

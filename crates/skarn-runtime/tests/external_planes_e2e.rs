@@ -7,7 +7,7 @@
 //! re-execs `std::env::current_exe()` in a dedicated fake-server mode selected
 //! by `SKARN_FAKE_PLANE_MODE`.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,6 +71,24 @@ fn canonical_plain_cwd() -> String {
     skarn_fs::display_path(&resolved)
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn read_all_stdin_bytes() -> Vec<u8> {
+    let mut buf = Vec::new();
+    io::stdin()
+        .lock()
+        .read_to_end(&mut buf)
+        .expect("read stdin to EOF");
+    buf
+}
+
 fn run_fake_subprocess(mode: &str) {
     // libtest writes `test <name> ... ` without a trailing newline before entering
     // the test body; emit a newline so every JSON frame starts on column 0.
@@ -81,6 +99,16 @@ fn run_fake_subprocess(mode: &str) {
     }
     match mode {
         "claude_ok" => {
+            let stdin_bytes = read_all_stdin_bytes();
+            let stdin_text = String::from_utf8_lossy(&stdin_bytes);
+            assert!(
+                !std::env::args().any(|a| a.contains('\n') || a.contains("SKARN_STDIN_MARKER")),
+                "prompt must not be passed via argv"
+            );
+            assert!(
+                stdin_text.contains("SKARN_STDIN_MARKER"),
+                "expected prompt over stdin, got: {stdin_text:?}"
+            );
             let cwd = canonical_plain_cwd();
             write_json_stdout(&json!({
                 "type": "system",
@@ -108,6 +136,46 @@ fn run_fake_subprocess(mode: &str) {
                 "result": format!("hello from fake-claude@{cwd}"),
                 "usage": { "input_tokens": 12, "output_tokens": 8 },
                 "total_cost_usd": 0.002
+            }));
+        }
+        "claude_echo_stdin" => {
+            assert!(
+                !std::env::args().any(|a| a.contains('\n')
+                    || a.contains('\r')
+                    || a.contains("SKARN_STDIN_MARKER")),
+                "prompt must not be passed via argv"
+            );
+            // Emit a frame before draining stdin to exercise concurrent read/write.
+            write_json_stdout(&json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "ready;" }
+                }
+            }));
+            let stdin_bytes = read_all_stdin_bytes();
+            let stdin_text = String::from_utf8_lossy(&stdin_bytes);
+            let summary = format!(
+                "len={};hash={:016x};nl={};meta={}",
+                stdin_bytes.len(),
+                fnv1a_64(&stdin_bytes),
+                stdin_text.contains('\n'),
+                stdin_text.contains("& | < > ^ %PATH% !VAR! \"quotes\" 'single'")
+            );
+            write_json_stdout(&json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": summary }
+                }
+            }));
+            write_json_stdout(&json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": format!("ready;{summary}"),
+                "usage": { "input_tokens": 1, "output_tokens": 1 },
+                "total_cost_usd": 0.0
             }));
         }
         "claude_is_error_on_success" => {
@@ -583,7 +651,13 @@ fn claude_agent_ndjson_streams_in_worktree_and_handles_is_error_on_success() {
     .expect("set claude plane");
 
     let mut rx = runtime.subscribe();
-    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-1", "hi");
+    send_agent_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        "req-claude-1",
+        "SKARN_STDIN_MARKER\nline2 & | < > ^ %PATH% \"quoted\"",
+    );
 
     let (text, done) = skarn_runtime::async_rt::block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -652,6 +726,146 @@ fn claude_agent_ndjson_streams_in_worktree_and_handles_is_error_on_success() {
     let err = err_done.error.expect("error expected on is_error=true");
     assert!(err.is_auth_error);
     assert!(err.message.contains("claude auth login"));
+}
+
+#[test]
+fn claude_agent_handles_large_multiline_prompt_over_stdin_without_deadlock() {
+    let (_tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut spec = ExternalCliSpec::claude_agent();
+    spec.fixed_executable = Some(exe);
+    spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_echo_stdin".into())];
+    spec.build_args = Arc::new(|_| fake_entry_args());
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-claude-large",
+    )
+    .expect("set claude plane");
+
+    // >64 KiB payload (exceeds both Windows' ~32 KiB argv cap and typical 64 KiB OS pipe buffers).
+    let header = "SKARN_STDIN_MARKER\n& | < > ^ %PATH% !VAR! \"quotes\" 'single'\r\n";
+    let mut prompt = String::with_capacity(96 * 1024 + header.len() + 64);
+    prompt.push_str(header);
+    while prompt.len() < 96 * 1024 {
+        prompt.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n");
+    }
+    prompt.push_str("END_MARKER");
+    let expected = format!(
+        "ready;len={};hash={:016x};nl=true;meta=true",
+        prompt.len(),
+        fnv1a_64(prompt.as_bytes())
+    );
+
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-large", &prompt);
+    let (text, done) = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-claude-large" =>
+                        {
+                            text.push_str(&d.text);
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-claude-large" =>
+                        {
+                            return (text, d.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed before AgentTurnDone");
+        })
+        .await
+        .expect("large stdin prompt timed out (possible deadlock)")
+    });
+    assert!(done.completed, "turn failed: {:?}", done.error);
+    assert!(done.error.is_none());
+    assert_eq!(text, expected);
+}
+
+#[cfg(windows)]
+#[test]
+fn claude_agent_windows_cmd_shim_handles_multiline_prompt_over_stdin() {
+    let (tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+    let shim_path = tmp.path().join("fake-claude.cmd");
+    let shim_body = format!(
+        "@echo off\r\n\"{}\" --exact skarn_fake_plane_subprocess_entry --nocapture --test-threads=1\r\n",
+        exe.display()
+    );
+    std::fs::write(&shim_path, shim_body).expect("write fake .cmd shim");
+    if skarn_runtime::cli_process::validate_batch_shim_path(&shim_path).is_err() {
+        return;
+    }
+
+    // Keep ExternalCliSpec::claude_agent()'s real `build_args` so the fixed flags
+    // traverse `build_windows_batch_cmdline` / `escape_windows_cmd_arg` unmodified.
+    let mut spec = ExternalCliSpec::claude_agent();
+    spec.fixed_executable = Some(shim_path);
+    spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_echo_stdin".into())];
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(ExternalCliPlane::new(spec)));
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-claude-shim",
+    )
+    .expect("set claude shim plane");
+
+    let prompt = "SKARN_STDIN_MARKER\nline two\r\n& | < > ^ %PATH% !VAR! \"quotes\" 'single'\n";
+    let expected = format!(
+        "ready;len={};hash={:016x};nl=true;meta=true",
+        prompt.len(),
+        fnv1a_64(prompt.as_bytes())
+    );
+
+    let mut rx = runtime.subscribe();
+    send_agent_cmd(&runtime, &ws_id, &session_id, "req-claude-shim", prompt);
+    let (text, done) = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    match &env.payload {
+                        FrontendEvent::ChatDelta(d)
+                            if d.request_id.as_str() == "req-claude-shim" =>
+                        {
+                            text.push_str(&d.text);
+                        }
+                        FrontendEvent::AgentTurnDone(d)
+                            if d.request_id.as_str() == "req-claude-shim" =>
+                        {
+                            return (text, d.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            panic!("channel closed before AgentTurnDone");
+        })
+        .await
+        .expect("windows cmd shim stdin prompt timed out")
+    });
+    assert!(done.completed, "shim turn failed: {:?}", done.error);
+    assert!(done.error.is_none());
+    assert_eq!(text, expected);
 }
 
 #[test]
