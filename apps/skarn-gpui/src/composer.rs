@@ -13,7 +13,6 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use gpui::{
@@ -26,8 +25,9 @@ use gpui::{
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use skarn_protocol::{
-    AgentModeDto, MentionCandidateDto, MentionEntryKindDto, ReasoningKindDto, SkillSourceDto,
-    TodoDto, TodoStatusDto,
+    AgentModeDto, MentionCandidateDto, MentionEntryKindDto, PlaneCapabilities, PlaneDescriptor,
+    PlaneKind, ReasoningKindDto, SessionId, SkillSourceDto, TodoDto, TodoStatusDto,
+    WorkspaceIsolation,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,9 +47,10 @@ use crate::theme::{
     RADIUS_SM,
 };
 use crate::toasts::ToastTone;
+use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    context_menu::reveal_in_file_explorer, icon, CalloutTone, ContextMenuEntry, ContextMenuItem,
-    StudioCallout, StudioContextMenu, StudioIcon, StudioPopover, StudioTextInput,
+    icon, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu,
+    StudioIcon, StudioPopover, StudioTextInput,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -764,79 +765,138 @@ enum ActivePopover {
     PermissionMode,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DetectedEditor {
-    label: &'static str,
-    bin: &'static str,
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum WorktreeCleanupState {
+    #[default]
+    Idle,
+    ConfirmDirty {
+        session_id: SessionId,
+    },
 }
 
-fn find_executable_on_path(stem: &str) -> Option<&'static str> {
-    let path_var = std::env::var_os("PATH")?;
-    let candidates: &[&str] = if cfg!(windows) {
-        match stem {
-            "code" => &["code.cmd", "code.exe", "code"],
-            "cursor" => &["cursor.cmd", "cursor.exe", "cursor"],
-            _ => &[],
-        }
-    } else {
-        match stem {
-            "code" => &["code"],
-            "cursor" => &["cursor"],
-            _ => &[],
-        }
-    };
-    for dir in std::env::split_paths(&path_var) {
-        for name in candidates {
-            let full = dir.join(name);
-            if full.is_file() {
-                return Some(match stem {
-                    "code" => {
-                        if cfg!(windows) {
-                            "code.cmd"
-                        } else {
-                            "code"
-                        }
-                    }
-                    "cursor" => {
-                        if cfg!(windows) {
-                            "cursor.cmd"
-                        } else {
-                            "cursor"
-                        }
-                    }
-                    _ => return None,
-                });
-            }
-        }
+fn plane_display_label(desc: &PlaneDescriptor) -> &str {
+    match desc.kind {
+        PlaneKind::NativeSkarn => "Skarn Native",
+        PlaneKind::ClaudeAgentCli => "Claude Agent",
+        PlaneKind::AntigravityAcp => "Antigravity",
+        PlaneKind::CodexAppServer => "Codex",
+        PlaneKind::GeminiCliAcp => "Gemini CLI",
+        _ => desc.display_name.as_str(),
+    }
+}
+
+fn plane_cli_hint(kind: PlaneKind) -> &'static str {
+    match kind {
+        PlaneKind::AntigravityAcp => "Not found on PATH · agy acp --login",
+        PlaneKind::ClaudeAgentCli => "Not found on PATH · claude auth login",
+        PlaneKind::CodexAppServer => "Not found on PATH · codex login",
+        PlaneKind::GeminiCliAcp => "Not found on PATH · gemini",
+        PlaneKind::NativeSkarn => "Built-in",
+        _ => "Not found on PATH · install CLI & sign in",
+    }
+}
+
+fn plane_capability_pills(caps: PlaneCapabilities) -> Vec<&'static str> {
+    let mut pills = Vec::with_capacity(3);
+    if caps.checkpoints {
+        pills.push("Checkpoints");
+    }
+    if caps.approvals {
+        pills.push("Approvals");
+    }
+    if caps.worktrees {
+        pills.push("Worktrees");
+    }
+    pills
+}
+
+fn plane_switch_block_reason(
+    desc: &PlaneDescriptor,
+    is_active: bool,
+    is_streaming: bool,
+) -> Option<&'static str> {
+    if is_active {
+        return None;
+    }
+    if !desc.available {
+        return Some(plane_cli_hint(desc.kind));
+    }
+    if is_streaming {
+        return Some("Wait for turn to finish");
     }
     None
 }
 
-fn detected_external_editors() -> &'static [DetectedEditor] {
-    static DETECTED: OnceLock<Vec<DetectedEditor>> = OnceLock::new();
-    DETECTED
-        .get_or_init(|| {
-            let mut out = Vec::new();
-            if let Some(bin) = find_executable_on_path("code") {
-                out.push(DetectedEditor {
-                    label: "Open in VS Code",
-                    bin,
-                });
-            }
-            if let Some(bin) = find_executable_on_path("cursor") {
-                out.push(DetectedEditor {
-                    label: "Open in Cursor",
-                    bin,
-                });
-            }
-            out
-        })
-        .as_slice()
+fn format_workspace_hud_pill_label(
+    plane_label: &str,
+    is_worktree: bool,
+    worktree_branch: Option<&str>,
+    project_branch: Option<&str>,
+) -> String {
+    let branch = if is_worktree {
+        worktree_branch
+    } else {
+        project_branch
+    }
+    .map(str::trim)
+    .filter(|b| !b.is_empty());
+    match branch {
+        Some(b) => format!("{plane_label} · {b}"),
+        None => plane_label.to_string(),
+    }
 }
 
-fn spawn_external_editor(bin: &str, workspace_root: &str) {
-    let clean = skarn_fs::strip_verbatim_prefix(workspace_root).into_owned();
-    let _ = skarn_core::hidden_std_command(bin).arg(clean).spawn();
+fn workspace_root_basename(root: &str) -> String {
+    let clean = skarn_fs::strip_verbatim_prefix(root);
+    let trimmed = clean.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return clean.into_owned();
+    }
+    Path::new(trimmed)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn should_show_task_peak_pill(has_todos: bool, is_streaming: bool) -> bool {
+    has_todos || is_streaming
+}
+
+fn should_animate_task_peak(
+    has_todos: bool,
+    has_in_progress: bool,
+    is_streaming: bool,
+    reduce_motion: bool,
+) -> bool {
+    is_streaming && !reduce_motion && (has_in_progress || !has_todos)
+}
+
+fn next_worktree_cleanup_state_after_result(
+    session_id: &SessionId,
+    result: &Result<(), skarn_protocol::ProtocolErrorDto>,
+) -> WorktreeCleanupState {
+    match result {
+        Err(err) if err.code == "dirty_worktree" => WorktreeCleanupState::ConfirmDirty {
+            session_id: session_id.clone(),
+        },
+        _ => WorktreeCleanupState::Idle,
+    }
+}
+
+fn format_task_peak_count_label(summary: &ActiveTodoSummary, is_streaming: bool) -> String {
+    if summary.total == 0 {
+        return if is_streaming {
+            "Running turn…".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if summary.all_completed {
+        format!("Completed · {}/{}", summary.completed, summary.total)
+    } else {
+        format!("{}/{}", summary.completed, summary.total)
+    }
 }
 
 struct ActiveTodoSummary {
@@ -1121,7 +1181,11 @@ pub struct ComposerView {
     active_popover: Option<ActivePopover>,
     model_search_input: Entity<StudioTextInput>,
     model_search_query: String,
-    workspace_launch_menu_open: bool,
+    worktree_cleanup_state: WorktreeCleanupState,
+    worktree_cleanup_error: Option<String>,
+    plane_switch_error: Option<String>,
+    popover_spring: SpringValue,
+    popover_motion_clock: FrameTickClock,
     ws_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     context_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1229,7 +1293,11 @@ impl ComposerView {
             active_popover: None,
             model_search_input,
             model_search_query: String::new(),
-            workspace_launch_menu_open: false,
+            worktree_cleanup_state: WorktreeCleanupState::Idle,
+            worktree_cleanup_error: None,
+            plane_switch_error: None,
+            popover_spring: SpringValue::new(1.0, SpringConfig::SNAPPY),
+            popover_motion_clock: FrameTickClock::new(),
             ws_pill_bounds: Rc::new(Cell::new(None)),
             tasks_pill_bounds: Rc::new(Cell::new(None)),
             context_pill_bounds: Rc::new(Cell::new(None)),
@@ -1256,6 +1324,37 @@ impl ComposerView {
             last_hud_bounds: std::rc::Rc::new(
                 std::cell::RefCell::new(ComposerHudBounds::default()),
             ),
+        }
+    }
+
+    fn set_active_popover(&mut self, next: Option<ActivePopover>, reduce_motion: bool) {
+        let prev = self.active_popover;
+        self.active_popover = next;
+        if next != Some(ActivePopover::Workspace) {
+            self.worktree_cleanup_state = WorktreeCleanupState::Idle;
+            self.worktree_cleanup_error = None;
+            self.plane_switch_error = None;
+        }
+        if next != Some(ActivePopover::PermissionMode) {
+            self.pending_trust_prompt_mode = None;
+        }
+        if next == Some(ActivePopover::Tasks) && prev != Some(ActivePopover::Tasks) {
+            self.task_popover_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        if let Some(target) = next {
+            if prev != Some(target) {
+                if reduce_motion {
+                    self.popover_spring.snap_to(1.0);
+                    self.popover_motion_clock.reset();
+                } else {
+                    self.popover_spring.snap_to(0.0);
+                    self.popover_spring.set_target(1.0, false);
+                    self.popover_motion_clock.reset();
+                }
+            }
+        } else {
+            self.popover_spring.snap_to(1.0);
+            self.popover_motion_clock.reset();
         }
     }
 
@@ -2204,14 +2303,11 @@ impl ComposerView {
 
     fn cancel_turn(&mut self, _: &CancelTurn, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_popover.is_some() {
-            self.active_popover = None;
-            self.workspace_launch_menu_open = false;
-            self.pending_trust_prompt_mode = None;
+            self.set_active_popover(None, cx.reduce_motion());
             cx.notify();
             return;
         }
-        if !self.workspace_launch_menu_open
-            && self.pending_trust_prompt_mode.is_none()
+        if self.pending_trust_prompt_mode.is_none()
             && self.bridge.read(cx).active_reply_target().is_some()
         {
             self.bridge.update(cx, |b, cx| b.clear_reply_target(cx));
@@ -3163,27 +3259,38 @@ impl ComposerView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let reduce_motion = cx.reduce_motion();
         let (
+            active_session_id,
             active_project,
-            recent,
             diff_stats,
             todos,
             is_streaming,
             inspector_open,
             inspector_tab,
+            available_planes,
+            active_plane,
+            is_worktree,
+            worktree_branch,
+            effective_root,
         ) = self.bridge.read_with(cx, |b, _| {
             let todos = b
                 .active_session()
                 .map(|s| s.todos.clone())
                 .unwrap_or_default();
             (
+                b.active_session_id.clone(),
                 b.active_project(),
-                b.recent_workspace_entries(),
                 b.git_diff_stats,
                 todos,
                 b.is_active_turn_running(),
                 b.inspector_open,
                 b.inspector_tab,
+                b.available_planes(),
+                b.active_session_plane(),
+                b.active_session_is_worktree(),
+                b.active_session_worktree_branch().map(str::to_owned),
+                b.active_effective_workspace_root().map(str::to_owned),
             )
         });
 
@@ -3191,18 +3298,27 @@ impl ComposerView {
         let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
         let ws_open = self.active_popover == Some(ActivePopover::Workspace);
         let tasks_open = self.active_popover == Some(ActivePopover::Tasks);
-        let launch_open = self.workspace_launch_menu_open;
         let tasks_inspector_open = inspector_open && inspector_tab == InspectorTab::Tasks;
         let has_todos = !todos.is_empty();
+        let show_task_peak = should_show_task_peak_pill(has_todos, is_streaming);
         let todo_summary = summarize_todos(&todos);
+        let animate_task_peak = should_animate_task_peak(
+            has_todos,
+            todo_summary.has_in_progress,
+            is_streaming,
+            reduce_motion,
+        );
+        let anim_progress = self.popover_spring.value.clamp(0.0, 1.0);
+        let anim_offset_y = (1.0 - anim_progress) * 6.0;
+        let anim_opacity = 0.25 + 0.75 * anim_progress;
 
-        let ws_pill_label = match &active_project {
-            Some(proj) => match proj.branch.as_deref().filter(|b| !b.is_empty()) {
-                Some(branch) => format!("{} · {branch}", proj.name),
-                None => proj.name.clone(),
-            },
-            None => "Scratch".to_string(),
-        };
+        let active_plane_label = plane_display_label(&active_plane);
+        let ws_pill_label = format_workspace_hud_pill_label(
+            active_plane_label,
+            is_worktree,
+            worktree_branch.as_deref(),
+            active_project.as_ref().and_then(|p| p.branch.as_deref()),
+        );
 
         let ws_pill_sink = self.ws_pill_bounds.clone();
         let ws_pill_out_check = self.ws_pill_bounds.clone();
@@ -3233,12 +3349,12 @@ impl ComposerView {
         let hud_tasks_pop_sink = self.last_hud_bounds.clone();
 
         let show_diff_pill = !is_scratch && diff_stats.is_dirty();
-        let external_editors = detected_external_editors();
 
-        // Compact pill status dot/icon for Active Task Peek Pill
+        // Compact pill status dot/icon for Active Task Peak Pill.
+        // Strictly static unless `is_streaming && !reduce_motion && (has_in_progress || !has_todos)`.
         let task_pill_indicator = if todo_summary.all_completed {
             icon(StudioIcon::Check, 10.5, t.ok).into_any_element()
-        } else if todo_summary.has_in_progress && is_streaming {
+        } else if animate_task_peak {
             let dot_id = SharedString::from("composer-task-pill-pulse");
             div()
                 .w(px(8.0))
@@ -3315,7 +3431,7 @@ impl ComposerView {
                     el
                 }
             })
-            // Left cluster: Workspace & Branch pill + Live Working-Tree Diff pill
+            // Left cluster: Workspace HUD pill (active plane + mode) + Live Working-Tree Diff pill
             .child(
                 div()
                     .flex()
@@ -3323,12 +3439,11 @@ impl ComposerView {
                     .gap(px(5.0))
                     .min_w_0()
                     .overflow_hidden()
-                    // 1. Workspace & Branch Pill
                     .child(
                         div()
                             .id("composer-workspace-badge")
                             .relative()
-                            .max_w(px(240.0))
+                            .max_w(px(280.0))
                             .min_w_0()
                             .overflow_hidden()
                             .h(px(22.0))
@@ -3343,11 +3458,11 @@ impl ComposerView {
                             .items_center()
                             .gap(px(5.0))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.workspace_launch_menu_open = false;
+                                let reduce = cx.reduce_motion();
                                 if this.active_popover == Some(ActivePopover::Workspace) {
-                                    this.active_popover = None;
+                                    this.set_active_popover(None, reduce);
                                 } else {
-                                    this.active_popover = Some(ActivePopover::Workspace);
+                                    this.set_active_popover(Some(ActivePopover::Workspace), reduce);
                                     window.focus(&this.focus_handle, cx);
                                 }
                                 cx.notify();
@@ -3367,22 +3482,34 @@ impl ComposerView {
                                 .inset_0()
                                 .size_full(),
                             )
-                            .child(icon(
-                                if is_git_repo {
-                                    StudioIcon::GitBranch
-                                } else {
-                                    StudioIcon::Folder
-                                },
-                                11.0,
-                                if is_scratch { t.ink_muted } else { t.pyrite },
-                            ))
+                            .when(is_worktree, |pill| {
+                                pill.child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(t.pyrite),
+                                )
+                            })
+                            .when(!is_worktree, |pill| {
+                                pill.child(icon(
+                                    if is_git_repo {
+                                        StudioIcon::GitBranch
+                                    } else {
+                                        StudioIcon::Folder
+                                    },
+                                    11.0,
+                                    if is_scratch { t.ink_muted } else { t.pyrite },
+                                ))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .font_family(FONT_MONO)
                                     .text_size(px(10.5))
-                                    .text_color(if is_scratch {
+                                    .text_color(if is_scratch && !is_worktree {
                                         t.ink_muted
                                     } else {
                                         t.ink_secondary
@@ -3399,7 +3526,7 @@ impl ComposerView {
                                 t.ink_muted,
                             )),
                     )
-                    // 2. Live Working-Tree Diff Pill (+A -D)
+                    // Live Working-Tree Diff Pill (+A -D)
                     .when(show_diff_pill, |left| {
                         left.child(
                             div()
@@ -3421,8 +3548,7 @@ impl ComposerView {
                                 .font_features(tabular_nums())
                                 .text_size(px(10.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_popover = None;
-                                    this.workspace_launch_menu_open = false;
+                                    this.set_active_popover(None, cx.reduce_motion());
                                     this.bridge.update(cx, |b, cx| {
                                         b.set_inspector_tab(InspectorTab::Changes, cx);
                                     });
@@ -3462,12 +3588,17 @@ impl ComposerView {
                         )
                     }),
             )
-            // 3. Right cluster: Active Task Peek Pill
-            .when(has_todos, |strip| {
-                let count_label = format!("{}/{}", todo_summary.completed, todo_summary.total);
-                let step_label = (!tasks_inspector_open)
-                    .then(|| todo_summary.active_title.clone())
-                    .flatten();
+            // Right cluster: Active Task Peak Pill (visible ONLY when session has todos or active turn)
+            .when(show_task_peak, |strip| {
+                let count_label = if tasks_inspector_open && has_todos {
+                    format!("{}/{}", todo_summary.completed, todo_summary.total)
+                } else {
+                    format_task_peak_count_label(&todo_summary, is_streaming)
+                };
+                let step_label =
+                    (!tasks_inspector_open && !todo_summary.all_completed && has_todos)
+                        .then(|| todo_summary.active_title.clone())
+                        .flatten();
                 strip.child(
                     div()
                         .id("composer-task-peek-pill")
@@ -3492,12 +3623,11 @@ impl ComposerView {
                         .items_center()
                         .gap(px(5.0))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.workspace_launch_menu_open = false;
+                            let reduce = cx.reduce_motion();
                             if this.active_popover == Some(ActivePopover::Tasks) {
-                                this.active_popover = None;
+                                this.set_active_popover(None, reduce);
                             } else {
-                                this.task_popover_scroll.set_offset(point(px(0.0), px(0.0)));
-                                this.active_popover = Some(ActivePopover::Tasks);
+                                this.set_active_popover(Some(ActivePopover::Tasks), reduce);
                                 window.focus(&this.focus_handle, cx);
                             }
                             cx.notify();
@@ -3556,36 +3686,32 @@ impl ComposerView {
                         )),
                 )
             })
-            // Workspace & Run Popover (296px, click-only, viewport-clamped)
+            // Workspace HUD Popover (Execution Plane + Workspace Isolation, 320px, viewport-clamped)
             .when(ws_open, |strip| {
-                let active_root = active_project
-                    .as_ref()
-                    .map(|p| p.root.clone())
-                    .unwrap_or_default();
-                let clean_root = skarn_fs::strip_verbatim_prefix(&active_root).into_owned();
-                let branch_label = if !is_git_repo {
-                    "No git repository".to_string()
+                let effective_basename = effective_root
+                    .as_deref()
+                    .map(workspace_root_basename)
+                    .filter(|s| !s.is_empty());
+                let isolation_mode_label = if is_worktree {
+                    let br = worktree_branch.as_deref().unwrap_or("isolated");
+                    format!("Worktree: {br}")
                 } else {
-                    active_project
-                        .as_ref()
-                        .and_then(|p| p.branch.clone())
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or_else(|| "Detached HEAD".to_string())
+                    "Direct".to_string()
                 };
-                let pct = if todo_summary.total > 0 {
-                    ((todo_summary.completed as f32) / (todo_summary.total as f32)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-
-                let ws_root_for_explorer = clean_root.clone();
-                let ws_root_for_explorer_sub = clean_root.clone();
-                let ws_root_for_copy = clean_root.clone();
+                let confirm_dirty_for_active = matches!(
+                    (&self.worktree_cleanup_state, &active_session_id),
+                    (WorktreeCleanupState::ConfirmDirty { session_id }, Some(active_sid))
+                        if session_id == active_sid
+                );
+                let plane_err = self.plane_switch_error.clone();
+                let cleanup_err = self.worktree_cleanup_error.clone();
+                let active_sid_for_cleanup = active_session_id.clone();
+                let active_sid_for_force = active_session_id.clone();
 
                 let body = div()
                     .id("composer-workspace-popover")
                     .relative()
-                    .w(px(296.0))
+                    .w(px(320.0))
                     .max_w_full()
                     .p(px(6.0))
                     .rounded(px(RADIUS_MD))
@@ -3593,6 +3719,7 @@ impl ComposerView {
                     .border_1()
                     .border_color(t.grid_major)
                     .shadow_md()
+                    .opacity(anim_opacity)
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -3608,8 +3735,7 @@ impl ComposerView {
                             }
                         }
                         if this.active_popover == Some(ActivePopover::Workspace) {
-                            this.active_popover = None;
-                            this.workspace_launch_menu_open = false;
+                            this.set_active_popover(None, cx.reduce_motion());
                             cx.notify();
                         }
                     }))
@@ -3633,454 +3759,79 @@ impl ComposerView {
                             el
                         }
                     })
-                    // Zone 1 — Workspace Header & Quick Launch
-                    .when(!is_scratch, |col| {
-                        let proj_name = active_project
-                            .as_ref()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_default();
-                        col.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(t.surface)
-                                                .border_1()
-                                                .border_color(t.grid_minor)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon(StudioIcon::Monitor, 12.5, t.pyrite)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(12.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(t.ink_bright)
-                                                        .child(proj_name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .text_color(t.ink_muted)
-                                                        .child("Local checkout"),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        // Split row: Open in File Explorer | Chevron sub-picker
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .w_full()
-                                .h(px(28.0))
-                                .rounded(px(RADIUS_SM))
-                                .bg(t.surface)
-                                .border_1()
-                                .border_color(t.grid_minor)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .id("composer-ws-open-explorer")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .px(px(8.0))
-                                        .hover(|s| s.bg(t.surface_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .text_color(t.ink_primary)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            reveal_in_file_explorer(Path::new(
-                                                &ws_root_for_explorer,
-                                            ));
-                                            this.active_popover = None;
-                                            this.workspace_launch_menu_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(icon(StudioIcon::Folder, 12.0, t.ink_secondary))
-                                        .child(div().truncate().child("Open in File Explorer")),
-                                )
-                                .child(div().w(px(1.0)).h_full().bg(t.grid_minor))
-                                .child(
-                                    div()
-                                        .id("composer-ws-launch-chevron")
-                                        .w(px(26.0))
-                                        .h_full()
-                                        .hover(|s| s.bg(t.surface_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.workspace_launch_menu_open =
-                                                !this.workspace_launch_menu_open;
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            if launch_open {
-                                                StudioIcon::ChevronUp
-                                            } else {
-                                                StudioIcon::ChevronDown
-                                            },
-                                            10.5,
-                                            t.ink_muted,
-                                        )),
-                                ),
-                        )
-                        // Expanded launcher sub-picker
-                        .when(launch_open, |sub| {
-                            sub.child(
+                    // Section 1: Execution Plane
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(4.0))
+                            .pb(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
                                 div()
-                                    .id("composer-ws-launch-subpicker")
-                                    .mt(px(2.0))
-                                    .p(px(3.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(t.faint)
-                                    .border_1()
-                                    .border_color(t.grid_minor)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .id("composer-ws-sub-explorer")
-                                            .h(px(25.0))
-                                            .px(px(7.0))
-                                            .rounded(px(RADIUS_2))
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_primary)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                reveal_in_file_explorer(Path::new(
-                                                    &ws_root_for_explorer_sub,
-                                                ));
-                                                this.active_popover = None;
-                                                this.workspace_launch_menu_open = false;
-                                                cx.notify();
-                                            }))
-                                            .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
-                                            .child("Open in File Explorer"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-ws-sub-terminal")
-                                            .h(px(25.0))
-                                            .px(px(7.0))
-                                            .rounded(px(RADIUS_2))
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_primary)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.active_popover = None;
-                                                this.workspace_launch_menu_open = false;
-                                                this.bridge.update(cx, |b, cx| {
-                                                    b.open_agents_terminal_drawer(cx);
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(icon(StudioIcon::Terminal, 11.0, t.ink_muted))
-                                            .child("Open in Integrated Terminal"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("composer-ws-sub-copy-path")
-                                            .h(px(25.0))
-                                            .px(px(7.0))
-                                            .rounded(px(RADIUS_2))
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_primary)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    ws_root_for_copy.clone(),
-                                                ));
-                                                this.active_popover = None;
-                                                this.workspace_launch_menu_open = false;
-                                                this.bridge.update(cx, |b, cx| {
-                                                    b.push_toast(
-                                                        ToastTone::Ok,
-                                                        "Workspace path copied",
-                                                        Some(ws_root_for_copy.clone()),
-                                                        None,
-                                                        cx,
-                                                    );
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(icon(StudioIcon::Copy, 11.0, t.ink_muted))
-                                            .child("Copy Workspace Path"),
-                                    )
-                                    .children(external_editors.iter().enumerate().map(
-                                        |(idx, ed)| {
-                                            let ed_bin = ed.bin;
-                                            let ed_root = clean_root.clone();
-                                            div()
-                                                .id(("composer-ws-sub-editor", idx))
-                                                .h(px(25.0))
-                                                .px(px(7.0))
-                                                .rounded(px(RADIUS_2))
-                                                .hover(|s| s.bg(t.surface_hover))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(11.0))
-                                                .text_color(t.ink_primary)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    spawn_external_editor(ed_bin, &ed_root);
-                                                    this.active_popover = None;
-                                                    this.workspace_launch_menu_open = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(icon(StudioIcon::Code, 11.0, t.ink_muted))
-                                                .child(ed.label)
-                                        },
-                                    )),
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("EXECUTION PLANE"),
                             )
-                        })
-                        // Workflows / + Add project script entry point
-                        .child(
-                            div()
-                                .id("composer-ws-workflows")
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded(px(RADIUS_SM))
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_popover = None;
-                                    this.workspace_launch_menu_open = false;
-                                    this.bridge.update(cx, |b, cx| {
-                                        b.open_agents_workflows_drawer(cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(
+                            .when(is_streaming, |hdr| {
+                                hdr.child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(11.5))
-                                        .text_color(t.ink_primary)
-                                        .child(icon(StudioIcon::Plus, 11.5, t.ink_muted))
-                                        .child("Add project script"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
                                         .text_size(px(9.5))
-                                        .text_color(t.ink_muted)
-                                        .child("Workflows"),
-                                ),
-                        )
-                    })
-                    // Scratch mode quick Open Folder action
-                    .when(is_scratch, |col| {
-                        col.child(
-                            div()
-                                .id("composer-ws-open-folder")
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(RADIUS_SM))
-                                .hover(|s| s.bg(t.surface_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_popover = None;
-                                    this.workspace_launch_menu_open = false;
-                                    this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(12.0))
-                                        .text_color(t.ink_bright)
-                                        .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
-                                        .child("Open Folder…"),
+                                        .text_color(t.warn)
+                                        .child("Wait for turn to finish"),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(9.5))
-                                        .text_color(t.ink_muted)
-                                        .child("Ctrl+Shift+O"),
-                                ),
-                        )
-                    })
-                    // Zone 2 — Git & Live Diff
-                    .when(!is_scratch, |col| {
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
-                            .child(
+                            }),
+                    )
+                    .children(
+                        available_planes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, plane)| {
+                                let is_active = plane.id == active_plane.id;
+                                let block_reason =
+                                    plane_switch_block_reason(&plane, is_active, is_streaming);
+                                let is_disabled = !is_active && block_reason.is_some();
+                                let cap_pills = plane_capability_pills(plane.capabilities);
+                                let plane_label = plane_display_label(&plane).to_string();
+                                let target_id = plane.id.clone();
+
                                 div()
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(icon(
-                                        StudioIcon::GitBranch,
-                                        11.5,
-                                        if is_git_repo {
-                                            t.ink_secondary
-                                        } else {
-                                            t.ink_disabled
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(11.0))
-                                            .text_color(if is_git_repo {
-                                                t.ink_primary
-                                            } else {
-                                                t.ink_muted
-                                            })
-                                            .child(branch_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("composer-ws-changes-row")
-                                    .debug_selector(|| "composer-ws-changes-row".into())
-                                    .h(px(26.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_popover = None;
-                                        this.workspace_launch_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.set_inspector_tab(InspectorTab::Changes, cx);
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.5))
-                                            .text_color(t.ink_primary)
-                                            .child(icon(StudioIcon::Diff, 11.5, t.ink_secondary))
-                                            .child("Changes"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .font_family(FONT_MONO)
-                                            .font_features(tabular_nums())
-                                            .text_size(px(10.0))
-                                            .when(diff_stats.files > 0, |r| {
-                                                r.child(
-                                                    div()
-                                                        .text_color(t.ink_muted)
-                                                        .child(format!("{}f", diff_stats.files)),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_color(if diff_stats.additions > 0 {
-                                                        t.ok
-                                                    } else {
-                                                        t.ink_disabled
-                                                    })
-                                                    .child(format!("+{}", diff_stats.additions)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(if diff_stats.deletions > 0 {
-                                                        t.err
-                                                    } else {
-                                                        t.ink_disabled
-                                                    })
-                                                    .child(format!("-{}", diff_stats.deletions)),
-                                            ),
-                                    ),
-                            )
-                    })
-                    // Zone 3 — Compact Tasks Summary (shown only when todos.len() > 0)
-                    .when(has_todos, |col| {
-                        let summary_step = todo_summary
-                            .active_title
-                            .clone()
-                            .unwrap_or_else(|| "Tasks".to_string());
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
-                            .child(
-                                div()
-                                    .id("composer-ws-tasks-summary")
+                                    .id(("composer-plane-row", idx))
                                     .px(px(8.0))
                                     .py(px(6.0))
                                     .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
+                                    .bg(if is_active {
+                                        t.surface_active
+                                    } else {
+                                        t.elevated
+                                    })
+                                    .when(!is_disabled && !is_active, |row| {
+                                        row.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                                    })
+                                    .when(is_disabled, |row| row.opacity(0.62))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_launch_menu_open = false;
-                                        this.task_popover_scroll
-                                            .set_offset(point(px(0.0), px(0.0)));
-                                        this.active_popover = Some(ActivePopover::Tasks);
+                                    .gap(px(3.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_active || is_disabled {
+                                            return;
+                                        }
+                                        let res = this.bridge.update(cx, |b, cx| {
+                                            b.set_session_plane_with_cx(target_id.clone(), cx)
+                                        });
+                                        match res {
+                                            Ok(()) => {
+                                                this.plane_switch_error = None;
+                                                this.set_active_popover(None, cx.reduce_motion());
+                                            }
+                                            Err(err) => {
+                                                this.plane_switch_error = Some(err.message);
+                                            }
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
@@ -4091,211 +3842,503 @@ impl ComposerView {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.ink_muted)
-                                                    .child("TASKS"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .w(px(12.0))
+                                                            .h(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(if is_active {
+                                                                icon(
+                                                                    StudioIcon::Check,
+                                                                    11.0,
+                                                                    t.pyrite,
+                                                                )
+                                                                .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .w(px(5.0))
+                                                                    .h(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(if plane.available {
+                                                                        t.ink_muted.alpha(0.6)
+                                                                    } else {
+                                                                        t.ink_disabled
+                                                                    })
+                                                                    .into_any_element()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(if is_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if is_active {
+                                                                t.ink_bright
+                                                            } else if plane.available {
+                                                                t.ink_primary
+                                                            } else {
+                                                                t.ink_muted
+                                                            })
+                                                            .child(plane_label),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .font_features(tabular_nums())
-                                                    .text_size(px(10.0))
-                                                    .text_color(if todo_summary.all_completed {
-                                                        t.ok
-                                                    } else {
-                                                        t.ink_secondary
-                                                    })
-                                                    .child(format!(
-                                                        "{}/{}",
-                                                        todo_summary.completed, todo_summary.total
-                                                    )),
-                                            ),
+                                            .when(!cap_pills.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .flex_shrink_0()
+                                                        .children(cap_pills.into_iter().map(
+                                                            |cap| {
+                                                                div()
+                                                                    .px(px(4.5))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(RADIUS_2))
+                                                                    .bg(t.surface)
+                                                                    .border_1()
+                                                                    .border_color(t.grid_minor)
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(t.ink_muted)
+                                                                    .child(cap)
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(3.0))
-                                            .rounded_full()
-                                            .bg(t.surface)
-                                            .overflow_hidden()
-                                            .child(
-                                                div().h_full().w(relative(pct)).rounded_full().bg(
-                                                    if todo_summary.all_completed {
-                                                        t.ok
-                                                    } else {
-                                                        t.pyrite
-                                                    },
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_primary)
-                                            .child(summary_step),
-                                    ),
-                            )
+                                    .when_some(block_reason, |row, reason| {
+                                        row.child(
+                                            div()
+                                                .pl(px(18.0))
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(if !plane.available {
+                                                    t.ink_muted
+                                                } else {
+                                                    t.warn
+                                                })
+                                                .child(reason),
+                                        )
+                                    })
+                            }),
+                    )
+                    .when_some(plane_err, |col, msg| {
+                        col.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .text_size(px(10.0))
+                                .text_color(t.err)
+                                .child(msg),
+                        )
                     })
-                    // Compact secondary actions (Open Folder / Worktree / Close Project / Recent)
-                    .when(!is_scratch, |col| {
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
+                    // 1px architectural hairline between Execution Plane & Workspace Isolation
+                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    // Section 2: Workspace Isolation
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(2.0))
+                            .pb(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("composer-ws-open-folder")
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("WORKSPACE ISOLATION"),
+                            )
+                            .when_some(effective_basename, |hdr, base| {
+                                hdr.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(t.ink_secondary)
+                                        .child(base),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if is_worktree { t.pyrite } else { t.ink_muted }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(if is_worktree {
+                                        t.ink_bright
+                                    } else {
+                                        t.ink_primary
+                                    })
+                                    .child(isolation_mode_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("composer-ws-new-worktree")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(RADIUS_SM))
+                            .when(is_git_repo, |row| {
+                                row.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                            })
+                            .when(!is_git_repo, |row| row.opacity(0.6))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !is_git_repo {
+                                    return;
+                                }
+                                this.set_active_popover(None, cx.reduce_motion());
+                                this.bridge.update(cx, |b, cx| {
+                                    b.create_session_with_isolation(
+                                        WorkspaceIsolation::Worktree,
+                                        None,
+                                        cx,
+                                    );
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap(px(6.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_popover = None;
-                                        this.workspace_launch_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.ink_secondary)
-                                            .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
-                                            .child("Switch Folder…"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(9.0))
-                                            .text_color(t.ink_disabled)
-                                            .child("Ctrl+Shift+O"),
-                                    ),
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(if is_git_repo {
+                                        t.ink_primary
+                                    } else {
+                                        t.ink_muted
+                                    })
+                                    .child(icon(
+                                        StudioIcon::GitBranch,
+                                        11.5,
+                                        if is_git_repo {
+                                            t.pyrite
+                                        } else {
+                                            t.ink_disabled
+                                        },
+                                    ))
+                                    .child(div().truncate().child("New Worktree Session")),
                             )
-                            .when(is_git_repo, |col| {
-                                col.child(
+                            .when(!is_git_repo, |row| {
+                                row.child(
                                     div()
-                                        .id("composer-ws-new-worktree")
-                                        .h(px(24.0))
-                                        .px(px(8.0))
-                                        .rounded(px(RADIUS_SM))
-                                        .hover(|s| s.bg(t.surface_hover))
-                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.0))
+                                        .text_color(t.ink_muted)
+                                        .child("Not a Git repo"),
+                                )
+                            }),
+                    )
+                    // Active worktree cleanup action with inline two-step dirty confirmation
+                    .when(is_worktree && !confirm_dirty_for_active, |col| {
+                        let sid = active_sid_for_cleanup.clone();
+                        col.child(
+                            div()
+                                .id("composer-ws-cleanup-worktree")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.0))
+                                .text_color(t.ink_secondary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(sid) = sid.clone() else {
+                                        return;
+                                    };
+                                    let res = this.bridge.update(cx, |b, cx| {
+                                        b.cleanup_session_worktree(sid.clone(), false, cx)
+                                    });
+                                    this.worktree_cleanup_state =
+                                        next_worktree_cleanup_state_after_result(&sid, &res);
+                                    this.worktree_cleanup_error = match res {
+                                        Err(err) if err.code != "dirty_worktree" => {
+                                            Some(err.message)
+                                        }
+                                        _ => None,
+                                    };
+                                    cx.notify();
+                                }))
+                                .child(icon(StudioIcon::Trash, 11.0, t.ink_muted))
+                                .child("Clean up worktree"),
+                        )
+                    })
+                    .when(is_worktree && confirm_dirty_for_active, |col| {
+                        let sid_force = active_sid_for_force.clone();
+                        col.child(
+                            div()
+                                .id("composer-ws-cleanup-dirty-confirm")
+                                .mx(px(4.0))
+                                .my(px(2.0))
+                                .p(px(7.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(t.warn_well)
+                                .border_1()
+                                .border_color(t.warn.alpha(0.45))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(10.5))
+                                        .text_color(t.warn)
+                                        .child(icon(StudioIcon::Warning, 11.0, t.warn))
+                                        .child("Uncommitted changes — Force remove?"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id("composer-ws-cleanup-cancel")
+                                                .h(px(22.0))
+                                                .px(px(8.0))
+                                                .rounded(px(RADIUS_2))
+                                                .bg(t.surface)
+                                                .border_1()
+                                                .border_color(t.grid_minor)
+                                                .hover(|s| s.bg(t.surface_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .text_color(t.ink_secondary)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.worktree_cleanup_state =
+                                                        WorktreeCleanupState::Idle;
+                                                    this.worktree_cleanup_error = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("composer-ws-cleanup-force")
+                                                .h(px(22.0))
+                                                .px(px(8.0))
+                                                .rounded(px(RADIUS_2))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err.alpha(0.55))
+                                                .hover(|s| s.bg(t.tint_err))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.err)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let Some(sid) = sid_force.clone() else {
+                                                        return;
+                                                    };
+                                                    let res = this.bridge.update(cx, |b, cx| {
+                                                        b.cleanup_session_worktree(sid, true, cx)
+                                                    });
+                                                    this.worktree_cleanup_state =
+                                                        WorktreeCleanupState::Idle;
+                                                    this.worktree_cleanup_error =
+                                                        res.err().map(|e| e.message);
+                                                    cx.notify();
+                                                }))
+                                                .child("Force remove"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(cleanup_err, |col, msg| {
+                        col.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .text_size(px(10.0))
+                                .text_color(t.err)
+                                .child(msg),
+                        )
+                    })
+                    // Subtle live workspace quick-actions footer (Changes + Open/Switch Folder)
+                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    .when(!is_scratch, |col| {
+                        col.child(
+                            div()
+                                .id("composer-ws-changes-row")
+                                .debug_selector(|| "composer-ws-changes-row".into())
+                                .h(px(25.0))
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_active_popover(None, cx.reduce_motion());
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.set_inspector_tab(InspectorTab::Changes, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
                                         .text_size(px(11.0))
-                                        .text_color(t.ink_secondary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.active_popover = None;
-                                            this.workspace_launch_menu_open = false;
-                                            this.bridge
-                                                .update(cx, |b, cx| b.new_session_in_worktree(cx));
-                                            cx.notify();
-                                        }))
-                                        .child(icon(StudioIcon::GitBranch, 11.0, t.ink_muted))
-                                        .child("New Session in Worktree"),
+                                        .text_color(t.ink_primary)
+                                        .child(icon(StudioIcon::Diff, 11.0, t.ink_secondary))
+                                        .child("Changes"),
                                 )
-                            })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .font_family(FONT_MONO)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(10.0))
+                                        .when(diff_stats.files > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.ink_muted)
+                                                    .child(format!("{}f", diff_stats.files)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_color(if diff_stats.additions > 0 {
+                                                    t.ok
+                                                } else {
+                                                    t.ink_disabled
+                                                })
+                                                .child(format!("+{}", diff_stats.additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(if diff_stats.deletions > 0 {
+                                                    t.err
+                                                } else {
+                                                    t.ink_disabled
+                                                })
+                                                .child(format!("-{}", diff_stats.deletions)),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("composer-ws-open-folder")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(t.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_active_popover(None, cx.reduce_motion());
+                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .id("composer-ws-close-project")
-                                    .h(px(24.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
                                     .text_size(px(11.0))
-                                    .text_color(t.ink_muted)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_popover = None;
-                                        this.workspace_launch_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
-                                        cx.notify();
-                                    }))
-                                    .child(icon(StudioIcon::Close, 10.5, t.ink_muted))
-                                    .child("Close Project"),
+                                    .text_color(t.ink_secondary)
+                                    .child(icon(StudioIcon::Folder, 11.0, t.ink_muted))
+                                    .child(if is_scratch {
+                                        "Open Folder…"
+                                    } else {
+                                        "Switch Folder…"
+                                    }),
                             )
-                    })
-                    .when(!recent.is_empty(), |col| {
-                        col.child(div().h(px(1.0)).mx(px(4.0)).my(px(3.0)).bg(t.grid_minor))
                             .child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(1.0))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("RECENT PROJECTS"),
-                            )
-                            .children(recent.into_iter().take(4).enumerate().map(|(i, proj)| {
-                                let target_path = proj.path.clone();
-                                div()
-                                    .id(("composer-ws-recent", i))
-                                    .h(px(25.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(if proj.is_active {
-                                        t.surface_active
-                                    } else {
-                                        t.elevated
-                                    })
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_popover = None;
-                                        this.workspace_launch_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.open_folder_at(target_path.clone(), cx);
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(if proj.is_active {
-                                                t.ink_bright
-                                            } else {
-                                                t.ink_primary
-                                            })
-                                            .child(proj.name),
-                                    )
-                                    .when(proj.is_active, |row| {
-                                        row.child(icon(StudioIcon::Check, 10.5, t.pyrite))
-                                    })
-                            }))
-                    });
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.0))
+                                    .text_color(t.ink_disabled)
+                                    .child("Ctrl+Shift+O"),
+                            ),
+                    );
 
                 strip.child(
-                    div().absolute().bottom(px(28.0)).left_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomLeft)
-                                .snap_to_window_with_margin(px(8.0))
-                                .child(body),
-                        )
-                        .priority(30),
-                    ),
+                    div()
+                        .absolute()
+                        .bottom(px(28.0 - anim_offset_y))
+                        .left_0()
+                        .child(
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::BottomLeft)
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(body),
+                            )
+                            .priority(30),
+                        ),
                 )
             })
-            // Active Task Mini-Popover (max_w 340px, max_h 320px, scrollable, viewport-clamped)
-            .when(tasks_open && has_todos, |strip| {
-                let count_label = format!("{}/{}", todo_summary.completed, todo_summary.total);
+            // Active Task Peak Popover (max_w 340px, max_h 320px, scrollable, direct Stop when running)
+            .when(tasks_open && show_task_peak, |strip| {
+                let count_label = if has_todos {
+                    format!("{}/{}", todo_summary.completed, todo_summary.total)
+                } else {
+                    "LIVE".to_string()
+                };
                 let body = div()
                     .id("composer-tasks-popover")
                     .relative()
@@ -4307,6 +4350,7 @@ impl ComposerView {
                     .border_1()
                     .border_color(t.grid_major)
                     .shadow_md()
+                    .opacity(anim_opacity)
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -4322,7 +4366,7 @@ impl ComposerView {
                             }
                         }
                         if this.active_popover == Some(ActivePopover::Tasks) {
-                            this.active_popover = None;
+                            this.set_active_popover(None, cx.reduce_motion());
                             cx.notify();
                         }
                     }))
@@ -4347,7 +4391,7 @@ impl ComposerView {
                             el
                         }
                     })
-                    // Header: TASKS · N/M + Open in Inspector button
+                    // Header: TASKS · N/M + optional Stop button + Open in Inspector button
                     .child(
                         div()
                             .relative()
@@ -4388,20 +4432,24 @@ impl ComposerView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .min_w_0()
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.ink_muted)
-                                            .child("TASKS"),
+                                            .child(if has_todos { "TASKS" } else { "ACTIVE TURN" }),
                                     )
                                     .child(
                                         div()
                                             .font_family(FONT_MONO)
                                             .font_features(tabular_nums())
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(if todo_summary.all_completed {
                                                 t.ok
+                                            } else if !has_todos && is_streaming {
+                                                t.pyrite
                                             } else {
                                                 t.ink_secondary
                                             })
@@ -4410,31 +4458,82 @@ impl ComposerView {
                             )
                             .child(
                                 div()
-                                    .id("composer-tasks-open-inspector")
-                                    .debug_selector(|| "composer-tasks-open-inspector".into())
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(t.elevated)
-                                    .border_1()
-                                    .border_color(t.grid_minor)
-                                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink_primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_popover = None;
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.set_inspector_tab(InspectorTab::Tasks, cx);
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child("Open in Inspector")
-                                    .child(icon(StudioIcon::ArrowRight, 10.0, t.ink_muted)),
+                                    .gap(px(5.0))
+                                    .flex_shrink_0()
+                                    .when(is_streaming, |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .id("composer-tasks-stop-turn")
+                                                .h(px(22.0))
+                                                .px(px(7.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err.alpha(0.45))
+                                                .hover(|s| s.bg(t.tint_err))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.err)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.stop_active_turn(cx);
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(StudioIcon::Stop, 9.5, t.err))
+                                                .child("Stop"),
+                                        )
+                                    })
+                                    .when(has_todos, |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .id("composer-tasks-open-inspector")
+                                                .debug_selector(|| {
+                                                    "composer-tasks-open-inspector".into()
+                                                })
+                                                .h(px(22.0))
+                                                .px(px(7.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(t.elevated)
+                                                .border_1()
+                                                .border_color(t.grid_minor)
+                                                .hover(|s| {
+                                                    s.bg(t.surface_hover).border_color(t.grid_major)
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.ink_primary)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_active_popover(
+                                                        None,
+                                                        cx.reduce_motion(),
+                                                    );
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.set_inspector_tab(
+                                                            InspectorTab::Tasks,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child("Open in Inspector")
+                                                .child(icon(
+                                                    StudioIcon::ArrowRight,
+                                                    10.0,
+                                                    t.ink_muted,
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
                     // Scrollable checklist reusing InspectorPaneView's exact row language
@@ -4453,6 +4552,16 @@ impl ComposerView {
                             .justify_start()
                             .items_stretch()
                             .gap(px(6.0))
+                            .when(!has_todos && is_streaming, |list| {
+                                list.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(t.ink_muted)
+                                        .child("Turn in progress — no plan steps reported yet."),
+                                )
+                            })
                             .children(todos.iter().enumerate().map(|(idx, todo)| {
                                 let row = render_todo_row("peek-task", idx, todo, is_streaming, t);
                                 if idx == 0 {
@@ -4493,15 +4602,19 @@ impl ComposerView {
                     );
 
                 strip.child(
-                    div().absolute().bottom(px(28.0)).right_0().child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomRight)
-                                .snap_to_window_with_margin(px(8.0))
-                                .child(body),
-                        )
-                        .priority(30),
-                    ),
+                    div()
+                        .absolute()
+                        .bottom(px(28.0 - anim_offset_y))
+                        .right_0()
+                        .child(
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::BottomRight)
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(body),
+                            )
+                            .priority(30),
+                        ),
                 )
             })
     }
@@ -4630,12 +4743,11 @@ impl ComposerView {
                         }
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let reduce = cx.reduce_motion();
                         if this.active_popover == Some(ActivePopover::PermissionMode) {
-                            this.active_popover = None;
-                            this.pending_trust_prompt_mode = None;
+                            this.set_active_popover(None, reduce);
                         } else {
-                            this.active_popover = Some(ActivePopover::PermissionMode);
-                            this.pending_trust_prompt_mode = None;
+                            this.set_active_popover(Some(ActivePopover::PermissionMode), reduce);
                         }
                         cx.notify();
                     }))
@@ -5192,6 +5304,7 @@ impl ComposerView {
                     .text_size(px(11.5))
                     .text_color(t.ink_primary)
                     .on_click(cx.listener(|this, _, window, cx| {
+                        let reduce = cx.reduce_motion();
                         let opening = this.active_popover != Some(ActivePopover::Model);
                         if opening {
                             this.model_search_query.clear();
@@ -5199,9 +5312,9 @@ impl ComposerView {
                                 inp.set_value("", cx);
                                 inp.focus(window, cx);
                             });
-                            this.active_popover = Some(ActivePopover::Model);
+                            this.set_active_popover(Some(ActivePopover::Model), reduce);
                         } else {
-                            this.active_popover = None;
+                            this.set_active_popover(None, reduce);
                         }
                         cx.notify();
                     }))
@@ -5482,12 +5595,13 @@ impl ComposerView {
                         .text_size(px(11.5))
                         .text_color(t.ink_secondary)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_popover =
-                                if this.active_popover == Some(ActivePopover::Reasoning) {
-                                    None
-                                } else {
-                                    Some(ActivePopover::Reasoning)
-                                };
+                            let reduce = cx.reduce_motion();
+                            let next = if this.active_popover == Some(ActivePopover::Reasoning) {
+                                None
+                            } else {
+                                Some(ActivePopover::Reasoning)
+                            };
+                            this.set_active_popover(next, reduce);
                             cx.notify();
                         }))
                         .when(cfg!(test), |el| {
@@ -5971,13 +6085,14 @@ impl ComposerView {
                     .items_center()
                     .gap(px(5.0))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_popover = if this.active_popover == Some(ActivePopover::Context)
-                        {
+                        let reduce = cx.reduce_motion();
+                        let next = if this.active_popover == Some(ActivePopover::Context) {
                             None
                         } else {
                             window.focus(&this.focus_handle, cx);
                             Some(ActivePopover::Context)
                         };
+                        this.set_active_popover(next, reduce);
                         cx.notify();
                     }))
                     .child(
@@ -6364,8 +6479,9 @@ impl Render for ComposerView {
             window.focus(&self.focus_handle, cx);
         }
         let t = self.theme(cx);
+        let reduce_motion = cx.reduce_motion();
         let is_focused = self.focus_handle.is_focused(window);
-        let (is_running, has_text, vision_supported, work_mode, steering_notes) =
+        let (is_running, has_text, vision_supported, work_mode, steering_notes, telemetry) =
             self.bridge.read_with(cx, |b, _| {
                 (
                     b.is_active_turn_running(),
@@ -6373,8 +6489,28 @@ impl Render for ComposerView {
                     b.active_model_supports_vision(),
                     b.work_mode,
                     b.active_steering_notes().to_vec(),
+                    b.frame_telemetry.clone(),
                 )
             });
+        // Drive critically damped SNAPPY popover spring strictly while unsettled (0 idle draws at rest).
+        let popover_anim_active = if reduce_motion || self.active_popover.is_none() {
+            self.popover_spring.snap_to(1.0);
+            self.popover_motion_clock.reset();
+            false
+        } else {
+            let dt = self.popover_motion_clock.tick(cx.background_executor());
+            if dt > 0.0 {
+                self.popover_spring.step_dt(dt)
+            } else {
+                !self.popover_spring.is_settled()
+            }
+        };
+        telemetry.set_composer_active(usize::from(popover_anim_active));
+        if popover_anim_active {
+            window.request_animation_frame();
+        } else {
+            self.popover_motion_clock.reset();
+        }
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let recovery_bar = self.render_recovery_bar(t, cx);
         let reply_pill = self.render_reply_pill(t, cx);
@@ -8859,6 +8995,228 @@ mod tests {
         assert_eq!(
             dispatched[0],
             "> Replying to previous response:\n> First line with café\n>\n> Second line explaining `composer.rs` — 🌍\n\nCan you expand on line two?"
+        );
+    }
+
+    #[test]
+    fn plane_picker_rules_preserve_claude_agent_label_and_block_unavailable_or_busy() {
+        let native = PlaneDescriptor::native_skarn();
+        assert_eq!(plane_display_label(&native), "Skarn Native");
+        assert_eq!(
+            plane_capability_pills(native.capabilities),
+            vec!["Checkpoints", "Approvals", "Worktrees"]
+        );
+        assert_eq!(plane_switch_block_reason(&native, true, false), None);
+        assert_eq!(plane_switch_block_reason(&native, true, true), None);
+
+        let claude = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::claude_agent_cli(),
+            kind: PlaneKind::ClaudeAgentCli,
+            display_name: "Claude Agent".to_string(),
+            capabilities: PlaneCapabilities {
+                streaming: true,
+                checkpoints: false,
+                approvals: false,
+                vision: false,
+                worktrees: true,
+            },
+            available: true,
+        };
+        assert_eq!(plane_display_label(&claude), "Claude Agent");
+        assert_eq!(
+            plane_capability_pills(claude.capabilities),
+            vec!["Worktrees"]
+        );
+        assert_eq!(plane_switch_block_reason(&claude, false, false), None);
+        assert_eq!(
+            plane_switch_block_reason(&claude, false, true),
+            Some("Wait for turn to finish")
+        );
+
+        let claude_missing = PlaneDescriptor {
+            available: false,
+            ..claude
+        };
+        let missing_hint = plane_switch_block_reason(&claude_missing, false, false)
+            .expect("unavailable plane must be blocked");
+        assert!(missing_hint.contains("Not found on PATH"));
+        assert!(missing_hint.contains("claude auth login"));
+
+        let codex_missing = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::codex_app_server(),
+            kind: PlaneKind::CodexAppServer,
+            display_name: "Codex".to_string(),
+            capabilities: PlaneCapabilities {
+                streaming: true,
+                checkpoints: false,
+                approvals: true,
+                vision: false,
+                worktrees: true,
+            },
+            available: false,
+        };
+        assert_eq!(
+            plane_switch_block_reason(&codex_missing, false, false),
+            Some("Not found on PATH · codex login")
+        );
+
+        let agy_missing = PlaneDescriptor {
+            id: skarn_protocol::PlaneId::antigravity_acp(),
+            kind: PlaneKind::AntigravityAcp,
+            display_name: "Antigravity".to_string(),
+            capabilities: PlaneCapabilities {
+                streaming: true,
+                checkpoints: false,
+                approvals: true,
+                vision: false,
+                worktrees: true,
+            },
+            available: false,
+        };
+        assert_eq!(
+            plane_switch_block_reason(&agy_missing, false, false),
+            Some("Not found on PATH · agy acp --login")
+        );
+
+        assert_eq!(
+            format_workspace_hud_pill_label("Claude Agent", true, Some("skarn/a1b2"), Some("main")),
+            "Claude Agent · skarn/a1b2"
+        );
+        assert_eq!(
+            format_workspace_hud_pill_label("Skarn Native", false, None, None),
+            "Skarn Native"
+        );
+    }
+
+    #[test]
+    fn worktree_cleanup_transitions_to_inline_confirm_on_dirty_worktree_and_clears_otherwise() {
+        let sid = SessionId::new("sess_wt_confirm").expect("sid");
+        let dirty_err = Err(skarn_protocol::ProtocolErrorDto::new(
+            "dirty_worktree",
+            "Worktree has uncommitted changes.",
+            false,
+        ));
+        assert_eq!(
+            next_worktree_cleanup_state_after_result(&sid, &dirty_err),
+            WorktreeCleanupState::ConfirmDirty {
+                session_id: sid.clone()
+            }
+        );
+
+        let other_err = Err(skarn_protocol::ProtocolErrorDto::new(
+            "git_failed",
+            "Failed to remove worktree.",
+            false,
+        ));
+        assert_eq!(
+            next_worktree_cleanup_state_after_result(&sid, &other_err),
+            WorktreeCleanupState::Idle
+        );
+
+        let ok: Result<(), skarn_protocol::ProtocolErrorDto> = Ok(());
+        assert_eq!(
+            next_worktree_cleanup_state_after_result(&sid, &ok),
+            WorktreeCleanupState::Idle
+        );
+    }
+
+    #[test]
+    fn task_peak_visibility_and_animation_invariants_guarantee_zero_idle() {
+        assert!(!should_show_task_peak_pill(false, false));
+        assert!(should_show_task_peak_pill(false, true));
+        assert!(should_show_task_peak_pill(true, false));
+        assert!(should_show_task_peak_pill(true, true));
+
+        // Animation strictly false whenever settled or reduced motion is enabled.
+        assert!(!should_animate_task_peak(false, false, false, false));
+        assert!(!should_animate_task_peak(true, true, false, false));
+        assert!(!should_animate_task_peak(true, false, false, false));
+        assert!(!should_animate_task_peak(true, true, true, true));
+        assert!(should_animate_task_peak(false, false, true, false));
+        assert!(should_animate_task_peak(true, true, true, false));
+        assert!(!should_animate_task_peak(true, false, true, false));
+
+        let completed = summarize_todos(&[
+            make_hud_test_todo("1", "Wire HUD", TodoStatusDto::Completed),
+            make_hud_test_todo("2", "Verify gates", TodoStatusDto::Completed),
+        ]);
+        assert_eq!(
+            format_task_peak_count_label(&completed, false),
+            "Completed · 2/2"
+        );
+    }
+
+    #[gpui::test]
+    async fn popovers_are_mutually_exclusive_dismiss_on_esc_and_settle_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let todos = vec![
+            make_hud_test_todo("1", "Audit seams", TodoStatusDto::Completed),
+            make_hud_test_todo("2", "Wire popovers", TodoStatusDto::InProgress),
+        ];
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, todos).await;
+
+        // Open Workspace HUD -> switch to Tasks -> switch to PermissionMode -> Model -> Reasoning -> Context.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::Workspace));
+
+                // Seed dirty confirmation state, then confirm switching popovers clears it.
+                let sid = SessionId::new("sess_dirty").expect("sid");
+                v.worktree_cleanup_state = WorktreeCleanupState::ConfirmDirty { session_id: sid };
+
+                v.set_active_popover(Some(ActivePopover::Tasks), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::Tasks));
+                assert_eq!(v.worktree_cleanup_state, WorktreeCleanupState::Idle);
+
+                v.set_active_popover(Some(ActivePopover::PermissionMode), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::PermissionMode));
+
+                v.set_active_popover(Some(ActivePopover::Model), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::Model));
+
+                v.set_active_popover(Some(ActivePopover::Reasoning), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::Reasoning));
+
+                v.set_active_popover(Some(ActivePopover::Context), true);
+                assert_eq!(v.active_popover, Some(ActivePopover::Context));
+
+                // Escape dismisses cleanly.
+                v.cancel_turn(&CancelTurn, window, cx);
+                assert_eq!(v.active_popover, None);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Verify strict 0 idle GPU animations once settled.
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "composer must report 0 active animations when popovers are closed and idle"
+        );
+    }
+
+    #[gpui::test]
+    async fn task_peak_pill_is_absent_when_idle_with_no_tasks(cx: &mut gpui::TestAppContext) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+
+        let (_window, vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        assert!(
+            root.read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_pill)
+                .is_none(),
+            "Active Task Peak pill must be absent when idle with no tasks"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
         );
     }
 }
