@@ -75,6 +75,24 @@ pub const RADIUS_MD: f32 = 10.0;
 pub const RADIUS_LG: f32 = 14.0;
 pub const RADIUS_PILL: f32 = 999.0;
 
+/// Compute a concentric inner corner radius (`outer - pad`), snapped cleanly
+/// to Skarn's radius tiers with a floor of `RADIUS_1`.
+#[inline]
+pub const fn concentric_radius(outer: f32, pad: f32) -> f32 {
+    let raw = outer - pad;
+    if raw >= 12.0 {
+        RADIUS_LG
+    } else if raw >= 8.0 {
+        RADIUS_MD
+    } else if raw >= 5.0 {
+        RADIUS_SM
+    } else if raw >= 3.0 {
+        RADIUS_2
+    } else {
+        RADIUS_1
+    }
+}
+
 /// Chrome geometry constants (`tokens.css` §8 + Studio v3 Standalone Agents rail).
 pub const TITLEBAR_HEIGHT_PX: f32 = 40.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 260.0;
@@ -870,5 +888,17 @@ mod tests {
             crate::ui::motion::FrameTelemetry::new().active_animations(),
             0
         );
+    }
+
+    #[test]
+    fn concentric_radius_snaps_to_skarn_tiers() {
+        assert_eq!(concentric_radius(RADIUS_LG, SPACE_1), RADIUS_MD);
+        assert_eq!(concentric_radius(RADIUS_LG, SPACE_2), RADIUS_SM);
+        assert_eq!(concentric_radius(RADIUS_MD, SPACE_1), RADIUS_SM);
+        assert_eq!(concentric_radius(RADIUS_SM, SPACE_1), RADIUS_1);
+        assert_eq!(concentric_radius(RADIUS_SM, SPACE_HALF), RADIUS_2);
+        // Floors safely at RADIUS_1 when padding meets or exceeds outer radius.
+        assert_eq!(concentric_radius(RADIUS_2, SPACE_1), RADIUS_1);
+        assert_eq!(concentric_radius(RADIUS_1, SPACE_2), RADIUS_1);
     }
 }

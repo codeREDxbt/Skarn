@@ -12,10 +12,13 @@ use std::rc::Rc;
 
 use gpui::{
     actions, anchored, deferred, div, point, prelude::*, px, size, App, Context, FocusHandle,
-    Focusable, KeyBinding, MouseButton, Pixels, Point, Render, SharedString, Size, Window,
+    Focusable, KeyBinding, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Size,
+    Window,
 };
 
-use crate::theme::{StudioTheme, RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3, SPACE_HALF, TYPE_UI};
+use crate::theme::{
+    concentric_radius, StudioTheme, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_UI,
+};
 use crate::ui::icons::{icon, StudioIcon, ICON_SM};
 use crate::ui::primitives::{StudioEyebrow, StudioKeycap};
 
@@ -109,11 +112,25 @@ pub fn open_file_externally(abs_path: &std::path::Path) {
     spawn_detached_open(abs_path.as_os_str());
 }
 
+/// Validate that an external URL uses strictly the `http` or `https` scheme with a non-empty host.
+pub fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(&['/', '?', '#'][..]).next().unwrap_or("").trim();
+    !host.is_empty() && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Open an http/https URL in the user's default browser without shell interpolation.
-#[cfg_attr(windows, allow(dead_code))]
 pub fn open_url_externally(url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if !is_safe_http_url(trimmed) {
         return;
     }
     spawn_detached_open(std::ffi::OsStr::new(trimmed));
@@ -270,6 +287,7 @@ pub struct StudioContextMenu {
     position: Point<Pixels>,
     entries: Vec<ContextMenuEntry>,
     selected_index: Option<usize>,
+    scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
     return_focus: Option<FocusHandle>,
     on_dismiss: ContextMenuCallback,
@@ -298,6 +316,7 @@ impl StudioContextMenu {
             position,
             entries,
             selected_index,
+            scroll_handle: ScrollHandle::new(),
             focus_handle,
             return_focus,
             on_dismiss: Rc::new(on_dismiss),
@@ -362,11 +381,17 @@ impl StudioContextMenu {
 
     fn on_up(&mut self, _: &MenuUp, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_index = step_selected_index(&self.entries, self.selected_index, -1);
+        if let Some(idx) = self.selected_index {
+            self.scroll_handle.scroll_to_item(idx);
+        }
         cx.notify();
     }
 
     fn on_down(&mut self, _: &MenuDown, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_index = step_selected_index(&self.entries, self.selected_index, 1);
+        if let Some(idx) = self.selected_index {
+            self.scroll_handle.scroll_to_item(idx);
+        }
         cx.notify();
     }
 
@@ -437,6 +462,7 @@ impl Render for StudioContextMenu {
                         .border_1()
                         .border_color(t.grid_major)
                         .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
                         .flex()
                         .flex_col()
                         .gap(px(SPACE_HALF))
@@ -452,12 +478,18 @@ impl Render for StudioContextMenu {
                                     .into_any_element(),
                                 ContextMenuEntry::Header(label) => div()
                                     .w_full()
+                                    .min_w_0()
                                     .h(px(CONTEXT_MENU_HEADER_HEIGHT_PX))
                                     .px(px(SPACE_2))
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(StudioEyebrow::render(t, label.as_ref()).truncate())
+                                    .child(
+                                        StudioEyebrow::render(t, label.as_ref())
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
                                     .into_any_element(),
                                 ContextMenuEntry::Action(item) => {
                                     let is_selected = !item.disabled && selected == Some(idx);
@@ -495,7 +527,7 @@ impl Render for StudioContextMenu {
                                         .w_full()
                                         .h(px(CONTEXT_MENU_ROW_HEIGHT_PX))
                                         .px(px(SPACE_2))
-                                        .rounded(px(RADIUS_SM))
+                                        .rounded(px(concentric_radius(RADIUS_MD, SPACE_1)))
                                         .bg(row_bg)
                                         .flex()
                                         .items_center()
@@ -517,6 +549,13 @@ impl Render for StudioContextMenu {
                                                     t.err
                                                 } else {
                                                     t.ink_bright
+                                                })
+                                            })
+                                            .active(move |s| {
+                                                s.bg(if danger {
+                                                    t.tint_err
+                                                } else {
+                                                    t.surface_active
                                                 })
                                             })
                                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -547,7 +586,13 @@ impl Render for StudioContextMenu {
                                                         .child(icon(ic, ICON_SM, ic_fg)),
                                                 )
                                             })
-                                            .child(div().truncate().child(item.label)),
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .child(item.label),
+                                            ),
                                     )
                                     .when_some(item.shortcut, |el, sc| {
                                         el.child(
@@ -578,6 +623,19 @@ mod tests {
             ContextMenuEntry::Separator,
             ContextMenuEntry::Action(ContextMenuItem::new("c", "Select All", |_, _| {})),
         ]
+    }
+
+    #[test]
+    fn is_safe_http_url_allows_only_http_and_https_with_host() {
+        assert!(is_safe_http_url("https://example.com"));
+        assert!(is_safe_http_url("http://localhost:3000/path?q=1"));
+        assert!(is_safe_http_url("  HTTPS://skarn.dev  "));
+        assert!(!is_safe_http_url(""));
+        assert!(!is_safe_http_url("https://"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("file:///etc/passwd"));
+        assert!(!is_safe_http_url("data:text/html,<h1>hi</h1>"));
+        assert!(!is_safe_http_url("https://example.com/a b"));
     }
 
     #[test]

@@ -290,6 +290,8 @@ impl Render for DecisionsPaneView {
 
                                 div()
                                     .id(SharedString::from(format!("grant-row-{ix}")))
+                                    .w_full()
+                                    .min_w_0()
                                     .px(px(SPACE_2))
                                     .py(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
@@ -297,18 +299,21 @@ impl Render for DecisionsPaneView {
                                     .border_1()
                                     .border_color(t.grid_minor)
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(SPACE_1))
                                                     .py(px(SPACE_HALF))
                                                     .rounded(px(RADIUS_1))
@@ -320,6 +325,7 @@ impl Render for DecisionsPaneView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(TYPE_META))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(t.ink_primary)
@@ -337,6 +343,7 @@ impl Render for DecisionsPaneView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(risk_well(g.max_risk, t))
@@ -380,7 +387,7 @@ impl Render for DecisionsPaneView {
                             .child(StudioEyebrow::render(t, "Decision & Approval History"))
                             .when(traces.is_empty(), |sec| {
                                 sec.child(
-                                    div().h(px(110.0)).child(StudioEmptyState::render(
+                                    div().min_h(px(130.0)).w_full().child(StudioEmptyState::render(
                                         t,
                                         StudioIcon::Shield,
                                         "No decision traces yet",
@@ -392,6 +399,8 @@ impl Render for DecisionsPaneView {
                             .children(traces.iter().enumerate().map(|(ix, tr)| {
                                 div()
                                     .id(SharedString::from(format!("decision-trace-{ix}")))
+                                    .w_full()
+                                    .min_w_0()
                                     .px(px(SPACE_2))
                                     .py(px(SPACE_1))
                                     .rounded(px(RADIUS_SM))
@@ -399,18 +408,21 @@ impl Render for DecisionsPaneView {
                                     .border_1()
                                     .border_color(t.grid_minor)
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(SPACE_2))
                                             .min_w_0()
                                             .flex_1()
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(SPACE_1))
                                                     .rounded(px(RADIUS_1))
                                                     .bg(risk_well(tr.risk, t))
@@ -421,6 +433,8 @@ impl Render for DecisionsPaneView {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .font_family(FONT_MONO)
                                                     .text_size(px(TYPE_META))
                                                     .text_color(t.ink_bright)

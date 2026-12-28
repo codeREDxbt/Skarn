@@ -13,9 +13,9 @@ use crate::theme::{
     SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::{
-    brand_for_provider, icon, render_brand_icon, spinner_icon, ButtonVariant, CalloutTone,
-    StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal, StudioTextInput,
-    StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM,
+    brand_for_provider, icon, render_brand_icon, spinner_icon, studio_tooltip, ButtonVariant,
+    CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal,
+    StudioTextInput, StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM,
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
@@ -129,6 +129,8 @@ pub struct SettingsModalView {
     bridge: Entity<RuntimeBridge>,
     base_url_input: Entity<StudioTextInput>,
     api_key_input: Entity<StudioTextInput>,
+    model_filter_input: Entity<StudioTextInput>,
+    model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
     content_scroll: gpui::ScrollHandle,
@@ -140,6 +142,7 @@ impl SettingsModalView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
         let (theme, current_url) =
             bridge.read_with(cx, |b, _| (b.theme(), b.api_key_status().base_url));
+        let bridge_url = bridge.clone();
         let base_url_input = cx.new(|cx| {
             StudioTextInput::new(
                 "settings-base-url-input",
@@ -149,11 +152,30 @@ impl SettingsModalView {
             )
             .with_value(current_url)
             .with_monospace(true)
+            .on_change(move |_, _, cx| {
+                bridge_url.update(cx, |b, cx| b.clear_provider_feedback(cx));
+            })
         });
+        let bridge_key = bridge.clone();
         let api_key_input = cx.new(|cx| {
             StudioTextInput::new("settings-api-key-input", "Paste API key…", theme, cx)
                 .with_masked(true)
                 .with_monospace(true)
+                .on_change(move |_, _, cx| {
+                    bridge_key.update(cx, |b, cx| b.clear_provider_feedback(cx));
+                })
+        });
+        let weak_self = cx.entity().downgrade();
+        let model_filter_input = cx.new(|cx| {
+            StudioTextInput::new("settings-model-filter-input", "Filter models…", theme, cx)
+                .with_compact(true)
+                .with_monospace(true)
+                .on_change(move |val, _, cx| {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.model_filter_query = val.to_string();
+                        cx.notify();
+                    });
+                })
         });
 
         cx.observe(&bridge, |this, bridge, cx| {
@@ -161,6 +183,8 @@ impl SettingsModalView {
             this.base_url_input
                 .update(cx, |inp, cx| inp.set_theme(t, cx));
             this.api_key_input
+                .update(cx, |inp, cx| inp.set_theme(t, cx));
+            this.model_filter_input
                 .update(cx, |inp, cx| inp.set_theme(t, cx));
             cx.notify();
         })
@@ -170,6 +194,8 @@ impl SettingsModalView {
             bridge,
             base_url_input,
             api_key_input,
+            model_filter_input,
+            model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
             content_scroll: gpui::ScrollHandle::new(),
@@ -200,6 +226,8 @@ impl SettingsModalView {
 
     fn apply_preset(&mut self, preset: &'static ProviderPreset, cx: &mut Context<Self>) {
         self.selected_preset = Some(preset.id);
+        self.bridge
+            .update(cx, |b, cx| b.clear_provider_feedback(cx));
         if !preset.base_url.is_empty() {
             let url = preset.base_url.to_string();
             self.base_url_input
@@ -585,22 +613,39 @@ impl SettingsModalView {
                                     .child("API Key (stored in OS keyring)"),
                             )
                             .child(
-                                div()
-                                    .id("settings-toggle-reveal-key")
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .text_size(px(TYPE_META))
-                                    .text_color(t.ink_muted)
-                                    .hover(|s| s.text_color(t.ink_bright))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                StudioButton::new(
+                                    "settings-toggle-reveal-key",
+                                    if self.reveal_key { "Hide" } else { "Show" },
+                                    t,
+                                    ButtonVariant::Hairline,
+                                    Some(if self.reveal_key {
+                                        StudioIcon::Lock
+                                    } else {
+                                        StudioIcon::Unlock
+                                    }),
+                                    false,
+                                )
+                                .h(px(crate::theme::CONTROL_H_XS))
+                                .px(px(SPACE_2))
+                                .text_size(px(TYPE_META))
+                                .tooltip(studio_tooltip(
+                                    t,
+                                    if self.reveal_key {
+                                        "Mask API key"
+                                    } else {
+                                        "Reveal API key"
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.reveal_key = !this.reveal_key;
                                         let masked = !this.reveal_key;
                                         this.api_key_input.update(cx, |inp, cx| {
                                             inp.set_masked(masked, cx);
                                         });
                                         cx.notify();
-                                    }))
-                                    .child(if self.reveal_key { "Hide" } else { "Show" }),
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -713,8 +758,28 @@ impl SettingsModalView {
                 ));
                 col.child(callout)
             })
-            // Default model selector (when catalog available)
+            // Default model selector (full catalog with live count & filter)
             .when(!models.is_empty(), |col| {
+                let total_models = models.len();
+                let filter_q = self.model_filter_query.trim().to_ascii_lowercase();
+                let filtered_models: Vec<_> = if filter_q.is_empty() {
+                    models
+                } else {
+                    models
+                        .into_iter()
+                        .filter(|m| {
+                            m.display_name.to_ascii_lowercase().contains(&filter_q)
+                                || m.id.to_ascii_lowercase().contains(&filter_q)
+                        })
+                        .collect()
+                };
+                let shown_models = filtered_models.len();
+                let heading = if filter_q.is_empty() {
+                    format!("DEFAULT MODEL ({total_models})")
+                } else {
+                    format!("DEFAULT MODEL ({shown_models} of {total_models})")
+                };
+                let show_filter = total_models > 8 || !filter_q.is_empty();
                 let section = div()
                     .relative()
                     .w_full()
@@ -730,10 +795,29 @@ impl SettingsModalView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(TYPE_BADGE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink_muted)
-                            .child("DEFAULT MODEL"),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_BADGE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child(heading),
+                            )
+                            .when(show_filter, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(200.0))
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .child(self.model_filter_input.clone()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -742,7 +826,16 @@ impl SettingsModalView {
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_HALF))
-                            .children(models.into_iter().take(12).map(|m| {
+                            .when(filtered_models.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .py(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .text_color(t.ink_muted)
+                                        .child("No models match this filter."),
+                                )
+                            })
+                            .children(filtered_models.into_iter().map(|m| {
                                 let is_active = active_model_id.as_deref() == Some(m.id.as_str());
                                 let model_id = m.id.clone();
                                 div()
@@ -1131,6 +1224,7 @@ impl SettingsModalView {
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
+                                                    .truncate()
                                                     .text_size(px(TYPE_UI))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.ink_bright)
@@ -1237,6 +1331,7 @@ impl SettingsModalView {
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
+                                                    .truncate()
                                                     .text_size(px(TYPE_UI))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if selected {
@@ -2075,8 +2170,9 @@ impl Render for SettingsModalView {
                             StudioIcon::Close,
                             28.0,
                             t.ink_secondary,
-                            t.surface_hover,
+                            t.err_well,
                         )
+                        .tooltip(studio_tooltip(t, "Close settings (Esc)"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.close_settings(cx));
                         })),
@@ -2544,5 +2640,59 @@ mod tests {
                 );
             }
         }
+        assert!(
+            !copy_corpus.is_empty(),
+            "copy corpus guard must stay non-empty"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_modal_clears_stale_provider_feedback_on_edit(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let bridge_sink = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(Default::default(), move |_, cx| {
+                    let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                    *bridge_sink.borrow_mut() = Some(bridge.clone());
+                    cx.new(|cx| SettingsModalView::new(bridge, cx))
+                })
+            })
+            .await
+            .expect("open settings modal window");
+
+        let bridge = bridge_cell.borrow().clone().expect("bridge");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+
+        // Preset selection clears stale feedback.
+        bridge.update(&mut vcx, |b, cx| {
+            b.provider_feedback = Some(Err("stale failure".into()));
+            cx.notify();
+        });
+        vcx.update(|_, cx| {
+            modal.update(cx, |m, cx| m.apply_preset(&PROVIDER_PRESETS[0], cx));
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.provider_feedback.is_none()));
+
+        // Direct text edits on base URL input clear stale feedback.
+        bridge.update(&mut vcx, |b, cx| {
+            b.provider_feedback = Some(Err("stale url failure".into()));
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            let input = modal.read(cx).base_url_input.clone();
+            input.update(cx, |inp, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(inp, None, "/custom", window, cx);
+            });
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.provider_feedback.is_none()));
     }
 }

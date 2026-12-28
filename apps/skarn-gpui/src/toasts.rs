@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gpui::{deferred, div, prelude::*, px, AnyElement, FontWeight, SharedString};
 
 use crate::theme::{StudioTheme, RADIUS_SM, SPACE_2, SPACE_3, SPACE_HALF, TYPE_META, TYPE_UI};
-use crate::ui::{icon, StudioButton, StudioIcon, ICON_MD};
+use crate::ui::{icon, studio_tooltip, StudioButton, StudioIcon, ICON_MD};
 
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(5);
@@ -172,8 +172,10 @@ pub fn render_toast_stack(
 
         div()
             .id(("studio-toast", id))
+            .debug_selector(move || format!("studio-toast-card-{id}"))
             .relative()
             .w(px(320.0))
+            .max_w_full()
             .rounded(px(RADIUS_SM))
             .bg(t.surface_floating)
             .border_1()
@@ -209,11 +211,14 @@ pub fn render_toast_stack(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_HALF))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(TYPE_UI))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -223,6 +228,8 @@ pub fn render_toast_stack(
                     .when_some(detail, |col, text| {
                         col.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(TYPE_META))
                                 .text_color(t.ink_secondary)
                                 .child(text),
@@ -238,6 +245,7 @@ pub fn render_toast_stack(
                     t.ink_muted,
                     t.surface_hover,
                 )
+                .tooltip(studio_tooltip(t, "Dismiss notification"))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     dismiss_cb(id, window, cx);
@@ -252,8 +260,11 @@ pub fn render_toast_stack(
                 .absolute()
                 .right(px(14.0))
                 .bottom(px(14.0))
+                .max_w_full()
+                .pl(px(14.0))
                 .flex()
                 .flex_col()
+                .items_end()
                 .gap(px(SPACE_2))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -303,5 +314,70 @@ mod tests {
         let target = q.items()[0].id;
         q.dismiss(target);
         assert_eq!(q.items().len(), MAX_VISIBLE_TOASTS - 1);
+    }
+
+    #[gpui::test]
+    async fn toast_stack_clamps_cleanly_at_260px_and_320px(cx: &mut gpui::TestAppContext) {
+        for width in [260.0_f32, 320.0_f32] {
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(360.0)),
+            };
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| cx.new(|_| ToastHarness),
+                    )
+                })
+                .await
+                .expect("open toast harness");
+
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+            let card = vcx
+                .debug_bounds("studio-toast-card-1")
+                .expect("toast card bounds");
+            assert!(
+                f32::from(card.left()) >= -0.5 && f32::from(card.right()) <= width + 0.5,
+                "toast@{width}: card overflowed viewport (card={card:?})"
+            );
+        }
+    }
+
+    struct ToastHarness;
+
+    impl gpui::Render for ToastHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let items = vec![ToastItem {
+                id: 1,
+                tone: ToastTone::Error,
+                title: "A very long notification title that should truncate safely".into(),
+                detail: Some(
+                    "Wrapped detail text verifying narrow viewport containment on Windows and Linux."
+                        .into(),
+                ),
+                remaining: DEFAULT_TOAST_DURATION,
+                hovered: false,
+                last_tick: Instant::now(),
+            }];
+            div().relative().size_full().when_some(
+                render_toast_stack(
+                    &items,
+                    StudioTheme::basalt_dark(),
+                    |_, _, _| {},
+                    |_, _, _, _| {},
+                ),
+                |el, stack| el.child(stack),
+            )
+        }
     }
 }

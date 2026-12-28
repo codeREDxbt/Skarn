@@ -506,10 +506,12 @@ impl Render for LiveBrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t: StudioTheme = self.bridge.read(cx).theme();
         let console_count = self.console_entries.lock().map(|b| b.len()).unwrap_or(0);
+        let is_live = self.active_port.is_some();
+        let has_console = console_count > 0;
         let port_label = self
             .active_port
             .map(|p| format!(":{p}"))
-            .unwrap_or_else(|| "isolated".to_string());
+            .unwrap_or_else(|| "inactive".to_string());
         let weak_slot = cx.entity().downgrade();
 
         let slot_probe = canvas(
@@ -564,16 +566,35 @@ impl Render for LiveBrowserView {
                             t,
                             StudioIcon::ArrowLeft,
                             24.0,
-                            t.ink_secondary,
-                            t.surface_hover,
+                            if is_live {
+                                t.ink_secondary
+                            } else {
+                                t.ink_disabled
+                            },
+                            if is_live {
+                                t.surface_hover
+                            } else {
+                                t.surface.alpha(0.0)
+                            },
                         )
-                        .on_click(cx.listener(|this, _, _, _| {
-                            #[cfg(all(windows, not(test)))]
-                            if let Some(h) = &this.host {
-                                h.go_back();
-                            }
-                            let _ = this;
-                        })),
+                        .tooltip(crate::ui::studio_tooltip(
+                            t,
+                            if is_live {
+                                "Back"
+                            } else {
+                                "Back (load a localhost URL first)"
+                            },
+                        ))
+                        .when(!is_live, |b| b.cursor_default())
+                        .when(is_live, |b| {
+                            b.on_click(cx.listener(|this, _, _, _| {
+                                #[cfg(all(windows, not(test)))]
+                                if let Some(h) = &this.host {
+                                    h.go_back();
+                                }
+                                let _ = this;
+                            }))
+                        }),
                     )
                     .child(
                         StudioButton::icon_only(
@@ -581,16 +602,35 @@ impl Render for LiveBrowserView {
                             t,
                             StudioIcon::ArrowRight,
                             24.0,
-                            t.ink_secondary,
-                            t.surface_hover,
+                            if is_live {
+                                t.ink_secondary
+                            } else {
+                                t.ink_disabled
+                            },
+                            if is_live {
+                                t.surface_hover
+                            } else {
+                                t.surface.alpha(0.0)
+                            },
                         )
-                        .on_click(cx.listener(|this, _, _, _| {
-                            #[cfg(all(windows, not(test)))]
-                            if let Some(h) = &this.host {
-                                h.go_forward();
-                            }
-                            let _ = this;
-                        })),
+                        .tooltip(crate::ui::studio_tooltip(
+                            t,
+                            if is_live {
+                                "Forward"
+                            } else {
+                                "Forward (load a localhost URL first)"
+                            },
+                        ))
+                        .when(!is_live, |b| b.cursor_default())
+                        .when(is_live, |b| {
+                            b.on_click(cx.listener(|this, _, _, _| {
+                                #[cfg(all(windows, not(test)))]
+                                if let Some(h) = &this.host {
+                                    h.go_forward();
+                                }
+                                let _ = this;
+                            }))
+                        }),
                     )
                     .child(
                         StudioButton::icon_only(
@@ -598,32 +638,52 @@ impl Render for LiveBrowserView {
                             t,
                             StudioIcon::Refresh,
                             24.0,
-                            t.ink_secondary,
-                            t.surface_hover,
+                            if is_live {
+                                t.ink_secondary
+                            } else {
+                                t.ink_disabled
+                            },
+                            if is_live {
+                                t.surface_hover
+                            } else {
+                                t.surface.alpha(0.0)
+                            },
                         )
-                        .on_click(cx.listener(|this, _, _, _| {
-                            #[cfg(all(windows, not(test)))]
-                            if let Some(h) = &this.host {
-                                h.reload();
-                            }
-                            let _ = this;
-                        })),
+                        .tooltip(crate::ui::studio_tooltip(
+                            t,
+                            if is_live {
+                                "Reload page"
+                            } else {
+                                "Reload (load a localhost URL first)"
+                            },
+                        ))
+                        .when(!is_live, |b| b.cursor_default())
+                        .when(is_live, |b| {
+                            b.on_click(cx.listener(|this, _, _, _| {
+                                #[cfg(all(windows, not(test)))]
+                                if let Some(h) = &this.host {
+                                    h.reload();
+                                }
+                                let _ = this;
+                            }))
+                        }),
                     )
                     // URL bar
                     .child(div().flex_1().min_w_0().child(self.url_input.clone()))
-                    // Per-port isolation pill
+                    // Per-port isolation pill (neutral until a localhost port is active)
                     .child(
                         div()
+                            .id("browser-status-pill")
                             .px(px(SPACE_1))
                             .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_1))
-                            .bg(t.ok_well)
+                            .bg(if is_live { t.ok_well } else { t.elevated })
                             .border_1()
                             .border_color(t.grid_minor)
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
                             .text_size(px(TYPE_BADGE))
-                            .text_color(t.ok)
+                            .text_color(if is_live { t.ok } else { t.ink_muted })
                             .flex_shrink_0()
                             .child(port_label),
                     )
@@ -652,6 +712,7 @@ impl Render for LiveBrowserView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .tooltip(crate::ui::studio_tooltip(t, vp.label()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_viewport(vp, cx);
                                     }))
@@ -666,7 +727,7 @@ impl Render for LiveBrowserView {
                     .child(
                         StudioButton::new(
                             "browser-send-console-btn",
-                            if console_count > 0 {
+                            if has_console {
                                 format!("Console ({console_count}) → Agent")
                             } else {
                                 "Console → Agent".to_string()
@@ -674,14 +735,16 @@ impl Render for LiveBrowserView {
                             t,
                             ButtonVariant::Hairline,
                             Some(StudioIcon::Spark),
-                            false,
+                            !is_live && !has_console,
                         )
                         .h(px(24.0))
                         .px(px(SPACE_2))
                         .text_size(px(TYPE_META))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.send_console_to_agent(cx);
-                        })),
+                        .when(is_live || has_console, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.send_console_to_agent(cx);
+                            }))
+                        }),
                     )
                     // Close Live Browser (tears down WebView2 cleanly)
                     .child(
@@ -691,8 +754,9 @@ impl Render for LiveBrowserView {
                             StudioIcon::Close,
                             24.0,
                             t.ink_secondary,
-                            t.surface_hover,
+                            t.err_well,
                         )
+                        .tooltip(crate::ui::studio_tooltip(t, "Close Live Browser (Esc)"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.teardown_host();
                             this.bridge
@@ -1013,6 +1077,21 @@ mod tests {
         assert!(validate_preview_url("https://example.com").is_err());
         assert!(validate_preview_url("file:///etc/passwd").is_err());
         assert!(validate_preview_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn live_browser_cold_state_disables_controls_and_avoids_green_isolated_pill() {
+        let prod = include_str!("live_browser.rs")
+            .split("mod tests {")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !prod.contains(r#"unwrap_or_else(|| "isolated""#),
+            "cold live_browser must not claim isolated active state before a host/port exists"
+        );
+        assert!(prod.contains("if is_live { t.ok_well } else { t.elevated }"));
+        assert!(prod.contains("if is_live { t.ok } else { t.ink_muted }"));
+        assert!(prod.contains("!is_live && !has_console"));
     }
 
     #[cfg(windows)]

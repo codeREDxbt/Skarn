@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use gpui::{
     actions, anchored, canvas, deferred, div, fill, point, prelude::*, px, relative, size, Anchor,
-    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div,
-    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    FontWeight, GlobalElementId, KeyBinding, LayoutId, LineCap, LineJoin, MouseButton,
+    Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, CursorStyle,
+    Div, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, GlobalElementId, KeyBinding, LayoutId, LineCap, LineJoin, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, PathBuilder, PathStyle, Pixels, Point,
     Render, Rgba, SharedString, Stateful, StrokeOptions, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine,
@@ -18,8 +18,8 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{
-    lh_ui, light_accent, mix_rgba, tabular_nums, StudioTheme, ThemeVariant, CONTROL_H_LG,
-    CONTROL_H_MD, CONTROL_H_SM, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_LG, RADIUS_MD,
+    concentric_radius, lh_ui, light_accent, mix_rgba, tabular_nums, StudioTheme, ThemeVariant,
+    CONTROL_H_LG, CONTROL_H_MD, CONTROL_H_SM, FONT_MONO, FONT_UI, RADIUS_2, RADIUS_LG, RADIUS_MD,
     RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SPACE_HALF, TYPE_BADGE,
     TYPE_COMPACT, TYPE_UI,
 };
@@ -118,11 +118,14 @@ impl StudioButton {
         let mut base = div()
             .id(id)
             .h(px(CONTROL_H_MD))
+            .max_w_full()
+            .min_w_0()
             .px(px(SPACE_2))
             .rounded(px(RADIUS_SM))
             .bg(if disabled { theme.surface } else { bg })
             .border_1()
             .border_color(if disabled { theme.grid_minor } else { border })
+            .overflow_hidden()
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -136,10 +139,19 @@ impl StudioButton {
             .text_color(if disabled { theme.ink_disabled } else { fg });
 
         if !disabled {
-            base = base.cursor_pointer().hover(move |s| match variant {
-                ButtonVariant::Accent | ButtonVariant::Danger => s.opacity(0.9),
-                _ => s.bg(hover_bg).border_color(theme.grid_intersect),
-            });
+            let pyrite = theme.pyrite;
+            let active_bg = theme.surface_active;
+            base = base
+                .cursor_pointer()
+                .hover(move |s| match variant {
+                    ButtonVariant::Accent | ButtonVariant::Danger => s.opacity(0.9),
+                    _ => s.bg(hover_bg).border_color(theme.grid_intersect),
+                })
+                .active(move |s| match variant {
+                    ButtonVariant::Accent | ButtonVariant::Danger => s.opacity(0.8),
+                    _ => s.bg(active_bg).border_color(theme.grid_intersect),
+                })
+                .focus_visible(move |s| s.border_color(pyrite));
         }
 
         if let Some(ic) = icon_kind {
@@ -150,7 +162,7 @@ impl StudioButton {
             ));
         }
         if !label_str.is_empty() {
-            base = base.child(label_str);
+            base = base.child(div().min_w_0().truncate().child(label_str));
         }
         base
     }
@@ -170,13 +182,13 @@ impl StudioButton {
         if label_str.is_empty() {
             base
         } else {
-            base.child(label_str)
+            base.child(div().min_w_0().truncate().child(label_str))
         }
     }
 
     pub fn icon_only(
         id: impl Into<ElementId>,
-        _theme: StudioTheme,
+        theme: StudioTheme,
         icon_kind: StudioIcon,
         size_px: f32,
         fg: gpui::Rgba,
@@ -189,19 +201,67 @@ impl StudioButton {
         } else {
             ICON_SM
         };
+        let pyrite = theme.pyrite;
+        let active_bg = theme.surface_active;
         div()
             .id(id)
             .w(px(size_px))
             .h(px(size_px))
             .rounded(px(RADIUS_SM))
+            .overflow_hidden()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .focus_visible(move |s| s.border_1().border_color(pyrite))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .child(icon(icon_kind, icon_sz, fg))
     }
+}
+
+// ---------------------------------------------------------------------------
+// StudioTooltip (shared lightweight tooltip view for icon-only controls)
+// ---------------------------------------------------------------------------
+
+pub struct StudioTooltip {
+    text: SharedString,
+    theme: StudioTheme,
+}
+
+impl StudioTooltip {
+    pub fn new(theme: StudioTheme, text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            theme,
+        }
+    }
+}
+
+impl Render for StudioTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
+            .rounded(px(RADIUS_2))
+            .bg(self.theme.surface_floating)
+            .border_1()
+            .border_color(self.theme.grid_major)
+            .font_family(FONT_UI)
+            .text_size(px(TYPE_BADGE))
+            .text_color(self.theme.ink_primary)
+            .child(self.text.clone())
+    }
+}
+
+/// Build a `.tooltip(...)` closure displaying a semantic Studio v3 tooltip label.
+pub fn studio_tooltip(
+    theme: StudioTheme,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label: SharedString = text.into();
+    move |_, cx| cx.new(|_| StudioTooltip::new(theme, label.clone())).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +292,7 @@ impl StudioKeycap {
             .flex_shrink_0()
             .px(px(SPACE_1))
             .py(px(SPACE_HALF))
-            .rounded(px(RADIUS_1))
+            .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
             .bg(theme.elevated)
             .border_1()
             .border_color(theme.grid_minor)
@@ -2305,6 +2365,10 @@ impl Render for StudioTextInput {
             .bg(t.well)
             .border_1()
             .border_color(if is_focused { t.pyrite } else { t.grid_minor })
+            .when(!is_focused, |el| {
+                el.hover(move |s| s.border_color(t.grid_major))
+            })
+            .focus_visible(move |s| s.border_color(t.pyrite))
             .flex()
             .items_center()
             .overflow_hidden()

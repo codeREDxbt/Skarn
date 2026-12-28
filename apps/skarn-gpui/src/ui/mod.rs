@@ -22,7 +22,7 @@ pub use launch_emblem::{
     elapsed_secs_since_ms, format_launch_meta, launch_title, AgentLaunchEmblem,
 };
 pub use primitives::{
-    ButtonVariant, CalloutTone, MonolithIndicator, MonolithState, StudioButton, StudioCallout,
-    StudioEmptyState, StudioEyebrow, StudioKeycap, StudioModal, StudioPopover, StudioTextInput,
-    StudioToggleRow,
+    studio_tooltip, ButtonVariant, CalloutTone, MonolithIndicator, MonolithState, StudioButton,
+    StudioCallout, StudioEmptyState, StudioEyebrow, StudioKeycap, StudioModal, StudioPopover,
+    StudioTextInput, StudioToggleRow,
 };

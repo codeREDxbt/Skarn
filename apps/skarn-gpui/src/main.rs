@@ -845,33 +845,30 @@ impl AgentsWindow {
                                         ),
                                     )
                                     .child(
-                                        div()
-                                            .id("lightbox-close-btn")
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .rounded(px(RADIUS_SM))
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        StudioButton::icon_only(
+                                            "lightbox-close-btn",
+                                            t,
+                                            StudioIcon::Close,
+                                            24.0,
+                                            t.ink_secondary,
+                                            t.err_well,
+                                        )
+                                        .tooltip(ui::studio_tooltip(t, "Close preview (Esc)"))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.bridge
                                                     .update(cx, |b, cx| b.close_lightbox(cx));
-                                            }))
-                                            .child(icon(
-                                                StudioIcon::Close,
-                                                ICON_SM,
-                                                t.ink_secondary,
-                                            )),
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
-                            .min_h(px(240.0))
-                            .max_h(px(640.0))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
                             .bg(t.well)
                             .p(px(SPACE_4))
                             .flex()
@@ -1161,9 +1158,36 @@ impl Render for AgentsWindow {
             )
             .child(self.titlebar.clone())
             .when_some(last_error, |el, err| {
-                el.child(div().w_full().px(px(SPACE_3)).py(px(SPACE_2)).child(
-                    StudioCallout::render(t, CalloutTone::Error, err, None, None),
-                ))
+                let bridge_clear = self.bridge.clone();
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .child(StudioCallout::render(
+                            t,
+                            CalloutTone::Error,
+                            err,
+                            None,
+                            Some(
+                                StudioButton::icon_only(
+                                    "agents-error-banner-dismiss",
+                                    t,
+                                    StudioIcon::Close,
+                                    22.0,
+                                    t.err,
+                                    t.tint_err,
+                                )
+                                .tooltip(ui::studio_tooltip(t, "Dismiss error"))
+                                .on_click(move |_, _, cx| {
+                                    bridge_clear.update(cx, |b, cx| b.clear_last_error(cx));
+                                })
+                                .into_any_element(),
+                            ),
+                        )),
+                )
             })
             .child(
                 div()

@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use gpui::{
     actions, div, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, PathPromptOptions, Render, SharedString, Window,
+    FontWeight, KeyBinding, PathPromptOptions, Render, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window,
 };
 use skarn_protocol::SessionId;
 
@@ -510,6 +511,7 @@ pub struct CommandPaletteModal {
     input: Entity<StudioTextInput>,
     query: String,
     selected_idx: usize,
+    scroll_handle: UniformListScrollHandle,
     cached_tree_rev: std::cell::Cell<Option<u64>>,
     cached_file_items: std::cell::RefCell<Vec<PaletteItem>>,
     focus_handle: FocusHandle,
@@ -574,6 +576,7 @@ impl CommandPaletteModal {
             input,
             query: String::new(),
             selected_idx: 0,
+            scroll_handle: UniformListScrollHandle::new(),
             cached_tree_rev: std::cell::Cell::new(None),
             cached_file_items: std::cell::RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
@@ -771,6 +774,8 @@ impl CommandPaletteModal {
 
     fn on_up(&mut self, _: &PaletteUp, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_idx = self.selected_idx.saturating_sub(1);
+        self.scroll_handle
+            .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -778,6 +783,8 @@ impl CommandPaletteModal {
         let len = self.filtered_items(cx).len();
         if len > 0 {
             self.selected_idx = (self.selected_idx + 1).min(len - 1);
+            self.scroll_handle
+                .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
         }
         cx.notify();
     }
@@ -826,8 +833,20 @@ impl Render for CommandPaletteModal {
                     .items_center()
                     .gap(px(SPACE_2))
                     .child(icon(StudioIcon::Search, ICON_MD, t.pyrite))
-                    .child(div().flex_1().child(self.input.clone()))
-                    .child(StudioKeycap::render(t, "ESC")),
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    .child(
+                        div()
+                            .id("command-palette-esc-btn")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .rounded(px(crate::theme::RADIUS_1))
+                            .hover(|s| s.opacity(0.85))
+                            .active(|s| s.opacity(0.7))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_and_restore(window, cx);
+                            }))
+                            .child(StudioKeycap::render(t, "ESC")),
+                    ),
             )
             .child(if items.is_empty() {
                 div().flex_1().child(StudioEmptyState::render(
@@ -889,6 +908,7 @@ impl Render for CommandPaletteModal {
                                                 ))
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .truncate()
                                                         .text_size(px(TYPE_UI))
                                                         .font_weight(if is_selected {
@@ -948,6 +968,7 @@ impl Render for CommandPaletteModal {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.scroll_handle)
                     .size_full(),
                 )
             })

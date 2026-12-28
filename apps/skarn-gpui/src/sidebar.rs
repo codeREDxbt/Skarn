@@ -636,6 +636,8 @@ impl SidebarView {
                     })
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .truncate()
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
@@ -986,6 +988,8 @@ impl SidebarView {
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .w_full()
                                     .truncate()
                                     .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1075,6 +1079,8 @@ impl Render for SidebarView {
             div()
                 .id(id)
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(24.0))
                 .px(px(SPACE_2))
                 .rounded(px(RADIUS_SM))
@@ -1090,6 +1096,7 @@ impl Render for SidebarView {
                     t.surface.alpha(0.0)
                 })
                 .hover(|s| s.bg(t.surface_hover))
+                .active(|s| s.bg(t.surface_active))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -1111,10 +1118,11 @@ impl Render for SidebarView {
                     ICON_SM,
                     if active { t.pyrite } else { t.ink_muted },
                 ))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .when_some(badge, |el, n| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(SPACE_1))
                             .rounded(px(RADIUS_2))
                             .bg(t.tint_accent)

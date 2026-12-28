@@ -51,9 +51,10 @@ use crate::theme::{
 use crate::toasts::ToastTone;
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
-    brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, BrandId,
-    CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu, StudioIcon,
-    StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM, ICON_MD, ICON_SM, ICON_XS,
+    brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, spinner_icon,
+    studio_tooltip, BrandId, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout,
+    StudioContextMenu, StudioIcon, StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM, ICON_MD,
+    ICON_SM, ICON_XS,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -2348,12 +2349,13 @@ impl ComposerView {
                         .flex_col()
                         .gap(px(SPACE_1))
                         .w(px(64.0))
+                        .min_w_0()
                         .child(
                             div()
                                 .id(SharedString::from(format!("pending-thumb-{id}")))
                                 .relative()
-                                .w(px(48.0))
-                                .h(px(48.0))
+                                .w(px(52.0))
+                                .h(px(52.0))
                                 .rounded(px(RADIUS_SM))
                                 .bg(t.well)
                                 .border_1()
@@ -2370,52 +2372,64 @@ impl ComposerView {
                                         .size_full()
                                         .object_fit(ObjectFit::Cover),
                                 )
-                                // Hover remove × button
+                                // Remove × button (discoverable at rest, full opacity on hover/focus)
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("pending-remove-{id}")))
-                                        .opacity(0.0)
+                                        .opacity(0.75)
                                         .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                                        .focus_visible(|s| s.opacity(1.0).border_color(t.pyrite))
                                         .absolute()
                                         .top(px(2.0))
                                         .right(px(2.0))
-                                        .w(px(16.0))
-                                        .h(px(16.0))
-                                        .rounded(px(RADIUS_1))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(RADIUS_2))
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(t.grid_major)
-                                        .hover(|s| s.bg(t.err_well).border_color(t.err))
+                                        .hover(|s| {
+                                            s.bg(t.err_well).border_color(t.err).opacity(1.0)
+                                        })
+                                        .active(|s| s.bg(t.tint_err))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .tooltip(studio_tooltip(t, "Remove image"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.remove_pending_image(&remove_id, cx);
                                         }))
                                         .child(icon(StudioIcon::Close, ICON_XS, t.ink_bright)),
                                 )
-                                // Hover Pop Out icon button
+                                // Pop Out icon button (discoverable at rest, full opacity on hover/focus)
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("pending-popout-{id}")))
-                                        .opacity(0.0)
+                                        .opacity(0.75)
                                         .group_hover(group_name, |s| s.opacity(1.0))
+                                        .focus_visible(|s| s.opacity(1.0).border_color(t.pyrite))
                                         .absolute()
                                         .bottom(px(2.0))
                                         .right(px(2.0))
-                                        .w(px(16.0))
-                                        .h(px(16.0))
-                                        .rounded(px(RADIUS_1))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(RADIUS_2))
                                         .bg(t.elevated)
                                         .border_1()
                                         .border_color(t.grid_major)
-                                        .hover(|s| s.bg(t.surface_hover).border_color(t.pyrite))
+                                        .hover(|s| {
+                                            s.bg(t.surface_hover)
+                                                .border_color(t.pyrite)
+                                                .opacity(1.0)
+                                        })
+                                        .active(|s| s.bg(t.surface_active))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .tooltip(studio_tooltip(t, "Pop out image preview"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             let bridge = this.bridge.clone();
@@ -2427,6 +2441,9 @@ impl ComposerView {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap(px(SPACE_HALF))
@@ -2434,8 +2451,8 @@ impl ComposerView {
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_BADGE))
                                 .text_color(t.ink_muted)
-                                .child(dims)
-                                .child(size_lbl),
+                                .child(div().min_w_0().truncate().child(dims))
+                                .child(div().min_w_0().truncate().child(size_lbl)),
                         )
                 })),
         )
@@ -4595,13 +4612,35 @@ impl ComposerView {
                                             }
                                             PlaneUpdateState::Updating => row.child(
                                                 mono_label(TYPE_BADGE, t.pyrite.alpha(0.9))
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .pl(px(SPACE_4))
                                                     .flex()
+                                                    .flex_wrap()
                                                     .items_center()
                                                     .justify_between()
                                                     .gap(px(SPACE_2))
-                                                    .child(delta.unwrap_or_default())
-                                                    .child("Updating…"),
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(delta.unwrap_or_default()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(SPACE_1))
+                                                            .child(spinner_icon(
+                                                                "composer-plane-updating-spin",
+                                                                ICON_XS,
+                                                                t.pyrite,
+                                                                true,
+                                                                cx.reduce_motion(),
+                                                            ))
+                                                            .child("Updating…"),
+                                                    ),
                                             ),
                                             PlaneUpdateState::Updated => row.child(
                                                 mono_label(TYPE_BADGE, t.ok)
@@ -5102,7 +5141,7 @@ impl ComposerView {
                                     cx.notify();
                                 }))
                                 .child(icon(StudioIcon::Trash, ICON_SM, t.ink_muted))
-                                .child("Clean up worktree"),
+                                .child(div().min_w_0().truncate().child("Clean up worktree")),
                         )
                     })
                     .when(is_worktree && confirm_dirty_for_active, |col| {
@@ -5122,13 +5161,25 @@ impl ComposerView {
                                 .gap(px(SPACE_2))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
-                                        .items_center()
+                                        .items_start()
                                         .gap(px(SPACE_1))
                                         .text_size(px(TYPE_BADGE))
                                         .text_color(t.warn)
-                                        .child(icon(StudioIcon::Warning, ICON_SM, t.warn))
-                                        .child("Uncommitted changes — Force remove?"),
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .pt(px(1.0))
+                                                .child(icon(StudioIcon::Warning, ICON_SM, t.warn)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child("Uncommitted changes — Force remove?"),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -5979,6 +6030,7 @@ impl ComposerView {
                                     div()
                                         .id("composer-permission-popover")
                                         .w(px(292.0))
+                                        .max_w_full()
                                         .p(px(SPACE_1))
                                         .rounded(px(RADIUS_MD))
                                         .bg(t.surface_floating)
@@ -6022,16 +6074,21 @@ impl ComposerView {
             }))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(SPACE_2))
                     .py(px(SPACE_1))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(SPACE_2))
                     .text_size(px(TYPE_META))
                     .text_color(t.ink_muted)
-                    .child("Mentions")
+                    .child(div().flex_shrink_0().child("Mentions"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_family(FONT_MONO)
                             .text_size(px(TYPE_BADGE))
                             .child(format!("@{query}")),
@@ -6109,6 +6166,7 @@ impl ComposerView {
                             div()
                                 .id("composer-mention-popover")
                                 .w(px(340.0))
+                                .max_w_full()
                                 .p(px(SPACE_1))
                                 .rounded(px(RADIUS_MD))
                                 .bg(t.surface_floating)
@@ -6152,16 +6210,21 @@ impl ComposerView {
             }))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px(px(SPACE_2))
                     .py(px(SPACE_1))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(SPACE_2))
                     .text_size(px(TYPE_META))
                     .text_color(t.ink_muted)
-                    .child("Slash commands")
+                    .child(div().flex_shrink_0().child("Slash commands"))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_family(FONT_MONO)
                             .text_size(px(TYPE_BADGE))
                             .child(format!("/{query}")),
@@ -6263,6 +6326,7 @@ impl ComposerView {
                             div()
                                 .id("composer-slash-popover")
                                 .w(px(340.0))
+                                .max_w_full()
                                 .p(px(SPACE_1))
                                 .rounded(px(RADIUS_MD))
                                 .bg(t.surface_floating)
@@ -6561,8 +6625,11 @@ impl ComposerView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .tooltip(studio_tooltip(t, "Refresh plane status & usage"))
                                     .when(!plane_updates_checking, |b| {
-                                        b.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                                        b.cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .active(|s| s.bg(t.surface_active))
                                     })
                                     .when(plane_updates_checking, |b| b.opacity(0.5))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6931,6 +6998,7 @@ impl ComposerView {
                                     .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .hover(|s| s.bg(t.surface_hover))
+                                    .active(|s| s.bg(t.surface_active))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -6955,6 +7023,7 @@ impl ComposerView {
                                     .px(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
                                     .hover(|s| s.bg(t.surface_hover))
+                                    .active(|s| s.bg(t.surface_active))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -7096,7 +7165,12 @@ impl ComposerView {
                                             .w(px(22.0))
                                             .h(px(22.0))
                                             .rounded(px(RADIUS_SM))
+                                            .tooltip(studio_tooltip(
+                                                t,
+                                                "Refresh plane models & usage",
+                                            ))
                                             .hover(|s| s.bg(t.surface_hover))
+                                            .active(|s| s.bg(t.surface_active))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
@@ -7625,7 +7699,6 @@ impl ComposerView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .text_size(px(TYPE_META))
                                 .text_color(t.ink_primary)
                                 .child(message),
@@ -8003,19 +8076,26 @@ impl ComposerView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pt(px(SPACE_2))
                             .border_t_1()
                             .border_color(t.grid_minor)
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .child(mono_metric(TYPE_META, t.ink_muted).child(
-                                if metrics.context_window > 0 {
-                                    format!("Auto-compacts at {}%", metrics.threshold_pct)
-                                } else {
-                                    "Context ceiling unknown".to_string()
-                                },
-                            ))
+                            .gap(px(SPACE_2))
+                            .child(
+                                mono_metric(TYPE_META, t.ink_muted)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(if metrics.context_window > 0 {
+                                        format!("Auto-compacts at {}%", metrics.threshold_pct)
+                                    } else {
+                                        "Context ceiling unknown".to_string()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("context-compact-btn")
@@ -8285,6 +8365,7 @@ impl Render for ComposerView {
             .child(
                 div()
                     .id("composer-card")
+                    .debug_selector(|| "composer-card".to_string())
                     .w_full()
                     .min_w_0()
                     .max_w(px(820.0))
@@ -8347,7 +8428,10 @@ impl Render for ComposerView {
                             .gap(px(SPACE_2))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .max_w_full()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(SPACE_1))
                                     .child(
@@ -8464,6 +8548,8 @@ impl Render for ComposerView {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .max_w(px(260.0))
                                                     .truncate()
                                                     .text_size(px(TYPE_META))
@@ -8473,10 +8559,16 @@ impl Render for ComposerView {
                                             .child(
                                                 div()
                                                     .id(("steering-chip-cancel", idx))
-                                                    .w(px(16.0))
-                                                    .h(px(16.0))
-                                                    .rounded(px(RADIUS_1))
-                                                    .hover(|s| s.bg(t.surface_hover))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(RADIUS_2))
+                                                    .tooltip(studio_tooltip(
+                                                        t,
+                                                        "Remove queued steering note",
+                                                    ))
+                                                    .hover(|s| s.bg(t.err_well))
+                                                    .active(|s| s.bg(t.tint_err))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
@@ -8635,7 +8727,9 @@ impl Render for ComposerView {
                                     .h(px(28.0))
                                     .flex_shrink_0()
                                     .rounded(px(RADIUS_SM))
+                                    .tooltip(studio_tooltip(t, "Attach image (or paste Ctrl+V)"))
                                     .hover(|s| s.bg(t.surface_hover))
+                                    .active(|s| s.bg(t.surface_active))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -8692,7 +8786,12 @@ impl Render for ComposerView {
                                                     .bg(t.pyrite)
                                                     .border_1()
                                                     .border_color(t.pyrite)
+                                                    .tooltip(studio_tooltip(
+                                                        t,
+                                                        "Queue steering note (Enter)",
+                                                    ))
                                                     .hover(|s| s.opacity(0.92))
+                                                    .active(|s| s.opacity(0.82))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
@@ -8718,7 +8817,9 @@ impl Render for ComposerView {
                                                 .bg(t.err_well)
                                                 .border_1()
                                                 .border_color(t.err)
+                                                .tooltip(studio_tooltip(t, "Stop turn (Esc)"))
                                                 .hover(|s| s.opacity(0.9))
+                                                .active(|s| s.opacity(0.8))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
@@ -8768,8 +8869,11 @@ impl Render for ComposerView {
                                         } else {
                                             t.grid_minor
                                         })
+                                        .tooltip(studio_tooltip(t, "Send message (Enter)"))
                                         .when(can_send, |btn| {
-                                            btn.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                            btn.hover(|s| s.opacity(0.92))
+                                                .active(|s| s.opacity(0.82))
+                                                .cursor_pointer()
                                         })
                                         .flex()
                                         .items_center()
@@ -11498,5 +11602,76 @@ mod tests {
             0,
             "two-panel switcher must settle to 0 idle animations"
         );
+    }
+
+    #[gpui::test]
+    async fn composer_card_and_recovery_bar_fit_narrow_260px_and_320px_docks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for width in [260.0_f32, 320.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(360.0)),
+            };
+            let bridge_cell: std::rc::Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let bridge_sink = bridge_cell.clone();
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    register_keybindings(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            *bridge_sink.borrow_mut() = Some(bridge.clone());
+                            cx.new(|cx| ComposerView::new_compact(bridge, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open compact composer window");
+
+            let bridge = bridge_cell.borrow().clone().expect("bridge");
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            bridge.update(&mut vcx, |b, cx| {
+                b.new_session(cx);
+                if let Some(sess) = b.snapshot.sessions.first_mut() {
+                    sess.last_error = Some(skarn_protocol::ProtocolErrorDto {
+                        code: "rate_limited".into(),
+                        message: "Upstream rate limit hit; retry in a moment or switch models."
+                            .into(),
+                        retryable: true,
+                        ..Default::default()
+                    });
+                }
+                cx.notify();
+            });
+            vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+
+            let card = vcx.debug_bounds("composer-card").expect("composer-card");
+            assert!(
+                f32::from(card.left()) >= -0.5 && f32::from(card.right()) <= width + 0.5,
+                "composer@{width}: card overflowed dock (card={card:?})"
+            );
+            if let Some(rec) = vcx.debug_bounds("composer-recovery-bar") {
+                assert!(
+                    f32::from(rec.left()) >= -0.5 && f32::from(rec.right()) <= width + 0.5,
+                    "composer@{width}: recovery bar overflowed dock (rec={rec:?})"
+                );
+            }
+            assert_eq!(
+                bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+                0
+            );
+        }
     }
 }
