@@ -2135,7 +2135,7 @@ impl SelectableText {
         runs: Vec<TextRun>,
         selection: Option<&SelectionContext>,
     ) -> Self {
-        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, None)
+        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, None, None)
     }
 
     /// Build a selectable text element applying optional per-run streaming tail alpha fades
@@ -2146,12 +2146,22 @@ impl SelectableText {
         runs: Vec<TextRun>,
         selection: Option<&SelectionContext>,
         tail_fade: Option<&TailFadeContext<'_>>,
+        fallback_color: gpui::Rgba,
     ) -> Self {
-        Self::styled_faded_with_pills(id, text, runs, Vec::new(), selection, tail_fade)
+        Self::styled_faded_with_pills(
+            id,
+            text,
+            runs,
+            Vec::new(),
+            selection,
+            tail_fade,
+            Some(fallback_color),
+        )
     }
 
     /// Build a selectable text element with rounded matte inline-code pill quads,
     /// UTF-8-safe streaming tail alpha fades, and selection highlight overlay.
+    #[allow(clippy::too_many_arguments)]
     pub fn styled_faded_with_pills(
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
@@ -2159,6 +2169,7 @@ impl SelectableText {
         mut code_pills: Vec<CodePillStyle>,
         selection: Option<&SelectionContext>,
         tail_fade: Option<&TailFadeContext<'_>>,
+        fallback_color: Option<gpui::Rgba>,
     ) -> Self {
         let raw_text: SharedString = text.into();
         let faded_runs = if let Some(ctx) = tail_fade {
@@ -2225,7 +2236,7 @@ impl SelectableText {
                         family: FONT_UI.into(),
                         ..Default::default()
                     },
-                    color: gpui::rgb(0xddd8ce).into(),
+                    color: fallback_color.unwrap_or_default().into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -2758,6 +2769,7 @@ fn render_inline_paragraph(
                 pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
+                Some(base_color),
             ))
             .into_any_element();
     }
@@ -2897,6 +2909,7 @@ fn render_inline_paragraph(
                 pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
+                Some(base_color),
             ))
             .into_any_element();
     }
@@ -2915,6 +2928,7 @@ fn render_inline_paragraph(
                 pills,
                 opts.selection,
                 opts.tail_fade.as_ref(),
+                Some(base_color),
             )
             .with_clickable_ranges(clickable_ranges, paths, opener),
         )
@@ -2984,6 +2998,7 @@ fn render_block_slice_with_color(
                             pills,
                             opts.selection,
                             opts.tail_fade.as_ref(),
+                            Some(theme.ink_bright),
                         )),
                 );
             }
@@ -3049,6 +3064,7 @@ fn render_block_slice_with_color(
                     code_runs,
                     opts.selection,
                     opts.tail_fade.as_ref(),
+                    theme.syn_default,
                 );
 
                 let is_copied = opts.copied_key == Some(block_key.as_str());
@@ -3379,6 +3395,7 @@ fn render_block_slice_with_color(
                                     pills,
                                     opts.selection,
                                     opts.tail_fade.as_ref(),
+                                    Some(theme.ink_bright),
                                 ))
                                 .into_any_element()
                         } else {

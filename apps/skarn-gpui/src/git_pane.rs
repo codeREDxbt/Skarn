@@ -488,6 +488,13 @@ impl GitPaneView {
                         div()
                             .flex()
                             .flex_col()
+                            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                                    cx.stop_propagation();
+                                    this.confirm_discard_path = None;
+                                    cx.notify();
+                                }
+                            }))
                             .child(row_el)
                             .child(
                                 div()

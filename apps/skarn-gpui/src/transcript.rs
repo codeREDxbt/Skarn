@@ -1220,7 +1220,10 @@ impl TranscriptView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selection.is_some_and(|s| !s.is_empty()) {
+        if let Some(turn_id) = self.confirming_undo_turn.take() {
+            let _ = turn_id;
+            cx.notify();
+        } else if self.selection.is_some_and(|s| !s.is_empty()) {
             self.clear_selection(cx);
         } else {
             cx.propagate();
@@ -2428,6 +2431,15 @@ impl TranscriptView {
         }
         self.launch_anim_active = launch_anim_active;
 
+        // Keep expanded live reasoning well scrolled to tail outside render pass.
+        if self.expanded_thinking_follow_tail && self.active_thinking_turn_id.is_some() {
+            let max_y = f32::from(self.expanded_thinking_scroll.max_offset().y).max(0.0);
+            if max_y > 0.0 {
+                self.expanded_thinking_scroll
+                    .set_offset(gpui::point(px(0.0), px(-max_y)));
+            }
+        }
+
         let active_count = usize::from(tail_active)
             + usize::from(think_active)
             + usize::from(wheel_active)
@@ -3057,7 +3069,17 @@ impl TranscriptView {
                             .text_size(px(10.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(status_color)
-                            .child(icon(status_icon, 10.0, status_color))
+                            .child(if status_opt.is_none() {
+                                crate::ui::spinner_icon(
+                                    SharedString::from(format!("subagent-spin-{}", tool.call_id)),
+                                    10.0,
+                                    status_color,
+                                    true,
+                                    self.motion_reduce,
+                                )
+                            } else {
+                                icon(status_icon, 10.0, status_color).into_any_element()
+                            })
                             .child(status_label),
                     ),
             )
@@ -3100,14 +3122,6 @@ impl TranscriptView {
         } else {
             paragraphs
         };
-
-        if self.expanded_thinking_follow_tail {
-            let max_y = f32::from(self.expanded_thinking_scroll.max_offset().y).max(0.0);
-            if max_y > 0.0 {
-                self.expanded_thinking_scroll
-                    .set_offset(gpui::point(px(0.0), px(-max_y)));
-            }
-        }
 
         div()
             .id(SharedString::from(format!(
@@ -3156,6 +3170,7 @@ impl TranscriptView {
                                 t,
                                 16.0,
                                 MonolithState::Working,
+                                self.motion_reduce,
                             ))
                             .child(self.render_active_status_label(&label, t)),
                     )
@@ -3413,7 +3428,7 @@ impl TranscriptView {
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
                                 .text_size(px(10.0))
-                                .text_color(t.ink_disabled)
+                                .text_color(t.ink_muted)
                                 .child(format!("{} steps", tools.len())),
                         )
                     }),
@@ -3806,6 +3821,7 @@ impl TranscriptView {
                                     t,
                                     14.0,
                                     MonolithState::Working,
+                                    self.motion_reduce,
                                 ))
                             })
                             .when(!work.is_streaming, |el| {
@@ -5367,6 +5383,7 @@ impl TranscriptView {
                                         t,
                                         24.0,
                                         MonolithState::Working,
+                                        self.motion_reduce,
                                     ))
                                     .child("Thinking…"),
                             )
@@ -5701,6 +5718,7 @@ impl TranscriptView {
                                         t,
                                         24.0,
                                         MonolithState::Working,
+                                        self.motion_reduce,
                                     ))
                                     .child("Thinking…"),
                             )
@@ -5831,7 +5849,7 @@ impl TranscriptView {
                     .text_color(if total > 0 {
                         t.ink_secondary
                     } else {
-                        t.ink_disabled
+                        t.ink_muted
                     })
                     .flex_shrink_0()
                     .child(counter),

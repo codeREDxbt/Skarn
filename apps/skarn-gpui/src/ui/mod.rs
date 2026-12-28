@@ -8,13 +8,14 @@ pub mod motion;
 pub mod primitives;
 
 pub use brand_icon::{
-    brand_for_model, brand_for_plane, brand_for_provider, render_brand_icon, BrandId,
+    brand_for_model, brand_for_plane, brand_for_provider, render_brand_icon, BrandId, BRAND_MD,
+    BRAND_SM,
 };
 
 #[cfg(test)]
 pub use context_menu::register_context_menu_keybindings;
 pub use context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
-pub use icons::{icon, StudioAssetSource, StudioIcon};
+pub use icons::{icon, spinner_icon, StudioAssetSource, StudioIcon};
 pub use launch_emblem::{
     elapsed_secs_since_ms, format_launch_meta, launch_title, AgentLaunchEmblem,
 };

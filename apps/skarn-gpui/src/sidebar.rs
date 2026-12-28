@@ -9,11 +9,13 @@
 //!   - Inline Rename (`Enter` commit, `Esc` cancel)
 //!   - Delete (with safe active-session fallback)
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, Anchor, ClipboardItem, Context, Entity, FontWeight, MouseButton, Render,
-    SharedString, Window,
+    div, prelude::*, px, Anchor, Bounds, ClipboardItem, Context, Entity, FontWeight, MouseButton,
+    Pixels, Render, SharedString, Window,
 };
 use skarn_protocol::SessionId;
 
@@ -22,8 +24,8 @@ use crate::runtime_bridge::{
     SidebarRadarSummary, SidebarStatus,
 };
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
-    SIDEBAR_WIDTH_PX,
+    mono_label, tabular_nums, StudioTheme, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM,
+    SIDEBAR_ACCENT_PX, SIDEBAR_WIDTH_PX,
 };
 use crate::ui::{
     icon, ContextMenuEntry, ContextMenuItem, MonolithIndicator, MonolithState, StudioButton,
@@ -31,14 +33,28 @@ use crate::ui::{
 };
 use crate::workflows_pane::WorkflowsPaneView;
 
+/// Pure guard ensuring Pin / Rename / Delete overlay hit-targets are never mounted
+/// invisibly on unhovered, unfocused session rows (prevents accidental deletion).
+#[inline]
+pub(crate) fn show_row_actions(
+    hovered: Option<&SessionId>,
+    focused: Option<&SessionId>,
+    row_id: &SessionId,
+) -> bool {
+    hovered == Some(row_id) || focused == Some(row_id)
+}
+
 pub struct SidebarView {
     bridge: Entity<RuntimeBridge>,
     search_input: Entity<StudioTextInput>,
     workflows_pane: Entity<WorkflowsPaneView>,
     rename_input: Option<Entity<StudioTextInput>>,
     renaming_session_id: Option<SessionId>,
+    hovered_session_id: Option<SessionId>,
+    focused_session_id: Option<SessionId>,
     collapsed_groups: HashSet<String>,
     workspace_menu_open: bool,
+    workspace_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     context_menu: Option<Entity<StudioContextMenu>>,
     animated_width_px: Option<f32>,
     last_observer_key: u64,
@@ -84,8 +100,11 @@ impl SidebarView {
             workflows_pane,
             rename_input: None,
             renaming_session_id: None,
+            hovered_session_id: None,
+            focused_session_id: None,
             collapsed_groups: HashSet::new(),
             workspace_menu_open: false,
+            workspace_trigger_bounds: Rc::new(Cell::new(None)),
             context_menu: None,
             animated_width_px: None,
             last_observer_key: initial_observer_key,
@@ -217,6 +236,16 @@ impl SidebarView {
         cx.notify();
     }
 
+    pub fn close_workspace_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.workspace_menu_open {
+            self.workspace_menu_open = false;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Fixed 14px leading status slot — strictly mutually exclusive glyphs, zero bordered pills.
     /// Precedence: `NeedsApproval` > `Working` > `Error` > `Unread` > `Idle`.
     fn render_status_slot(
@@ -224,6 +253,7 @@ impl SidebarView {
         sid: &SessionId,
         status: SidebarStatus,
         t: StudioTheme,
+        reduce_motion: bool,
     ) -> impl IntoElement {
         let slot = div()
             .w(px(14.0))
@@ -250,6 +280,7 @@ impl SidebarView {
                     t,
                     12.0,
                     MonolithState::Working,
+                    reduce_motion,
                 )),
             SidebarStatus::Error => slot
                 .debug_selector(|| "sidebar-status-error".to_string())
@@ -285,6 +316,13 @@ impl SidebarView {
         let pinned = row.pinned;
         let pending_q = self.bridge.read(cx).pending_question_count(&row.session_id);
         let group_name = SharedString::from(format!("row-grp-{}", sid.as_str()));
+        let show_actions = show_row_actions(
+            self.hovered_session_id.as_ref(),
+            self.focused_session_id.as_ref(),
+            &row.session_id,
+        );
+        let reduce_motion = cx.reduce_motion();
+        let hover_sid = row.session_id.clone();
 
         if is_renaming {
             if let Some(ref input) = self.rename_input {
@@ -321,12 +359,24 @@ impl SidebarView {
                     s.bg(t.faint)
                 }
             })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.hovered_session_id.as_ref() != Some(&hover_sid) {
+                        this.hovered_session_id = Some(hover_sid.clone());
+                        cx.notify();
+                    }
+                } else if this.hovered_session_id.as_ref() == Some(&hover_sid) {
+                    this.hovered_session_id = None;
+                    cx.notify();
+                }
+            }))
             .cursor_pointer()
             .flex()
             .items_center()
             .gap(px(6.0))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let target = sid.clone();
+                this.focused_session_id = Some(target.clone());
                 this.bridge.update(cx, |b, cx| b.switch_session(target, cx));
             }))
             .on_mouse_down(
@@ -361,7 +411,7 @@ impl SidebarView {
                     .flex_shrink_0(),
             )
             // 14px mutually exclusive leading status slot
-            .child(self.render_status_slot(&row.session_id, row.status, t))
+            .child(self.render_status_slot(&row.session_id, row.status, t, reduce_motion))
             // Single-line truncated session title
             .child(
                 div()
@@ -414,34 +464,32 @@ impl SidebarView {
                         .gap(px(2.5))
                         .child(icon(StudioIcon::Question, 9.5, t.pyrite))
                         .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(9.0))
+                            mono_label(9.0, t.pyrite)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.pyrite)
                                 .child(format!("{pending_q}")),
                         ),
                 )
             })
-            // Subtle pin marker when pinned (hidden on hover when action cluster shows)
-            .when(pinned && row.status != SidebarStatus::NeedsApproval, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
-                        .child(icon(StudioIcon::Pin, 10.5, t.pyrite)),
-                )
-            })
-            // Muted tabular relative timestamp
+            // Subtle pin marker when pinned (hidden when action cluster is mounted)
+            .when(
+                pinned && row.status != SidebarStatus::NeedsApproval && !show_actions,
+                |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(StudioIcon::Pin, 10.5, t.pyrite)),
+                    )
+                },
+            )
+            // Muted tabular relative timestamp (hidden when action cluster is mounted)
             .when_some(
                 row.relative_time
                     .clone()
-                    .filter(|_| row.status != SidebarStatus::NeedsApproval),
+                    .filter(|_| row.status != SidebarStatus::NeedsApproval && !show_actions),
                 |el, rel| {
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .group_hover(group_name.clone(), |s| s.opacity(0.0))
                             .font_family(FONT_MONO)
                             .font_features(tabular_nums())
                             .text_size(px(11.0))
@@ -450,77 +498,83 @@ impl SidebarView {
                     )
                 },
             )
-            // Overlay hover/focus row actions (zero idle title shrinkage!)
-            .child(
-                div()
-                    .absolute()
-                    .right(px(4.0))
-                    .top(px(4.0))
-                    .h(px(22.0))
-                    .px(px(2.0))
-                    .rounded(px(RADIUS_2))
-                    .bg(if is_active { t.elevated } else { t.faint })
-                    .opacity(0.0)
-                    .group_hover(group_name, |s| s.opacity(1.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(1.0))
-                    .child(
-                        StudioButton::icon_only(
-                            SharedString::from(format!("row-pin-{}", pin_sid.as_str())),
-                            t,
-                            StudioIcon::Pin,
-                            20.0,
-                            if pinned { t.pyrite } else { t.ink_muted },
-                            t.surface_hover,
+            // Overlay hover/focus row actions — mounted ONLY when hovered or focused
+            // so unhovered rows never expose an invisible Delete hit-target.
+            .when(show_actions, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(4.0))
+                        .top(px(4.0))
+                        .h(px(22.0))
+                        .px(px(2.0))
+                        .rounded(px(RADIUS_2))
+                        .bg(if is_active { t.elevated } else { t.faint })
+                        .flex()
+                        .items_center()
+                        .gap(px(1.0))
+                        .child(
+                            StudioButton::icon_only(
+                                SharedString::from(format!("row-pin-{}", pin_sid.as_str())),
+                                t,
+                                StudioIcon::Pin,
+                                20.0,
+                                if pinned { t.pyrite } else { t.ink_muted },
+                                t.surface_hover,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let target = pin_sid.clone();
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.pin_session(target, !pinned, cx);
+                                    });
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let target = pin_sid.clone();
-                            this.bridge.update(cx, |b, cx| {
-                                b.pin_session(target, !pinned, cx);
-                            });
-                        })),
-                    )
-                    .child(
-                        StudioButton::icon_only(
-                            SharedString::from(format!("row-rename-{}", rename_sid.as_str())),
-                            t,
-                            StudioIcon::Edit,
-                            20.0,
-                            t.ink_muted,
-                            t.surface_hover,
+                        .child(
+                            StudioButton::icon_only(
+                                SharedString::from(format!("row-rename-{}", rename_sid.as_str())),
+                                t,
+                                StudioIcon::Edit,
+                                20.0,
+                                t.ink_muted,
+                                t.surface_hover,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_rename(
+                                        rename_sid.clone(),
+                                        current_title.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.begin_rename(
-                                    rename_sid.clone(),
-                                    current_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        StudioButton::icon_only(
-                            SharedString::from(format!("row-delete-{}", delete_sid.as_str())),
-                            t,
-                            StudioIcon::Trash,
-                            20.0,
-                            t.err,
-                            t.err_well,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let target = delete_sid.clone();
-                            this.bridge.update(cx, |b, cx| {
-                                b.delete_session(target, cx);
-                            });
-                        })),
-                    ),
-            )
+                        .child(
+                            StudioButton::icon_only(
+                                SharedString::from(format!("row-delete-{}", delete_sid.as_str())),
+                                t,
+                                StudioIcon::Trash,
+                                20.0,
+                                t.err,
+                                t.err_well,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let target = delete_sid.clone();
+                                    this.hovered_session_id = None;
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.delete_session(target, cx);
+                                    });
+                                },
+                            )),
+                        ),
+                )
+            })
     }
 
     fn render_active_radar(
@@ -574,6 +628,7 @@ impl SidebarView {
                             t,
                             12.0,
                             MonolithState::Working,
+                            cx.reduce_motion(),
                         )
                         .into_any_element()
                     })
@@ -616,93 +671,113 @@ impl SidebarView {
             .unwrap_or_else(|| "Scratch · No Project".to_string());
         let ws_branch = active_project.as_ref().and_then(|p| p.branch.clone());
 
-        div()
-            .id("sidebar-workspace-switcher")
-            .relative()
-            .flex_shrink_0()
-            .px(px(10.0))
-            .pt(px(8.0))
-            .pb(px(4.0))
+        let reduce_motion = cx.reduce_motion();
+        let trigger = div()
+            .id("sidebar-workspace-switcher-btn")
+            .w_full()
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(RADIUS_SM))
+            .bg(if open { t.surface_active } else { t.elevated })
+            .border_1()
+            .border_color(if open { t.pyrite } else { t.grid_minor })
+            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.workspace_menu_open = !this.workspace_menu_open;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("sidebar-workspace-switcher-btn")
-                    .w_full()
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(RADIUS_SM))
-                    .bg(if open { t.surface_active } else { t.elevated })
-                    .border_1()
-                    .border_color(if open { t.pyrite } else { t.grid_minor })
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap(px(6.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace_menu_open = !this.workspace_menu_open;
-                        cx.notify();
-                    }))
+                    .child(icon(
+                        StudioIcon::Folder,
+                        12.5,
+                        if is_scratch { t.ink_muted } else { t.pyrite },
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(
-                                StudioIcon::Folder,
-                                12.5,
-                                if is_scratch { t.ink_muted } else { t.pyrite },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_scratch {
-                                        t.ink_secondary
-                                    } else {
-                                        t.ink_bright
-                                    })
-                                    .child(ws_name),
-                            )
-                            .when_some(ws_branch, |row, branch| {
-                                row.child(
-                                    div()
-                                        .max_w(px(68.0))
-                                        .truncate()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
-                                        .text_color(t.ink_muted)
-                                        .child(branch),
-                                )
-                            }),
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_scratch {
+                                t.ink_secondary
+                            } else {
+                                t.ink_bright
+                            })
+                            .child(ws_name),
                     )
-                    .child(icon(
-                        if open {
-                            StudioIcon::ChevronUp
-                        } else {
-                            StudioIcon::ChevronDown
-                        },
-                        10.5,
-                        t.ink_muted,
-                    )),
+                    .when_some(ws_branch, |row, branch| {
+                        row.child(
+                            div()
+                                .max_w(px(68.0))
+                                .truncate()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(t.ink_muted)
+                                .child(branch),
+                        )
+                    }),
             )
-            .when(open, |host| {
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.workspace_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(
+            .child(icon(
+                if open {
+                    StudioIcon::ChevronUp
+                } else {
+                    StudioIcon::ChevronDown
+                },
+                10.5,
+                t.ink_muted,
+            ))
+            .into_any_element();
+
+        let body = open.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("sidebar-ws-open-folder")
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace_menu_open = false;
+                            this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(t.ink_bright)
+                                .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
+                                .child("Open Folder…"),
+                        )
+                        .child(mono_label(9.5, t.ink_muted).child("Ctrl+Shift+O")),
+                )
+                .when(is_git_repo, |col| {
+                    col.child(
                         div()
-                            .id("sidebar-ws-open-folder")
+                            .id("sidebar-ws-new-worktree")
                             .h(px(28.0))
                             .px(px(8.0))
                             .rounded(px(RADIUS_SM))
@@ -710,35 +785,92 @@ impl SidebarView {
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(t.ink_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace_menu_open = false;
-                                this.bridge.update(cx, |b, cx| b.prompt_open_folder(cx));
+                                this.bridge
+                                    .update(cx, |b, cx| b.new_session_in_worktree(cx));
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(t.ink_bright)
-                                    .child(icon(StudioIcon::Folder, 12.0, t.pyrite))
-                                    .child("Open Folder…"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(t.ink_muted)
-                                    .child("Ctrl+Shift+O"),
-                            ),
+                            .child(icon(StudioIcon::GitBranch, 12.0, t.ink_secondary))
+                            .child("New Session in Worktree"),
                     )
-                    .when(is_git_repo, |col| {
-                        col.child(
+                })
+                .when(!recent.is_empty(), |col| {
+                    col.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.grid_minor))
+                        .child(
                             div()
-                                .id("sidebar-ws-new-worktree")
+                                .px(px(8.0))
+                                .pb(px(2.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink_muted)
+                                .child("RECENT PROJECTS"),
+                        )
+                        .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
+                            let target_path = proj.path.clone();
+                            div()
+                                .id(("sidebar-ws-recent", i))
+                                .h(px(34.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(RADIUS_SM))
+                                .bg(if proj.is_active {
+                                    t.surface_active
+                                } else {
+                                    t.surface_floating
+                                })
+                                .hover(|s| s.bg(t.surface_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.workspace_menu_open = false;
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.open_folder_at(target_path.clone(), cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(if proj.is_active {
+                                                    t.ink_bright
+                                                } else {
+                                                    t.ink_primary
+                                                })
+                                                .child(proj.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(t.ink_muted)
+                                                .child(proj.path),
+                                        ),
+                                )
+                                .when(proj.is_active, |row| {
+                                    row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
+                                })
+                        }))
+                })
+                .when(!is_scratch, |col| {
+                    col.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.grid_minor))
+                        .child(
+                            div()
+                                .id("sidebar-ws-close-project")
                                 .h(px(28.0))
                                 .px(px(8.0))
                                 .rounded(px(RADIUS_SM))
@@ -748,118 +880,44 @@ impl SidebarView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(12.0))
-                                .text_color(t.ink_primary)
+                                .text_color(t.ink_secondary)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.workspace_menu_open = false;
-                                    this.bridge
-                                        .update(cx, |b, cx| b.new_session_in_worktree(cx));
+                                    this.bridge.update(cx, |b, cx| b.close_project(cx));
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::GitBranch, 12.0, t.ink_secondary))
-                                .child("New Session in Worktree"),
+                                .child(icon(StudioIcon::Close, 11.5, t.ink_muted))
+                                .child("Close Project"),
                         )
-                    })
-                    .when(!recent.is_empty(), |col| {
-                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.grid_minor))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .pb(px(2.0))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink_muted)
-                                    .child("RECENT PROJECTS"),
-                            )
-                            .children(recent.into_iter().take(6).enumerate().map(|(i, proj)| {
-                                let target_path = proj.path.clone();
-                                div()
-                                    .id(("sidebar-ws-recent", i))
-                                    .h(px(30.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .bg(if proj.is_active {
-                                        t.surface_active
-                                    } else {
-                                        t.surface_floating
-                                    })
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.workspace_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.open_folder_at(target_path.clone(), cx);
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.5))
-                                                    .text_color(if proj.is_active {
-                                                        t.ink_bright
-                                                    } else {
-                                                        t.ink_primary
-                                                    })
-                                                    .child(proj.name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.ink_muted)
-                                                    .child(proj.path),
-                                            ),
-                                    )
-                                    .when(proj.is_active, |row| {
-                                        row.child(icon(StudioIcon::Check, 11.0, t.pyrite))
-                                    })
-                            }))
-                    })
-                    .when(!is_scratch, |col| {
-                        col.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.grid_minor))
-                            .child(
-                                div()
-                                    .id("sidebar-ws-close-project")
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(t.ink_secondary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_menu_open = false;
-                                        this.bridge.update(cx, |b, cx| b.close_project(cx));
-                                        cx.notify();
-                                    }))
-                                    .child(icon(StudioIcon::Close, 11.5, t.ink_muted))
-                                    .child("Close Project"),
-                            )
-                    })
-                    .into_any_element();
+                })
+                .into_any_element()
+        });
 
-                host.child(div().mt(px(4.0)).child(StudioPopover::render(
-                    "sidebar-workspace-popover",
-                    t,
-                    Anchor::TopLeft,
-                    240.0,
-                    body,
-                )))
-            })
+        let weak_self = cx.entity().downgrade();
+        div()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .child(StudioPopover::render_anchored_trigger(
+                "sidebar-workspace-switcher",
+                "sidebar-workspace-popover",
+                t,
+                Anchor::TopLeft,
+                4.0,
+                240.0,
+                open,
+                reduce_motion,
+                trigger,
+                self.workspace_trigger_bounds.clone(),
+                None,
+                body,
+                move |_, cx| {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.close_workspace_menu(cx);
+                    });
+                },
+            ))
     }
 
     fn render_project_group(
@@ -1157,16 +1215,13 @@ impl Render for SidebarView {
                                     .child("New Session"),
                             )
                             .child(
-                                div()
+                                mono_label(10.0, t.ink_muted)
                                     .px(px(5.0))
                                     .py(px(1.0))
                                     .rounded(px(RADIUS_2))
                                     .bg(t.surface)
                                     .border_1()
                                     .border_color(t.grid_minor)
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(t.ink_muted)
                                     .child("Ctrl+N"),
                             ),
                     )
@@ -1280,6 +1335,17 @@ impl Render for SidebarView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unhovered_unfocused_rows_hide_action_cluster_hit_targets() {
+        let s1 = SessionId::new("s-1").expect("valid id");
+        let s2 = SessionId::new("s-2").expect("valid id");
+        assert!(!show_row_actions(None, None, &s1));
+        assert!(show_row_actions(Some(&s1), None, &s1));
+        assert!(!show_row_actions(Some(&s2), None, &s1));
+        assert!(show_row_actions(None, Some(&s1), &s1));
+        assert!(!show_row_actions(None, Some(&s2), &s1));
+    }
 
     #[gpui::test]
     async fn sidebar_context_menu_pins_and_copies_session_title(cx: &mut gpui::TestAppContext) {

@@ -3290,6 +3290,7 @@ pub struct RuntimeBridge {
 
     // Dual-window IDE workbench state (shared across AgentsWindow & EditorWindow)
     pub file_tree: FileTreeDto,
+    pub file_tree_revision: u64,
     pub open_buffers: Vec<BufferSnapshotDto>,
     pub active_buffer_id: Option<BufferId>,
     pub open_tabs: Vec<EditorTabKind>,
@@ -3720,6 +3721,7 @@ impl RuntimeBridge {
             git_op_in_flight: false,
             last_editor_handoff_path: None,
             file_tree,
+            file_tree_revision: 0,
             open_buffers,
             active_buffer_id,
             open_tabs,
@@ -4145,6 +4147,7 @@ impl RuntimeBridge {
                         }
                         FrontendEvent::FileTreeChanged(tree) => {
                             self.file_tree = tree.clone();
+                            self.file_tree_revision = self.file_tree_revision.wrapping_add(1);
                         }
                         FrontendEvent::BufferSnapshot(buf) => {
                             self.upsert_buffer_snapshot(buf.clone());
@@ -6806,6 +6809,7 @@ impl RuntimeBridge {
 
     fn sync_workspace_from_bootstrap(&mut self) {
         self.file_tree = self.bootstrap.file_tree.clone();
+        self.file_tree_revision = self.file_tree_revision.wrapping_add(1);
         self.open_buffers = self.bootstrap.buffers.clone();
         self.active_buffer_id = self.bootstrap.active_buffer_id.clone();
         self.git_status = self.bootstrap.git.clone();
@@ -8817,13 +8821,19 @@ impl RuntimeBridge {
     }
 
     pub fn hover_toast(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
-        self.toasts
-            .set_hovered(id, hovered, std::time::Instant::now());
-        cx.notify();
+        if self
+            .toasts
+            .set_hovered(id, hovered, std::time::Instant::now())
+        {
+            if !hovered {
+                self.ensure_toast_timer(cx);
+            }
+            cx.notify();
+        }
     }
 
     fn ensure_toast_timer(&mut self, cx: &mut Context<Self>) {
-        if self.toasts.is_empty() {
+        if self.toasts.is_empty() || self.toasts.all_hovered() {
             return;
         }
         self._toast_task = cx.spawn(
@@ -8836,7 +8846,7 @@ impl RuntimeBridge {
                         if bridge.toasts.tick(std::time::Instant::now()) {
                             cx.notify();
                         }
-                        !bridge.toasts.is_empty()
+                        !bridge.toasts.is_empty() && !bridge.toasts.all_hovered()
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -9331,11 +9341,38 @@ impl RuntimeBridge {
         let local_only = self.local_only;
         let release_tag = release.latest_tag.clone();
         let release_url = release.release_url.clone();
+        let init_total = release.installer.as_ref().map(|a| a.size).unwrap_or(0);
+        let progress_state = Arc::new(UpdateDownloadProgress::new(init_total));
+        let progress_for_worker = Arc::clone(&progress_state);
+        let progress_for_ui = Arc::clone(&progress_state);
         self._update_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let outcome = skarn_runtime::async_rt::spawn(async move {
-                download_and_verify_update(&release, local_only, &|_, _| {}).await
-            })
-            .await;
+            let worker = skarn_runtime::async_rt::spawn(async move {
+                let cb = progress_for_worker.callback();
+                let res = download_and_verify_update(&release, local_only, &cb).await;
+                progress_for_worker.mark_done();
+                res
+            });
+            let mut last_reported = (0u64, init_total);
+            while !progress_for_ui.is_done() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let snap = progress_for_ui.snapshot();
+                if snap != last_reported {
+                    last_reported = snap;
+                    let _ = this.update(cx, |bridge, cx| {
+                        if matches!(bridge.update_status, UpdateStatus::Downloading { .. }) {
+                            bridge.update_status = UpdateStatus::Downloading {
+                                downloaded: snap.0,
+                                total: snap.1,
+                            };
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let outcome = worker.await;
+            let mut exit_after_installing = false;
             let _ = this.update(cx, |bridge, cx| {
                 match outcome {
                     Ok(Ok(setup_path)) => {
@@ -9349,7 +9386,7 @@ impl RuntimeBridge {
                                     None,
                                     cx,
                                 );
-                                cx.quit();
+                                exit_after_installing = true;
                             }
                             Ok(InstallOutcome::RestartRequired) => {
                                 bridge.update_status = UpdateStatus::RestartRequired {
@@ -9461,7 +9498,61 @@ impl RuntimeBridge {
                 }
                 cx.notify();
             });
+            if exit_after_installing {
+                // Allow the Installing callout + toast one brief paint cycle before quitting.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                cx.update(|cx| cx.quit());
+            }
         });
+    }
+}
+
+/// Lock-free atomic progress relay forwarding `download_and_verify_update` byte counts
+/// from the background Tokio task to the GPUI thread without spawning idle timers.
+pub(crate) struct UpdateDownloadProgress {
+    downloaded: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl UpdateDownloadProgress {
+    pub(crate) fn new(initial_total: u64) -> Self {
+        Self {
+            downloaded: std::sync::atomic::AtomicU64::new(0),
+            total: std::sync::atomic::AtomicU64::new(initial_total),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn callback(self: &Arc<Self>) -> impl Fn(u64, u64) + Send + Sync + 'static {
+        let state = Arc::clone(self);
+        move |downloaded, total| {
+            state
+                .downloaded
+                .store(downloaded, std::sync::atomic::Ordering::Relaxed);
+            if total > 0 {
+                state
+                    .total
+                    .store(total, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.downloaded.load(std::sync::atomic::Ordering::Relaxed),
+            self.total.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn mark_done(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -10148,5 +10239,36 @@ mod tests {
         }
         assert_eq!(project_key(None), "__no_project__");
         assert_eq!(project_key(Some("   ")), "__no_project__");
+    }
+
+    #[test]
+    fn update_progress_callback_forwards_nonzero_bytes_and_percent() {
+        let progress = Arc::new(UpdateDownloadProgress::new(1000));
+        let cb = progress.callback();
+        assert_eq!(progress.snapshot(), (0, 1000));
+        assert!(!progress.is_done());
+        cb(250, 1000);
+        let (downloaded, total) = progress.snapshot();
+        assert_eq!((downloaded, total), (250, 1000));
+        let pct = (downloaded as f64 / total as f64 * 100.0).round();
+        assert_eq!(pct, 25.0);
+        cb(1000, 1000);
+        progress.mark_done();
+        assert_eq!(progress.snapshot(), (1000, 1000));
+        assert!(progress.is_done());
+    }
+
+    #[test]
+    fn toast_all_hovered_helper_tracks_pause_state() {
+        let now = std::time::Instant::now();
+        let mut q = crate::toasts::ToastQueue::new();
+        assert!(!q.all_hovered());
+        let id = q.push(ToastTone::Error, "Failed", Some("detail".into()), now);
+        assert!(!q.all_hovered());
+        assert!(q.set_hovered(id, true, now));
+        assert!(!q.set_hovered(id, true, now)); // duplicate hover emits no spurious notify
+        assert!(q.all_hovered());
+        assert!(q.set_hovered(id, false, now));
+        assert!(!q.all_hovered());
     }
 }

@@ -18,7 +18,8 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::{
-    StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    light_accent, mix_rgba, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM,
 };
 use crate::ui::context_menu::{ContextMenuEntry, ContextMenuItem, StudioContextMenu};
 use crate::ui::icons::{icon, StudioIcon};
@@ -150,6 +151,25 @@ impl StudioButton {
             base = base.child(label_str);
         }
         base
+    }
+
+    /// Variant of [`Self::new`] accepting a pre-built icon element (e.g. an active
+    /// `spinner_icon`) so busy buttons animate cleanly without forfeiting button chrome.
+    pub fn new_with_icon_element(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        theme: StudioTheme,
+        variant: ButtonVariant,
+        icon_el: AnyElement,
+        disabled: bool,
+    ) -> Stateful<Div> {
+        let label_str: SharedString = label.into();
+        let base = Self::new(id, "", theme, variant, None, disabled).child(icon_el);
+        if label_str.is_empty() {
+            base
+        } else {
+            base.child(label_str)
+        }
     }
 
     pub fn icon_only(
@@ -310,8 +330,10 @@ impl StudioCallout {
                     .overflow_hidden()
                     .child(
                         div()
+                            .h(px(18.0))
                             .flex_shrink_0()
-                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
                             .child(icon(icon_kind, 14.0, stripe)),
                     )
                     .child({
@@ -421,8 +443,10 @@ impl StudioToggleRow {
                     .gap(px(10.0))
                     .child(
                         div()
+                            .h(px(18.0))
                             .flex_shrink_0()
-                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
                             .child(icon(icon_kind, 15.0, icon_color)),
                     )
                     .child({
@@ -579,16 +603,6 @@ struct MonolithPalette {
     seam_peak: Rgba,
 }
 
-fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
 fn monolith_palette(theme: StudioTheme, state: MonolithState) -> MonolithPalette {
     let highlight = if theme.variant.is_light() {
         theme.surface_3
@@ -597,12 +611,7 @@ fn monolith_palette(theme: StudioTheme, state: MonolithState) -> MonolithPalette
     };
     let (seam_rest, seam_peak) = match state {
         MonolithState::Working => {
-            let base = if theme.variant.is_light() {
-                // Keep the pyrite seam high-contrast against the dark cleavage channel in daylight mode.
-                mix_rgba(theme.pyrite, theme.surface_3, 0.30)
-            } else {
-                theme.pyrite
-            };
+            let base = light_accent(theme);
             let rest = base.alpha(0.84);
             let peak = mix_rgba(base, highlight, 0.24).alpha(1.0);
             (rest, peak)
@@ -619,17 +628,6 @@ fn monolith_palette(theme: StudioTheme, state: MonolithState) -> MonolithPalette
     };
 
     match theme.variant {
-        ThemeVariant::BasaltDark => MonolithPalette {
-            left_face: theme.grid_major,
-            left_wall: theme.grid_minor,
-            left_bot_bevel: theme.surface,
-            right_face: theme.ink_bright,
-            right_wall: theme.ink_primary,
-            right_hairline: None,
-            channel_core: theme.well,
-            seam_rest,
-            seam_peak,
-        },
         ThemeVariant::AlabasterDaylight => MonolithPalette {
             left_face: theme.ink_secondary,
             left_wall: theme.ink_primary,
@@ -641,7 +639,7 @@ fn monolith_palette(theme: StudioTheme, state: MonolithState) -> MonolithPalette
             seam_rest,
             seam_peak,
         },
-        ThemeVariant::CordieriteGalaxy => MonolithPalette {
+        ThemeVariant::BasaltDark | ThemeVariant::CordieriteGalaxy => MonolithPalette {
             left_face: theme.grid_major,
             left_wall: theme.grid_minor,
             left_bot_bevel: theme.surface,
@@ -895,12 +893,19 @@ fn paint_monolith(
 pub struct MonolithIndicator;
 
 impl MonolithIndicator {
+    /// Returns `true` strictly when the indicator should schedule continuous animation ticks.
+    #[inline]
+    pub const fn is_animating(state: MonolithState, reduce_motion: bool) -> bool {
+        matches!(state, MonolithState::Working) && !reduce_motion
+    }
+
     pub fn render(
         id_prefix: impl Into<SharedString>,
         theme: StudioTheme,
         size_px: f32,
         state: MonolithState,
-    ) -> Div {
+        reduce_motion: bool,
+    ) -> Stateful<Div> {
         let prefix: SharedString = id_prefix.into();
         let outer_id = SharedString::from(format!("{prefix}-monolith"));
         let anim_id = SharedString::from(format!("{prefix}-monolith-shear"));
@@ -915,7 +920,7 @@ impl MonolithIndicator {
             .items_center()
             .justify_center();
 
-        if matches!(state, MonolithState::Working) {
+        if Self::is_animating(state, reduce_motion) {
             let inner = div().size_full().with_animation(
                 anim_id,
                 Animation::new(Duration::from_millis(MONOLITH_CYCLE_MS)).repeat_synced(),
@@ -932,29 +937,17 @@ impl MonolithIndicator {
                     )
                 },
             );
-            div()
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(container.child(inner))
+            container.child(inner)
         } else {
-            div()
-                .w(px(size_px))
-                .h(px(size_px))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(
-                    container.child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _cx| {
-                                paint_monolith(bounds, theme, size_px, state, 0.0, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
+            container.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        paint_monolith(bounds, theme, size_px, state, 0.0, window);
+                    },
                 )
+                .size_full(),
+            )
         }
     }
 }
@@ -1040,16 +1033,18 @@ pub struct StudioModal;
 impl StudioModal {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
-        id: impl Into<ElementId>,
+        id: impl Into<SharedString>,
         theme: StudioTheme,
         width_px: f32,
         height_px: f32,
         body: AnyElement,
         on_backdrop_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
+        let id_str: SharedString = id.into();
+        let surface_id = SharedString::from(format!("{id_str}-surface"));
         deferred(
             div()
-                .id(id)
+                .id(id_str)
                 .absolute()
                 .inset_0()
                 .overflow_hidden()
@@ -1063,7 +1058,7 @@ impl StudioModal {
                 .on_mouse_down(MouseButton::Left, on_backdrop_click)
                 .child(
                     div()
-                        .id("studio-modal-surface")
+                        .id(surface_id)
                         .w(px(width_px))
                         .max_w_full()
                         .min_w_0()
@@ -1108,45 +1103,173 @@ impl StudioModal {
 pub struct StudioPopover;
 
 impl StudioPopover {
+    /// Returns `true` strictly when the popover entrance animation should tick.
+    #[inline]
+    pub const fn should_animate(reduce_motion: bool) -> bool {
+        !reduce_motion
+    }
+
     pub fn render(
-        id: impl Into<ElementId>,
+        id: impl Into<SharedString>,
         theme: StudioTheme,
         anchor: Anchor,
         width_px: f32,
+        reduce_motion: bool,
         body: AnyElement,
     ) -> AnyElement {
-        let id: ElementId = id.into();
-        let anim_id = SharedString::from(format!("{id:?}-enter"));
+        let id_str: SharedString = id.into();
+        let panel = div()
+            .id(id_str.clone())
+            .relative()
+            .w(px(width_px))
+            .p(px(4.0))
+            .rounded(px(RADIUS_MD))
+            .bg(theme.surface_floating)
+            .border_1()
+            .border_color(theme.grid_major)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(body);
+
+        let animated_panel = if Self::should_animate(reduce_motion) {
+            let anim_id = SharedString::from(format!("{id_str}-enter"));
+            panel
+                .with_animation(
+                    anim_id,
+                    Animation::new(Duration::from_millis(110))
+                        .with_easing(crate::ui::motion::ease_out_cubic),
+                    |el, delta| el.opacity(delta).top(px(4.0 * (1.0 - delta))),
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        };
+
         deferred(
             anchored()
                 .anchor(anchor)
                 .snap_to_window_with_margin(px(8.0))
-                .child(
-                    div()
-                        .id(id)
-                        .relative()
-                        .w(px(width_px))
-                        .p(px(4.0))
-                        .rounded(px(RADIUS_MD))
-                        .bg(theme.surface_floating)
-                        .border_1()
-                        .border_color(theme.grid_major)
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .occlude()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(body)
-                        .with_animation(
-                            anim_id,
-                            Animation::new(Duration::from_millis(110))
-                                .with_easing(crate::ui::motion::ease_out_cubic),
-                            |el, delta| el.opacity(delta).top(px(4.0 * (1.0 - delta))),
-                        ),
-                ),
+                .child(animated_panel),
         )
         .priority(20)
         .into_any_element()
+    }
+
+    /// Wrap a trigger and an optional anchored popover completely out of normal flex flow,
+    /// eliminating vertical layout jumps and unifying trigger-bounds `on_mouse_down_out`
+    /// exclusion + `Esc` dismissal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_anchored_trigger(
+        root_id: impl Into<SharedString>,
+        popover_id: impl Into<SharedString>,
+        theme: StudioTheme,
+        anchor: Anchor,
+        offset_y_px: f32,
+        width_px: f32,
+        open: bool,
+        reduce_motion: bool,
+        trigger: AnyElement,
+        trigger_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+        popover_focus: Option<FocusHandle>,
+        body: Option<AnyElement>,
+        on_dismiss: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    ) -> Stateful<Div> {
+        let root_id: SharedString = root_id.into();
+        let popover_id: SharedString = popover_id.into();
+        let bounds_probe_sink = trigger_bounds.clone();
+        let on_dismiss_key = on_dismiss.clone();
+        let mut host = div()
+            .id(root_id)
+            .relative()
+            .child(
+                div().relative().child(trigger).child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_probe_sink.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                ),
+            )
+            .on_key_down(move |ev, window, cx| {
+                if open && ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                    on_dismiss_key(window, cx);
+                }
+            });
+
+        if open {
+            if let Some(menu_body) = body {
+                let is_right = matches!(anchor, Anchor::TopRight | Anchor::BottomRight);
+                let out_bounds = trigger_bounds;
+                let wrapped_body = div()
+                    .when_some(popover_focus, |el, fh| el.track_focus(&fh))
+                    .on_mouse_down_out(move |ev: &MouseDownEvent, window, cx| {
+                        if out_bounds.get().is_some_and(|b| b.contains(&ev.position)) {
+                            return;
+                        }
+                        on_dismiss(window, cx);
+                    })
+                    .child(menu_body)
+                    .into_any_element();
+
+                let pin = div()
+                    .absolute()
+                    .top_full()
+                    .when(is_right, |d| d.right_0())
+                    .when(!is_right, |d| d.left_0())
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .child(
+                        deferred(
+                            anchored()
+                                .anchor(anchor)
+                                .offset(point(px(0.0), px(offset_y_px)))
+                                .snap_to_window_with_margin(px(8.0))
+                                .child({
+                                    let panel = div()
+                                        .id(popover_id.clone())
+                                        .relative()
+                                        .w(px(width_px))
+                                        .p(px(4.0))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(theme.surface_floating)
+                                        .border_1()
+                                        .border_color(theme.grid_major)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .occlude()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                        .child(wrapped_body);
+                                    if Self::should_animate(reduce_motion) {
+                                        panel
+                                            .with_animation(
+                                                SharedString::from(format!("{popover_id}-enter")),
+                                                Animation::new(Duration::from_millis(110))
+                                                    .with_easing(crate::ui::motion::ease_out_cubic),
+                                                |el, delta| {
+                                                    el.opacity(delta).top(px(4.0 * (1.0 - delta)))
+                                                },
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        panel.into_any_element()
+                                    }
+                                }),
+                        )
+                        .priority(20),
+                    );
+                host = host.child(pin);
+            }
+        }
+        host
     }
 }
 
@@ -2298,6 +2421,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reduce_motion_suppresses_monolith_popover_and_todo_pulse_animations() {
+        assert!(MonolithIndicator::is_animating(
+            MonolithState::Working,
+            false
+        ));
+        assert!(!MonolithIndicator::is_animating(
+            MonolithState::Working,
+            true
+        ));
+        assert!(!MonolithIndicator::is_animating(
+            MonolithState::Paused,
+            false
+        ));
+        assert!(!MonolithIndicator::is_animating(
+            MonolithState::Stopped,
+            false
+        ));
+        assert!(!MonolithIndicator::is_animating(
+            MonolithState::Failed,
+            false
+        ));
+
+        assert!(StudioPopover::should_animate(false));
+        assert!(!StudioPopover::should_animate(true));
+
+        let telemetry = crate::ui::motion::FrameTelemetry::new();
+        assert_eq!(telemetry.active_animations(), 0);
+        let todo_active = crate::inspector_pane::todo_row_is_animating(
+            skarn_protocol::TodoStatusDto::InProgress,
+            true,
+            true,
+        );
+        assert!(!todo_active);
+        telemetry.set_todo_pulse_active(usize::from(todo_active));
+        telemetry.set_inspector_active(usize::from(MonolithIndicator::is_animating(
+            MonolithState::Working,
+            true,
+        )));
+        telemetry.set_composer_active(usize::from(StudioPopover::should_animate(true)));
+        assert_eq!(telemetry.active_animations(), 0);
+
+        assert!(crate::inspector_pane::todo_row_is_animating(
+            skarn_protocol::TodoStatusDto::InProgress,
+            true,
+            false,
+        ));
+        assert!(!crate::inspector_pane::todo_row_is_animating(
+            skarn_protocol::TodoStatusDto::Completed,
+            true,
+            false,
+        ));
+    }
+
     type MonolithBoundRecord = (String, Bounds<Pixels>, f32);
 
     thread_local! {
@@ -2340,7 +2517,7 @@ mod tests {
                                     .w(px(sz))
                                     .h(px(sz))
                                     .flex_shrink_0()
-                                    .child(MonolithIndicator::render(label, theme, sz, state))
+                                    .child(MonolithIndicator::render(label, theme, sz, state, rm))
                                     .child(
                                         canvas(
                                             move |bounds, _, _| {

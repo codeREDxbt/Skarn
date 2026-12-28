@@ -17,6 +17,11 @@ use gpui::{
 };
 use skarn_protocol::PlaneKind;
 
+/// Canonical compact brand-mark size (triggers, headers).
+pub const BRAND_SM: f32 = 14.0;
+/// Canonical standard brand-mark size (picker rows, Settings preset cards).
+pub const BRAND_MD: f32 = 16.0;
+
 /// Canonical brand mark identifiers for execution planes, BYOK providers, and
 /// model builders.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

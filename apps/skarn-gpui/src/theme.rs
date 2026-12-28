@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use gpui::{rgb, rgba, App, FontFeatures, Rgba};
+use gpui::{div, px, rgb, rgba, App, Div, FontFeatures, Rgba, Styled};
 
 /// Embedded SIL OFL UI typeface (`Schibsted Grotesk`) and monospace typeface (`CommitMono`).
 pub const FONT_UI: &str = "Schibsted Grotesk";
@@ -195,14 +195,14 @@ impl StudioTheme {
             ink_bright: rgb(0xf0ede6),
             ink_primary: rgb(0xddd8ce),
             ink_secondary: rgb(0xa49e93),
-            ink_muted: rgb(0x8f897e),
+            ink_muted: rgb(0xa09a90),
             ink_disabled: rgb(0x666057),
 
             pyrite: rgb(0xd99b52),
             pyrite_ink: rgb(0x0d0c0b),
             ok: rgb(0x4ebf8b),
             warn: rgb(0xe0a64b),
-            err: rgb(0xe06c65),
+            err: rgb(0xe47e77),
             info: rgb(0x6fa6d9),
             ok_well: rgb(0x15261e),
             warn_well: rgb(0x282013),
@@ -212,7 +212,7 @@ impl StudioTheme {
             tint_accent_strong: rgba(0xd99b523d),
             tint_ok: rgba(0x4ebf8b24),
             tint_warn: rgba(0xe0a64b24),
-            tint_err: rgba(0xe06c6524),
+            tint_err: rgba(0xe47e7724),
             tint_info: rgba(0x6fa6d924),
 
             scrim: rgba(0x0d0c0ba3),
@@ -223,18 +223,18 @@ impl StudioTheme {
             syn_type: rgb(0xb8c7d9),
             syn_string: rgb(0x82c9a2),
             syn_number: rgb(0xe0a64b),
-            syn_comment: rgb(0x8f897e),
+            syn_comment: rgb(0xa09a90),
             syn_punct: rgb(0xa49e93),
             syn_attr: rgb(0xc7b9a5),
 
             editor_active_line: rgba(0xf0ede608),
-            editor_gutter_ink: rgb(0x706a60),
+            editor_gutter_ink: rgb(0x969086),
             editor_gutter_active: rgb(0xddd8ce),
             editor_selection: rgba(0xd99b5238),
             diff_add_bg: rgba(0x4ebf8b1c),
             diff_add_gutter: rgba(0x4ebf8b30),
-            diff_rem_bg: rgba(0xe06c651c),
-            diff_rem_gutter: rgba(0xe06c6530),
+            diff_rem_bg: rgba(0xe47e771c),
+            diff_rem_gutter: rgba(0xe47e7730),
             diff_hunk_bg: rgb(0x1b1f24),
             diff_hunk_ink: rgb(0x8fa9c2),
         }
@@ -265,44 +265,44 @@ impl StudioTheme {
             ink_bright: rgb(0x161411),
             ink_primary: rgb(0x26231e),
             ink_secondary: rgb(0x575147),
-            ink_muted: rgb(0x686156),
+            ink_muted: rgb(0x655e54),
             ink_disabled: rgb(0x8e877b),
 
-            pyrite: rgb(0x8f5b14),
+            pyrite: rgb(0x855512),
             pyrite_ink: rgb(0xfdfcf9),
-            ok: rgb(0x1b6e47),
-            warn: rgb(0x8a5600),
+            ok: rgb(0x1b6c46),
+            warn: rgb(0x875400),
             err: rgb(0xa82a24),
             info: rgb(0x255e8f),
             ok_well: rgb(0xe4efe7),
             warn_well: rgb(0xf5ead8),
             err_well: rgb(0xf4e3e1),
             info_well: rgb(0xe3ecf5),
-            tint_accent: rgba(0x8f5b141a),
-            tint_accent_strong: rgba(0x8f5b142e),
-            tint_ok: rgba(0x1b6e471a),
-            tint_warn: rgba(0x8a56001f),
+            tint_accent: rgba(0x8555121a),
+            tint_accent_strong: rgba(0x8555122e),
+            tint_ok: rgba(0x1b6c461a),
+            tint_warn: rgba(0x8754001f),
             tint_err: rgba(0xa82a241c),
             tint_info: rgba(0x255e8f1a),
 
             scrim: rgba(0x16141157),
 
             syn_default: rgb(0x26231e),
-            syn_keyword: rgb(0x8f5b14),
+            syn_keyword: rgb(0x855512),
             syn_fn: rgb(0x161411),
             syn_type: rgb(0x3e4a59),
-            syn_string: rgb(0x1b6e47),
-            syn_number: rgb(0x8a5600),
-            syn_comment: rgb(0x686156),
+            syn_string: rgb(0x1b6c46),
+            syn_number: rgb(0x875400),
+            syn_comment: rgb(0x655e54),
             syn_punct: rgb(0x575147),
             syn_attr: rgb(0x4f4539),
 
             editor_active_line: rgba(0x16141108),
-            editor_gutter_ink: rgb(0x8e877b),
+            editor_gutter_ink: rgb(0x565249),
             editor_gutter_active: rgb(0x26231e),
-            editor_selection: rgba(0x8f5b1429),
-            diff_add_bg: rgba(0x1b6e471a),
-            diff_add_gutter: rgba(0x1b6e472c),
+            editor_selection: rgba(0x85551229),
+            diff_add_bg: rgba(0x1b6c461a),
+            diff_add_gutter: rgba(0x1b6c462c),
             diff_rem_bg: rgba(0xa82a241a),
             diff_rem_gutter: rgba(0xa82a242c),
             diff_hunk_bg: rgb(0xe8edf3),
@@ -335,7 +335,7 @@ impl StudioTheme {
             ink_bright: rgb(0xe4e2f2),
             ink_primary: rgb(0xcecce2),
             ink_secondary: rgb(0x9694b2),
-            ink_muted: rgb(0x8381a2),
+            ink_muted: rgb(0x9391af),
             ink_disabled: rgb(0x5d5b78),
 
             pyrite: rgb(0xd4a359),
@@ -363,12 +363,12 @@ impl StudioTheme {
             syn_type: rgb(0x9fc4eb),
             syn_string: rgb(0x72d0a4),
             syn_number: rgb(0xdfaa53),
-            syn_comment: rgb(0x8381a2),
+            syn_comment: rgb(0x9391af),
             syn_punct: rgb(0x9694b2),
             syn_attr: rgb(0xb7b3d6),
 
             editor_active_line: rgba(0xdce0f50a),
-            editor_gutter_ink: rgb(0x6a688a),
+            editor_gutter_ink: rgb(0x8e8ca9),
             editor_gutter_active: rgb(0xe4e2f2),
             editor_selection: rgba(0xd4a35938),
             diff_add_bg: rgba(0x56c28f1c),
@@ -475,6 +475,49 @@ pub fn tabular_nums() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
 }
 
+/// Linear RGBA interpolation (zero allocations, strictly theme-token derived).
+#[inline]
+pub fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Unified accent tone for hairline mineral graphics (`MonolithIndicator`, `AgentLaunchEmblem`).
+/// Gently lifts `pyrite` toward `surface_3` in Alabaster Daylight (single source of truth).
+#[inline]
+pub fn light_accent(theme: StudioTheme) -> Rgba {
+    if theme.variant.is_light() {
+        mix_rgba(theme.pyrite, theme.surface_3, 0.28)
+    } else {
+        theme.pyrite
+    }
+}
+
+/// Build a monospace numeric/telemetry readout (`FONT_MONO` + `tabular_nums()`).
+#[inline]
+pub fn mono_metric(size_px: f32, color: Rgba) -> Div {
+    div()
+        .font_family(FONT_MONO)
+        .font_features(tabular_nums())
+        .text_size(px(size_px))
+        .text_color(color)
+}
+
+/// Build a monospace label/version/shortcut readout (`FONT_MONO` + `tabular_nums()`).
+#[inline]
+pub fn mono_label(size_px: f32, color: Rgba) -> Div {
+    div()
+        .font_family(FONT_MONO)
+        .font_features(tabular_nums())
+        .text_size(px(size_px))
+        .text_color(color)
+}
+
 /// Embedded Studio v3 fonts (`Schibsted Grotesk` + `CommitMono`) loaded directly from crate assets.
 pub fn embedded_font_bytes() -> Vec<Cow<'static, [u8]>> {
     vec![
@@ -525,10 +568,11 @@ mod tests {
         assert_eq!(u32::from(basalt.grid_minor), 0x262320ff);
         assert_eq!(u32::from(basalt.ink_primary), 0xddd8ceff);
         assert_eq!(u32::from(basalt.ink_secondary), 0xa49e93ff);
-        assert_eq!(u32::from(basalt.ink_muted), 0x8f897eff);
+        assert_eq!(u32::from(basalt.ink_muted), 0xa09a90ff);
         assert_eq!(u32::from(basalt.pyrite), 0xd99b52ff);
-        assert_eq!(u32::from(basalt.err), 0xe06c65ff);
+        assert_eq!(u32::from(basalt.err), 0xe47e77ff);
         assert_eq!(u32::from(basalt.ok), 0x4ebf8bff);
+        assert_eq!(u32::from(basalt.editor_gutter_ink), 0x969086ff);
 
         let alabaster = StudioTheme::alabaster_daylight();
         assert_eq!(u32::from(alabaster.well), 0xe5e0d5ff);
@@ -537,9 +581,12 @@ mod tests {
         assert_eq!(u32::from(alabaster.elevated), 0xf6f4eeff);
         assert_eq!(u32::from(alabaster.grid_major), 0xc9c2b5ff);
         assert_eq!(u32::from(alabaster.ink_primary), 0x26231eff);
-        assert_eq!(u32::from(alabaster.pyrite), 0x8f5b14ff);
+        assert_eq!(u32::from(alabaster.ink_muted), 0x655e54ff);
+        assert_eq!(u32::from(alabaster.pyrite), 0x855512ff);
         assert_eq!(u32::from(alabaster.err), 0xa82a24ff);
-        assert_eq!(u32::from(alabaster.ok), 0x1b6e47ff);
+        assert_eq!(u32::from(alabaster.ok), 0x1b6c46ff);
+        assert_eq!(u32::from(alabaster.warn), 0x875400ff);
+        assert_eq!(u32::from(alabaster.editor_gutter_ink), 0x565249ff);
 
         let galaxy = StudioTheme::cordierite_galaxy();
         assert_eq!(u32::from(galaxy.well), 0x08080eff);
@@ -549,9 +596,11 @@ mod tests {
         assert_eq!(u32::from(galaxy.grid_major), 0x302f4cff);
         assert_eq!(u32::from(galaxy.ink_bright), 0xe4e2f2ff);
         assert_eq!(u32::from(galaxy.ink_primary), 0xcecce2ff);
+        assert_eq!(u32::from(galaxy.ink_muted), 0x9391afff);
         assert_eq!(u32::from(galaxy.pyrite), 0xd4a359ff);
         assert_eq!(u32::from(galaxy.err), 0xe2737dff);
         assert_eq!(u32::from(galaxy.ok), 0x56c28fff);
+        assert_eq!(u32::from(galaxy.editor_gutter_ink), 0x8e8ca9ff);
 
         // Galaxy strict contract: lum(--ink-canvas) < 0.02 and lum(--fg-bright) < 0.95
         assert!(StudioTheme::relative_luminance(galaxy.ground) < 0.02);
@@ -592,6 +641,68 @@ mod tests {
                 "{:?}: accent_ink on accent contrast {accent_ink_on_accent:.2} < 4.5",
                 variant
             );
+        }
+    }
+
+    #[test]
+    fn t4_wcag_aa_contrast_holds_across_all_surfaces_and_themes() {
+        for variant in ThemeVariant::ALL {
+            let t = variant.palette();
+            let all_bgs = [
+                ("well", t.well),
+                ("ground", t.ground),
+                ("surface", t.surface),
+                ("elevated", t.elevated),
+                ("surface_3", t.surface_3),
+                ("surface_floating", t.surface_floating),
+                ("surface_hover", t.surface_hover),
+                ("surface_active", t.surface_active),
+            ];
+            for (bg_name, bg) in all_bgs {
+                let muted = StudioTheme::contrast_ratio(t.ink_muted, bg);
+                assert!(
+                    muted >= 4.5,
+                    "{variant:?}: ink_muted on {bg_name} = {muted:.2} < 4.5"
+                );
+                let err = StudioTheme::contrast_ratio(t.err, bg);
+                assert!(err >= 4.5, "{variant:?}: err on {bg_name} = {err:.2} < 4.5");
+                let ok = StudioTheme::contrast_ratio(t.ok, bg);
+                assert!(ok >= 4.5, "{variant:?}: ok on {bg_name} = {ok:.2} < 4.5");
+                let warn = StudioTheme::contrast_ratio(t.warn, bg);
+                assert!(
+                    warn >= 4.5,
+                    "{variant:?}: warn on {bg_name} = {warn:.2} < 4.5"
+                );
+                let pyrite = StudioTheme::contrast_ratio(t.pyrite, bg);
+                assert!(
+                    pyrite >= 4.5,
+                    "{variant:?}: pyrite on {bg_name} = {pyrite:.2} < 4.5"
+                );
+            }
+            let tint_acc_on_surface = mix_rgba(t.surface, t.pyrite, t.tint_accent.a);
+            assert!(
+                StudioTheme::contrast_ratio(t.pyrite, tint_acc_on_surface) >= 4.5,
+                "{variant:?}: pyrite on tint_accent/surface < 4.5"
+            );
+            let add_gutter = mix_rgba(t.well, t.ok, t.diff_add_gutter.a);
+            let rem_gutter = mix_rgba(t.well, t.err, t.diff_rem_gutter.a);
+            for (gname, gbg) in [
+                ("well", t.well),
+                ("ground", t.ground),
+                ("surface", t.surface),
+                ("diff_add_gutter", add_gutter),
+                ("diff_rem_gutter", rem_gutter),
+            ] {
+                let ratio = StudioTheme::contrast_ratio(t.editor_gutter_ink, gbg);
+                assert!(
+                    ratio >= 4.5,
+                    "{variant:?}: editor_gutter_ink on {gname} = {ratio:.2} < 4.5"
+                );
+            }
+            assert!(StudioTheme::contrast_ratio(t.err, t.err_well) >= 4.5);
+            assert!(StudioTheme::contrast_ratio(t.ok, t.ok_well) >= 4.5);
+            assert!(StudioTheme::contrast_ratio(t.warn, t.warn_well) >= 4.5);
+            assert!(StudioTheme::contrast_ratio(t.info, t.info_well) >= 4.5);
         }
     }
 

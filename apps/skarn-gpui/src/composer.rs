@@ -44,15 +44,15 @@ use crate::runtime_bridge::{
     ComposerRecoveryState, ComposerWorkMode, ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
 };
 use crate::theme::{
-    tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
-    RADIUS_SM,
+    mono_label, mono_metric, tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2,
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM,
 };
 use crate::toasts::ToastTone;
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, BrandId,
     CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout, StudioContextMenu, StudioIcon,
-    StudioPopover, StudioTextInput,
+    StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -1517,6 +1517,33 @@ pub struct ComposerHudBounds {
     pub tasks_popover_first_row: Option<Bounds<Pixels>>,
 }
 
+/// Returns the canonical Constitution v2 permission mode label (`Read-only`,
+/// `Ask before changes`, `Auto-edit`, `Full access`).
+pub(crate) const fn canonical_permission_label(mode: AgentModeDto) -> &'static str {
+    match mode {
+        AgentModeDto::ReadOnly => "Read-only",
+        AgentModeDto::AskBeforeChanges => "Ask before changes",
+        AgentModeDto::AutoEdit => "Auto-edit",
+        AgentModeDto::FullAccess => "Full access",
+    }
+}
+
+/// Returns `true` strictly when the Level 2 flyout target matches the currently
+/// active execution plane/provider so the Effort bar never mutates a different model.
+fn effort_bar_targets_active(
+    target: &ModelFlyoutTarget,
+    active_plane_id: &skarn_protocol::PlaneId,
+    active_gateway_pid: &str,
+) -> bool {
+    match target {
+        ModelFlyoutTarget::Plane(pid) => pid == active_plane_id,
+        ModelFlyoutTarget::Provider(pid) => {
+            active_plane_id.is_native_skarn()
+                && pid.trim().eq_ignore_ascii_case(active_gateway_pid.trim())
+        }
+    }
+}
+
 pub struct ComposerView {
     bridge: Entity<RuntimeBridge>,
     focus_handle: FocusHandle,
@@ -1538,7 +1565,10 @@ pub struct ComposerView {
     active_popover: Option<ActivePopover>,
     model_flyout_target: Option<ModelFlyoutTarget>,
     model_flyout_narrow_in_level2: bool,
+    model_hover_pending: Option<ModelFlyoutTarget>,
+    model_hover_task: gpui::Task<()>,
     model_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    perm_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     model_list_scroll: ScrollHandle,
     model_search_input: Entity<StudioTextInput>,
     model_search_query: String,
@@ -1584,6 +1614,7 @@ impl ComposerView {
         let initial_observer_key = bridge.read(cx).composer_observer_key();
         let initial_theme = bridge.read(cx).theme();
         let weak_for_model_search = cx.entity().downgrade();
+        let weak_for_model_cancel = cx.entity().downgrade();
         let model_search_input = cx.new(|cx| {
             StudioTextInput::new(
                 "composer-model-search-input",
@@ -1597,6 +1628,18 @@ impl ComposerView {
                 let next = val.to_string();
                 let _ = weak_for_model_search.update(cx, |this, cx| {
                     this.model_search_query = next;
+                    cx.notify();
+                });
+            })
+            .on_cancel(move |_, cx| {
+                let _ = weak_for_model_cancel.update(cx, |this, cx| {
+                    if this.model_flyout_target.is_some() {
+                        this.model_flyout_target = None;
+                        this.model_flyout_narrow_in_level2 = false;
+                        this.model_search_query.clear();
+                    } else {
+                        this.set_active_popover(None, cx.reduce_motion());
+                    }
                     cx.notify();
                 });
             })
@@ -1654,7 +1697,10 @@ impl ComposerView {
             active_popover: None,
             model_flyout_target: None,
             model_flyout_narrow_in_level2: false,
+            model_hover_pending: None,
+            model_hover_task: gpui::Task::ready(()),
             model_trigger_bounds: Rc::new(Cell::new(None)),
+            perm_trigger_bounds: Rc::new(Cell::new(None)),
             model_list_scroll: ScrollHandle::new(),
             model_search_input,
             model_search_query: String::new(),
@@ -1698,7 +1744,15 @@ impl ComposerView {
         if next != Some(ActivePopover::Model) {
             self.model_flyout_target = None;
             self.model_flyout_narrow_in_level2 = false;
+            self.model_hover_pending = None;
+            self.model_hover_task = gpui::Task::ready(());
             self.model_search_query.clear();
+        }
+        if next != Some(ActivePopover::Mention) {
+            self.mention_range = None;
+        }
+        if next != Some(ActivePopover::Slash) {
+            self.slash_range = None;
         }
         if next != Some(ActivePopover::Workspace) {
             self.worktree_cleanup_state = WorktreeCleanupState::Idle;
@@ -1765,9 +1819,7 @@ impl ComposerView {
             self.active_popover,
             Some(ActivePopover::Mention | ActivePopover::Slash)
         ) {
-            self.active_popover = None;
-            self.mention_range = None;
-            self.slash_range = None;
+            self.set_active_popover(None, cx.reduce_motion());
         }
     }
 
@@ -1788,13 +1840,13 @@ impl ComposerView {
             self.selection_reversed = false;
             window.notify_text_input_changed(&self.focus_handle);
         }
-        self.active_popover = None;
+        self.set_active_popover(None, cx.reduce_motion());
         self.mention_range = None;
         cx.notify();
     }
 
     fn apply_slash(&mut self, item: &SlashItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_popover = None;
+        self.set_active_popover(None, cx.reduce_motion());
         self.slash_range = None;
         match item.id {
             "compact" => {
@@ -2636,7 +2688,7 @@ impl ComposerView {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
-        self.active_popover = None;
+        self.set_active_popover(None, cx.reduce_motion());
         self.undo_stack.clear();
         window.notify_text_input_changed(&self.focus_handle);
         if is_running {
@@ -3780,9 +3832,9 @@ impl ComposerView {
                                 .repeat_synced()
                                 .with_easing(ease_in_out),
                             |el, delta| {
+                                // Opacity-only pulse: zero layout geometry (`w`/`h`) churn.
                                 let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
-                                let sz = 4.5 + 1.8 * wave;
-                                el.w(px(sz)).h(px(sz)).opacity(0.4 + 0.6 * wave)
+                                el.opacity(0.35 + 0.65 * wave)
                             },
                         ),
                 )
@@ -3922,21 +3974,15 @@ impl ComposerView {
                             )
                             .when_some(low_quota_token, |pill, (tok, is_limit)| {
                                 pill.child(
-                                    div()
+                                    mono_metric(10.0, if is_limit { t.err } else { t.warn })
                                         .flex_shrink_0()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
-                                        .text_color(if is_limit { t.err } else { t.warn })
                                         .child(format!("· {tok}")),
                                 )
                             })
                             .when_some(plane_update_token, |pill, tok| {
                                 pill.child(
-                                    div()
+                                    mono_metric(10.0, t.pyrite.alpha(0.85))
                                         .flex_shrink_0()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
-                                        .text_color(t.pyrite.alpha(0.85))
                                         .child(format!("· ↑ {tok}")),
                                 )
                             })
@@ -4380,11 +4426,8 @@ impl ComposerView {
                                                         inline_installed_tag,
                                                         |name_row, ver| {
                                                             name_row.child(
-                                                                div()
+                                                                mono_label(9.0, t.ink_muted)
                                                                     .flex_shrink_0()
-                                                                    .font_family(FONT_MONO)
-                                                                    .text_size(px(9.0))
-                                                                    .text_color(t.ink_disabled)
                                                                     .child(ver),
                                                             )
                                                         },
@@ -4447,12 +4490,9 @@ impl ComposerView {
                                                         .justify_between()
                                                         .gap(px(6.0))
                                                         .child(
-                                                            div()
+                                                            mono_label(9.5, t.pyrite.alpha(0.9))
                                                                 .min_w_0()
                                                                 .truncate()
-                                                                .font_family(FONT_MONO)
-                                                                .text_size(px(9.5))
-                                                                .text_color(t.pyrite.alpha(0.9))
                                                                 .child(match (delta, btn_disabled) {
                                                                     (Some(d), true) => format!(
                                                                         "{d} · Wait for turn to finish"
@@ -4554,24 +4594,18 @@ impl ComposerView {
                                                 })
                                             }
                                             PlaneUpdateState::Updating => row.child(
-                                                div()
+                                                mono_label(9.5, t.pyrite.alpha(0.9))
                                                     .pl(px(18.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
                                                     .gap(px(6.0))
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.pyrite.alpha(0.9))
                                                     .child(delta.unwrap_or_default())
                                                     .child("Updating…"),
                                             ),
                                             PlaneUpdateState::Updated => row.child(
-                                                div()
+                                                mono_label(9.5, t.ok)
                                                     .pl(px(18.0))
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(9.5))
-                                                    .text_color(t.ok)
                                                     .child(
                                                         info.message
                                                             .clone()
@@ -4583,11 +4617,8 @@ impl ComposerView {
                                                 let cmd = info.manual_command.clone();
                                                 row.when_some(delta, |r, d| {
                                                     r.child(
-                                                        div()
+                                                        mono_label(9.5, t.pyrite.alpha(0.85))
                                                             .pl(px(18.0))
-                                                            .font_family(FONT_MONO)
-                                                            .text_size(px(9.5))
-                                                            .text_color(t.pyrite.alpha(0.85))
                                                             .child(d),
                                                     )
                                                 })
@@ -4779,12 +4810,9 @@ impl ComposerView {
                                             )
                                             .when_some(usage_meta_suffix, |hdr, meta| {
                                                 hdr.child(
-                                                    div()
+                                                    mono_label(9.0, t.ink_muted)
                                                         .min_w_0()
                                                         .truncate()
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(px(9.0))
-                                                        .text_color(t.ink_muted)
                                                         .child(meta),
                                                 )
                                             }),
@@ -4896,12 +4924,9 @@ impl ComposerView {
                                             None => note,
                                         };
                                         s.child(
-                                            div()
+                                            mono_label(9.0, t.ink_muted)
                                                 .min_w_0()
                                                 .truncate()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.0))
-                                                .text_color(t.ink_muted)
                                                 .child(line),
                                         )
                                     },
@@ -5279,11 +5304,7 @@ impl ComposerView {
                                     }),
                             )
                             .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(9.0))
-                                    .text_color(t.ink_disabled)
-                                    .child("Ctrl+Shift+O"),
+                                mono_label(9.0, t.ink_muted).child("Ctrl+Shift+O"),
                             ),
                     );
 
@@ -5534,7 +5555,14 @@ impl ComposerView {
                                 )
                             })
                             .children(todos.iter().enumerate().map(|(idx, todo)| {
-                                let row = render_todo_row("peek-task", idx, todo, is_streaming, t);
+                                let row = render_todo_row(
+                                    "peek-task",
+                                    idx,
+                                    todo,
+                                    is_streaming,
+                                    cx.reduce_motion(),
+                                    t,
+                                );
                                 if idx == 0 {
                                     #[cfg(test)]
                                     let row_sink = hud_tasks_pop_sink.clone();
@@ -5595,29 +5623,38 @@ impl ComposerView {
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (mode, is_scratch, is_trusted) = self.bridge.read_with(cx, |b, _| {
+        let (mode, work_mode, is_scratch, is_trusted) = self.bridge.read_with(cx, |b, _| {
             (
                 b.permission_mode,
+                b.work_mode,
                 b.is_scratch_mode(),
                 b.is_active_workspace_trusted(),
             )
         });
+        let in_plan_override =
+            work_mode == ComposerWorkMode::Plan && mode != AgentModeDto::ReadOnly;
         let open = self.active_popover == Some(ActivePopover::PermissionMode);
-        let (pill_icon, pill_label, is_turbo) = match mode {
-            AgentModeDto::ReadOnly => (StudioIcon::Lock, "Read-Only", false),
-            AgentModeDto::AskBeforeChanges => (StudioIcon::Shield, "Ask", false),
-            AgentModeDto::AutoEdit => (
-                StudioIcon::Edit,
-                if self.compact {
-                    "Edits"
-                } else {
-                    "Accept Edits"
-                },
-                false,
-            ),
-            AgentModeDto::FullAccess => (StudioIcon::Bolt, "Turbo", true),
+        let (pill_icon, pill_label, is_turbo) = if in_plan_override {
+            (StudioIcon::Lock, "Read-only (Plan)", false)
+        } else {
+            match mode {
+                AgentModeDto::ReadOnly => {
+                    (StudioIcon::Lock, canonical_permission_label(mode), false)
+                }
+                AgentModeDto::AskBeforeChanges => {
+                    (StudioIcon::Shield, canonical_permission_label(mode), false)
+                }
+                AgentModeDto::AutoEdit => {
+                    (StudioIcon::Edit, canonical_permission_label(mode), false)
+                }
+                AgentModeDto::FullAccess => {
+                    (StudioIcon::Bolt, canonical_permission_label(mode), true)
+                }
+            }
         };
-        let fg = if is_turbo {
+        let fg = if in_plan_override {
+            t.ink_muted
+        } else if is_turbo {
             t.warn
         } else if mode == AgentModeDto::AutoEdit {
             t.pyrite
@@ -5626,7 +5663,9 @@ impl ComposerView {
         } else {
             t.ink_secondary
         };
-        let bg = if is_turbo {
+        let bg = if in_plan_override {
+            t.faint
+        } else if is_turbo {
             t.warn_well
         } else if open {
             t.surface_active
@@ -5635,7 +5674,9 @@ impl ComposerView {
         } else {
             t.surface
         };
-        let border = if is_turbo {
+        let border = if in_plan_override {
+            t.grid_minor
+        } else if is_turbo {
             t.warn.alpha(0.7)
         } else if open || mode == AgentModeDto::AutoEdit {
             t.pyrite
@@ -5648,29 +5689,31 @@ impl ComposerView {
             (
                 AgentModeDto::ReadOnly,
                 StudioIcon::Lock,
-                "Read-Only",
+                canonical_permission_label(AgentModeDto::ReadOnly),
                 "Read, search, and plan only; blocks edits and shell commands.",
             ),
             (
                 AgentModeDto::AskBeforeChanges,
                 StudioIcon::Shield,
-                "Ask",
+                canonical_permission_label(AgentModeDto::AskBeforeChanges),
                 "Prompts for approval on file writes and shell commands (default).",
             ),
             (
                 AgentModeDto::AutoEdit,
                 StudioIcon::Edit,
-                "Accept Edits",
+                canonical_permission_label(AgentModeDto::AutoEdit),
                 "Auto-approves scoped edits in trusted workspaces; asks on shell.",
             ),
             (
                 AgentModeDto::FullAccess,
                 StudioIcon::Bolt,
-                "Turbo (Bypass)",
+                canonical_permission_label(AgentModeDto::FullAccess),
                 "Auto-approves edits & non-destructive commands. Hard safety limits stay on.",
             ),
         ];
 
+        let perm_probe_sink = self.perm_trigger_bounds.clone();
+        let perm_out_check = self.perm_trigger_bounds.clone();
         #[cfg(test)]
         let perm_bounds_sink = self.last_footer_bounds.clone();
 
@@ -5693,32 +5736,28 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .when(cfg!(test), |el| {
-                        #[cfg(test)]
-                        {
-                            el.child(
-                                gpui::canvas(
-                                    move |b, _, _| {
-                                        perm_bounds_sink.borrow_mut().permission_mode = Some(b);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0()
-                                .size_full(),
-                            )
-                        }
-                        #[cfg(not(test))]
-                        {
-                            el
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .child(
+                        gpui::canvas(
+                            move |b, _, _| {
+                                perm_probe_sink.set(Some(b));
+                                #[cfg(test)]
+                                {
+                                    perm_bounds_sink.borrow_mut().permission_mode = Some(b);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let reduce = cx.reduce_motion();
                         if this.active_popover == Some(ActivePopover::PermissionMode) {
                             this.set_active_popover(None, reduce);
                         } else {
                             this.set_active_popover(Some(ActivePopover::PermissionMode), reduce);
+                            window.focus(&this.focus_handle, cx);
                         }
                         cx.notify();
                     }))
@@ -5746,10 +5785,15 @@ impl ComposerView {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if perm_out_check
+                            .get()
+                            .is_some_and(|b| b.contains(&ev.position))
+                        {
+                            return;
+                        }
                         if this.active_popover == Some(ActivePopover::PermissionMode) {
-                            this.active_popover = None;
-                            this.pending_trust_prompt_mode = None;
+                            this.set_active_popover(None, cx.reduce_motion());
                             cx.notify();
                         }
                     }))
@@ -5796,7 +5840,7 @@ impl ComposerView {
                                     return;
                                 }
                                 this.pending_trust_prompt_mode = None;
-                                this.active_popover = None;
+                                this.set_active_popover(None, cx.reduce_motion());
                                 this.bridge.update(cx, |b, cx| {
                                     b.set_permission_mode(opt_mode, cx);
                                 });
@@ -5809,17 +5853,24 @@ impl ComposerView {
                                     .gap(px(7.0))
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().pt(px(2.0)).child(icon(
-                                        ic,
-                                        12.0,
-                                        if opt_is_turbo {
-                                            t.warn
-                                        } else if is_selected {
-                                            t.pyrite
-                                        } else {
-                                            t.ink_secondary
-                                        },
-                                    )))
+                                    .child(
+                                        div()
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(icon(
+                                                ic,
+                                                12.0,
+                                                if opt_is_turbo {
+                                                    t.warn
+                                                } else if is_selected {
+                                                    t.pyrite
+                                                } else {
+                                                    t.ink_secondary
+                                                },
+                                            )),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -5858,9 +5909,9 @@ impl ComposerView {
                     }))
                     .when_some(pending_trust_mode, |col, requested_mode| {
                         let prompt_label = if is_scratch {
-                            "Open and trust a project folder first to enable Accept Edits or Turbo."
+                            "Open and trust a project folder first to enable Auto-edit or Full access."
                         } else {
-                            "This workspace is untrusted. Trust it first to enable automatic edits or Turbo commands."
+                            "This workspace is untrusted. Trust it first to enable Auto-edit or Full access."
                         };
                         col.child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.grid_minor))
                             .child(
@@ -5900,7 +5951,10 @@ impl ComposerView {
                                                 .text_color(t.pyrite_ink)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.pending_trust_prompt_mode = None;
-                                                    this.active_popover = None;
+                                                    this.set_active_popover(
+                                                        None,
+                                                        cx.reduce_motion(),
+                                                    );
                                                     this.bridge.update(cx, |b, cx| {
                                                         b.trust_active_workspace(cx);
                                                         b.set_permission_mode(requested_mode, cx);
@@ -5964,7 +6018,7 @@ impl ComposerView {
             .flex_col()
             .gap(px(2.0))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.active_popover = None;
+                this.set_active_popover(None, cx.reduce_motion());
                 cx.notify();
             }))
             .child(
@@ -6094,7 +6148,7 @@ impl ComposerView {
             .flex_col()
             .gap(px(2.0))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.active_popover = None;
+                this.set_active_popover(None, cx.reduce_motion());
                 cx.notify();
             }))
             .child(
@@ -6363,6 +6417,7 @@ impl ComposerView {
         };
 
         let trigger_bounds_sink = self.model_trigger_bounds.clone();
+        let model_trigger_out_check = self.model_trigger_bounds.clone();
         #[cfg(test)]
         let bounds_sink = self.last_footer_bounds.clone();
 
@@ -6414,7 +6469,7 @@ impl ComposerView {
                         .inset_0()
                         .size_full(),
                     )
-                    .child(render_brand_icon(trigger_brand, 15.0, is_dark))
+                    .child(render_brand_icon(trigger_brand, BRAND_SM, is_dark))
                     .child(
                         div()
                             .min_w_0()
@@ -6555,17 +6610,40 @@ impl ComposerView {
                                 .gap(px(6.0))
                                 .when(!narrow, |row| {
                                     row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        let next = ModelFlyoutTarget::Plane(pid_hover.clone());
                                         if *hovered {
-                                            let next = ModelFlyoutTarget::Plane(pid_hover.clone());
-                                            if this.model_flyout_target.as_ref() != Some(&next) {
-                                                this.model_flyout_target = Some(next);
-                                                this.model_search_query.clear();
-                                                this.model_search_input
-                                                    .update(cx, |inp, cx| inp.set_value("", cx));
-                                                this.model_list_scroll
-                                                    .set_offset(point(px(0.0), px(0.0)));
-                                                cx.notify();
+                                            if this.model_flyout_target.as_ref() == Some(&next) {
+                                                this.model_hover_pending = None;
+                                                return;
                                             }
+                                            this.model_hover_pending = Some(next.clone());
+                                            this.model_hover_task =
+                                                cx.spawn(async move |weak, cx| {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_millis(120))
+                                                        .await;
+                                                    let _ = weak.update(cx, |v, cx| {
+                                                        if v.model_hover_pending.as_ref()
+                                                            == Some(&next)
+                                                        {
+                                                            v.model_hover_pending = None;
+                                                            v.model_flyout_target = Some(next);
+                                                            v.model_search_query.clear();
+                                                            v.model_search_input
+                                                                .update(cx, |inp, cx| {
+                                                                    inp.set_value("", cx)
+                                                                });
+                                                            v.model_list_scroll.set_offset(point(
+                                                                px(0.0),
+                                                                px(0.0),
+                                                            ));
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                });
+                                        } else if this.model_hover_pending.as_ref() == Some(&next) {
+                                            this.model_hover_pending = None;
+                                            this.model_hover_task = gpui::Task::ready(());
                                         }
                                     }))
                                 })
@@ -6587,7 +6665,7 @@ impl ComposerView {
                                         .gap(px(8.0))
                                         .min_w_0()
                                         .flex_1()
-                                        .child(render_brand_icon(brand, 16.0, is_dark))
+                                        .child(render_brand_icon(brand, BRAND_MD, is_dark))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -6628,7 +6706,7 @@ impl ComposerView {
                                                 div()
                                                     .font_family(FONT_MONO)
                                                     .text_size(px(9.0))
-                                                    .text_color(t.ink_disabled)
+                                                    .text_color(t.ink_muted)
                                                     .child("Setup"),
                                             )
                                         })
@@ -6693,24 +6771,60 @@ impl ComposerView {
                                         .when(!narrow, |row| {
                                             row.on_hover(cx.listener(
                                                 move |this, hovered: &bool, _, cx| {
+                                                    let next = ModelFlyoutTarget::Provider(
+                                                        pid_hover.clone(),
+                                                    );
                                                     if *hovered {
-                                                        let next = ModelFlyoutTarget::Provider(
-                                                            pid_hover.clone(),
-                                                        );
                                                         if this.model_flyout_target.as_ref()
-                                                            != Some(&next)
+                                                            == Some(&next)
                                                         {
-                                                            this.model_flyout_target = Some(next);
-                                                            this.model_search_query.clear();
-                                                            this.model_search_input
-                                                                .update(cx, |inp, cx| {
-                                                                    inp.set_value("", cx)
-                                                                });
-                                                            this.model_list_scroll.set_offset(
-                                                                point(px(0.0), px(0.0)),
-                                                            );
-                                                            cx.notify();
+                                                            this.model_hover_pending = None;
+                                                            return;
                                                         }
+                                                        this.model_hover_pending =
+                                                            Some(next.clone());
+                                                        this.model_hover_task =
+                                                            cx.spawn(async move |weak, cx| {
+                                                                cx.background_executor()
+                                                                    .timer(Duration::from_millis(
+                                                                        120,
+                                                                    ))
+                                                                    .await;
+                                                                let _ = weak.update(cx, |v, cx| {
+                                                                    if v.model_hover_pending
+                                                                        .as_ref()
+                                                                        == Some(&next)
+                                                                    {
+                                                                        v.model_hover_pending =
+                                                                            None;
+                                                                        v.model_flyout_target =
+                                                                            Some(next);
+                                                                        v.model_search_query
+                                                                            .clear();
+                                                                        v.model_search_input
+                                                                            .update(
+                                                                                cx,
+                                                                                |inp, cx| {
+                                                                                    inp.set_value(
+                                                                                        "", cx,
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                        v.model_list_scroll
+                                                                            .set_offset(point(
+                                                                                px(0.0),
+                                                                                px(0.0),
+                                                                            ));
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            });
+                                                    } else if this.model_hover_pending.as_ref()
+                                                        == Some(&next)
+                                                    {
+                                                        this.model_hover_pending = None;
+                                                        this.model_hover_task =
+                                                            gpui::Task::ready(());
                                                     }
                                                 },
                                             ))
@@ -6735,7 +6849,7 @@ impl ComposerView {
                                                 .gap(px(8.0))
                                                 .min_w_0()
                                                 .flex_1()
-                                                .child(render_brand_icon(brand, 16.0, is_dark))
+                                                .child(render_brand_icon(brand, BRAND_MD, is_dark))
                                                 .child(
                                                     div()
                                                         .min_w_0()
@@ -6771,7 +6885,7 @@ impl ComposerView {
                                                             .text_color(if is_active_provider {
                                                                 t.pyrite
                                                             } else {
-                                                                t.ink_disabled
+                                                                t.ink_muted
                                                             })
                                                             .child(format!("{count}")),
                                                     )
@@ -6883,6 +6997,8 @@ impl ComposerView {
                         })
                         .collect();
                     let has_rows = !filtered.is_empty();
+                    let target_matches_active =
+                        effort_bar_targets_active(target, &active_plane.id, &active_gateway_pid);
                     let target_plane_for_refresh = target_plane_id.clone();
 
                     div()
@@ -6928,6 +7044,7 @@ impl ComposerView {
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
+                                                    .gap(px(3.0))
                                                     .text_size(px(11.0))
                                                     .text_color(t.ink_secondary)
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -6936,10 +7053,15 @@ impl ComposerView {
                                                         this.model_search_query.clear();
                                                         cx.notify();
                                                     }))
-                                                    .child("‹ Back"),
+                                                    .child(icon(
+                                                        StudioIcon::ChevronLeft,
+                                                        12.0,
+                                                        t.ink_secondary,
+                                                    ))
+                                                    .child("Back"),
                                             )
                                         })
-                                        .child(render_brand_icon(target_brand, 15.0, is_dark))
+                                        .child(render_brand_icon(target_brand, BRAND_SM, is_dark))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -7143,40 +7265,48 @@ impl ComposerView {
                                         )
                                 })),
                         )
-                        // Inline Thinking Effort bar at bottom of Level 2
-                        .when(!reasoning_options.is_empty(), |panel| {
-                            panel
-                                .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
-                                .child(
-                                    div()
-                                        .id("composer-model-effort-bar")
-                                        .debug_selector(|| "composer-model-effort-bar".to_string())
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .text_color(t.ink_muted)
-                                                .child("Thinking Effort"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .children(reasoning_options.iter().map(|opt| {
-                                                    let selected =
-                                                        active_effort.as_deref().is_some_and(|e| {
-                                                            e.eq_ignore_ascii_case(&opt.id)
-                                                        });
-                                                    let opt_id = opt.id.clone();
-                                                    let label = effort_display_label(&opt.label);
-                                                    div()
+                        // Inline Thinking Effort bar at bottom of Level 2 — strictly scoped to
+                        // the active plane/provider so browsing another provider never mutates it.
+                        .when(
+                            target_matches_active && !reasoning_options.is_empty(),
+                            |panel| {
+                                panel
+                                    .child(div().h(px(1.0)).mx(px(6.0)).bg(t.grid_minor))
+                                    .child(
+                                        div()
+                                            .id("composer-model-effort-bar")
+                                            .debug_selector(|| {
+                                                "composer-model-effort-bar".to_string()
+                                            })
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.ink_muted)
+                                                    .child("Thinking Effort"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .children(reasoning_options.iter().map(
+                                                        |opt| {
+                                                            let selected = active_effort
+                                                                .as_deref()
+                                                                .is_some_and(|e| {
+                                                                    e.eq_ignore_ascii_case(&opt.id)
+                                                                });
+                                                            let opt_id = opt.id.clone();
+                                                            let label =
+                                                                effort_display_label(&opt.label);
+                                                            div()
                                                         .id(SharedString::from(format!(
                                                             "effort-opt-{}",
                                                             opt.id
@@ -7219,10 +7349,12 @@ impl ComposerView {
                                                             },
                                                         ))
                                                         .child(label)
-                                                })),
-                                        ),
-                                )
-                        })
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            },
+                        )
                 });
 
                 el.child(
@@ -7241,10 +7373,18 @@ impl ComposerView {
                                         .when(flip_left, |row| row.flex_row_reverse())
                                         .items_end()
                                         .gap(px(FLYOUT_GAP_PX))
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            this.set_active_popover(None, cx.reduce_motion());
-                                            cx.notify();
-                                        }))
+                                        .on_mouse_down_out(cx.listener(
+                                            move |this, ev: &MouseDownEvent, _, cx| {
+                                                if model_trigger_out_check
+                                                    .get()
+                                                    .is_some_and(|b| b.contains(&ev.position))
+                                                {
+                                                    return;
+                                                }
+                                                this.set_active_popover(None, cx.reduce_motion());
+                                                cx.notify();
+                                            },
+                                        ))
                                         .when(show_level1, |row| row.child(level1_panel))
                                         .when(show_level2, |row| {
                                             row.when_some(level2_panel, |r, p| r.child(p))
@@ -7708,7 +7848,7 @@ impl ComposerView {
                         {
                             return;
                         }
-                        this.active_popover = None;
+                        this.set_active_popover(None, cx.reduce_motion());
                         cx.notify();
                     }))
                     .child(
@@ -7850,17 +7990,13 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .font_features(tabular_nums())
-                                    .text_size(px(11.0))
-                                    .text_color(t.ink_muted)
-                                    .child(if metrics.context_window > 0 {
-                                        format!("Auto-compacts at {}%", metrics.threshold_pct)
-                                    } else {
-                                        "Context ceiling unknown".to_string()
-                                    }),
-                            )
+                            .child(mono_metric(11.0, t.ink_muted).child(
+                                if metrics.context_window > 0 {
+                                    format!("Auto-compacts at {}%", metrics.threshold_pct)
+                                } else {
+                                    "Context ceiling unknown".to_string()
+                                },
+                            ))
                             .child(
                                 div()
                                     .id("context-compact-btn")
@@ -7881,7 +8017,7 @@ impl ComposerView {
                                                 this.bridge.update(cx, |b, cx| {
                                                     b.compact_active_context(cx);
                                                 });
-                                                this.active_popover = None;
+                                                this.set_active_popover(None, cx.reduce_motion());
                                                 cx.notify();
                                             }))
                                     })
@@ -7905,6 +8041,7 @@ impl ComposerView {
                         t,
                         Anchor::BottomRight,
                         304.0,
+                        cx.reduce_motion(),
                         body,
                     ),
                 ))
@@ -8240,9 +8377,9 @@ impl Render for ComposerView {
                                             div()
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(9.5))
-                                                .text_color(t.ink_disabled)
+                                                .text_color(t.ink_muted)
                                                 .child(if work_mode == ComposerWorkMode::Plan {
-                                                    "read-only · Shift+Tab"
+                                                    "Plan active · Shift+Tab Build"
                                                 } else {
                                                     "Shift+Tab plan"
                                                 }),
@@ -10260,6 +10397,54 @@ mod tests {
         assert!(src.contains(".on_scroll(|_, _, cx| cx.stop_propagation())"));
     }
 
+    #[test]
+    fn canonical_permission_labels_and_effort_bar_scoping() {
+        assert_eq!(
+            canonical_permission_label(AgentModeDto::ReadOnly),
+            "Read-only"
+        );
+        assert_eq!(
+            canonical_permission_label(AgentModeDto::AskBeforeChanges),
+            "Ask before changes"
+        );
+        assert_eq!(
+            canonical_permission_label(AgentModeDto::AutoEdit),
+            "Auto-edit"
+        );
+        assert_eq!(
+            canonical_permission_label(AgentModeDto::FullAccess),
+            "Full access"
+        );
+
+        let native = skarn_protocol::PlaneId::native_skarn();
+        let claude = skarn_protocol::PlaneId::claude_agent_cli();
+        assert!(effort_bar_targets_active(
+            &ModelFlyoutTarget::Plane(claude.clone()),
+            &claude,
+            "openai",
+        ));
+        assert!(!effort_bar_targets_active(
+            &ModelFlyoutTarget::Plane(native.clone()),
+            &claude,
+            "openai",
+        ));
+        assert!(effort_bar_targets_active(
+            &ModelFlyoutTarget::Provider("OpenAI".into()),
+            &native,
+            "openai",
+        ));
+        assert!(!effort_bar_targets_active(
+            &ModelFlyoutTarget::Provider("anthropic".into()),
+            &native,
+            "openai",
+        ));
+        assert!(!effort_bar_targets_active(
+            &ModelFlyoutTarget::Provider("openai".into()),
+            &claude,
+            "openai",
+        ));
+    }
+
     #[gpui::test]
     async fn reply_to_response_populates_pill_dismisses_and_formats_quoted_prompt(
         cx: &mut gpui::TestAppContext,
@@ -11219,6 +11404,8 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(vcx.debug_bounds("composer-model-quick-search").is_none());
+        // Browsing a different plane must hide the Effort bar so it cannot mutate the active model.
+        assert!(vcx.debug_bounds("composer-model-effort-bar").is_none());
 
         // First Escape closes Level 2 while keeping Level 1 open; second closes Level 1.
         vcx.update(|window, cx| {

@@ -5,18 +5,26 @@
 //! Right zone: transcript view mode switcher (`Ctrl+O`), Settings gear (`Ctrl+,`),
 //! and clean Windows caption controls (`Min` / `Max` / `Close`).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    div, prelude::*, px, Anchor, Context, Entity, FontWeight, Render, Window, WindowControlArea,
+    div, prelude::*, px, Anchor, Bounds, Context, Entity, FontWeight, Pixels, Render, Window,
+    WindowControlArea,
 };
 
 use crate::open_or_focus_editor_window;
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, TranscriptViewMode};
-use crate::theme::{StudioTheme, FONT_MONO, RADIUS_SM, TITLEBAR_HEIGHT_PX};
-use crate::ui::{icon, ButtonVariant, StudioButton, StudioIcon, StudioPopover};
+use crate::theme::{
+    mono_label, tabular_nums, StudioTheme, RADIUS_PILL, RADIUS_SM, TITLEBAR_HEIGHT_PX,
+};
+use crate::ui::{icon, spinner_icon, ButtonVariant, StudioButton, StudioIcon, StudioPopover};
+use crate::updates::UpdateStatus;
 
 pub struct TitlebarView {
     bridge: Entity<RuntimeBridge>,
     view_menu_open: bool,
+    view_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     last_observer_key: u64,
 }
 
@@ -35,7 +43,18 @@ impl TitlebarView {
         Self {
             bridge,
             view_menu_open: false,
+            view_trigger_bounds: Rc::new(Cell::new(None)),
             last_observer_key: initial_observer_key,
+        }
+    }
+
+    pub fn close_view_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.view_menu_open {
+            self.view_menu_open = false;
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -43,115 +62,116 @@ impl TitlebarView {
         &mut self,
         active_mode: TranscriptViewMode,
         t: StudioTheme,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let open = self.view_menu_open;
+        let trigger = div()
+            .id("titlebar-view-mode-trigger")
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(RADIUS_SM))
+            .border_1()
+            .border_color(if open { t.pyrite } else { t.grid_minor })
+            .bg(if open { t.surface_3 } else { t.elevated })
+            .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(12.0))
+            .text_color(t.ink_primary)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_menu_open = !this.view_menu_open;
+                cx.notify();
+            }))
+            .child(format!("View: {}", active_mode.label()))
+            .child(icon(
+                if open {
+                    StudioIcon::ChevronUp
+                } else {
+                    StudioIcon::ChevronDown
+                },
+                11.0,
+                t.ink_muted,
+            ))
+            .into_any_element();
 
-        div()
-            .id("titlebar-view-mode-root")
-            .relative()
-            .child(
-                div()
-                    .id("titlebar-view-mode-trigger")
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(px(RADIUS_SM))
-                    .border_1()
-                    .border_color(if open { t.pyrite } else { t.grid_minor })
-                    .bg(if open { t.surface_3 } else { t.elevated })
-                    .hover(|s| s.bg(t.surface_hover).border_color(t.grid_major))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .text_color(t.ink_primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_menu_open = !this.view_menu_open;
-                        cx.notify();
-                    }))
-                    .child(format!("View: {}", active_mode.label()))
-                    .child(icon(
-                        if open {
-                            StudioIcon::ChevronUp
+        let body = open.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(t.ink_muted)
+                        .child("Transcript view")
+                        .child(mono_label(10.0, t.ink_muted).child("Ctrl+O")),
+                )
+                .children(TranscriptViewMode::ALL.into_iter().map(|mode| {
+                    let selected = mode == active_mode;
+                    div()
+                        .id(("view-mode-opt", mode as usize))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(RADIUS_SM))
+                        .bg(if selected {
+                            t.surface_active
                         } else {
-                            StudioIcon::ChevronDown
-                        },
-                        11.0,
-                        t.ink_muted,
-                    )),
-            )
-            .when(open, |this| {
-                let menu_body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.view_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(t.ink_muted)
-                            .child("Transcript view")
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .child("Ctrl+O"),
-                            ),
-                    )
-                    .children(TranscriptViewMode::ALL.into_iter().map(|mode| {
-                        let selected = mode == active_mode;
-                        div()
-                            .id(("view-mode-opt", mode as usize))
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(RADIUS_SM))
-                            .bg(if selected {
-                                t.surface_active
-                            } else {
-                                t.surface_floating
-                            })
-                            .hover(|s| s.bg(t.surface_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.0))
-                            .text_color(if selected {
-                                t.ink_bright
-                            } else {
-                                t.ink_primary
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bridge.update(cx, |b, cx| {
-                                    b.set_view_mode(mode, cx);
-                                });
-                                this.view_menu_open = false;
-                                cx.notify();
-                            }))
-                            .child(mode.label())
-                            .when(selected, |row| {
-                                row.child(icon(StudioIcon::Check, 11.5, t.pyrite))
-                            })
-                    }))
-                    .into_any_element();
+                            t.surface_floating
+                        })
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(if selected {
+                            t.ink_bright
+                        } else {
+                            t.ink_primary
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.set_view_mode(mode, cx);
+                            });
+                            this.view_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(mode.label())
+                        .when(selected, |row| {
+                            row.child(icon(StudioIcon::Check, 11.5, t.pyrite))
+                        })
+                }))
+                .into_any_element()
+        });
 
-                this.child(div().mt(px(4.0)).child(StudioPopover::render(
-                    "titlebar-view-mode-popover",
-                    t,
-                    Anchor::TopRight,
-                    196.0,
-                    menu_body,
-                )))
-            })
+        let weak_self = cx.entity().downgrade();
+        StudioPopover::render_anchored_trigger(
+            "titlebar-view-mode-root",
+            "titlebar-view-mode-popover",
+            t,
+            Anchor::TopRight,
+            4.0,
+            196.0,
+            open,
+            reduce_motion,
+            trigger,
+            self.view_trigger_bounds.clone(),
+            None,
+            body,
+            move |_, cx| {
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.close_view_menu(cx);
+                });
+            },
+        )
     }
 }
 
@@ -167,7 +187,15 @@ impl Render for TitlebarView {
             drawer_open,
             running_subagents,
             changed_count,
+            has_pending_update,
         ) = self.bridge.read_with(cx, |b, _| {
+            let pending_upd = matches!(
+                &b.update_status,
+                UpdateStatus::UpdateAvailable(info) if info.newer
+            ) || matches!(
+                &b.update_status,
+                UpdateStatus::RestartRequired { .. } | UpdateStatus::ManualInstall { .. }
+            );
             (
                 b.theme(),
                 b.active_session_title(),
@@ -178,8 +206,10 @@ impl Render for TitlebarView {
                 b.agents_bottom_drawer_open,
                 b.running_subagents_count(),
                 b.git_entries.len(),
+                pending_upd,
             )
         });
+        let reduce_motion = cx.reduce_motion();
         let maximized = window.is_maximized();
         let bridge_for_editor = self.bridge.clone();
 
@@ -285,8 +315,26 @@ impl Render for TitlebarView {
                                 .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
                         })),
                     )
-                    .child(
-                        StudioButton::new(
+                    .child({
+                        let insp_fg = if inspector_open {
+                            t.ink_bright
+                        } else if running_subagents > 0 {
+                            t.pyrite
+                        } else {
+                            t.ink_secondary
+                        };
+                        let insp_icon = if running_subagents > 0 {
+                            spinner_icon(
+                                "titlebar-agents-spinner",
+                                13.0,
+                                insp_fg,
+                                true,
+                                reduce_motion,
+                            )
+                        } else {
+                            icon(StudioIcon::Spark, 13.0, insp_fg).into_any_element()
+                        };
+                        StudioButton::new_with_icon_element(
                             "titlebar-inspector-toggle",
                             if running_subagents > 0 {
                                 format!("Agents ({running_subagents})")
@@ -297,13 +345,10 @@ impl Render for TitlebarView {
                             },
                             t,
                             ButtonVariant::Ghost,
-                            Some(if running_subagents > 0 {
-                                StudioIcon::Spinner
-                            } else {
-                                StudioIcon::Spark
-                            }),
+                            insp_icon,
                             false,
                         )
+                        .font_features(tabular_nums())
                         .h(px(26.0))
                         .px(px(8.0))
                         .bg(if inspector_open {
@@ -316,17 +361,11 @@ impl Render for TitlebarView {
                         } else {
                             t.surface
                         })
-                        .text_color(if inspector_open {
-                            t.ink_bright
-                        } else if running_subagents > 0 {
-                            t.pyrite
-                        } else {
-                            t.ink_secondary
-                        })
+                        .text_color(insp_fg)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
-                        })),
-                    )
+                        }))
+                    })
                     // Single hairline-bordered peer button opening/focusing EditorWindow in the same process
                     .child(
                         StudioButton::new(
@@ -343,32 +382,60 @@ impl Render for TitlebarView {
                             open_or_focus_editor_window(bridge_for_editor.clone(), cx);
                         }),
                     )
-                    .child(self.render_view_mode_switcher(view_mode, t, cx))
+                    .child(self.render_view_mode_switcher(view_mode, t, reduce_motion, cx))
                     .child(
-                        StudioButton::icon_only(
-                            "titlebar-settings-btn",
-                            t,
-                            StudioIcon::Settings,
-                            28.0,
-                            if settings_open {
-                                t.pyrite
-                            } else {
-                                t.ink_secondary
-                            },
-                            t.surface_hover,
-                        )
-                        .bg(if settings_open { t.elevated } else { t.surface })
-                        .border_1()
-                        .border_color(if settings_open { t.pyrite } else { t.surface })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| {
-                                if b.settings_open {
-                                    b.close_settings(cx);
-                                } else {
-                                    b.open_settings(SettingsTab::Providers, cx);
-                                }
-                            });
-                        })),
+                        div()
+                            .relative()
+                            .child(
+                                StudioButton::icon_only(
+                                    "titlebar-settings-btn",
+                                    t,
+                                    StudioIcon::Settings,
+                                    28.0,
+                                    if settings_open {
+                                        t.pyrite
+                                    } else {
+                                        t.ink_secondary
+                                    },
+                                    t.surface_hover,
+                                )
+                                .bg(if settings_open { t.elevated } else { t.surface })
+                                .border_1()
+                                .border_color(if settings_open { t.pyrite } else { t.surface })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            if b.settings_open {
+                                                b.close_settings(cx);
+                                            } else if matches!(
+                                                &b.update_status,
+                                                UpdateStatus::UpdateAvailable(info) if info.newer
+                                            ) || matches!(
+                                                &b.update_status,
+                                                UpdateStatus::RestartRequired { .. }
+                                                    | UpdateStatus::ManualInstall { .. }
+                                            ) {
+                                                b.open_settings(SettingsTab::Updates, cx);
+                                            } else {
+                                                b.open_settings(SettingsTab::Providers, cx);
+                                            }
+                                        });
+                                    },
+                                )),
+                            )
+                            .when(has_pending_update, |wrap| {
+                                wrap.child(
+                                    div()
+                                        .id("titlebar-update-badge")
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(4.0))
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(t.pyrite),
+                                )
+                            }),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(t.grid_major))
                     .child(

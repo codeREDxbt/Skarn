@@ -3,15 +3,17 @@
 //! Features:
 //! - Deduplication by `(tone, title, detail)` within the active queue
 //! - Auto-dismiss timer with hover-pause support
-//! - Click-to-dismiss & max visible cap (4 cards)
+//! - Explicit close button + selectable/copyable text (no accidental card-click dismiss)
+//! - Max visible cap (4 cards), layered above `StudioModal` (`priority(50)`) and below
+//!   `StudioContextMenu` (`priority(90)`)
 //! - Matte floating surfaces, 1px `grid_major` hairlines, 2px left mineral stripe
 
 use std::time::{Duration, Instant};
 
-use gpui::{deferred, div, prelude::*, px, AnyElement, FontWeight, MouseButton, SharedString};
+use gpui::{deferred, div, prelude::*, px, AnyElement, FontWeight, SharedString};
 
 use crate::theme::{StudioTheme, RADIUS_SM};
-use crate::ui::{icon, StudioIcon};
+use crate::ui::{icon, StudioButton, StudioIcon};
 
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(5);
@@ -108,15 +110,24 @@ impl ToastQueue {
         self.items.retain(|item| item.id != id);
     }
 
-    pub fn set_hovered(&mut self, id: u64, hovered: bool, now: Instant) {
+    pub fn all_hovered(&self) -> bool {
+        !self.items.is_empty() && self.items.iter().all(|item| item.hovered)
+    }
+
+    pub fn set_hovered(&mut self, id: u64, hovered: bool, now: Instant) -> bool {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            if item.hovered == hovered {
+                return false;
+            }
             if !item.hovered && hovered {
                 let elapsed = now.saturating_duration_since(item.last_tick);
                 item.remaining = item.remaining.saturating_sub(elapsed);
             }
             item.hovered = hovered;
             item.last_tick = now;
+            return true;
         }
+        false
     }
 
     /// Advance non-hovered toast timers and remove expired entries. Returns `true` if any expired.
@@ -171,16 +182,11 @@ pub fn render_toast_stack(
             .pl(px(12.0))
             .pr(px(10.0))
             .py(px(8.0))
-            .cursor_pointer()
             .flex()
             .items_start()
             .gap(px(8.0))
             .on_hover(move |hovered, window, cx| {
                 hover_cb(id, *hovered, window, cx);
-            })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                dismiss_cb(id, window, cx);
             })
             .child(
                 div()
@@ -191,7 +197,14 @@ pub fn render_toast_stack(
                     .w(px(2.0))
                     .bg(stripe),
             )
-            .child(div().pt(px(1.5)).child(icon(ic, 13.0, stripe)))
+            .child(
+                div()
+                    .h(px(17.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(icon(ic, 13.0, stripe)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -216,7 +229,20 @@ pub fn render_toast_stack(
                         )
                     }),
             )
-            .child(icon(StudioIcon::Close, 11.0, t.ink_muted))
+            .child(
+                StudioButton::icon_only(
+                    SharedString::from(format!("studio-toast-close-{id}")),
+                    t,
+                    StudioIcon::Close,
+                    20.0,
+                    t.ink_muted,
+                    t.surface_hover,
+                )
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    dismiss_cb(id, window, cx);
+                }),
+            )
     });
 
     Some(
@@ -233,7 +259,7 @@ pub fn render_toast_stack(
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(cards),
         )
-        .priority(40)
+        .priority(70)
         .into_any_element(),
     )
 }

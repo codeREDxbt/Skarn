@@ -15,7 +15,7 @@ use gpui::{
 };
 use skarn_protocol::{PlaneDescriptor, PlaneKind, PlaneLaunchStage};
 
-use crate::theme::StudioTheme;
+use crate::theme::{light_accent, mix_rgba, StudioTheme};
 
 /// Period of one full ambient emblem cycle in seconds.
 pub const LAUNCH_EMBLEM_PERIOD_SECS: f32 = 1.6;
@@ -116,18 +116,6 @@ pub fn launch_phase_normalized(phase_secs: f32, reduce_motion: bool) -> f32 {
     phase_secs.rem_euclid(LAUNCH_EMBLEM_PERIOD_SECS) / LAUNCH_EMBLEM_PERIOD_SECS
 }
 
-/// Linear RGBA interpolation (zero allocations, strictly theme-token derived).
-#[inline]
-fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    Rgba {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
 /// Smooth zero-overshoot cosine pulse in `0.0..=1.0`.
 #[inline]
 fn cosine_wave(phase01: f32) -> f32 {
@@ -148,12 +136,12 @@ impl AgentLaunchEmblem {
         size_px: f32,
         phase_secs: f32,
         reduce_motion: bool,
-    ) -> Div {
+    ) -> gpui::Stateful<Div> {
         let prefix: SharedString = id_prefix.into();
         let emblem_kind = LaunchEmblemKind::for_plane_kind(plane_kind);
         let phase01 = launch_phase_normalized(phase_secs, reduce_motion);
 
-        let inner = div()
+        div()
             .id(SharedString::from(format!("{prefix}-launch-emblem")))
             .w(px(size_px))
             .h(px(size_px))
@@ -170,12 +158,7 @@ impl AgentLaunchEmblem {
                     },
                 )
                 .size_full(),
-            );
-        div()
-            .w(px(size_px))
-            .h(px(size_px))
-            .flex_shrink_0()
-            .child(inner)
+            )
     }
 }
 
@@ -225,11 +208,7 @@ fn paint_launch_emblem(
     let cx = bounds.origin.x + bounds.size.width * 0.5;
     let cy = bounds.origin.y + bounds.size.height * 0.5;
     let s = size_px.max(8.0);
-    let accent = if theme.variant.is_light() {
-        mix_rgba(theme.pyrite, theme.surface_3, 0.25)
-    } else {
-        theme.pyrite
-    };
+    let accent = light_accent(theme);
     let ink_hi = theme.ink_primary;
     let ink_mid = theme.ink_secondary;
     let ink_lo = theme.ink_muted;

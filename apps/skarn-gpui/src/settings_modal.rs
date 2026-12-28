@@ -7,10 +7,14 @@
 use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedString, Window};
 
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
-use crate::theme::{StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM};
+use crate::theme::{
+    mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2,
+    RADIUS_PILL, RADIUS_SM,
+};
 use crate::ui::{
-    icon, ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioModal,
-    StudioTextInput, StudioToggleRow,
+    brand_for_provider, icon, render_brand_icon, spinner_icon, ButtonVariant, CalloutTone,
+    StudioButton, StudioCallout, StudioIcon, StudioModal, StudioTextInput, StudioToggleRow,
+    BRAND_MD,
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
@@ -453,23 +457,33 @@ impl SettingsModalView {
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.ink_bright)
-                                            .child(preset.label),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(render_brand_icon(
+                                                brand_for_provider(preset.id),
+                                                BRAND_MD,
+                                                !t.variant.is_light(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.ink_bright)
+                                                    .child(preset.label),
+                                            ),
                                     )
                                     .when(!preset.needs_key, |row| {
                                         row.child(
-                                            div()
+                                            mono_label(9.5, t.ok)
                                                 .flex_shrink_0()
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(RADIUS_2))
                                                 .bg(t.ok_well)
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .text_color(t.ok)
                                                 .child("LOCAL"),
                                         )
                                     }),
@@ -596,8 +610,19 @@ impl SettingsModalView {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(
-                        StudioButton::new(
+                    .child({
+                        let icon_el = if is_connecting {
+                            spinner_icon(
+                                "settings-test-connect-spinner",
+                                13.0,
+                                t.ink_disabled,
+                                true,
+                                cx.reduce_motion(),
+                            )
+                        } else {
+                            icon(StudioIcon::Check, 13.0, t.pyrite_ink).into_any_element()
+                        };
+                        StudioButton::new_with_icon_element(
                             "settings-test-connect-btn",
                             if is_connecting {
                                 "Testing…"
@@ -606,17 +631,13 @@ impl SettingsModalView {
                             },
                             t,
                             ButtonVariant::Accent,
-                            Some(if is_connecting {
-                                StudioIcon::Spinner
-                            } else {
-                                StudioIcon::Check
-                            }),
+                            icon_el,
                             is_connecting,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_clicked(cx);
-                        })),
-                    ),
+                        }))
+                    }),
             );
         #[cfg(test)]
         let fields_section = fields_section.child(probe_card(
@@ -1354,7 +1375,7 @@ impl SettingsModalView {
                 if is_trusted && !is_scratch {
                     "Trusted"
                 } else {
-                    "Read-only"
+                    "Untrusted"
                 },
                 t,
                 if is_trusted && !is_scratch {
@@ -1530,6 +1551,13 @@ impl SettingsModalView {
         let fallback_release_url = match &status {
             UpdateStatus::FailedWithReleaseUrl { release_url, .. }
             | UpdateStatus::ManualInstall { release_url, .. } => Some(release_url.clone()),
+            UpdateStatus::UpdateAvailable(info) if !info.installer_available => {
+                Some(info.release_url.clone())
+            }
+            _ => None,
+        };
+        let downloading_progress = match &status {
+            UpdateStatus::Downloading { downloaded, total } => Some((*downloaded, *total)),
             _ => None,
         };
 
@@ -1567,13 +1595,10 @@ impl SettingsModalView {
                             .child("CURRENT VERSION"),
                     )
                     .child(
-                        div()
+                        mono_label(14.0, t.ink_bright)
                             .w_full()
                             .min_w_0()
-                            .font_family(FONT_MONO)
-                            .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.ink_bright)
                             .child(format!("v{CURRENT_VERSION}")),
                     )
                     .child(
@@ -1606,15 +1631,30 @@ impl SettingsModalView {
                                 Some(StudioIcon::Refresh),
                                 false,
                             )
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let _ = std::process::Command::new(exe)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let spawn_res = std::env::current_exe().and_then(|exe| {
+                                    std::process::Command::new(exe)
                                         .stdin(std::process::Stdio::null())
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::null())
-                                        .spawn();
+                                        .spawn()
+                                });
+                                match spawn_res {
+                                    Ok(_) => cx.quit(),
+                                    Err(err) => {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.push_toast(
+                                                crate::toasts::ToastTone::Error,
+                                                "Restart failed",
+                                                Some(format!(
+                                                    "Could not relaunch Skarn automatically: {err}"
+                                                )),
+                                                Some(crate::sound::SoundCue::Error),
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 }
-                                cx.quit();
                             })),
                         )
                     })
@@ -1629,10 +1669,19 @@ impl SettingsModalView {
                                 false,
                             )
                             .on_click(cx.listener(
-                                move |_, _, _, cx| {
+                                move |this, _, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         cmd.clone(),
                                     ));
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.push_toast(
+                                            crate::toasts::ToastTone::Ok,
+                                            "Install command copied",
+                                            None,
+                                            None,
+                                            cx,
+                                        );
+                                    });
                                 },
                             )),
                         )
@@ -1712,9 +1761,15 @@ impl SettingsModalView {
             UPDATES_AUTO_CHECK_DESC,
             StudioButton::new(
                 "settings-auto-update-toggle",
-                if auto_check { "Enabled" } else { "Off" },
+                if auto_check && local_only {
+                    "Paused (Local-only)"
+                } else if auto_check {
+                    "Enabled"
+                } else {
+                    "Off"
+                },
                 t,
-                if auto_check {
+                if auto_check && !local_only {
                     ButtonVariant::Accent
                 } else {
                     ButtonVariant::Hairline
@@ -1773,13 +1828,42 @@ impl SettingsModalView {
             // Status callout
             .when_some(status_callout, |col, (tone, title, detail)| {
                 let callout =
-                    StudioCallout::render(t, tone, title, detail.map(SharedString::from), None);
+                    StudioCallout::render(t, tone, title, detail.map(SharedString::from), None)
+                        .font_features(tabular_nums());
                 #[cfg(test)]
                 let callout = callout.child(probe_card(
                     self.bounds_capture.clone(),
                     "updates.status_callout",
                 ));
                 col.child(callout)
+            })
+            .when_some(downloading_progress, |col, (downloaded, total)| {
+                let pct = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(t.well)
+                                .overflow_hidden()
+                                .child(div().w(gpui::relative(pct)).h_full().bg(t.info)),
+                        )
+                        .child(mono_metric(11.0, t.ink_muted).child(if total > 0 {
+                            format!("{:.0}% · {downloaded} / {total} bytes", pct * 100.0)
+                        } else {
+                            format!("{downloaded} bytes")
+                        })),
+                )
             })
             // Automatic startup check toggle
             .child(auto_update_card)

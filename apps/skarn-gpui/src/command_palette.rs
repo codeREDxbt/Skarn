@@ -212,7 +212,50 @@ pub fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<Palette
 }
 
 /// Collect the complete set of palette items from `RuntimeBridge`.
+#[allow(dead_code)]
 pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<PaletteItem> {
+    let mut items = collect_palette_items_without_files(bridge, in_editor);
+    items.extend(collect_workspace_file_palette_items(bridge));
+    items
+}
+
+fn collect_workspace_file_palette_items(bridge: &RuntimeBridge) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    // 7. Workspace Files (prioritize source/config/markdown above binary assets)
+    if let Some(root) = bridge.file_tree.root.as_ref() {
+        let mut files = collect_workspace_files(root);
+        files.sort_by(|a, b| {
+            let da = skarn_fs::fuzzy::display_path(&a.0);
+            let db = skarn_fs::fuzzy::display_path(&b.0);
+            crate::explorer_pane::quick_open_file_priority(&da)
+                .cmp(&crate::explorer_pane::quick_open_file_priority(&db))
+                .then_with(|| da.cmp(&db))
+        });
+        for (path, dir_tag) in files.into_iter().take(250) {
+            let rel = skarn_fs::fuzzy::display_path(&path);
+            let leaf = rel
+                .rsplit_once('/')
+                .map(|(_, f)| f.to_string())
+                .unwrap_or_else(|| rel.clone());
+            let is_bin = crate::explorer_pane::is_binary_asset_path(&rel);
+            items.push(PaletteItem {
+                category: PaletteCategory::File,
+                title: leaf,
+                subtitle: (!dir_tag.is_empty()).then_some(dir_tag),
+                shortcut: None,
+                active: false,
+                action: PaletteAction::OpenFile(rel),
+                priority: if is_bin { 2 } else { 10 },
+            });
+        }
+    }
+    items
+}
+
+fn collect_palette_items_without_files(
+    bridge: &RuntimeBridge,
+    in_editor: bool,
+) -> Vec<PaletteItem> {
     let mut items = Vec::new();
 
     // 1. Sessions
@@ -443,41 +486,12 @@ pub fn collect_palette_items(bridge: &RuntimeBridge, in_editor: bool) -> Vec<Pal
         items.push(PaletteItem {
             category: PaletteCategory::Workflow,
             title: format!("Workflow: {}", run.name),
-            subtitle: Some(format!("{:?}", run.status)),
+            subtitle: Some(crate::workflows_pane::workflow_status_label(run.status).to_string()),
             shortcut: None,
             active: bridge.active_workflow_run_id.as_deref() == Some(run.run_id.as_str()),
             action: PaletteAction::SelectWorkflow(run.run_id.clone()),
             priority: 50,
         });
-    }
-
-    // 7. Workspace Files (prioritize source/config/markdown above binary assets)
-    if let Some(root) = bridge.file_tree.root.as_ref() {
-        let mut files = collect_workspace_files(root);
-        files.sort_by(|a, b| {
-            let da = skarn_fs::fuzzy::display_path(&a.0);
-            let db = skarn_fs::fuzzy::display_path(&b.0);
-            crate::explorer_pane::quick_open_file_priority(&da)
-                .cmp(&crate::explorer_pane::quick_open_file_priority(&db))
-                .then_with(|| da.cmp(&db))
-        });
-        for (path, dir_tag) in files.into_iter().take(250) {
-            let rel = skarn_fs::fuzzy::display_path(&path);
-            let leaf = rel
-                .rsplit_once('/')
-                .map(|(_, f)| f.to_string())
-                .unwrap_or_else(|| rel.clone());
-            let is_bin = crate::explorer_pane::is_binary_asset_path(&rel);
-            items.push(PaletteItem {
-                category: PaletteCategory::File,
-                title: leaf,
-                subtitle: (!dir_tag.is_empty()).then_some(dir_tag),
-                shortcut: None,
-                active: false,
-                action: PaletteAction::OpenFile(rel),
-                priority: if is_bin { 2 } else { 10 },
-            });
-        }
     }
 
     items
@@ -490,6 +504,8 @@ pub struct CommandPaletteModal {
     input: Entity<StudioTextInput>,
     query: String,
     selected_idx: usize,
+    cached_tree_rev: std::cell::Cell<Option<u64>>,
+    cached_file_items: std::cell::RefCell<Vec<PaletteItem>>,
     focus_handle: FocusHandle,
     on_dismiss: Option<PaletteDismissCallback>,
 }
@@ -552,6 +568,8 @@ impl CommandPaletteModal {
             input,
             query: String::new(),
             selected_idx: 0,
+            cached_tree_rev: std::cell::Cell::new(None),
+            cached_file_items: std::cell::RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
             on_dismiss,
         }
@@ -577,7 +595,14 @@ impl CommandPaletteModal {
     }
 
     pub fn filtered_items(&self, cx: &App) -> Vec<PaletteItem> {
-        let all = collect_palette_items(self.bridge.read(cx), self.in_editor);
+        let b = self.bridge.read(cx);
+        let rev = b.file_tree_revision;
+        if self.cached_tree_rev.get() != Some(rev) {
+            *self.cached_file_items.borrow_mut() = collect_workspace_file_palette_items(b);
+            self.cached_tree_rev.set(Some(rev));
+        }
+        let mut all = collect_palette_items_without_files(b, self.in_editor);
+        all.extend(self.cached_file_items.borrow().iter().cloned());
         filter_palette_items(all, &self.query)
     }
 
@@ -805,6 +830,7 @@ impl Render for CommandPaletteModal {
                             .border_1()
                             .border_color(t.grid_minor)
                             .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
                             .text_size(px(10.0))
                             .text_color(t.ink_muted)
                             .child("ESC"),
@@ -930,7 +956,7 @@ impl Render for CommandPaletteModal {
                                                     div()
                                                         .font_family(FONT_MONO)
                                                         .text_size(px(9.5))
-                                                        .text_color(t.ink_disabled)
+                                                        .text_color(t.ink_muted)
                                                         .child(SharedString::from(cat_label)),
                                                 ),
                                         )

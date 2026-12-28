@@ -305,6 +305,9 @@ pub struct LiveBrowserView {
     console_entries: Arc<Mutex<Vec<ConsoleEntry>>>,
     host: Option<ChildWebViewHost>,
     last_slot_bounds: Option<(f32, f32, f32, f32)>,
+    #[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
+    last_host_rect: Option<(f32, f32, f32, f32)>,
+    focus_handle: gpui::FocusHandle,
 }
 
 impl LiveBrowserView {
@@ -347,6 +350,8 @@ impl LiveBrowserView {
             // Invariant: NEVER instantiate WebView2 on startup or auto-navigate cold.
             host: None,
             last_slot_bounds: None,
+            last_host_rect: None,
+            focus_handle: cx.focus_handle(),
         }
     }
 
@@ -462,7 +467,16 @@ impl LiveBrowserView {
             let (ox, oy, w, h) = self.viewport.compute_rect(slot.2, slot.3);
             let rect = (slot.0 + ox, slot.1 + oy, w, h);
             if let Some(host) = &self.host {
-                host.set_bounds(rect);
+                let changed = self.last_host_rect.is_none_or(|prev| {
+                    (rect.0 - prev.0).abs() >= 1.5
+                        || (rect.1 - prev.1).abs() >= 1.5
+                        || (rect.2 - prev.2).abs() >= 1.5
+                        || (rect.3 - prev.3).abs() >= 1.5
+                });
+                if changed {
+                    host.set_bounds(rect);
+                    self.last_host_rect = Some(rect);
+                }
                 return;
             }
             if let Ok(validated) = validate_preview_url(&self.current_url) {
@@ -474,6 +488,7 @@ impl LiveBrowserView {
                     rect,
                     Arc::clone(&self.console_entries),
                 ) {
+                    self.last_host_rect = Some(rect);
                     self.host = Some(h);
                 }
             }
@@ -511,6 +526,14 @@ impl Render for LiveBrowserView {
 
         div()
             .id("live-browser-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                    this.bridge
+                        .update(cx, |b, cx| b.set_live_browser_open(false, cx));
+                }
+            }))
             .size_full()
             .bg(t.well)
             .flex()
