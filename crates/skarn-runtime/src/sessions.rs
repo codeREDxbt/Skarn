@@ -1067,6 +1067,11 @@ impl SessionEngine {
                 .configure_cache_path(Some(app_data_dir.join("tool-capability-cache.json")));
         }
 
+        let planes = PlaneRegistry::with_builtin_planes();
+        if !config.key_source.is_test_override() {
+            planes.configure_usage_cache_dir(&app_data_dir);
+        }
+
         let runtime = skarn_ai::SubagentRuntime::new();
         let (tx, rx) = mpsc::channel(256);
         runtime.set_event_sink(tx);
@@ -1117,7 +1122,7 @@ impl SessionEngine {
             subagent_cards: Mutex::new(BTreeMap::new()),
             subagent_redaction_keys: Mutex::new(initial_key.into_iter().collect()),
             pending_transcript: Mutex::new(Vec::new()),
-            planes: PlaneRegistry::with_builtin_planes(),
+            planes,
         }
     }
 
@@ -1167,6 +1172,7 @@ impl SessionEngine {
             Arc::new(TurnCheckpointStore::new(app_data_dir.join("checkpoints")));
         self.tool_capability_cache
             .configure_cache_path(Some(app_data_dir.join("tool-capability-cache.json")));
+        self.planes.configure_usage_cache_dir(&app_data_dir);
         let telemetry_path = app_data_dir.join("telemetry").join("decisions.jsonl");
         let sink = if self.config.key_source.is_test_override() {
             Arc::new(DecisionTelemetrySink::with_jsonl_path(256, telemetry_path))
@@ -1458,6 +1464,7 @@ impl SessionEngine {
             Arc::new(TurnCheckpointStore::new(dir.join("checkpoints")));
         self.tool_capability_cache
             .configure_cache_path(Some(dir.join("tool-capability-cache.json")));
+        self.planes.configure_usage_cache_dir(&dir);
         let sink = Arc::new(DecisionTelemetrySink::with_jsonl_path(
             256,
             dir.join("telemetry").join("decisions.jsonl"),
@@ -2079,6 +2086,28 @@ impl SessionEngine {
     /// List descriptors for all registered execution planes.
     pub fn available_planes(&self) -> Vec<PlaneDescriptor> {
         self.planes.list_planes()
+    }
+
+    /// Return the current cached, secret-free usage snapshot map across all registered planes.
+    pub fn plane_usage_map(&self) -> BTreeMap<PlaneId, skarn_protocol::PlaneUsageSnapshotDto> {
+        self.planes.usage_map()
+    }
+
+    /// Return the current cached, secret-free usage snapshot for a single plane.
+    pub fn plane_usage(&self, plane_id: &PlaneId) -> skarn_protocol::PlaneUsageSnapshotDto {
+        self.planes.usage_for(plane_id)
+    }
+
+    /// Refresh usage windows for `plane_id` (forced by user `Refresh` click or TTL-gated post-turn).
+    pub fn refresh_plane_usage(
+        &self,
+        log: Arc<EventLog>,
+        plane_id: &PlaneId,
+        force: bool,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.planes
+            .refresh_usage(plane_id, log, force, workspace_root)
     }
 
     /// Resolve the active execution plane for `session_id`, falling back to

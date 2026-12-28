@@ -213,6 +213,125 @@ impl PlaneDescriptor {
     }
 }
 
+/// Duration window kind for an execution plane's structured usage quota.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UsageWindowKind {
+    FiveHour,
+    Weekly,
+    Other { duration_mins: u32 },
+}
+
+/// A single remaining-quota window (e.g. 5-hour or weekly rolling limit).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindowDto {
+    pub kind: UsageWindowKind,
+    pub label: String,
+    /// Remaining quota percentage clamped to `0.0..=100.0`.
+    pub remaining_percent: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_epoch_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl UsageWindowDto {
+    /// Construct a usage window while guaranteeing `remaining_percent` is finite and clamped to `0.0..=100.0`.
+    pub fn new(
+        kind: UsageWindowKind,
+        label: impl Into<String>,
+        remaining_percent: f32,
+        resets_at_epoch_secs: Option<i64>,
+        status: Option<String>,
+    ) -> Self {
+        let clamped = if remaining_percent.is_finite() {
+            remaining_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Self {
+            kind,
+            label: label.into(),
+            remaining_percent: clamped,
+            resets_at_epoch_secs,
+            status,
+        }
+    }
+}
+
+/// Logical grouping of quota windows (`name: None` for single-group planes; model group name for Antigravity).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageGroupDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<UsageWindowDto>,
+}
+
+/// Availability status of a plane's structured usage snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneUsageStatus {
+    Available,
+    #[default]
+    Unavailable,
+    Unsupported,
+    AuthRequired,
+    Error,
+}
+
+/// Shell-safe, secret-free snapshot of an execution plane's structured subscription usage windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlaneUsageSnapshotDto {
+    pub plane_id: PlaneId,
+    #[serde(default)]
+    pub status: PlaneUsageStatus,
+    #[serde(default)]
+    pub groups: Vec<UsageGroupDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_epoch_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl PlaneUsageSnapshotDto {
+    pub fn unsupported(plane_id: PlaneId, note: impl Into<String>) -> Self {
+        Self {
+            plane_id,
+            status: PlaneUsageStatus::Unsupported,
+            groups: Vec::new(),
+            credits_label: None,
+            plan_label: None,
+            updated_at_epoch_secs: None,
+            note: Some(note.into()),
+        }
+    }
+
+    pub fn unavailable(plane_id: PlaneId, note: impl Into<String>) -> Self {
+        Self {
+            plane_id,
+            status: PlaneUsageStatus::Unavailable,
+            groups: Vec::new(),
+            credits_label: None,
+            plan_label: None,
+            updated_at_epoch_secs: None,
+            note: Some(note.into()),
+        }
+    }
+
+    /// Return the window with the lowest remaining percentage across all groups.
+    pub fn lowest_window(&self) -> Option<&UsageWindowDto> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.windows.iter())
+            .min_by(|a, b| a.remaining_percent.total_cmp(&b.remaining_percent))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProtocolValidationError {
     EmptyId,
@@ -1159,6 +1278,9 @@ pub enum FrontendCommand {
     },
     SetSessionPlane {
         session_id: SessionId,
+        plane_id: PlaneId,
+    },
+    RefreshPlaneUsage {
         plane_id: PlaneId,
     },
     ToggleSessionTask {
@@ -2370,6 +2492,9 @@ pub struct BootstrapState {
     /// Phase 1A: Whether closing the last open window keeps the core alive in the system tray.
     #[serde(default)]
     pub keep_running_in_tray: bool,
+    /// Structured per-plane subscription usage snapshots (additive; secret-free).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plane_usage: BTreeMap<PlaneId, PlaneUsageSnapshotDto>,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -3797,6 +3922,10 @@ pub enum FrontendEvent {
     DecisionEvalCompleted(DecisionEvalReportDto),
     // Pass H1 — Mid-session model context handoff event.
     SessionModelHandedOff(SessionModelHandedOffDto),
+    // v0.2.0 — Passive or user-refreshed plane usage window update.
+    PlaneUsageUpdated {
+        snapshot: PlaneUsageSnapshotDto,
+    },
     Error(ProtocolErrorDto),
 }
 
@@ -4091,6 +4220,7 @@ mod tests {
             startup_mode: StartupMode::EditorSplit,
             last_active_surface: default_last_active_surface(),
             keep_running_in_tray: false,
+            plane_usage: BTreeMap::new(),
         }
     }
     #[test]
@@ -6648,5 +6778,76 @@ mod tests {
         let encoded = serde_json::to_string(&cmd).unwrap();
         let decoded: FrontendCommand = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, cmd);
+    }
+
+    #[test]
+    fn plane_usage_dtos_command_event_and_bootstrap_round_trip() {
+        let win_5h = UsageWindowDto::new(
+            UsageWindowKind::FiveHour,
+            "5h",
+            142.5, // clamped to 100.0
+            Some(1_766_920_800),
+            Some("allowed".into()),
+        );
+        assert_eq!(win_5h.remaining_percent, 100.0);
+
+        let win_nan = UsageWindowDto::new(UsageWindowKind::Weekly, "7d", f32::NAN, None, None);
+        assert_eq!(win_nan.remaining_percent, 0.0);
+
+        let snap = PlaneUsageSnapshotDto {
+            plane_id: PlaneId::codex_app_server(),
+            status: PlaneUsageStatus::Available,
+            groups: vec![UsageGroupDto {
+                name: None,
+                windows: vec![
+                    UsageWindowDto::new(
+                        UsageWindowKind::FiveHour,
+                        "5h",
+                        18.5,
+                        Some(1_766_920_800),
+                        None,
+                    ),
+                    UsageWindowDto::new(
+                        UsageWindowKind::Weekly,
+                        "7d",
+                        84.0,
+                        Some(1_767_400_000),
+                        None,
+                    ),
+                ],
+            }],
+            credits_label: Some("120.5".into()),
+            plan_label: Some("plus".into()),
+            updated_at_epoch_secs: Some(1_766_910_000),
+            note: None,
+        };
+        assert_eq!(
+            snap.lowest_window().map(|w| w.kind),
+            Some(UsageWindowKind::FiveHour)
+        );
+
+        let cmd = FrontendCommand::RefreshPlaneUsage {
+            plane_id: PlaneId::antigravity_acp(),
+        };
+        let cmd_json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&cmd_json).unwrap(),
+            cmd
+        );
+
+        let ev = FrontendEvent::PlaneUsageUpdated {
+            snapshot: snap.clone(),
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<FrontendEvent>(&ev_json).unwrap(), ev);
+
+        // Backward compat: omitting `plane_usage` from legacy bootstrap JSON defaults to empty map.
+        let mut bs = sample();
+        bs.plane_usage.insert(snap.plane_id.clone(), snap);
+        let mut val = serde_json::to_value(&bs).unwrap();
+        assert!(val.get("plane_usage").is_some());
+        val.as_object_mut().unwrap().remove("plane_usage");
+        let decoded: BootstrapState = serde_json::from_value(val).unwrap();
+        assert!(decoded.plane_usage.is_empty());
     }
 }

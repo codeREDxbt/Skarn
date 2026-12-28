@@ -26,8 +26,8 @@ use gpui::{
 };
 use skarn_protocol::{
     AgentModeDto, MentionCandidateDto, MentionEntryKindDto, PlaneCapabilities, PlaneDescriptor,
-    PlaneKind, ReasoningKindDto, SessionId, SkillSourceDto, TodoDto, TodoStatusDto,
-    WorkspaceIsolation,
+    PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ReasoningKindDto, SessionId,
+    SkillSourceDto, TodoDto, TodoStatusDto, UsageWindowDto, UsageWindowKind, WorkspaceIsolation,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -843,6 +843,98 @@ fn format_workspace_hud_pill_label(
     match branch {
         Some(b) => format!("{plane_label} · {b}"),
         None => plane_label.to_string(),
+    }
+}
+
+/// Progressive disclosure low-quota token for the Composer Workspace HUD pill.
+/// Returns `None` when remaining quota is > 20% or when no structured windows exist.
+/// Returns `Some((token, is_limit_reached))` when lowest window is <= 20%.
+fn usage_pill_low_quota_token(snapshot: &PlaneUsageSnapshotDto) -> Option<(String, bool)> {
+    if snapshot.status != PlaneUsageStatus::Available {
+        return None;
+    }
+    let lowest = snapshot.lowest_window()?;
+    let pct = lowest.remaining_percent.clamp(0.0, 100.0);
+    if pct > 20.0 {
+        return None;
+    }
+    let rounded = pct.round() as i32;
+    if rounded <= 0 {
+        return Some(("Limit reached".to_owned(), true));
+    }
+    Some((format!("{} {}%", lowest.label, rounded), false))
+}
+
+/// Convert Unix epoch seconds to `(year, month, day, weekday_0_sun, hour, minute)` in UTC.
+fn civil_from_epoch_secs(epoch_secs: i64) -> (i64, u32, u32, usize, i64, i64) {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let weekday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was Thursday (4)
+
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32, weekday, hour, minute)
+}
+
+/// Format a reset timestamp compactly in UTC (`18:40 UTC` for 5h, `Thu 09:00 UTC` for weekly).
+fn format_usage_reset_time(kind: UsageWindowKind, epoch_secs: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let (_, _, _, weekday, hour, minute) = civil_from_epoch_secs(epoch_secs);
+    match kind {
+        UsageWindowKind::FiveHour => format!("{hour:02}:{minute:02} UTC"),
+        UsageWindowKind::Weekly => format!("{} {hour:02}:{minute:02} UTC", WEEKDAYS[weekday]),
+        UsageWindowKind::Other { duration_mins } if duration_mins > 1_440 => {
+            format!("{} {hour:02}:{minute:02} UTC", WEEKDAYS[weekday])
+        }
+        UsageWindowKind::Other { .. } => format!("{hour:02}:{minute:02} UTC"),
+    }
+}
+
+/// Format one `UsageWindowDto` row label (e.g. `5h · 82% left · resets 18:40 UTC`).
+fn format_usage_window_row(window: &UsageWindowDto) -> String {
+    let pct = window.remaining_percent.clamp(0.0, 100.0).round() as i32;
+    let status_part = if pct <= 0 {
+        "Limit reached".to_owned()
+    } else {
+        format!("{pct}% left")
+    };
+    match window.resets_at_epoch_secs {
+        Some(ts) => {
+            let when = format_usage_reset_time(window.kind, ts);
+            format!("{} · {status_part} · resets {when}", window.label)
+        }
+        None => format!("{} · {status_part}", window.label),
+    }
+}
+
+/// Honest single-line fallback text when a plane does not have structured usage windows.
+fn usage_fallback_message(snapshot: &PlaneUsageSnapshotDto) -> String {
+    if let Some(note) = snapshot
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return note.to_owned();
+    }
+    match snapshot.status {
+        PlaneUsageStatus::Unsupported => "API key / external quota".to_owned(),
+        PlaneUsageStatus::AuthRequired => "Sign in natively to view quota".to_owned(),
+        PlaneUsageStatus::Error => "Unable to load usage".to_owned(),
+        PlaneUsageStatus::Unavailable | PlaneUsageStatus::Available => {
+            "No usage data yet".to_owned()
+        }
     }
 }
 
@@ -3270,6 +3362,8 @@ impl ComposerView {
             inspector_tab,
             available_planes,
             active_plane,
+            active_plane_usage,
+            active_usage_refreshing,
             is_worktree,
             worktree_branch,
             effective_root,
@@ -3278,6 +3372,9 @@ impl ComposerView {
                 .active_session()
                 .map(|s| s.todos.clone())
                 .unwrap_or_default();
+            let active_plane = b.active_session_plane();
+            let active_plane_usage = b.plane_usage(&active_plane.id);
+            let active_usage_refreshing = b.is_plane_usage_refreshing(&active_plane.id);
             (
                 b.active_session_id.clone(),
                 b.active_project(),
@@ -3287,7 +3384,9 @@ impl ComposerView {
                 b.inspector_open,
                 b.inspector_tab,
                 b.available_planes(),
-                b.active_session_plane(),
+                active_plane,
+                active_plane_usage,
+                active_usage_refreshing,
                 b.active_session_is_worktree(),
                 b.active_session_worktree_branch().map(str::to_owned),
                 b.active_effective_workspace_root().map(str::to_owned),
@@ -3319,6 +3418,7 @@ impl ComposerView {
             worktree_branch.as_deref(),
             active_project.as_ref().and_then(|p| p.branch.as_deref()),
         );
+        let low_quota_token = usage_pill_low_quota_token(&active_plane_usage);
 
         let ws_pill_sink = self.ws_pill_bounds.clone();
         let ws_pill_out_check = self.ws_pill_bounds.clone();
@@ -3516,6 +3616,16 @@ impl ComposerView {
                                     })
                                     .child(ws_pill_label),
                             )
+                            .when_some(low_quota_token, |pill, (tok, is_limit)| {
+                                pill.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(if is_limit { t.err } else { t.warn })
+                                        .child(format!("· {tok}")),
+                                )
+                            })
                             .child(icon(
                                 if ws_open {
                                     StudioIcon::ChevronUp
@@ -3947,6 +4057,202 @@ impl ComposerView {
                                 .text_color(t.err)
                                 .child(msg),
                         )
+                    })
+                    // 1px architectural hairline between Execution Plane & Usage
+                    .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
+                    // Sub-block: Active plane structured usage windows
+                    .child({
+                        let usage_plane_id = active_plane.id.clone();
+                        let usage_has_windows = active_plane_usage.status
+                            == PlaneUsageStatus::Available
+                            && !active_plane_usage.groups.is_empty();
+                        let usage_meta_suffix = match (
+                            active_plane_usage.plan_label.as_deref(),
+                            active_plane_usage.credits_label.as_deref(),
+                        ) {
+                            (Some(plan), Some(cred)) => Some(format!("{plan} · {cred}")),
+                            (Some(plan), None) => Some(plan.to_owned()),
+                            (None, Some(cred)) => Some(format!("Credits: {cred}")),
+                            (None, None) => None,
+                        };
+                        let usage_note = active_plane_usage
+                            .note
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let usage_updated_str = active_plane_usage
+                            .updated_at_epoch_secs
+                            .map(|ts| format_usage_reset_time(UsageWindowKind::FiveHour, ts));
+
+                        div()
+                            .id("composer-plane-usage-section")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.ink_muted)
+                                                    .child("USAGE"),
+                                            )
+                                            .when_some(usage_meta_suffix, |hdr, meta| {
+                                                hdr.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.0))
+                                                        .text_color(t.ink_muted)
+                                                        .child(meta),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-plane-usage-refresh")
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded(px(RADIUS_2))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .flex_shrink_0()
+                                            .when(!active_usage_refreshing, |btn| {
+                                                btn.cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_hover))
+                                            })
+                                            .when(active_usage_refreshing, |btn| btn.opacity(0.6))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if active_usage_refreshing {
+                                                    return;
+                                                }
+                                                let pid = usage_plane_id.clone();
+                                                let _ = this.bridge.update(cx, |b, cx| {
+                                                    b.refresh_plane_usage_with_cx(pid, cx)
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(StudioIcon::Refresh, 9.5, t.ink_muted))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.0))
+                                                    .text_color(t.ink_muted)
+                                                    .child(if active_usage_refreshing {
+                                                        "Checking…"
+                                                    } else {
+                                                        "Refresh"
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when(usage_has_windows, |sec| {
+                                sec.children(active_plane_usage.groups.iter().map(|group| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .when_some(group.name.clone(), |g, name| {
+                                            g.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.ink_secondary)
+                                                    .child(name),
+                                            )
+                                        })
+                                        .children(group.windows.iter().map(|win| {
+                                            let pct = win.remaining_percent.clamp(0.0, 100.0);
+                                            let bar_color = if pct.round() <= 0.0 {
+                                                t.err
+                                            } else if pct <= 20.0 {
+                                                t.warn
+                                            } else {
+                                                t.ink_secondary
+                                            };
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(9.5))
+                                                        .text_color(if pct <= 20.0 {
+                                                            bar_color
+                                                        } else {
+                                                            t.ink_secondary
+                                                        })
+                                                        .font_features(tabular_nums())
+                                                        .child(format_usage_window_row(win)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(2.5))
+                                                        .rounded(px(RADIUS_1))
+                                                        .bg(t.surface)
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(relative(pct / 100.0))
+                                                                .h_full()
+                                                                .bg(bar_color),
+                                                        ),
+                                                )
+                                        }))
+                                }))
+                                .when_some(
+                                    usage_note,
+                                    |s, note| {
+                                        let line = match usage_updated_str {
+                                            Some(ref ts) => format!("{note} · last {ts}"),
+                                            None => note,
+                                        };
+                                        s.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.0))
+                                                .text_color(t.ink_muted)
+                                                .child(line),
+                                        )
+                                    },
+                                )
+                            })
+                            .when(!usage_has_windows, |sec| {
+                                sec.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(t.ink_muted)
+                                        .child(usage_fallback_message(&active_plane_usage)),
+                                )
+                            })
                     })
                     // 1px architectural hairline between Execution Plane & Workspace Isolation
                     .child(div().h(px(1.0)).mx(px(4.0)).my(px(4.0)).bg(t.grid_minor))
@@ -9217,6 +9523,173 @@ mod tests {
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
+        );
+    }
+
+    #[test]
+    fn usage_progressive_disclosure_and_row_formatting_match_spec() {
+        let make_snap =
+            |windows: Vec<UsageWindowDto>, status: PlaneUsageStatus| PlaneUsageSnapshotDto {
+                plane_id: skarn_protocol::PlaneId::codex_app_server(),
+                status,
+                groups: if windows.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![skarn_protocol::UsageGroupDto {
+                        name: None,
+                        windows,
+                    }]
+                },
+                credits_label: None,
+                plan_label: None,
+                updated_at_epoch_secs: None,
+                note: None,
+            };
+
+        // > 20% remaining stays hidden on pill.
+        let healthy = make_snap(
+            vec![
+                UsageWindowDto::new(UsageWindowKind::FiveHour, "5h", 82.0, Some(67_200), None),
+                UsageWindowDto::new(UsageWindowKind::Weekly, "7d", 91.0, Some(32_400), None),
+            ],
+            PlaneUsageStatus::Available,
+        );
+        assert_eq!(usage_pill_low_quota_token(&healthy), None);
+        assert_eq!(
+            format_usage_window_row(&healthy.groups[0].windows[0]),
+            "5h · 82% left · resets 18:40 UTC"
+        );
+        assert_eq!(
+            format_usage_window_row(&healthy.groups[0].windows[1]),
+            "7d · 91% left · resets Thu 09:00 UTC"
+        );
+
+        // Exactly 20% and below surfaces quiet warning token on pill.
+        let at_threshold = make_snap(
+            vec![UsageWindowDto::new(
+                UsageWindowKind::FiveHour,
+                "5h",
+                20.0,
+                None,
+                None,
+            )],
+            PlaneUsageStatus::Available,
+        );
+        assert_eq!(
+            usage_pill_low_quota_token(&at_threshold),
+            Some(("5h 20%".to_owned(), false))
+        );
+
+        let low = make_snap(
+            vec![
+                UsageWindowDto::new(UsageWindowKind::FiveHour, "5h", 14.0, Some(67_200), None),
+                UsageWindowDto::new(UsageWindowKind::Weekly, "7d", 80.0, Some(32_400), None),
+            ],
+            PlaneUsageStatus::Available,
+        );
+        assert_eq!(
+            usage_pill_low_quota_token(&low),
+            Some(("5h 14%".to_owned(), false))
+        );
+
+        // 0% shows Limit reached both on pill and inside row.
+        let exhausted = make_snap(
+            vec![UsageWindowDto::new(
+                UsageWindowKind::FiveHour,
+                "5h",
+                0.0,
+                Some(67_200),
+                None,
+            )],
+            PlaneUsageStatus::Available,
+        );
+        assert_eq!(
+            usage_pill_low_quota_token(&exhausted),
+            Some(("Limit reached".to_owned(), true))
+        );
+        assert_eq!(
+            format_usage_window_row(&exhausted.groups[0].windows[0]),
+            "5h · Limit reached · resets 18:40 UTC"
+        );
+
+        // Unsupported / unavailable never fabricate a pill indicator.
+        let unsupported = PlaneUsageSnapshotDto::unsupported(
+            skarn_protocol::PlaneId::native_skarn(),
+            "API key / external quota",
+        );
+        assert_eq!(usage_pill_low_quota_token(&unsupported), None);
+        assert_eq!(
+            usage_fallback_message(&unsupported),
+            "API key / external quota"
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_hud_usage_observer_updates_and_settles_to_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        let active_plane_id = bridge.read_with(&vcx, |b, _| b.active_session_plane().id);
+        let key_before = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+
+        // Seed low-quota snapshot for active plane and verify observer key changes.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_usage_for_test(
+                PlaneUsageSnapshotDto {
+                    plane_id: active_plane_id.clone(),
+                    status: PlaneUsageStatus::Available,
+                    groups: vec![skarn_protocol::UsageGroupDto {
+                        name: None,
+                        windows: vec![UsageWindowDto::new(
+                            UsageWindowKind::FiveHour,
+                            "5h",
+                            14.0,
+                            Some(67_200),
+                            None,
+                        )],
+                    }],
+                    credits_label: None,
+                    plan_label: Some("pro".into()),
+                    updated_at_epoch_secs: Some(60_000),
+                    note: None,
+                },
+                cx,
+            );
+        });
+        let key_after = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(
+            key_before, key_after,
+            "composer_observer_key must change when active plane usage updates"
+        );
+
+        // Open Workspace HUD popover, render frame, then close and assert 0 idle animations.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().workspace_popover)
+            .is_some());
+
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(None, true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "usage HUD must settle to 0 idle animations"
         );
     }
 }

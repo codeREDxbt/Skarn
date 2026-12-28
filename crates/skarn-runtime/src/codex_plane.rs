@@ -25,8 +25,8 @@ use serde_json::{json, Value};
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
     ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
-    PlaneId, PlaneKind, ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto,
-    TurnId,
+    PlaneId, PlaneKind, PlaneUsageSnapshotDto, PlaneUsageStatus, ProtocolErrorDto, RequestId,
+    SessionId, ToolCallStartedDto, ToolResultDto, TurnId, UsageGroupDto, UsageWindowDto,
 };
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -40,6 +40,10 @@ use crate::cli_process::{
     CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane_usage::{
+    classify_window_kind, format_credits_label, now_epoch_secs, parse_timestamp_epoch_secs,
+    window_short_label, window_sort_rank, USAGE_CACHE_TTL, USAGE_PROBE_TIMEOUT,
+};
 use crate::sessions::SessionEngine;
 
 /// Configuration for a Codex App Server JSON-RPC stdio plane.
@@ -104,6 +108,7 @@ struct CodexSessionConn {
     thread_id: String,
     cwd: String,
     next_rpc_id: u64,
+    pending_rate_limits_ids: BTreeSet<u64>,
 }
 
 impl CodexSessionConn {
@@ -134,6 +139,9 @@ struct CodexShared {
     sessions: Mutex<BTreeMap<SessionId, CodexSessionConn>>,
     cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
     approvals: Mutex<BTreeMap<ApprovalId, PendingCodexApproval>>,
+    last_usage: Mutex<Option<PlaneUsageSnapshotDto>>,
+    last_refresh_at: Mutex<Option<std::time::Instant>>,
+    refresh_in_flight: Mutex<bool>,
 }
 
 /// Execution plane speaking OpenAI's official `codex app-server` JSON-RPC protocol.
@@ -150,6 +158,9 @@ impl CodexAppServerPlane {
                 sessions: Mutex::new(BTreeMap::new()),
                 cancels: Mutex::new(BTreeMap::new()),
                 approvals: Mutex::new(BTreeMap::new()),
+                last_usage: Mutex::new(None),
+                last_refresh_at: Mutex::new(None),
+                refresh_in_flight: Mutex::new(false),
             }),
         }
     }
@@ -157,6 +168,102 @@ impl CodexAppServerPlane {
     pub fn codex() -> Self {
         Self::new(CodexAppServerSpec::codex())
     }
+}
+
+fn record_codex_usage(
+    shared: &CodexShared,
+    plane_id: &PlaneId,
+    log: &crate::state::EventLog,
+    params: &Value,
+) {
+    if let Some(snapshot) = parse_codex_rate_limits(plane_id, params, now_epoch_secs()) {
+        *shared.last_usage.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot.clone());
+        *shared
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+    }
+}
+
+/// Parse Codex `account/rateLimits/updated` notification or `account/rateLimits/read` result.
+///
+/// Classifies `primary` and `secondary` strictly by `windowDurationMins` (`300` -> `FiveHour`,
+/// `10080` -> `Weekly`, fallback `Other`). Never assumes `primary == 5h`.
+pub fn parse_codex_rate_limits(
+    plane_id: &PlaneId,
+    params: &Value,
+    updated_at_epoch_secs: i64,
+) -> Option<PlaneUsageSnapshotDto> {
+    let root = params.get("rateLimits").unwrap_or(params);
+    let obj = root.as_object()?;
+
+    let mut windows = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(win_obj) = obj.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let duration_mins = win_obj
+            .get("windowDurationMins")
+            .or_else(|| win_obj.get("window_duration_mins"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+            .map(|m| m.min(u32::MAX as u64) as u32);
+        let used_percent = win_obj
+            .get("usedPercent")
+            .or_else(|| win_obj.get("used_percent"))
+            .and_then(Value::as_f64);
+        let Some(used) = used_percent.filter(|n| n.is_finite()) else {
+            continue;
+        };
+        let kind = classify_window_kind(duration_mins.unwrap_or(0));
+        let label = window_short_label(kind);
+        let remaining_percent = (100.0 - used as f32).clamp(0.0, 100.0);
+        let resets_at = win_obj
+            .get("resetsAt")
+            .or_else(|| win_obj.get("resets_at"))
+            .and_then(parse_timestamp_epoch_secs);
+        windows.push(UsageWindowDto::new(
+            kind,
+            label,
+            remaining_percent,
+            resets_at,
+            None,
+        ));
+    }
+
+    windows.sort_by_key(|w| window_sort_rank(w.kind));
+
+    let credits_label = obj.get("credits").and_then(format_credits_label);
+    let plan_label = obj
+        .get("planType")
+        .or_else(|| obj.get("plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if windows.is_empty() && credits_label.is_none() && plan_label.is_none() {
+        return None;
+    }
+
+    let groups = if windows.is_empty() {
+        Vec::new()
+    } else {
+        vec![UsageGroupDto {
+            name: None,
+            windows,
+        }]
+    };
+
+    Some(PlaneUsageSnapshotDto {
+        plane_id: plane_id.clone(),
+        status: PlaneUsageStatus::Available,
+        groups,
+        credits_label,
+        plan_label,
+        updated_at_epoch_secs: Some(updated_at_epoch_secs),
+        note: None,
+    })
 }
 
 impl Drop for CodexAppServerPlane {
@@ -376,6 +483,432 @@ impl ExecutionPlane for CodexAppServerPlane {
             }
         }
     }
+
+    fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
+        self.shared
+            .last_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                PlaneUsageSnapshotDto::unavailable(
+                    self.spec.id.clone(),
+                    "No Codex usage data yet · click Refresh",
+                )
+            })
+    }
+
+    fn refresh_usage(
+        &self,
+        log: Arc<crate::state::EventLog>,
+        force: bool,
+        workspace_root: Option<PathBuf>,
+    ) {
+        if !force {
+            let fresh = self
+                .shared
+                .last_refresh_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|at| at.elapsed() < USAGE_CACHE_TTL);
+            if fresh {
+                log.record(
+                    FrontendEvent::PlaneUsageUpdated {
+                        snapshot: self.usage_snapshot(),
+                    },
+                    None,
+                );
+                return;
+            }
+        }
+
+        // If a Codex turn is actively running, avoid spawning a duplicate app-server;
+        // the live turn already listens passively to `account/rateLimits/updated`.
+        let turn_active = !self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        if turn_active {
+            log.record(
+                FrontendEvent::PlaneUsageUpdated {
+                    snapshot: self.usage_snapshot(),
+                },
+                None,
+            );
+            return;
+        }
+
+        {
+            let mut in_flight = self
+                .shared
+                .refresh_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *in_flight {
+                return;
+            }
+            *in_flight = true;
+        }
+
+        let spec = self.spec.clone();
+        let shared = Arc::clone(&self.shared);
+        let idle_conn = shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .next()
+            .map(|(sid, _)| sid.clone())
+            .and_then(|sid| {
+                shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&sid)
+                    .map(|c| (sid, c))
+            });
+
+        crate::async_rt::spawn(async move {
+            let outcome = probe_codex_rate_limits(&spec, &shared, idle_conn, workspace_root).await;
+            *shared
+                .refresh_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = false;
+
+            if let Some((sid, conn)) = outcome.reusable_conn {
+                let mut sessions = shared.sessions.lock().unwrap_or_else(|p| p.into_inner());
+                sessions.entry(sid).or_insert(conn);
+            }
+
+            let snapshot = match outcome.snapshot {
+                Some(snap) => {
+                    *shared.last_usage.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(snap.clone());
+                    *shared
+                        .last_refresh_at
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+                    snap
+                }
+                None => {
+                    let fallback = outcome.error_snapshot.unwrap_or_else(|| {
+                        shared
+                            .last_usage
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| {
+                                PlaneUsageSnapshotDto::unavailable(
+                                    spec.id.clone(),
+                                    "Rate limits unavailable",
+                                )
+                            })
+                    });
+                    fallback
+                }
+            };
+            log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+        });
+    }
+}
+
+struct CodexProbeOutcome {
+    snapshot: Option<PlaneUsageSnapshotDto>,
+    error_snapshot: Option<PlaneUsageSnapshotDto>,
+    reusable_conn: Option<(SessionId, CodexSessionConn)>,
+}
+
+async fn read_rate_limits_from_conn(
+    conn: &mut CodexSessionConn,
+    spec: &CodexAppServerSpec,
+    buf: &mut Vec<u8>,
+) -> Result<Option<PlaneUsageSnapshotDto>, ProtocolErrorDto> {
+    let rpc_id = conn.next_id();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "account/rateLimits/read",
+        "params": {}
+    });
+    write_json_line(&mut conn.stdin, &req)
+        .await
+        .map_err(|err| {
+            ProtocolErrorDto::new(
+                "codex_io_error",
+                format!("Failed sending account/rateLimits/read: {err}"),
+                false,
+            )
+        })?;
+
+    let deadline = tokio::time::Instant::now() + USAGE_PROBE_TIMEOUT;
+    let mut notif_snapshot: Option<PlaneUsageSnapshotDto> = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(notif_snapshot);
+        }
+        let line_res = tokio::time::timeout(
+            remaining,
+            read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES),
+        )
+        .await;
+        match line_res {
+            Err(_) => return Ok(notif_snapshot),
+            Ok(Ok(BoundedLine::Eof)) => {
+                let stderr = conn.stderr_ring.snapshot_sanitized();
+                if looks_like_auth_error(&stderr) {
+                    return Err(codex_error_dto(spec, -32000, &stderr));
+                }
+                return Ok(notif_snapshot);
+            }
+            Ok(Ok(BoundedLine::TooLong(_))) => continue,
+            Ok(Ok(BoundedLine::Line(line))) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(frame) = parse_jsonrpc_frame(trimmed) else {
+                    continue;
+                };
+                match frame {
+                    JsonRpcFrame::Notification { method, params } => {
+                        if method == "account/rateLimits/updated" {
+                            if let Some(snap) =
+                                parse_codex_rate_limits(&spec.id, &params, now_epoch_secs())
+                            {
+                                notif_snapshot = Some(snap);
+                            }
+                        }
+                    }
+                    JsonRpcFrame::Response { id, result, error } if id.as_u64() == Some(rpc_id) => {
+                        if let Some(err) = error {
+                            if err.code == -32601 {
+                                return Ok(notif_snapshot);
+                            }
+                            return Err(codex_error_dto(spec, err.code, &err.message));
+                        }
+                        if let Some(res) = result {
+                            if let Some(snap) =
+                                parse_codex_rate_limits(&spec.id, &res, now_epoch_secs())
+                            {
+                                return Ok(Some(snap));
+                            }
+                        }
+                        return Ok(notif_snapshot);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(err)) => {
+                return Err(ProtocolErrorDto::new(
+                    "codex_io_error",
+                    format!("Error reading Codex rate limits: {err}"),
+                    false,
+                ));
+            }
+        }
+    }
+}
+
+async fn probe_codex_rate_limits(
+    spec: &CodexAppServerSpec,
+    _shared: &CodexShared,
+    idle_conn: Option<(SessionId, CodexSessionConn)>,
+    workspace_root: Option<PathBuf>,
+) -> CodexProbeOutcome {
+    let mut buf = Vec::new();
+    // 1. Reuse an idle live app-server connection if healthy.
+    if let Some((sid, mut conn)) = idle_conn {
+        let healthy = matches!(conn.child.try_wait(), Ok(None));
+        if healthy {
+            match read_rate_limits_from_conn(&mut conn, spec, &mut buf).await {
+                Ok(snap) => {
+                    return CodexProbeOutcome {
+                        snapshot: snap,
+                        error_snapshot: None,
+                        reusable_conn: Some((sid, conn)),
+                    };
+                }
+                Err(err) => {
+                    let is_auth = err.is_auth_error;
+                    conn.close().await;
+                    if is_auth {
+                        return CodexProbeOutcome {
+                            snapshot: None,
+                            error_snapshot: Some(PlaneUsageSnapshotDto {
+                                plane_id: spec.id.clone(),
+                                status: PlaneUsageStatus::AuthRequired,
+                                groups: Vec::new(),
+                                credits_label: None,
+                                plan_label: None,
+                                updated_at_epoch_secs: Some(now_epoch_secs()),
+                                note: Some("Run `codex login` to view quota".to_owned()),
+                            }),
+                            reusable_conn: None,
+                        };
+                    }
+                }
+            }
+        } else {
+            conn.close().await;
+        }
+    }
+
+    // 2. Otherwise run a bounded short-lived probe: initialize -> initialized -> account/rateLimits/read.
+    let Some(executable) = spec.resolve_executable() else {
+        return CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: Some(PlaneUsageSnapshotDto::unavailable(
+                spec.id.clone(),
+                "Codex CLI not found on PATH",
+            )),
+            reusable_conn: None,
+        };
+    };
+    let cwd = workspace_root
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let env_refs: Vec<(&str, &str)> = spec
+        .fixed_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut child = match ManagedChild::spawn(
+        &executable,
+        &spec.base_args,
+        &canonical_cwd_path(&cwd),
+        &env_refs,
+        true,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return CodexProbeOutcome {
+                snapshot: None,
+                error_snapshot: Some(PlaneUsageSnapshotDto {
+                    plane_id: spec.id.clone(),
+                    status: PlaneUsageStatus::Error,
+                    groups: Vec::new(),
+                    credits_label: None,
+                    plan_label: None,
+                    updated_at_epoch_secs: Some(now_epoch_secs()),
+                    note: Some(sanitize_diagnostic_text(&format!(
+                        "Failed to start Codex probe: {err}"
+                    ))),
+                }),
+                reusable_conn: None,
+            };
+        }
+    };
+    let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+        child.terminate_tree().await;
+        return CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: Some(PlaneUsageSnapshotDto::unavailable(
+                spec.id.clone(),
+                "Codex stdio pipes unavailable",
+            )),
+            reusable_conn: None,
+        };
+    };
+    let (stderr_ring, stderr_task) = match child.take_stderr() {
+        Some(stderr) => spawn_stderr_drain(stderr),
+        None => (StderrRing::new(), tokio::spawn(async {})),
+    };
+    let mut conn = CodexSessionConn {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        stderr_ring,
+        stderr_task,
+        thread_id: String::new(),
+        cwd: canonical_cwd_string(&cwd),
+        next_rpc_id: 1,
+        pending_rate_limits_ids: BTreeSet::new(),
+    };
+
+    let init_id = conn.next_id();
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "skarn",
+                "title": "Skarn",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    if write_json_line(&mut conn.stdin, &init_req).await.is_err() {
+        conn.close().await;
+        return CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: None,
+            reusable_conn: None,
+        };
+    }
+    let init_res = tokio::time::timeout(
+        USAGE_PROBE_TIMEOUT,
+        wait_rpc_response(&mut conn, spec, init_id, &mut buf, None),
+    )
+    .await;
+    if !matches!(init_res, Ok(Ok(_))) {
+        let is_auth = matches!(init_res, Ok(Err(ref e)) if e.is_auth_error);
+        conn.close().await;
+        return CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: if is_auth {
+                Some(PlaneUsageSnapshotDto {
+                    plane_id: spec.id.clone(),
+                    status: PlaneUsageStatus::AuthRequired,
+                    groups: Vec::new(),
+                    credits_label: None,
+                    plan_label: None,
+                    updated_at_epoch_secs: Some(now_epoch_secs()),
+                    note: Some("Run `codex login` to view quota".to_owned()),
+                })
+            } else {
+                None
+            },
+            reusable_conn: None,
+        };
+    }
+    let _ = write_json_line(
+        &mut conn.stdin,
+        &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+    )
+    .await;
+
+    let res = read_rate_limits_from_conn(&mut conn, spec, &mut buf).await;
+    conn.close().await;
+    match res {
+        Ok(snap) => CodexProbeOutcome {
+            snapshot: snap,
+            error_snapshot: None,
+            reusable_conn: None,
+        },
+        Err(err) if err.is_auth_error => CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: Some(PlaneUsageSnapshotDto {
+                plane_id: spec.id.clone(),
+                status: PlaneUsageStatus::AuthRequired,
+                groups: Vec::new(),
+                credits_label: None,
+                plan_label: None,
+                updated_at_epoch_secs: Some(now_epoch_secs()),
+                note: Some("Run `codex login` to view quota".to_owned()),
+            }),
+            reusable_conn: None,
+        },
+        Err(_) => CodexProbeOutcome {
+            snapshot: None,
+            error_snapshot: None,
+            reusable_conn: None,
+        },
+    }
 }
 
 struct CodexTurnCtx {
@@ -463,6 +996,7 @@ async fn ensure_codex_conn(
     cwd: &Path,
     existing: Option<CodexSessionConn>,
     buf: &mut Vec<u8>,
+    usage_ctx: Option<(&CodexShared, &crate::state::EventLog)>,
 ) -> Result<CodexSessionConn, ProtocolErrorDto> {
     let cwd_str = canonical_cwd_string(cwd);
     if let Some(mut conn) = existing {
@@ -511,6 +1045,7 @@ async fn ensure_codex_conn(
         thread_id: String::new(),
         cwd: cwd_str.clone(),
         next_rpc_id: 1,
+        pending_rate_limits_ids: BTreeSet::new(),
     };
 
     // 1. initialize
@@ -538,7 +1073,7 @@ async fn ensure_codex_conn(
             false,
         ));
     }
-    if let Err(err) = wait_rpc_response(&mut conn, spec, init_id, buf).await {
+    if let Err(err) = wait_rpc_response(&mut conn, spec, init_id, buf, usage_ctx).await {
         conn.close().await;
         return Err(err);
     }
@@ -556,6 +1091,19 @@ async fn ensure_codex_conn(
             format!("Failed sending Codex initialized notification: {err}"),
             false,
         ));
+    }
+
+    // 2b. Non-blocking account/rateLimits/read after initialize so quota windows
+    //     populate passively without delaying thread/start.
+    let rl_id = conn.next_id();
+    let rl_req = json!({
+        "jsonrpc": "2.0",
+        "id": rl_id,
+        "method": "account/rateLimits/read",
+        "params": {}
+    });
+    if write_json_line(&mut conn.stdin, &rl_req).await.is_ok() {
+        conn.pending_rate_limits_ids.insert(rl_id);
     }
 
     // 3. thread/start with effective workspace root (direct or Git worktree)
@@ -576,13 +1124,14 @@ async fn ensure_codex_conn(
             false,
         ));
     }
-    let thread_result = match wait_rpc_response(&mut conn, spec, thread_req_id, buf).await {
-        Ok(val) => val,
-        Err(err) => {
-            conn.close().await;
-            return Err(err);
-        }
-    };
+    let thread_result =
+        match wait_rpc_response(&mut conn, spec, thread_req_id, buf, usage_ctx).await {
+            Ok(val) => val,
+            Err(err) => {
+                conn.close().await;
+                return Err(err);
+            }
+        };
     let thread_id = thread_result
         .get("thread")
         .and_then(|t| t.get("id"))
@@ -606,6 +1155,7 @@ async fn wait_rpc_response(
     spec: &CodexAppServerSpec,
     expected_id: u64,
     buf: &mut Vec<u8>,
+    usage_ctx: Option<(&CodexShared, &crate::state::EventLog)>,
 ) -> Result<Value, ProtocolErrorDto> {
     loop {
         match read_bounded_line(&mut conn.stdout, buf, MAX_STDIO_LINE_BYTES).await {
@@ -630,13 +1180,33 @@ async fn wait_rpc_response(
                 let Ok(frame) = parse_jsonrpc_frame(trimmed) else {
                     continue;
                 };
-                if let JsonRpcFrame::Response { id, result, error } = frame {
-                    if id.as_u64() == Some(expected_id) {
-                        if let Some(err) = error {
-                            return Err(codex_error_dto(spec, err.code, &err.message));
+                match frame {
+                    JsonRpcFrame::Response { id, result, error } => {
+                        if let Some(num_id) = id.as_u64() {
+                            if conn.pending_rate_limits_ids.remove(&num_id) {
+                                if error.is_none() {
+                                    if let (Some(res), Some((shared, log))) = (result, usage_ctx) {
+                                        record_codex_usage(shared, &spec.id, log, &res);
+                                    }
+                                }
+                                continue;
+                            }
+                            if num_id == expected_id {
+                                if let Some(err) = error {
+                                    return Err(codex_error_dto(spec, err.code, &err.message));
+                                }
+                                return Ok(result.unwrap_or(Value::Null));
+                            }
                         }
-                        return Ok(result.unwrap_or(Value::Null));
                     }
+                    JsonRpcFrame::Notification { method, params }
+                        if method == "account/rateLimits/updated" =>
+                    {
+                        if let Some((shared, log)) = usage_ctx {
+                            record_codex_usage(shared, &spec.id, log, &params);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Err(err) => {
@@ -679,6 +1249,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
         &ctx.cwd,
         ctx.existing_conn,
         &mut buf,
+        Some((&ctx.shared, &ctx.log)),
     )
     .await
     {
@@ -840,18 +1411,33 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                         };
                         match frame {
                             JsonRpcFrame::Response { id, result, error } => {
-                                if id.as_u64() == Some(turn_rpc_id) {
-                                    if let Some(err) = error {
-                                        turn_error = Some(codex_error_dto(&ctx.spec, err.code, &err.message));
-                                        break;
+                                if let Some(num_id) = id.as_u64() {
+                                    if conn.pending_rate_limits_ids.remove(&num_id) {
+                                        if error.is_none() {
+                                            if let Some(res) = result {
+                                                record_codex_usage(
+                                                    &ctx.shared,
+                                                    &ctx.spec.id,
+                                                    &ctx.log,
+                                                    &res,
+                                                );
+                                            }
+                                        }
+                                        continue;
                                     }
-                                    if let Some(res) = result {
-                                        server_turn_id = res
-                                            .get("turn")
-                                            .and_then(|t| t.get("id"))
-                                            .and_then(Value::as_str)
-                                            .or_else(|| res.get("turnId").and_then(Value::as_str))
-                                            .map(str::to_owned);
+                                    if num_id == turn_rpc_id {
+                                        if let Some(err) = error {
+                                            turn_error = Some(codex_error_dto(&ctx.spec, err.code, &err.message));
+                                            break;
+                                        }
+                                        if let Some(res) = result {
+                                            server_turn_id = res
+                                                .get("turn")
+                                                .and_then(|t| t.get("id"))
+                                                .and_then(Value::as_str)
+                                                .or_else(|| res.get("turnId").and_then(Value::as_str))
+                                                .map(str::to_owned);
+                                        }
                                     }
                                 }
                             }
@@ -1061,6 +1647,14 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                     CodexEvent::Error { message } => {
                                         turn_error = Some(codex_error_dto(&ctx.spec, -32000, &message));
                                     }
+                                    CodexEvent::RateLimitsUpdated(params) => {
+                                        record_codex_usage(
+                                            &ctx.shared,
+                                            &ctx.spec.id,
+                                            &ctx.log,
+                                            &params,
+                                        );
+                                    }
                                     CodexEvent::Ignore => {}
                                 }
                             }
@@ -1163,6 +1757,7 @@ pub enum CodexEvent {
     Error {
         message: String,
     },
+    RateLimitsUpdated(Value),
     Ignore,
 }
 
@@ -1326,6 +1921,7 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> CodexEvent {
                 error_message,
             }
         }
+        "account/rateLimits/updated" => CodexEvent::RateLimitsUpdated(params.clone()),
         "error" => {
             let message = params
                 .get("error")
@@ -1422,5 +2018,64 @@ mod tests {
             codex_approval_decision_payload(DecisionDto::Stop),
             json!({"decision": "cancel"})
         );
+    }
+
+    #[test]
+    fn codex_rate_limits_parser_classifies_by_duration_and_handles_weekly_only() {
+        let pid = PlaneId::codex_app_server();
+        // Both 5h (300m) and 7d (10080m), deliberately putting weekly in `primary`!
+        let swapped = json!({
+            "rateLimits": {
+                "primary": { "windowDurationMins": 10080, "usedPercent": 9.0, "resetsAt": 1767400000 },
+                "secondary": { "windowDurationMins": 300, "usedPercent": 18.0, "resetsAt": 1766920800 },
+                "credits": { "balance": "120.5" },
+                "planType": "pro"
+            }
+        });
+        let snap = parse_codex_rate_limits(&pid, &swapped, 1_766_910_000).unwrap();
+        assert_eq!(snap.status, PlaneUsageStatus::Available);
+        assert_eq!(snap.plan_label.as_deref(), Some("pro"));
+        assert_eq!(snap.credits_label.as_deref(), Some("120.5"));
+        assert_eq!(snap.groups.len(), 1);
+        let windows = &snap.groups[0].windows;
+        assert_eq!(windows.len(), 2);
+        // Sorted 5h first, weekly second, strictly classified by windowDurationMins.
+        assert_eq!(windows[0].kind, skarn_protocol::UsageWindowKind::FiveHour);
+        assert_eq!(windows[0].label, "5h");
+        assert!((windows[0].remaining_percent - 82.0).abs() < 0.01);
+        assert_eq!(windows[1].kind, skarn_protocol::UsageWindowKind::Weekly);
+        assert_eq!(windows[1].label, "7d");
+        assert!((windows[1].remaining_percent - 91.0).abs() < 0.01);
+
+        // Weekly-only ChatGPT Plus shape (`primary` is 10080m, `secondary` is null).
+        let weekly_only = json!({
+            "rateLimits": {
+                "primary": { "windowDurationMins": 10080, "usedPercent": 86.0, "resetsAt": 1767400000 },
+                "secondary": null,
+                "credits": { "unlimited": true },
+                "planType": "plus"
+            }
+        });
+        let snap2 = parse_codex_rate_limits(&pid, &weekly_only, 1_766_910_000).unwrap();
+        assert_eq!(snap2.groups[0].windows.len(), 1);
+        assert_eq!(
+            snap2.groups[0].windows[0].kind,
+            skarn_protocol::UsageWindowKind::Weekly
+        );
+        assert!((snap2.groups[0].windows[0].remaining_percent - 14.0).abs() < 0.01);
+        assert_eq!(snap2.credits_label.as_deref(), Some("Unlimited"));
+
+        // Over-100% usedPercent clamps remaining to 0.0.
+        let clamped = json!({
+            "primary": { "windowDurationMins": 300, "usedPercent": 125.0 }
+        });
+        let snap3 = parse_codex_rate_limits(&pid, &clamped, 10).unwrap();
+        assert_eq!(snap3.groups[0].windows[0].remaining_percent, 0.0);
+
+        // Notification parser wraps `account/rateLimits/updated`.
+        assert!(matches!(
+            parse_codex_notification("account/rateLimits/updated", &weekly_only),
+            CodexEvent::RateLimitsUpdated(_)
+        ));
     }
 }

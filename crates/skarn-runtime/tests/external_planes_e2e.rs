@@ -116,6 +116,16 @@ fn run_fake_subprocess(mode: &str) {
                 "model": "claude-fake-model"
             }));
             write_json_stdout(&json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "allowed",
+                    "unifiedWindows": {
+                        "five_hour": { "utilization": 0.30, "resetsAt": 1766920800 },
+                        "seven_day": { "utilization": 0.12, "resetsAt": 1767400000 }
+                    }
+                }
+            }));
+            write_json_stdout(&json!({
                 "type": "stream_event",
                 "event": {
                     "type": "content_block_delta",
@@ -368,8 +378,21 @@ fn run_fake_subprocess(mode: &str) {
             let initialized = read_json_stdin_line().expect("codex initialized");
             assert_eq!(initialized["method"], "initialized");
 
-            // 2. thread/start asserting canonical worktree cwd
-            let thread_req = read_json_stdin_line().expect("codex thread/start");
+            // 2. Consume optional non-blocking `account/rateLimits/read` before `thread/start`.
+            let mut thread_req = read_json_stdin_line().expect("codex thread/start");
+            if thread_req["method"] == "account/rateLimits/read" {
+                write_json_stdout(&json!({
+                    "id": thread_req["id"],
+                    "result": {
+                        "rateLimits": {
+                            "primary": { "windowDurationMins": 300, "usedPercent": 20.0, "resetsAt": 1766920800 },
+                            "secondary": { "windowDurationMins": 10080, "usedPercent": 10.0, "resetsAt": 1767400000 },
+                            "planType": "plus"
+                        }
+                    }
+                }));
+                thread_req = read_json_stdin_line().expect("codex thread/start after rateLimits");
+            }
             assert_eq!(thread_req["method"], "thread/start");
             let passed_cwd = thread_req["params"]["cwd"].as_str().expect("cwd");
             assert!(!passed_cwd.starts_with(r"\\?\"));
@@ -410,6 +433,16 @@ fn run_fake_subprocess(mode: &str) {
             write_json_stdout(&json!({
                 "method": "item/agentMessage/delta",
                 "params": { "itemId": "msg-1", "delta": "codex-approved" }
+            }));
+            write_json_stdout(&json!({
+                "method": "account/rateLimits/updated",
+                "params": {
+                    "rateLimits": {
+                        "primary": { "windowDurationMins": 10080, "usedPercent": 86.0, "resetsAt": 1767400000 },
+                        "secondary": null,
+                        "planType": "plus"
+                    }
+                }
             }));
             write_json_stdout(&json!({
                 "method": "turn/completed",
@@ -1233,6 +1266,19 @@ fn codex_app_server_round_trip_worktree_approval_and_interrupt() {
         text,
         format!("codex-cwd={};codex-approved", wt_root.display())
     );
+    // Passive `account/rateLimits/updated` notification updated Codex usage snapshot.
+    let codex_usage = runtime.plane_usage(&PlaneId::codex_app_server());
+    assert_eq!(
+        codex_usage.status,
+        skarn_protocol::PlaneUsageStatus::Available
+    );
+    assert_eq!(codex_usage.plan_label.as_deref(), Some("plus"));
+    assert_eq!(codex_usage.groups[0].windows.len(), 1);
+    assert_eq!(
+        codex_usage.groups[0].windows[0].kind,
+        skarn_protocol::UsageWindowKind::Weekly
+    );
+    assert!((codex_usage.groups[0].windows[0].remaining_percent - 14.0).abs() < 0.01);
 
     // Turn 2: `turn/interrupt` cancel handshake.
     let mut rx2 = runtime.subscribe();
@@ -1458,4 +1504,225 @@ fn set_session_plane_persists_rejects_midstream_and_rejects_unavailable() {
         .find(|s| s.session_id == session_id)
         .expect("reloaded summary");
     assert_eq!(reloaded_summary.plane_id, PlaneId::claude_agent_cli());
+}
+
+#[test]
+fn agy_usage_probe_respects_ttl_cache_and_explicit_refresh_bypass_and_claude_persists() {
+    let (tmp, runtime, ws_id, session_id, _wt_root) = setup_worktree_runtime();
+    let exe = std::env::current_exe().unwrap();
+    let count_file = tmp.path().join("agy-usage-count.txt");
+
+    // 1. Register fake Antigravity shim verifying exact `usage --json` argv and pure JSON stdout.
+    let fake_agy_path = write_fake_agy_usage_shim(tmp.path(), &count_file);
+    let mut agy_spec = AcpPlaneSpec::antigravity();
+    agy_spec.fixed_executable = Some((fake_agy_path, vec!["acp".into()]));
+    runtime
+        .sessions()
+        .planes()
+        .register(Arc::new(AcpPlane::new(agy_spec)));
+
+    // First post-turn settle probe (force = false) spawns once -> 82% left.
+    let mut rx = runtime.subscribe();
+    runtime
+        .sessions()
+        .refresh_plane_usage(
+            runtime.event_log(),
+            &PlaneId::antigravity_acp(),
+            false,
+            None,
+        )
+        .expect("first agy probe");
+    let snap1 = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUsageUpdated { snapshot } = &env.payload {
+                        if snapshot.plane_id == PlaneId::antigravity_acp() {
+                            return snapshot.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("agy probe 1 timed out")
+    });
+    assert_eq!(snap1.status, skarn_protocol::PlaneUsageStatus::Available);
+    assert!((snap1.groups[0].windows[0].remaining_percent - 82.0).abs() < 0.01);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Second post-turn settle probe (force = false) hits 60s TTL cache -> count stays "1".
+    runtime
+        .sessions()
+        .refresh_plane_usage(
+            runtime.event_log(),
+            &PlaneId::antigravity_acp(),
+            false,
+            None,
+        )
+        .expect("cached agy probe");
+    let snap_cached = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUsageUpdated { snapshot } = &env.payload {
+                        if snapshot.plane_id == PlaneId::antigravity_acp() {
+                            return snapshot.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("agy cached emit timed out")
+    });
+    assert!((snap_cached.groups[0].windows[0].remaining_percent - 82.0).abs() < 0.01);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Explicit `FrontendCommand::RefreshPlaneUsage` bypasses TTL -> count becomes "2", 14% left.
+    let refresh_env = RequestEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        workspace_id: Some(ws_id.clone()),
+        core_instance_id: Some(runtime.event_log().core_instance_id()),
+        request_id: RequestId::new("cmd-refresh-agy").unwrap(),
+        session_id: None,
+        payload: FrontendCommand::RefreshPlaneUsage {
+            plane_id: PlaneId::antigravity_acp(),
+        },
+    };
+    runtime
+        .dispatch_result(refresh_env)
+        .expect("explicit RefreshPlaneUsage");
+    let snap2 = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUsageUpdated { snapshot } = &env.payload {
+                        if snapshot.plane_id == PlaneId::antigravity_acp() {
+                            return snapshot.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("agy forced probe timed out")
+    });
+    assert!((snap2.groups[0].windows[0].remaining_percent - 14.0).abs() < 0.01);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // 2. Claude passive `rate_limit_event` capture + secret-free cache persistence.
+    let mut claude_spec = ExternalCliSpec::claude_agent();
+    claude_spec.fixed_executable = Some(exe);
+    claude_spec.fixed_env = vec![(FAKE_MODE_ENV.into(), "claude_ok".into())];
+    claude_spec.build_args = Arc::new(|_| fake_entry_args());
+    let claude_plane = Arc::new(ExternalCliPlane::new(claude_spec));
+    let app_data_dir = tmp.path().join("app-data");
+    claude_plane.configure_usage_cache_dir(&app_data_dir);
+    runtime.sessions().planes().register(claude_plane);
+
+    set_plane_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        PlaneId::claude_agent_cli(),
+        "set-claude-usage",
+    )
+    .expect("set claude plane");
+
+    let mut rx_claude = runtime.subscribe();
+    send_agent_cmd(
+        &runtime,
+        &ws_id,
+        &session_id,
+        "req-claude-usage",
+        "SKARN_STDIN_MARKER test",
+    );
+    let claude_ev = skarn_runtime::async_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = rx_claude.recv().await {
+                if let Some(env) = ev.envelope() {
+                    if let FrontendEvent::PlaneUsageUpdated { snapshot } = &env.payload {
+                        if snapshot.plane_id == PlaneId::claude_agent_cli() {
+                            return snapshot.clone();
+                        }
+                    }
+                }
+            }
+            panic!("channel closed");
+        })
+        .await
+        .expect("claude rate_limit_event timed out")
+    });
+    assert_eq!(
+        claude_ev.status,
+        skarn_protocol::PlaneUsageStatus::Available
+    );
+    assert!((claude_ev.groups[0].windows[0].remaining_percent - 70.0).abs() < 0.01);
+    assert!((claude_ev.groups[0].windows[1].remaining_percent - 88.0).abs() < 0.01);
+
+    let cache_file = skarn_runtime::plane_usage::claude_usage_cache_path(&app_data_dir);
+    let persisted =
+        skarn_runtime::plane_usage::load_cached_usage(&cache_file, &PlaneId::claude_agent_cli())
+            .expect("claude usage cache persisted on disk");
+    assert_eq!(persisted.groups[0].windows.len(), 2);
+
+    // Unsupported planes report honest `Unsupported` status without fabricating percentages.
+    assert_eq!(
+        runtime.plane_usage(&PlaneId::native_skarn()).status,
+        skarn_protocol::PlaneUsageStatus::Unsupported
+    );
+    assert_eq!(
+        runtime.plane_usage(&PlaneId::gemini_cli_acp()).status,
+        skarn_protocol::PlaneUsageStatus::Unsupported
+    );
+}
+
+fn write_fake_agy_usage_shim(dir: &Path, count_file: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let shim = dir.join("fake-agy.cmd");
+        let marker = dir.join("agy-call-1.marker");
+        let body = format!(
+            "@echo off\r\n\
+             if not \"%~1\"==\"usage\" exit /b 2\r\n\
+             if not \"%~2\"==\"--json\" exit /b 3\r\n\
+             if not exist \"{marker}\" (\r\n\
+               >\"{count}\" echo 1\r\n\
+               >\"{marker}\" echo 1\r\n\
+               echo {{\"status\":\"SUCCESS\",\"command\":{{\"data\":{{\"credits\":{{\"balance\":100}},\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"id\":\"b1\",\"window\":\"five_hour\",\"remaining_percent\":82.0,\"resets_at\":1766920800}},{{\"id\":\"b2\",\"window\":\"weekly\",\"remaining_percent\":91.0,\"resets_at\":1767400000}}]}}]}}}}}}\r\n\
+             ) else (\r\n\
+               >\"{count}\" echo 2\r\n\
+               echo {{\"status\":\"SUCCESS\",\"command\":{{\"data\":{{\"credits\":{{\"balance\":100}},\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"id\":\"b1\",\"window\":\"five_hour\",\"remaining_percent\":14.0,\"resets_at\":1766920800}},{{\"id\":\"b2\",\"window\":\"weekly\",\"remaining_percent\":91.0,\"resets_at\":1767400000}}]}}]}}}}}}\r\n\
+             )\r\n",
+            marker = marker.display(),
+            count = count_file.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-agy.cmd");
+        shim
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("fake-agy");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"usage\" ] || [ \"$2\" != \"--json\" ]; then exit 2; fi\n\
+             COUNT_FILE=\"{count}\"\n\
+             PREV=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0)\n\
+             NEXT=$((PREV + 1))\n\
+             printf '%s' \"$NEXT\" > \"$COUNT_FILE\"\n\
+             if [ \"$NEXT\" -eq 1 ]; then REM=82.0; else REM=14.0; fi\n\
+             printf '{{\"status\":\"SUCCESS\",\"command\":{{\"data\":{{\"credits\":{{\"balance\":100}},\"groups\":[{{\"name\":\"Gemini Models\",\"buckets\":[{{\"id\":\"b1\",\"window\":\"five_hour\",\"remaining_percent\":%s,\"resets_at\":1766920800}},{{\"id\":\"b2\",\"window\":\"weekly\",\"remaining_percent\":91.0,\"resets_at\":1767400000}}]}}]}}}}}}\\n' \"$REM\"\n",
+            count = count_file.display(),
+        );
+        std::fs::write(&shim, body).expect("write fake-agy");
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+        shim
+    }
 }

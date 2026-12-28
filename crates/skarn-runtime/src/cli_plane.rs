@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ChatDeltaDto, FrontendEvent, MessageId,
-    PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, ProtocolErrorDto, RequestId,
-    ToolCallStartedDto, ToolResultDto, TurnId,
+    PlaneCapabilities, PlaneDescriptor, PlaneId, PlaneKind, PlaneUsageSnapshotDto,
+    PlaneUsageStatus, ProtocolErrorDto, RequestId, ToolCallStartedDto, ToolResultDto, TurnId,
+    UsageGroupDto, UsageWindowDto, UsageWindowKind,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::watch;
@@ -28,6 +29,10 @@ use crate::cli_process::{
     MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::{ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest};
+use crate::plane_usage::{
+    classify_window_name, claude_usage_cache_path, load_cached_usage, now_epoch_secs,
+    parse_timestamp_epoch_secs, save_cached_usage, window_short_label, window_sort_rank,
+};
 use crate::sessions::SessionEngine;
 
 type ArgBuilder = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
@@ -98,6 +103,8 @@ impl ExternalCliSpec {
 pub struct ExternalCliPlane {
     spec: ExternalCliSpec,
     cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
+    last_usage: Arc<Mutex<Option<PlaneUsageSnapshotDto>>>,
+    cache_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl ExternalCliPlane {
@@ -105,12 +112,125 @@ impl ExternalCliPlane {
         Self {
             spec,
             cancels: Mutex::new(BTreeMap::new()),
+            last_usage: Arc::new(Mutex::new(None)),
+            cache_path: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn claude_agent() -> Self {
         Self::new(ExternalCliSpec::claude_agent())
     }
+}
+
+/// Parse a Claude Agent `stream-json` `rate_limit_event` frame.
+///
+/// Prefers `rate_limit_info.unifiedWindows.{five_hour, seven_day}` (fixing Claude CLI 2.1.x+
+/// missing flat utilization) and falls back to legacy top-level `rateLimitType` + `utilization`.
+pub fn parse_claude_rate_limit_event(
+    plane_id: &PlaneId,
+    val: &Value,
+    updated_at_epoch_secs: i64,
+) -> Option<PlaneUsageSnapshotDto> {
+    let info = val
+        .get("rate_limit_info")
+        .or_else(|| val.get("rateLimitInfo"))
+        .and_then(Value::as_object)
+        .or_else(|| val.as_object())?;
+
+    let top_status = info
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut windows = Vec::new();
+
+    if let Some(unified) = info
+        .get("unifiedWindows")
+        .or_else(|| info.get("unified_windows"))
+        .and_then(Value::as_object)
+    {
+        for (key, kind) in [
+            ("five_hour", UsageWindowKind::FiveHour),
+            ("seven_day", UsageWindowKind::Weekly),
+        ] {
+            let Some(win_obj) = unified.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(utilization) = win_obj
+                .get("utilization")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+            else {
+                continue;
+            };
+            let remaining_percent = ((1.0 - utilization as f32) * 100.0).clamp(0.0, 100.0);
+            let resets_at = win_obj
+                .get("resetsAt")
+                .or_else(|| win_obj.get("resets_at"))
+                .and_then(parse_timestamp_epoch_secs);
+            let status = win_obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| top_status.clone());
+            windows.push(UsageWindowDto::new(
+                kind,
+                window_short_label(kind),
+                remaining_percent,
+                resets_at,
+                status,
+            ));
+        }
+    }
+
+    // Legacy fallback when `unifiedWindows` is absent or empty.
+    if windows.is_empty() {
+        let raw_type = info
+            .get("rateLimitType")
+            .or_else(|| info.get("rate_limit_type"))
+            .and_then(Value::as_str);
+        let utilization = info
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite());
+        if let (Some(rate_type), Some(util)) = (raw_type, utilization) {
+            let kind = classify_window_name(rate_type, None);
+            let remaining_percent = ((1.0 - util as f32) * 100.0).clamp(0.0, 100.0);
+            let resets_at = info
+                .get("resetsAt")
+                .or_else(|| info.get("resets_at"))
+                .and_then(parse_timestamp_epoch_secs);
+            windows.push(UsageWindowDto::new(
+                kind,
+                window_short_label(kind),
+                remaining_percent,
+                resets_at,
+                top_status,
+            ));
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    windows.sort_by_key(|w| window_sort_rank(w.kind));
+    Some(PlaneUsageSnapshotDto {
+        plane_id: plane_id.clone(),
+        status: PlaneUsageStatus::Available,
+        groups: vec![UsageGroupDto {
+            name: None,
+            windows,
+        }],
+        credits_label: None,
+        plan_label: None,
+        updated_at_epoch_secs: Some(updated_at_epoch_secs),
+        note: Some("Updates on next turn".to_owned()),
+    })
 }
 
 impl ExecutionPlane for ExternalCliPlane {
@@ -164,6 +284,10 @@ impl ExecutionPlane for ExternalCliPlane {
         let env_pairs = self.spec.fixed_env.clone();
         let auth_guidance = self.spec.auth_guidance.clone();
         let display_name = self.spec.display_name.clone();
+        let plane_id = self.spec.id.clone();
+        let plane_kind = self.spec.kind;
+        let last_usage = Arc::clone(&self.last_usage);
+        let cache_path = Arc::clone(&self.cache_path);
         let engine_clone = Arc::clone(engine);
         let log = request.log;
         let request_id = request.request_id;
@@ -178,6 +302,10 @@ impl ExecutionPlane for ExternalCliPlane {
                 env_pairs,
                 auth_guidance,
                 display_name,
+                plane_id,
+                plane_kind,
+                last_usage,
+                cache_path,
                 log: Arc::clone(&log),
                 request_id: request_id.clone(),
                 session_id: session_id.clone(),
@@ -247,6 +375,51 @@ impl ExecutionPlane for ExternalCliPlane {
             ..Default::default()
         })
     }
+
+    fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
+        if self.spec.kind != PlaneKind::ClaudeAgentCli {
+            return PlaneUsageSnapshotDto::unsupported(
+                self.spec.id.clone(),
+                "API key / external quota",
+            );
+        }
+        self.last_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                PlaneUsageSnapshotDto::unavailable(self.spec.id.clone(), "Updates on next turn")
+            })
+    }
+
+    fn configure_usage_cache_dir(&self, app_data_dir: &std::path::Path) {
+        if self.spec.kind != PlaneKind::ClaudeAgentCli {
+            return;
+        }
+        let path = claude_usage_cache_path(app_data_dir);
+        if let Some(cached) = load_cached_usage(&path, &self.spec.id) {
+            let mut guard = self.last_usage.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(cached);
+            }
+        }
+        *self.cache_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(path);
+    }
+
+    fn refresh_usage(
+        &self,
+        log: Arc<crate::state::EventLog>,
+        _force: bool,
+        _workspace_root: Option<PathBuf>,
+    ) {
+        // Claude usage is strictly passive (captured from `rate_limit_event` during turns).
+        // Zero extra CLI or network calls; surface the cached snapshot with an honest note.
+        let mut snapshot = self.usage_snapshot();
+        if self.spec.kind == PlaneKind::ClaudeAgentCli {
+            snapshot.note = Some("Updates on next turn".to_owned());
+        }
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+    }
 }
 
 struct ClaudeTurnCtx {
@@ -257,6 +430,10 @@ struct ClaudeTurnCtx {
     env_pairs: Vec<(String, String)>,
     auth_guidance: String,
     display_name: String,
+    plane_id: PlaneId,
+    plane_kind: PlaneKind,
+    last_usage: Arc<Mutex<Option<PlaneUsageSnapshotDto>>>,
+    cache_path: Arc<Mutex<Option<PathBuf>>>,
     log: Arc<crate::state::EventLog>,
     request_id: RequestId,
     session_id: skarn_protocol::SessionId,
@@ -529,6 +706,28 @@ async fn run_claude_ndjson_turn(mut ctx: ClaudeTurnCtx) -> TurnOutcome {
                                         http_status: None,
                                     });
                                 }
+                                ClaudeStreamEvent::RateLimit(mut snapshot) => {
+                                    if ctx.plane_kind == PlaneKind::ClaudeAgentCli {
+                                        snapshot.plane_id = ctx.plane_id.clone();
+                                        *ctx
+                                            .last_usage
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner()) =
+                                            Some(snapshot.clone());
+                                        if let Some(path) = ctx
+                                            .cache_path
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .clone()
+                                        {
+                                            let _ = save_cached_usage(&path, &snapshot);
+                                        }
+                                        ctx.log.record(
+                                            FrontendEvent::PlaneUsageUpdated { snapshot },
+                                            Some(ctx.request_id.clone()),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -713,6 +912,7 @@ pub enum ClaudeStreamEvent {
     ResultError {
         message: String,
     },
+    RateLimit(PlaneUsageSnapshotDto),
 }
 
 /// Parse one NDJSON line emitted by `claude -p --output-format stream-json --verbose --include-partial-messages`.
@@ -908,6 +1108,13 @@ pub fn parse_claude_stream_line(line: &str) -> Vec<ClaudeStreamEvent> {
                 });
             }
         }
+        "rate_limit_event" => {
+            if let Some(snapshot) =
+                parse_claude_rate_limit_event(&PlaneId::claude_agent_cli(), &val, now_epoch_secs())
+            {
+                out.push(ClaudeStreamEvent::RateLimit(snapshot));
+            }
+        }
         "error" => {
             let message = obj
                 .get("error")
@@ -1036,5 +1243,66 @@ mod tests {
         // Unknown future event types and malformed lines are skipped cleanly.
         assert!(parse_claude_stream_line(r#"{"type":"future_event_v9","data":123}"#).is_empty());
         assert!(parse_claude_stream_line("not valid json {{{").is_empty());
+    }
+
+    #[test]
+    fn claude_rate_limit_parser_prefers_unified_windows_and_persists_cache() {
+        let pid = PlaneId::claude_agent_cli();
+        // Claude CLI 2.1.x+ shape: `unifiedWindows` present, NO flat `utilization`.
+        let unified_line = r#"{
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.25, "resetsAt": 1766920800 },
+                    "seven_day": { "utilization": 0.10, "resetsAt": 1767400000 }
+                }
+            }
+        }"#;
+        let events = parse_claude_stream_line(unified_line);
+        assert_eq!(events.len(), 1);
+        let ClaudeStreamEvent::RateLimit(snap) = &events[0] else {
+            panic!("expected RateLimit event");
+        };
+        assert_eq!(snap.status, PlaneUsageStatus::Available);
+        assert_eq!(snap.note.as_deref(), Some("Updates on next turn"));
+        assert_eq!(snap.groups[0].windows.len(), 2);
+        assert_eq!(snap.groups[0].windows[0].kind, UsageWindowKind::FiveHour);
+        assert!((snap.groups[0].windows[0].remaining_percent - 75.0).abs() < 0.01);
+        assert_eq!(snap.groups[0].windows[1].kind, UsageWindowKind::Weekly);
+        assert!((snap.groups[0].windows[1].remaining_percent - 90.0).abs() < 0.01);
+
+        // Legacy fallback when `unifiedWindows` is absent.
+        let legacy_line = r#"{
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 0.86,
+                "resetsAt": 1766920800,
+                "status": "allowed_warning"
+            }
+        }"#;
+        let legacy_events = parse_claude_stream_line(legacy_line);
+        assert_eq!(legacy_events.len(), 1);
+        let ClaudeStreamEvent::RateLimit(legacy_snap) = &legacy_events[0] else {
+            panic!("expected RateLimit event");
+        };
+        assert_eq!(legacy_snap.groups[0].windows.len(), 1);
+        assert_eq!(
+            legacy_snap.groups[0].windows[0].kind,
+            UsageWindowKind::FiveHour
+        );
+        assert!((legacy_snap.groups[0].windows[0].remaining_percent - 14.0).abs() < 0.01);
+
+        // Cache persistence across fresh plane instances.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = claude_usage_cache_path(dir.path());
+        save_cached_usage(&cache, snap).unwrap();
+        let fresh_plane = ExternalCliPlane::claude_agent();
+        fresh_plane.configure_usage_cache_dir(dir.path());
+        let loaded = fresh_plane.usage_snapshot();
+        assert_eq!(loaded.plane_id, pid);
+        assert_eq!(loaded.status, PlaneUsageStatus::Available);
+        assert_eq!(loaded.groups[0].windows.len(), 2);
     }
 }

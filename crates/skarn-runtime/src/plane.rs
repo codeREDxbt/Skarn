@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use skarn_protocol::{
     AgentDecisionResolutionDto, AgentRequestDto, ApprovalId, DecisionDto, PlaneDescriptor, PlaneId,
-    ProtocolErrorDto, RequestId, SessionId,
+    PlaneUsageSnapshotDto, ProtocolErrorDto, RequestId, SessionId,
 };
 
 use crate::sessions::{RetryTarget, SessionEngine};
@@ -94,6 +94,27 @@ pub trait ExecutionPlane: Send + Sync {
     /// Notify this plane that a Skarn session was deleted or switched away so
     /// persistent subprocesses can close cleanly.
     fn close_session(&self, _session_id: &SessionId) {}
+
+    /// Return the latest cached, secret-free usage snapshot without spawning a subprocess.
+    fn usage_snapshot(&self) -> PlaneUsageSnapshotDto {
+        PlaneUsageSnapshotDto::unsupported(self.descriptor().id, "API key / external quota")
+    }
+
+    /// Configure Skarn's local app-data directory for secret-free usage cache persistence.
+    fn configure_usage_cache_dir(&self, _app_data_dir: &std::path::Path) {}
+
+    /// Refresh usage windows for this plane and emit `FrontendEvent::PlaneUsageUpdated`.
+    ///
+    /// `force == true` corresponds to an explicit user click on `Refresh` (bypasses TTL).
+    /// `force == false` corresponds to post-turn settle (must respect >= 60s TTL).
+    /// Never invoked on an idle background timer.
+    fn refresh_usage(&self, log: Arc<EventLog>, _force: bool, _workspace_root: Option<PathBuf>) {
+        let snapshot = self.usage_snapshot();
+        log.record(
+            skarn_protocol::FrontendEvent::PlaneUsageUpdated { snapshot },
+            None,
+        );
+    }
 }
 
 /// Built-in execution plane wrapping Skarn's existing native agent runtime.
@@ -283,6 +304,63 @@ impl PlaneRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .get(request_id)
             .cloned()
+    }
+
+    /// Configure Skarn's local app-data directory across all registered planes.
+    pub fn configure_usage_cache_dir(&self, app_data_dir: &std::path::Path) {
+        let planes: Vec<Arc<dyn ExecutionPlane>> = self
+            .planes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for plane in planes {
+            plane.configure_usage_cache_dir(app_data_dir);
+        }
+    }
+
+    /// Return the current cached usage snapshot for all registered planes.
+    pub fn usage_map(&self) -> BTreeMap<PlaneId, PlaneUsageSnapshotDto> {
+        let planes: Vec<(PlaneId, Arc<dyn ExecutionPlane>)> = self
+            .planes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, p)| (id.clone(), Arc::clone(p)))
+            .collect();
+        planes
+            .into_iter()
+            .map(|(id, p)| (id, p.usage_snapshot()))
+            .collect()
+    }
+
+    /// Return the current cached usage snapshot for a single plane.
+    pub fn usage_for(&self, plane_id: &PlaneId) -> PlaneUsageSnapshotDto {
+        self.get(plane_id)
+            .map(|p| p.usage_snapshot())
+            .unwrap_or_else(|| {
+                PlaneUsageSnapshotDto::unsupported(plane_id.clone(), "API key / external quota")
+            })
+    }
+
+    /// Trigger a user-requested or post-turn usage refresh for `plane_id`.
+    pub fn refresh_usage(
+        &self,
+        plane_id: &PlaneId,
+        log: Arc<EventLog>,
+        force: bool,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let Some(plane) = self.get(plane_id) else {
+            return Err(ProtocolErrorDto::new(
+                "execution_plane_unavailable",
+                format!("Execution plane '{}' is not registered.", plane_id.as_str()),
+                false,
+            ));
+        };
+        plane.refresh_usage(log, force, workspace_root);
+        Ok(())
     }
 }
 
