@@ -7,12 +7,14 @@
 //! remain crisp on Basalt Dark, Cordierite Galaxy, and Alabaster Daylight.
 //!
 //! Zero runtime disk I/O, zero runtime network/CDN fetches, and once-initialized
-//! `Arc<gpui::Image>` caching for `0 idle` GPU draws at rest.
+//! pre-decoded BGRA `Arc<gpui::RenderImage>` caching for instantaneous renders
+//! (`ImageSource::Render`), skipping `AssetLogger<ImageDecoder>` and `200ms`
+//! async loading flashes, with `0 idle` GPU draws at rest.
 
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    div, img, px, AnyElement, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled,
+    div, img, px, AnyElement, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
     StyledImage,
 };
 use skarn_protocol::PlaneKind;
@@ -71,12 +73,6 @@ impl BrandId {
 
     const fn index(self) -> usize {
         self as usize
-    }
-
-    /// Stable FNV-1a-derived cache key distinct across every `(BrandId, is_dark)` pair.
-    const fn cache_key(self, is_dark: bool) -> u64 {
-        let base = 0x51a7_b900_0000_0000u64;
-        base | ((self.index() as u64) << 1) | (is_dark as u64)
     }
 
     /// Human-readable brand name (for accessibility/debug labels).
@@ -165,24 +161,32 @@ pub const fn brand_png_bytes(brand: BrandId, is_dark: bool) -> &'static [u8] {
     }
 }
 
-/// Return the once-initialized cached `Arc<gpui::Image>` for `(brand, is_dark)`.
-pub fn brand_image(brand: BrandId, is_dark: bool) -> Arc<Image> {
+/// Decode embedded PNG bytes into a BGRA `gpui::RenderImage` matching GPUI's
+/// native `decode_static_image_from_decoder` channel order (RGBA -> BGRA).
+fn decode_brand_render_image(bytes: &[u8]) -> Arc<RenderImage> {
+    let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .expect("embedded brand PNG must decode cleanly")
+        .into_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
+
+/// Return the once-initialized pre-decoded BGRA `Arc<gpui::RenderImage>` for `(brand, is_dark)`.
+/// Passing `Arc<RenderImage>` to `gpui::img(...)` hits `ImageSource::Render` directly,
+/// bypassing GPUI's async `ImageDecoder` asset cache and `LOADING_DELAY` spawn.
+pub fn brand_render_image(brand: BrandId, is_dark: bool) -> Arc<RenderImage> {
     const COUNT: usize = BrandId::ALL.len();
-    static DARK_CACHE: [OnceLock<Arc<Image>>; COUNT] = [const { OnceLock::new() }; COUNT];
-    static LIGHT_CACHE: [OnceLock<Arc<Image>>; COUNT] = [const { OnceLock::new() }; COUNT];
+    static DARK_CACHE: [OnceLock<Arc<RenderImage>>; COUNT] = [const { OnceLock::new() }; COUNT];
+    static LIGHT_CACHE: [OnceLock<Arc<RenderImage>>; COUNT] = [const { OnceLock::new() }; COUNT];
 
     let slot = if is_dark {
         &DARK_CACHE[brand.index()]
     } else {
         &LIGHT_CACHE[brand.index()]
     };
-    Arc::clone(slot.get_or_init(|| {
-        Arc::new(Image {
-            format: ImageFormat::Png,
-            bytes: brand_png_bytes(brand, is_dark).to_vec(),
-            id: brand.cache_key(is_dark),
-        })
-    }))
+    Arc::clone(slot.get_or_init(|| decode_brand_render_image(brand_png_bytes(brand, is_dark))))
 }
 
 /// Resolve the brand mark for a Skarn execution plane.
@@ -330,7 +334,7 @@ pub fn render_brand_icon(brand: BrandId, size_px: f32, is_dark: bool) -> AnyElem
         .items_center()
         .justify_center()
         .child(
-            img(brand_image(brand, is_dark))
+            img(brand_render_image(brand, is_dark))
                 .w(px(size_px))
                 .h(px(size_px))
                 .object_fit(ObjectFit::Contain),
@@ -364,11 +368,13 @@ mod tests {
                     rgba.pixels().any(|p| p.0[3] > 0),
                     "{brand:?} (is_dark={is_dark}) is completely transparent"
                 );
-                // Ensure cache initialization is stable and returns the same Arc allocation.
-                let a = brand_image(brand, is_dark);
-                let b = brand_image(brand, is_dark);
+                // Ensure RenderImage cache initialization is stable and returns the same Arc allocation.
+                let a = brand_render_image(brand, is_dark);
+                let b = brand_render_image(brand, is_dark);
                 assert!(Arc::ptr_eq(&a, &b));
-                assert_eq!(a.format, ImageFormat::Png);
+                assert_eq!(a.frame_count(), 1);
+                let size = a.size(0);
+                assert!(size.width.0 > 0 && size.height.0 > 0);
             }
         }
     }

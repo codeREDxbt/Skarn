@@ -174,6 +174,11 @@ pub struct Settings {
     #[serde(default)]
     pub decision_providers: DecisionProviderSettings,
 
+    /// Optional per-plane CLI binary path overrides (`None` = auto-detect on
+    /// `PATH` and standard user-local install directories).
+    #[serde(default, skip_serializing_if = "PlaneBinaryOverrides::is_empty")]
+    pub plane_binaries: PlaneBinaryOverrides,
+
     /// Pass H1: Most recently opened project folders (newest first).
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
@@ -335,6 +340,46 @@ impl Default for DecisionProviderSettings {
             custom_model_id: String::new(),
             custom_auth_header_mode: CustomAuthHeaderMode::Bearer,
             provider_order: default_decision_provider_order(),
+        }
+    }
+}
+
+/// Optional per-plane CLI executable path overrides for external coding planes.
+/// Empty or `None` falls back to auto-detection on `PATH` and user-local directories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaneBinaryOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_cli: Option<String>,
+}
+
+impl PlaneBinaryOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.antigravity.is_none()
+            && self.claude_agent.is_none()
+            && self.codex.is_none()
+            && self.gemini_cli.is_none()
+    }
+
+    /// Trim whitespace and convert empty strings into `None`.
+    pub fn sanitize(&mut self) {
+        for slot in [
+            &mut self.antigravity,
+            &mut self.claude_agent,
+            &mut self.codex,
+            &mut self.gemini_cli,
+        ] {
+            if let Some(raw) = slot.take() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    *slot = Some(trimmed.to_owned());
+                }
+            }
         }
     }
 }
@@ -742,6 +787,7 @@ impl Default for Settings {
             layout: LayoutSettings::default(),
             agent: Box::new(AgentSettings::default()),
             decision_providers: DecisionProviderSettings::default(),
+            plane_binaries: PlaneBinaryOverrides::default(),
             recent_projects: Vec::new(),
             trusted_workspaces: Vec::new(),
             startup_mode: StartupMode::default(),
@@ -1009,6 +1055,7 @@ impl Settings {
         })?;
         settings.sanitize_scoped_grants();
         settings.sanitize_trusted_workspaces();
+        settings.plane_binaries.sanitize();
         Ok(settings)
     }
 
@@ -2408,5 +2455,42 @@ pub(crate) mod tests {
         assert!(!revoked.revoke_workspace_trust(&ws));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plane_binary_overrides_are_backward_compatible_and_round_trip() {
+        // Legacy settings.json omitting `plane_binaries` loads with all None.
+        let legacy: Settings = serde_json::from_str(r#"{"_v": 1}"#).expect("legacy json");
+        assert!(legacy.plane_binaries.is_empty());
+
+        // Round-trip via disk with whitespace trimming and empty-to-None sanitization.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let s = Settings {
+            plane_binaries: PlaneBinaryOverrides {
+                antigravity: Some("  C:\\custom\\agy.exe  ".into()),
+                claude_agent: Some("   ".into()),
+                codex: Some("/opt/codex/bin/codex".into()),
+                gemini_cli: None,
+            },
+            ..Default::default()
+        };
+        s.save_to(&path).expect("save settings");
+
+        let loaded = Settings::load_from(&path).expect("reload settings");
+        assert_eq!(
+            loaded.plane_binaries.antigravity.as_deref(),
+            Some("C:\\custom\\agy.exe")
+        );
+        assert_eq!(loaded.plane_binaries.claude_agent, None);
+        assert_eq!(
+            loaded.plane_binaries.codex.as_deref(),
+            Some("/opt/codex/bin/codex")
+        );
+        assert_eq!(loaded.plane_binaries.gemini_cli, None);
+
+        // Clearing all overrides omits `plane_binaries` from serialized JSON.
+        let empty_json = serde_json::to_value(Settings::default()).expect("serialize default");
+        assert!(empty_json.get("plane_binaries").is_none());
     }
 }

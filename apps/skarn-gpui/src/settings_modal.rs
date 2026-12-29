@@ -4,18 +4,23 @@
 //! Strictly BYOK-only: zero preselection bias, zero "Recommended" badges, honest
 //! Windows Credential Manager copy, and reactive mineral theme switching.
 
+use std::collections::{BTreeMap, HashSet};
+
 use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedString, Window};
+use skarn_protocol::{PlaneDescriptor, PlaneId, PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState};
 
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
 use crate::theme::{
-    mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, RADIUS_2,
-    RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
-    SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
+    concentric_radius, lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant,
+    CONTROL_H_SM, CONTROL_H_XS, FONT_MONO, RADIUS_2, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_COMPACT,
+    TYPE_HEADING, TYPE_META, TYPE_UI,
 };
+use crate::toasts::ToastTone;
 use crate::ui::{
-    brand_for_provider, icon, render_brand_icon, spinner_icon, studio_tooltip, ButtonVariant,
-    CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal,
-    StudioTextInput, StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM,
+    brand_for_plane, brand_for_provider, icon, render_brand_icon, spinner_icon, studio_tooltip,
+    ButtonVariant, CalloutTone, StudioButton, StudioCallout, StudioIcon, StudioKeycap, StudioModal,
+    StudioTextInput, StudioToggleRow, BRAND_MD, ICON_MD, ICON_SM, ICON_XS,
 };
 use crate::updates::{UpdateStatus, CURRENT_VERSION, REPOSITORY_URL};
 
@@ -28,6 +33,55 @@ pub(crate) const UPDATES_AUTO_CHECK_DESC: &str =
     "Notify when a newer version is published on GitHub Releases. Skipped in Local-only mode.";
 pub(crate) const SETTINGS_PROVIDERS_KEY_NOTE: &str =
     "Bring your own key. Keys stay in Windows Credential Manager.";
+pub(crate) const SETTINGS_CODING_PLANES_NOTE: &str =
+    "External coding agent CLIs run unmodified with their own credentials.";
+pub(crate) const SETTINGS_CLI_UPDATES_NOTE: &str =
+    "Check and update installed coding plane CLIs using their official installers.";
+
+fn plane_settings_label(plane: &PlaneDescriptor) -> &str {
+    match plane.kind {
+        PlaneKind::AntigravityAcp => "Antigravity",
+        PlaneKind::ClaudeAgentCli => "Claude Agent",
+        PlaneKind::CodexAppServer => "Codex",
+        PlaneKind::GeminiCliAcp => "Gemini CLI",
+        _ => plane.display_name.as_str(),
+    }
+}
+
+fn plane_placeholder_path(kind: PlaneKind) -> &'static str {
+    #[cfg(windows)]
+    {
+        match kind {
+            PlaneKind::AntigravityAcp => r"%LOCALAPPDATA%\agy\bin\agy.exe",
+            PlaneKind::ClaudeAgentCli => r"%USERPROFILE%\.local\bin\claude.exe",
+            PlaneKind::CodexAppServer => r"%APPDATA%\npm\codex.cmd",
+            PlaneKind::GeminiCliAcp => r"%APPDATA%\npm\gemini.cmd",
+            _ => r"C:\path\to\cli.exe",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match kind {
+            PlaneKind::AntigravityAcp => "~/.local/bin/agy",
+            PlaneKind::ClaudeAgentCli => "~/.local/bin/claude",
+            PlaneKind::CodexAppServer => "~/.local/bin/codex",
+            PlaneKind::GeminiCliAcp => "~/.local/bin/gemini",
+            _ => "/usr/local/bin/cli",
+        }
+    }
+}
+
+fn copy_text_with_toast(
+    bridge: &Entity<RuntimeBridge>,
+    text: String,
+    toast_title: &'static str,
+    cx: &mut Context<SettingsModalView>,
+) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    bridge.update(cx, |b, cx| {
+        b.push_toast(ToastTone::Ok, toast_title, None, None, cx);
+    });
+}
 
 struct ProviderPreset {
     id: &'static str,
@@ -130,18 +184,29 @@ pub struct SettingsModalView {
     base_url_input: Entity<StudioTextInput>,
     api_key_input: Entity<StudioTextInput>,
     model_filter_input: Entity<StudioTextInput>,
+    plane_path_inputs: BTreeMap<PlaneId, Entity<StudioTextInput>>,
+    expanded_planes: HashSet<PlaneId>,
     model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
     content_scroll: gpui::ScrollHandle,
+    last_observer_key: u64,
+    last_theme_variant: ThemeVariant,
     #[cfg(test)]
     bounds_capture: std::rc::Rc<std::cell::RefCell<SettingsBoundsCapture>>,
 }
 
 impl SettingsModalView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        let (theme, current_url) =
-            bridge.read_with(cx, |b, _| (b.theme(), b.api_key_status().base_url));
+        let (theme, current_url, overrides, initial_focused_plane) =
+            bridge.read_with(cx, |b, _| {
+                (
+                    b.theme(),
+                    b.api_key_status().base_url,
+                    b.plane_binary_overrides(),
+                    b.settings_focused_plane.clone(),
+                )
+            });
         let bridge_url = bridge.clone();
         let base_url_input = cx.new(|cx| {
             StudioTextInput::new(
@@ -178,14 +243,68 @@ impl SettingsModalView {
                 })
         });
 
+        let mut plane_path_inputs = BTreeMap::new();
+        for (pid, kind) in [
+            (PlaneId::antigravity_acp(), PlaneKind::AntigravityAcp),
+            (PlaneId::claude_agent_cli(), PlaneKind::ClaudeAgentCli),
+            (PlaneId::codex_app_server(), PlaneKind::CodexAppServer),
+            (PlaneId::gemini_cli_acp(), PlaneKind::GeminiCliAcp),
+        ] {
+            let initial_val = overrides.get_for_plane(&pid).unwrap_or("").to_string();
+            let input_id = format!("settings-plane-path-{}", pid.as_str());
+            let placeholder = plane_placeholder_path(kind);
+            let input = cx.new(|cx| {
+                StudioTextInput::new(input_id, placeholder, theme, cx)
+                    .with_value(initial_val)
+                    .with_compact(true)
+                    .with_monospace(true)
+            });
+            plane_path_inputs.insert(pid, input);
+        }
+
+        let mut expanded_planes = HashSet::new();
+        if let Some(pid) = initial_focused_plane {
+            expanded_planes.insert(pid);
+            bridge.update(cx, |b, _| {
+                let _ = b.take_settings_focused_plane();
+            });
+        }
+
+        let initial_observer_key = bridge.read(cx).settings_observer_key();
+        let initial_theme_variant = theme.variant;
         cx.observe(&bridge, |this, bridge, cx| {
-            let t = bridge.read(cx).theme();
-            this.base_url_input
-                .update(cx, |inp, cx| inp.set_theme(t, cx));
-            this.api_key_input
-                .update(cx, |inp, cx| inp.set_theme(t, cx));
-            this.model_filter_input
-                .update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t, focused) = bridge.read_with(cx, |b, _| {
+                (
+                    b.settings_observer_key(),
+                    b.theme(),
+                    b.settings_focused_plane.clone(),
+                )
+            });
+            let had_focus = if let Some(pid) = focused {
+                this.expanded_planes.insert(pid);
+                bridge.update(cx, |b, _| {
+                    let _ = b.take_settings_focused_plane();
+                });
+                true
+            } else {
+                false
+            };
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.base_url_input
+                    .update(cx, |inp, cx| inp.set_theme(t, cx));
+                this.api_key_input
+                    .update(cx, |inp, cx| inp.set_theme(t, cx));
+                this.model_filter_input
+                    .update(cx, |inp, cx| inp.set_theme(t, cx));
+                for inp in this.plane_path_inputs.values() {
+                    inp.update(cx, |i, cx| i.set_theme(t, cx));
+                }
+            }
+            if !had_focus && key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
             cx.notify();
         })
         .detach();
@@ -195,15 +314,24 @@ impl SettingsModalView {
             base_url_input,
             api_key_input,
             model_filter_input,
+            plane_path_inputs,
+            expanded_planes,
             model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
             content_scroll: gpui::ScrollHandle::new(),
+            last_observer_key: initial_observer_key,
+            last_theme_variant: initial_theme_variant,
             #[cfg(test)]
             bounds_capture: std::rc::Rc::new(std::cell::RefCell::new(
                 SettingsBoundsCapture::default(),
             )),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_plane_expanded(&self, plane_id: &PlaneId) -> bool {
+        self.expanded_planes.contains(plane_id)
     }
 
     #[cfg(test)]
@@ -315,6 +443,627 @@ impl SettingsModalView {
                 if selected { t.pyrite } else { t.ink_muted },
             ))
             .child(label)
+    }
+
+    fn render_coding_planes_section(
+        &mut self,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = !t.variant.is_light();
+        let (planes, overrides, plane_updates, is_redetecting, auth_set, streaming_set) =
+            self.bridge.read_with(cx, |b, _| {
+                let coding: Vec<PlaneDescriptor> = b
+                    .available_planes()
+                    .into_iter()
+                    .filter(|p| !p.id.is_native_skarn())
+                    .collect();
+                let auth_set: HashSet<PlaneId> = coding
+                    .iter()
+                    .filter(|p| b.is_plane_auth_required(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
+                let streaming_set: HashSet<PlaneId> = coding
+                    .iter()
+                    .filter(|p| b.is_plane_streaming(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
+                (
+                    coding,
+                    b.plane_binary_overrides(),
+                    b.plane_updates.clone(),
+                    b.is_plane_redetecting(),
+                    auth_set,
+                    streaming_set,
+                )
+            });
+
+        let redetect_icon = if is_redetecting {
+            spinner_icon(
+                "settings-planes-redetect-spinner",
+                ICON_SM,
+                t.ink_disabled,
+                true,
+                cx.reduce_motion(),
+            )
+        } else {
+            icon(StudioIcon::Refresh, ICON_SM, t.ink_primary).into_any_element()
+        };
+
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_HALF))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Coding Planes"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_UI))
+                            .text_color(t.ink_secondary)
+                            .child(SETTINGS_CODING_PLANES_NOTE),
+                    ),
+            )
+            .child(
+                StudioButton::new_with_icon_element(
+                    "settings-planes-redetect-btn",
+                    if is_redetecting {
+                        "Detecting…"
+                    } else {
+                        "Re-detect"
+                    },
+                    t,
+                    ButtonVariant::Hairline,
+                    redetect_icon,
+                    is_redetecting,
+                )
+                .h(px(CONTROL_H_SM))
+                .tooltip(studio_tooltip(
+                    t,
+                    "Re-scan PATH, user-local directories, and configured binary paths",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this
+                        .bridge
+                        .update(cx, |b, cx| b.redetect_planes_with_cx(cx));
+                })),
+            );
+
+        let rows = planes.into_iter().map(|plane| {
+            let pid = plane.id.clone();
+            let pid_toggle = pid.clone();
+            let pid_save = pid.clone();
+            let pid_clear = pid.clone();
+            let pid_update = pid.clone();
+            let label = plane_settings_label(&plane).to_string();
+            let is_auth_req = plane.available && auth_set.contains(&pid);
+            let is_streaming = streaming_set.contains(&pid);
+            let update_info = plane_updates.get(&pid).cloned();
+            let is_updating = update_info
+                .as_ref()
+                .is_some_and(|u| u.state == PlaneUpdateState::Updating);
+            let has_update = update_info
+                .as_ref()
+                .is_some_and(|u| u.state == PlaneUpdateState::UpdateAvailable);
+            let can_self_update = update_info
+                .as_ref()
+                .is_some_and(|u| u.can_self_update);
+            let version_label = update_info
+                .as_ref()
+                .and_then(|u| u.installed_version.as_ref())
+                .map(|v| format!("v{v}"));
+            let override_val = overrides.get_for_plane(&pid).map(str::to_owned);
+            let has_override = override_val.as_deref().is_some_and(|s| !s.is_empty());
+            let expanded = self.expanded_planes.contains(&pid);
+            let setup_cmds = skarn_runtime::plane_setup_commands(plane.kind);
+
+            let (badge_label, badge_bg, badge_fg) = if !plane.available {
+                ("Not installed", t.surface_3, t.ink_muted)
+            } else if is_auth_req {
+                ("Auth required", t.warn_well, t.warn)
+            } else if is_updating {
+                ("Updating…", t.tint_accent, t.pyrite)
+            } else if has_update {
+                ("Update available", t.tint_accent, t.pyrite)
+            } else {
+                ("Ready", t.ok_well, t.ok)
+            };
+
+            let path_line = if let Some(ref resolved) = plane.resolved_path {
+                Some((resolved.clone(), t.ink_muted))
+            } else if has_override {
+                Some(("Configured override path not found".to_string(), t.warn))
+            } else {
+                None
+            };
+
+            let show_setup_cmds = (!plane.available || is_auth_req) && setup_cmds.is_some();
+            let path_input = self.plane_path_inputs.get(&pid).cloned();
+            let path_input_for_save = path_input.clone();
+            let path_input_for_clear = path_input.clone();
+
+            let card = div()
+                .id(SharedString::from(format!("settings-plane-card-{}", pid.as_str())))
+                .debug_selector({
+                    let s = pid.as_str().to_string();
+                    move || format!("settings-plane-card-{s}")
+                })
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .p(px(SPACE_3))
+                .rounded(px(RADIUS_SM))
+                .bg(t.elevated)
+                .border_1()
+                .border_color(if expanded { t.pyrite.alpha(0.65) } else { t.grid_minor })
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(render_brand_icon(
+                                    brand_for_plane(plane.kind),
+                                    BRAND_MD,
+                                    is_dark,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(TYPE_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.ink_bright)
+                                        .child(label.clone()),
+                                )
+                                .when_some(version_label, |row, ver| {
+                                    row.child(
+                                        mono_metric(TYPE_BADGE, t.ink_muted)
+                                            .flex_shrink_0()
+                                            .child(ver),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(SPACE_2))
+                                        .py(px(SPACE_HALF))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(badge_bg)
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TYPE_BADGE))
+                                        .text_color(badge_fg)
+                                        .child(badge_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .when(has_update && can_self_update && !is_updating, |acts| {
+                                    let latest_lbl = update_info
+                                        .as_ref()
+                                        .and_then(|u| u.latest_version.as_deref())
+                                        .map(|v| format!("Update to v{v}"))
+                                        .unwrap_or_else(|| "Update".to_string());
+                                    acts.child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-update-{}",
+                                                pid.as_str()
+                                            )),
+                                            latest_lbl,
+                                            t,
+                                            ButtonVariant::Accent,
+                                            Some(StudioIcon::Refresh),
+                                            is_streaming,
+                                        )
+                                        .h(px(CONTROL_H_XS))
+                                        .text_size(px(TYPE_META))
+                                        .tooltip(studio_tooltip(
+                                            t,
+                                            if is_streaming {
+                                                "Wait for active turn to finish"
+                                            } else {
+                                                "Run official CLI updater"
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let target = pid_update.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.update_plane_cli_with_cx(target, cx)
+                                            });
+                                        })),
+                                    )
+                                })
+                                .when(is_updating, |acts| {
+                                    acts.child(
+                                        div()
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(t.surface)
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.pyrite)
+                                            .child(spinner_icon(
+                                                SharedString::from(format!(
+                                                    "settings-plane-spin-{}",
+                                                    pid.as_str()
+                                                )),
+                                                ICON_XS,
+                                                t.pyrite,
+                                                true,
+                                                cx.reduce_motion(),
+                                            ))
+                                            .child("Updating…"),
+                                    )
+                                })
+                                .child(
+                                    StudioButton::new(
+                                        SharedString::from(format!(
+                                            "settings-plane-toggle-{}",
+                                            pid.as_str()
+                                        )),
+                                        if expanded { "Hide" } else { "Configure" },
+                                        t,
+                                        ButtonVariant::Ghost,
+                                        Some(if expanded {
+                                            StudioIcon::ChevronUp
+                                        } else {
+                                            StudioIcon::ChevronDown
+                                        }),
+                                        false,
+                                    )
+                                    .h(px(CONTROL_H_XS))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_META))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_planes.remove(&pid_toggle) {
+                                            this.expanded_planes.insert(pid_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                )
+                .when_some(path_line, |col, (path_str, color)| {
+                    col.child(
+                        mono_label(TYPE_BADGE, color)
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .child(path_str),
+                    )
+                })
+                .when(show_setup_cmds, |col| {
+                    let Some(cmds) = setup_cmds else {
+                        return col;
+                    };
+                    let cmd_rows: Vec<(&'static str, &'static str, &'static str)> = if !plane.available {
+                        vec![
+                            ("INSTALL", cmds.install_cmd, "Install command copied"),
+                            ("SIGN IN", cmds.login_cmd, "Sign-in command copied"),
+                        ]
+                    } else {
+                        vec![("SIGN IN", cmds.login_cmd, "Sign-in command copied")]
+                    };
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(SPACE_2))
+                            .border_t_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2))
+                            .children(cmd_rows.into_iter().enumerate().map(|(c_idx, (tag, cmd, toast))| {
+                                let cmd_copy = cmd.to_string();
+                                let cmd_term = cmd.to_string();
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .text_size(px(TYPE_BADGE))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.ink_muted)
+                                            .child(tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .child(
+                                                mono_label(TYPE_BADGE, t.ink_primary)
+                                                    .flex_1()
+                                                    .min_w(px(140.0))
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .px(px(SPACE_2))
+                                                    .py(px(SPACE_1))
+                                                    .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
+                                                    .bg(t.well)
+                                                    .border_1()
+                                                    .border_color(t.grid_minor)
+                                                    .child(cmd),
+                                            )
+                                            .child(
+                                                StudioButton::new(
+                                                    SharedString::from(format!(
+                                                        "settings-plane-copy-{}-{c_idx}",
+                                                        pid.as_str()
+                                                    )),
+                                                    "Copy",
+                                                    t,
+                                                    ButtonVariant::Hairline,
+                                                    Some(StudioIcon::Copy),
+                                                    false,
+                                                )
+                                                .h(px(CONTROL_H_XS))
+                                                .px(px(SPACE_2))
+                                                .text_size(px(TYPE_META))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    copy_text_with_toast(
+                                                        &this.bridge,
+                                                        cmd_copy.clone(),
+                                                        toast,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                StudioButton::new(
+                                                    SharedString::from(format!(
+                                                        "settings-plane-term-{}-{c_idx}",
+                                                        pid.as_str()
+                                                    )),
+                                                    "Open in Terminal",
+                                                    t,
+                                                    ButtonVariant::Hairline,
+                                                    Some(StudioIcon::Terminal),
+                                                    false,
+                                                )
+                                                .h(px(CONTROL_H_XS))
+                                                .px(px(SPACE_2))
+                                                .text_size(px(TYPE_META))
+                                                .tooltip(studio_tooltip(
+                                                    t,
+                                                    "Stage command in terminal without running it automatically",
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.open_terminal_ready_with_command(
+                                                            &cmd_term, cx,
+                                                        );
+                                                    });
+                                                })),
+                                            ),
+                                    )
+                            })),
+                    )
+                })
+                .when_some(
+                    update_info
+                        .as_ref()
+                        .filter(|u| u.state == PlaneUpdateState::ManualRequired)
+                        .and_then(|u| u.manual_command.clone()),
+                    |col, cmd| {
+                        let cmd_copy = cmd.clone();
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt(px(SPACE_2))
+                                .border_t_1()
+                                .border_color(t.grid_minor)
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    mono_label(TYPE_BADGE, t.ink_secondary)
+                                        .flex_1()
+                                        .min_w(px(140.0))
+                                        .truncate()
+                                        .child(cmd),
+                                )
+                                .child(
+                                    StudioButton::new(
+                                        SharedString::from(format!(
+                                            "settings-plane-manual-copy-{}",
+                                            pid.as_str()
+                                        )),
+                                        "Copy",
+                                        t,
+                                        ButtonVariant::Hairline,
+                                        Some(StudioIcon::Copy),
+                                        false,
+                                    )
+                                    .h(px(CONTROL_H_XS))
+                                    .px(px(SPACE_2))
+                                    .text_size(px(TYPE_META))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        copy_text_with_toast(
+                                            &this.bridge,
+                                            cmd_copy.clone(),
+                                            "Update command copied",
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                    },
+                )
+                .when(expanded, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pt(px(SPACE_2))
+                            .border_t_1()
+                            .border_color(t.grid_minor)
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_1))
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_BADGE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.ink_muted)
+                                    .child("BINARY PATH OVERRIDE (OPTIONAL)"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .when_some(path_input, |row, inp| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(160.0))
+                                                .overflow_hidden()
+                                                .child(inp),
+                                        )
+                                    })
+                                    .child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-save-path-{}",
+                                                pid.as_str()
+                                            )),
+                                            "Save",
+                                            t,
+                                            ButtonVariant::Accent,
+                                            None,
+                                            false,
+                                        )
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let val = path_input_for_save
+                                                .as_ref()
+                                                .map(|inp| inp.read(cx).value().to_string());
+                                            let target = pid_save.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.save_plane_binary_override(target, val, cx)
+                                            });
+                                        })),
+                                    )
+                                    .child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-clear-path-{}",
+                                                pid.as_str()
+                                            )),
+                                            "Clear",
+                                            t,
+                                            ButtonVariant::Hairline,
+                                            None,
+                                            !has_override,
+                                        )
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ref inp) = path_input_for_clear {
+                                                inp.update(cx, |i, cx| i.set_value("", cx));
+                                            }
+                                            let target = pid_clear.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.save_plane_binary_override(target, None, cx)
+                                            });
+                                        })),
+                                    ),
+                            ),
+                    )
+                });
+
+            #[cfg(test)]
+            let card = card.child(probe_card(
+                self.bounds_capture.clone(),
+                match plane.kind {
+                    PlaneKind::AntigravityAcp => "providers.plane.antigravity",
+                    PlaneKind::ClaudeAgentCli => "providers.plane.claude_agent",
+                    PlaneKind::CodexAppServer => "providers.plane.codex",
+                    PlaneKind::GeminiCliAcp => "providers.plane.gemini_cli",
+                    _ => "providers.plane.other",
+                },
+            ));
+            card
+        });
+
+        let section = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(header)
+            .children(rows);
+        #[cfg(test)]
+        let section = section.child(probe_card(
+            self.bounds_capture.clone(),
+            "providers.coding_planes_section",
+        ));
+        section
     }
 
     fn render_providers_tab(&mut self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -700,12 +1449,17 @@ impl SettingsModalView {
             "providers.fields_section",
         ));
 
+        let coding_planes_section = self.render_coding_planes_section(t, cx);
+
         div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(SPACE_4))
+            // Coding Planes section (above BYOK · Skarn Native)
+            .child(coding_planes_section)
+            .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(t.grid_minor))
             .child(
                 div()
                     .w_full()
@@ -721,7 +1475,7 @@ impl SettingsModalView {
                             .text_size(px(TYPE_HEADING))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.ink_bright)
-                            .child("Providers & Models"),
+                            .child("BYOK · Skarn Native"),
                     )
                     .child(
                         div()
@@ -1605,6 +2359,380 @@ impl SettingsModalView {
             .child(trust_card)
     }
 
+    fn render_cli_updates_section(
+        &self,
+        t: StudioTheme,
+        local_only: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = !t.variant.is_light();
+        let (planes, plane_updates, checking, streaming_set) = self.bridge.read_with(cx, |b, _| {
+            let coding: Vec<PlaneDescriptor> = b
+                .available_planes()
+                .into_iter()
+                .filter(|p| !p.id.is_native_skarn())
+                .collect();
+            let streaming_set: HashSet<PlaneId> = coding
+                .iter()
+                .filter(|p| b.is_plane_streaming(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
+            (
+                coding,
+                b.plane_updates.clone(),
+                b.is_plane_updates_checking(),
+                streaming_set,
+            )
+        });
+
+        let check_icon = if checking {
+            spinner_icon(
+                "settings-cli-check-spinner",
+                ICON_SM,
+                t.ink_disabled,
+                true,
+                cx.reduce_motion(),
+            )
+        } else {
+            icon(
+                StudioIcon::Refresh,
+                ICON_SM,
+                if local_only {
+                    t.ink_disabled
+                } else {
+                    t.ink_primary
+                },
+            )
+            .into_any_element()
+        };
+
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_HALF))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_COMPACT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_bright)
+                            .child("Coding Plane CLIs"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TYPE_META))
+                            .line_height(lh_ui(TYPE_META))
+                            .text_color(t.ink_secondary)
+                            .child(SETTINGS_CLI_UPDATES_NOTE),
+                    ),
+            )
+            .child(
+                StudioButton::new_with_icon_element(
+                    "settings-check-cli-updates-btn",
+                    if checking {
+                        "Checking…"
+                    } else {
+                        "Check CLI Updates"
+                    },
+                    t,
+                    ButtonVariant::Hairline,
+                    check_icon,
+                    local_only || checking,
+                )
+                .tooltip(studio_tooltip(
+                    t,
+                    if local_only {
+                        "Disabled in Local-only privacy mode"
+                    } else {
+                        "Check official release metadata for installed coding CLIs"
+                    },
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this
+                        .bridge
+                        .update(cx, |b, cx| b.check_plane_updates_with_cx(cx));
+                })),
+            );
+
+        let rows = planes.into_iter().map(|plane| {
+            let pid = plane.id.clone();
+            let pid_btn = pid.clone();
+            let label = plane_settings_label(&plane).to_string();
+            let info: Option<&PlaneUpdateInfoDto> = plane_updates.get(&pid);
+            let is_streaming = streaming_set.contains(&pid);
+
+            let (status_label, status_bg, status_fg, show_spinner) = if !plane.available {
+                ("Not installed", t.surface_3, t.ink_muted, false)
+            } else {
+                match info.map(|u| u.state).unwrap_or(PlaneUpdateState::Unknown) {
+                    PlaneUpdateState::Checking => ("Checking…", t.surface_3, t.ink_secondary, true),
+                    PlaneUpdateState::Updating => ("Updating…", t.tint_accent, t.pyrite, true),
+                    PlaneUpdateState::UpToDate | PlaneUpdateState::Updated => {
+                        ("Up to date", t.ok_well, t.ok, false)
+                    }
+                    PlaneUpdateState::UpdateAvailable => {
+                        ("Update available", t.tint_accent, t.pyrite, false)
+                    }
+                    PlaneUpdateState::ManualRequired => {
+                        ("Manual update", t.warn_well, t.warn, false)
+                    }
+                    PlaneUpdateState::Failed => ("Failed", t.err_well, t.err, false),
+                    PlaneUpdateState::Unknown => ("Not checked", t.surface_3, t.ink_muted, false),
+                }
+            };
+
+            let version_text = if !plane.available {
+                "—".to_string()
+            } else {
+                match (
+                    info.and_then(|u| u.installed_version.as_deref()),
+                    info.and_then(|u| u.latest_version.as_deref()),
+                ) {
+                    (Some(cur), Some(lat)) if cur != lat => format!("v{cur} → v{lat}"),
+                    (Some(cur), _) => format!("v{cur}"),
+                    (None, Some(lat)) => format!("→ v{lat}"),
+                    (None, None) => "—".to_string(),
+                }
+            };
+
+            let can_update = plane.available
+                && info.is_some_and(|u| {
+                    matches!(
+                        u.state,
+                        PlaneUpdateState::UpdateAvailable | PlaneUpdateState::Failed
+                    ) && u.can_self_update
+                });
+            let is_retry = info.is_some_and(|u| u.state == PlaneUpdateState::Failed);
+            let manual_cmd = info
+                .filter(|u| u.state == PlaneUpdateState::ManualRequired)
+                .and_then(|u| u.manual_command.clone());
+
+            let card = div()
+                .id(SharedString::from(format!(
+                    "settings-cli-upd-row-{}",
+                    pid.as_str()
+                )))
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .rounded(px(RADIUS_SM))
+                .bg(t.elevated)
+                .border_1()
+                .border_color(t.grid_minor)
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(render_brand_icon(
+                                    brand_for_plane(plane.kind),
+                                    BRAND_MD,
+                                    is_dark,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(TYPE_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.ink_bright)
+                                        .child(label),
+                                )
+                                .child(
+                                    mono_metric(TYPE_BADGE, t.ink_muted)
+                                        .flex_shrink_0()
+                                        .child(version_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(SPACE_2))
+                                        .py(px(SPACE_HALF))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(status_bg)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_1))
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TYPE_BADGE))
+                                        .text_color(status_fg)
+                                        .when(show_spinner, |badge| {
+                                            badge.child(spinner_icon(
+                                                SharedString::from(format!(
+                                                    "settings-cli-row-spin-{}",
+                                                    pid.as_str()
+                                                )),
+                                                ICON_XS,
+                                                status_fg,
+                                                true,
+                                                cx.reduce_motion(),
+                                            ))
+                                        })
+                                        .child(status_label),
+                                )
+                                .when(can_update, |acts| {
+                                    acts.child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-cli-update-btn-{}",
+                                                pid.as_str()
+                                            )),
+                                            if is_retry { "Retry" } else { "Update" },
+                                            t,
+                                            if is_retry {
+                                                ButtonVariant::Hairline
+                                            } else {
+                                                ButtonVariant::Accent
+                                            },
+                                            None,
+                                            is_streaming,
+                                        )
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .tooltip(studio_tooltip(
+                                            t,
+                                            if is_streaming {
+                                                "Wait for active turn to finish"
+                                            } else {
+                                                "Update via official vendor CLI"
+                                            },
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let target = pid_btn.clone();
+                                                let _ = this.bridge.update(cx, |b, cx| {
+                                                    b.update_plane_cli_with_cx(target, cx)
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(manual_cmd, |col, cmd| {
+                    let cmd_copy = cmd.clone();
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(SPACE_1))
+                            .child(
+                                mono_label(TYPE_BADGE, t.ink_secondary)
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .truncate()
+                                    .px(px(SPACE_2))
+                                    .py(px(SPACE_HALF))
+                                    .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
+                                    .bg(t.well)
+                                    .border_1()
+                                    .border_color(t.grid_minor)
+                                    .child(cmd),
+                            )
+                            .child(
+                                StudioButton::new(
+                                    SharedString::from(format!(
+                                        "settings-cli-manual-copy-{}",
+                                        pid.as_str()
+                                    )),
+                                    "Copy",
+                                    t,
+                                    ButtonVariant::Hairline,
+                                    Some(StudioIcon::Copy),
+                                    false,
+                                )
+                                .h(px(CONTROL_H_XS))
+                                .px(px(SPACE_2))
+                                .text_size(px(TYPE_META))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        copy_text_with_toast(
+                                            &this.bridge,
+                                            cmd_copy.clone(),
+                                            "Update command copied",
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                });
+            #[cfg(test)]
+            let card = card.child(probe_card(
+                self.bounds_capture.clone(),
+                match plane.kind {
+                    PlaneKind::AntigravityAcp => "updates.cli.antigravity",
+                    PlaneKind::ClaudeAgentCli => "updates.cli.claude_agent",
+                    PlaneKind::CodexAppServer => "updates.cli.codex",
+                    PlaneKind::GeminiCliAcp => "updates.cli.gemini_cli",
+                    _ => "updates.cli.other",
+                },
+            ));
+            card
+        });
+
+        let section = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(header)
+            .children(rows);
+        #[cfg(test)]
+        let section = section.child(probe_card(
+            self.bounds_capture.clone(),
+            "updates.cli_section",
+        ));
+        section
+    }
+
     fn render_updates_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let (local_only, auto_check, status) = self.bridge.read_with(cx, |b, _| {
             (
@@ -2026,11 +3154,15 @@ impl SettingsModalView {
             })
             // Automatic startup check toggle
             .child(auto_update_card)
+            // Coding Plane CLIs (PR #35 updater controls)
+            .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(t.grid_minor))
+            .child(self.render_cli_updates_section(t, local_only, cx))
     }
 }
 
 impl Render for SettingsModalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::SettingsModal);
         #[cfg(test)]
         {
             self.bounds_capture.borrow_mut().cards.clear();
@@ -2587,8 +3719,9 @@ mod tests {
     async fn settings_modal_all_tabs_zero_overflow_compact_and_standard(
         cx: &mut gpui::TestAppContext,
     ) {
-        run_bounds_sweep_for_size(cx, 900.0, 620.0, true).await;
-        run_bounds_sweep_for_size(cx, 1280.0, 800.0, true).await;
+        // Updates now hosts both Skarn Desktop App and Coding Plane CLIs (scrollable in StudioModal viewport).
+        run_bounds_sweep_for_size(cx, 900.0, 620.0, false).await;
+        run_bounds_sweep_for_size(cx, 1280.0, 800.0, false).await;
         run_bounds_sweep_for_size(cx, 640.0, 460.0, false).await;
     }
 
@@ -2611,6 +3744,8 @@ mod tests {
 
         let copy_corpus = [
             SETTINGS_PROVIDERS_KEY_NOTE,
+            SETTINGS_CODING_PLANES_NOTE,
+            SETTINGS_CLI_UPDATES_NOTE,
             UPDATES_CHECKING_DETAIL,
             UPDATES_PAUSED_TITLE,
             UPDATES_SUBTITLE,
@@ -2694,5 +3829,88 @@ mod tests {
             });
         });
         assert!(bridge.read_with(&vcx, |b, _| b.provider_feedback.is_none()));
+    }
+
+    #[gpui::test]
+    async fn settings_providers_shows_all_coding_planes_and_updates_settles_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(640.0), px(520.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings_for_plane(PlaneId::antigravity_acp(), cx);
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open settings window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        for expected in [
+            "providers.coding_planes_section",
+            "providers.plane.antigravity",
+            "providers.plane.claude_agent",
+            "providers.plane.codex",
+            "providers.plane.gemini_cli",
+            "providers.status_card",
+            "providers.presets_section",
+        ] {
+            assert!(
+                cap.cards.iter().any(|(name, _)| name == expected),
+                "missing expected settings card `{expected}`"
+            );
+        }
+        assert!(modal.read_with(&vcx, |m, _| {
+            m.is_plane_expanded(&PlaneId::antigravity_acp())
+        }));
+
+        // Switch to Updates tab and verify Coding Plane CLIs section + 0 idle animations at rest.
+        bridge.update(&mut vcx, |b, cx| {
+            b.open_settings(SettingsTab::Updates, cx);
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let upd_cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        for expected in [
+            "updates.version_card",
+            "updates.cli_section",
+            "updates.cli.antigravity",
+            "updates.cli.claude_agent",
+            "updates.cli.codex",
+            "updates.cli.gemini_cli",
+        ] {
+            assert!(
+                upd_cap.cards.iter().any(|(name, _)| name == expected),
+                "missing expected updates card `{expected}`"
+            );
+        }
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Coding Plane CLIs section must keep 0 idle animations at rest"
+        );
     }
 }

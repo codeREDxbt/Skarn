@@ -194,11 +194,18 @@ pub struct FilePreviewPaneView {
     added_lines: HashSet<u32>,
     copied_key: Option<String>,
     _copy_reset_task: Task<()>,
+    last_observer_key: u64,
 }
 
 impl FilePreviewPaneView {
     pub fn new(bridge: gpui::Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |this, _, cx| {
+        let initial_key = bridge.read(cx).file_preview_observer_key();
+        cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).file_preview_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
             this.sync_from_bridge(false, cx);
             cx.notify();
         })
@@ -220,6 +227,7 @@ impl FilePreviewPaneView {
             added_lines: HashSet::new(),
             copied_key: None,
             _copy_reset_task: Task::ready(()),
+            last_observer_key: initial_key,
         };
         view.sync_from_bridge(true, cx);
         view

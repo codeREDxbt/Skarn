@@ -85,6 +85,8 @@ pub struct GitPaneView {
     confirm_discard_path: Option<String>,
     open_in_agents_drawer: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl GitPaneView {
@@ -122,9 +124,18 @@ impl GitPaneView {
                 })
         });
 
+        let (initial_key, initial_theme_variant) =
+            bridge.read_with(cx, |b, _| (b.git_pane_observer_key(), b.theme_variant));
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.commit_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = b.read_with(cx, |br, _| (br.git_pane_observer_key(), br.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.commit_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
             cx.notify();
         })
         .detach();
@@ -137,6 +148,8 @@ impl GitPaneView {
             confirm_discard_path: None,
             open_in_agents_drawer,
             context_menu: None,
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 

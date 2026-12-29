@@ -1420,6 +1420,7 @@ impl ExecutionPlane for UnavailableTestPlane {
             display_name: "Test Unavailable".into(),
             capabilities: PlaneCapabilities::default(),
             available: false,
+            resolved_path: None,
         }
     }
 

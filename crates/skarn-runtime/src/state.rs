@@ -1307,7 +1307,32 @@ fn settings_view_with_decisions(
         custom_decision_key_configured,
         decision_providers,
         provider_models: provider_models_to_dto(&settings.skarn.provider_models),
+        plane_binaries: plane_binaries_to_dto(&settings.plane_binaries),
     }
+}
+
+fn plane_binaries_to_dto(
+    src: &skarn_settings::PlaneBinaryOverrides,
+) -> skarn_protocol::PlaneBinaryOverridesDto {
+    skarn_protocol::PlaneBinaryOverridesDto {
+        antigravity: src.antigravity.clone(),
+        claude_agent: src.claude_agent.clone(),
+        codex: src.codex.clone(),
+        gemini_cli: src.gemini_cli.clone(),
+    }
+}
+
+fn plane_binaries_from_dto(
+    dto: &skarn_protocol::PlaneBinaryOverridesDto,
+) -> skarn_settings::PlaneBinaryOverrides {
+    let mut out = skarn_settings::PlaneBinaryOverrides {
+        antigravity: dto.antigravity.clone(),
+        claude_agent: dto.claude_agent.clone(),
+        codex: dto.codex.clone(),
+        gemini_cli: dto.gemini_cli.clone(),
+    };
+    out.sanitize();
+    out
 }
 
 fn provider_models_to_dto(
@@ -3005,6 +3030,11 @@ impl SkarnRuntime {
             refresh_hook,
             sync_grants_hook,
         );
+        sessions
+            .planes()
+            .apply_binary_overrides(&settings.plane_binaries);
+        let plane_updater = Arc::new(crate::plane_updater::PlaneUpdater::new());
+        plane_updater.set_user_binary_overrides(&settings.plane_binaries);
 
         Self {
             log,
@@ -3059,7 +3089,7 @@ impl SkarnRuntime {
             persist_settings,
             host_services: Arc::new(std::sync::RwLock::new(Arc::new(NoopHostPlatformServices))),
             agent_preferences: Arc::new(AgentPreferencesState::default()),
-            plane_updater: Arc::new(crate::plane_updater::PlaneUpdater::new()),
+            plane_updater,
         }
     }
 
@@ -4581,6 +4611,7 @@ impl SkarnRuntime {
             && patch.workspace_local_only.is_none()
             && patch.clear_workspace_local_only.is_none()
             && patch.decision_providers.is_none()
+            && patch.plane_binaries.is_none()
         {
             return Err(ProtocolErrorDto {
                 code: "invalid_settings_patch".into(),
@@ -4875,6 +4906,10 @@ impl SkarnRuntime {
         if let Some(disabled) = disabled_providers {
             settings.skarn.disabled_providers = disabled;
         }
+        let plane_binaries_changed = patch.plane_binaries.is_some();
+        if let Some(ref overrides_dto) = patch.plane_binaries {
+            settings.plane_binaries = plane_binaries_from_dto(overrides_dto);
+        }
         self.layout_store
             .save_settings(&settings)
             .map_err(|error| ProtocolErrorDto {
@@ -4884,6 +4919,16 @@ impl SkarnRuntime {
                 ..Default::default()
             })?;
         drop(_settings_io);
+
+        if plane_binaries_changed {
+            self.sessions
+                .planes()
+                .apply_binary_overrides(&settings.plane_binaries);
+            self.plane_updater
+                .set_user_binary_overrides(&settings.plane_binaries);
+            self.plane_updater
+                .probe_local_plane_versions(self.event_log());
+        }
 
         self.sessions
             .set_decision_settings(settings.decision_providers.clone());
@@ -5384,6 +5429,16 @@ impl SkarnRuntime {
             FrontendCommand::CheckPlaneUpdates => {
                 self.plane_updater
                     .check_all_updates(self.event_log(), self.trust.effective_local_only());
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::RedetectPlanes => {
+                self.plane_updater
+                    .probe_local_plane_versions(self.event_log());
+                let snapshot = self.bootstrap();
+                self.record_event(
+                    FrontendEvent::BootstrapState(Box::new(snapshot)),
+                    Some(request_id),
+                );
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::UpdatePlaneCli { plane_id } => {

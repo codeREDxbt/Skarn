@@ -39,8 +39,9 @@ use uuid::Uuid;
 use crate::cli_process::{
     agy_fallback_paths, canonical_cwd_path, canonical_cwd_string, find_executable_candidate,
     finish_stderr_drain, looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line,
-    run_bounded_cli_probe, sanitize_diagnostic_text, spawn_stderr_drain, write_json_line,
-    BoundedLine, JsonRpcFrame, ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
+    resolve_override_executable, run_bounded_cli_probe, sanitize_diagnostic_text,
+    spawn_stderr_drain, user_local_cli_fallback_paths, write_json_line, BoundedLine, JsonRpcFrame,
+    ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::{
     emit_launch_state, ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
@@ -69,6 +70,8 @@ pub struct AcpPlaneSpec {
     pub fixed_executable: Option<(PathBuf, Vec<String>)>,
     /// Extra environment variables (used only by hermetic self-reexec tests).
     pub fixed_env: Vec<(String, String)>,
+    /// Shared user-configured executable path override (set from `settings.plane_binaries`).
+    pub user_override: Arc<Mutex<Option<String>>>,
     /// Actionable native CLI sign-in guidance surfaced on `-32000` / auth errors.
     pub auth_guidance: String,
 }
@@ -87,6 +90,7 @@ impl AcpPlaneSpec {
             extra_fallbacks: agy_fallback_paths(),
             fixed_executable: None,
             fixed_env: Vec::new(),
+            user_override: Arc::new(Mutex::new(None)),
             auth_guidance: "Authentication required for Antigravity. Sign in natively by \
                             running `agy acp --login` (or `agy auth login`) in your terminal, \
                             then retry."
@@ -101,9 +105,10 @@ impl AcpPlaneSpec {
             kind: PlaneKind::GeminiCliAcp,
             display_name: "Gemini CLI".to_owned(),
             candidates: vec![("gemini".to_owned(), vec!["--acp".to_owned()])],
-            extra_fallbacks: Vec::new(),
+            extra_fallbacks: user_local_cli_fallback_paths("gemini"),
             fixed_executable: None,
             fixed_env: Vec::new(),
+            user_override: Arc::new(Mutex::new(None)),
             auth_guidance: "Authentication required for Gemini CLI. Sign in natively by \
                             running `gemini` in your terminal (or set your own GEMINI_API_KEY), \
                             then retry."
@@ -127,6 +132,7 @@ impl AcpPlaneSpec {
             extra_fallbacks: Vec::new(),
             fixed_executable: None,
             fixed_env: Vec::new(),
+            user_override: Arc::new(Mutex::new(None)),
             auth_guidance: auth_guidance.into(),
         }
     }
@@ -134,6 +140,22 @@ impl AcpPlaneSpec {
     pub fn resolve_candidate(&self) -> Option<(PathBuf, Vec<String>)> {
         if let Some((ref path, ref args)) = self.fixed_executable {
             return path.is_file().then(|| (path.clone(), args.clone()));
+        }
+        let override_raw = self
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(raw) = override_raw {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let primary_args = self
+                    .candidates
+                    .first()
+                    .map(|(_, args)| args.clone())
+                    .unwrap_or_default();
+                return resolve_override_executable(trimmed).map(|path| (path, primary_args));
+            }
         }
         let borrowed: Vec<(&str, Vec<&str>)> = self
             .candidates
@@ -491,10 +513,8 @@ fn spawn_agy_usage_probe(
     let Some((executable, _)) = spec.resolve_candidate() else {
         let mut usage = shared.usage.lock().unwrap_or_else(|p| p.into_inner());
         usage.in_flight = false;
-        let snap = PlaneUsageSnapshotDto::unavailable(
-            spec.id.clone(),
-            "Antigravity CLI not found on PATH",
-        );
+        let snap =
+            PlaneUsageSnapshotDto::unavailable(spec.id.clone(), "Antigravity CLI not installed");
         usage.last_snapshot = Some(snap.clone());
         drop(usage);
         log.record(FrontendEvent::PlaneUsageUpdated { snapshot: snap }, None);
@@ -587,13 +607,32 @@ impl Drop for AcpPlane {
 
 impl ExecutionPlane for AcpPlane {
     fn descriptor(&self) -> PlaneDescriptor {
+        let resolved = self.spec.resolve_candidate().map(|(path, _)| path);
         PlaneDescriptor {
             id: self.spec.id.clone(),
             kind: self.spec.kind,
             display_name: self.spec.display_name.clone(),
             capabilities: AcpPlaneSpec::capabilities(),
-            available: self.spec.resolve_candidate().is_some(),
+            available: resolved.is_some(),
+            resolved_path: resolved.as_deref().map(skarn_fs::display_path),
         }
+    }
+
+    fn set_executable_override(&self, path: Option<String>) {
+        let cleaned = path.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        *self
+            .spec
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cleaned;
+    }
+
+    fn configured_override(&self) -> Option<String> {
+        self.spec
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn start_turn(
@@ -605,7 +644,8 @@ impl ExecutionPlane for AcpPlane {
             return Err(ProtocolErrorDto {
                 code: "execution_plane_unavailable".into(),
                 message: format!(
-                    "{} executable was not found on PATH. Install it and sign in natively, then retry.",
+                    "{} CLI is not installed or the configured binary path was not found. \
+                     Open Settings → Providers to install or configure a path, then retry.",
                     self.spec.display_name
                 ),
                 retryable: false,

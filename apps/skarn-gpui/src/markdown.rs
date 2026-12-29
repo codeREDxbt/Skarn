@@ -22,8 +22,8 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::theme::{
     lh_prose, lh_tight, lh_ui, tabular_nums, StudioTheme, ThemeVariant, FONT_MONO, FONT_UI,
-    RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_HALF, TYPE_BADGE,
-    TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
+    RADIUS_2, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_BODY,
+    TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::icons::{icon, StudioIcon};
 
@@ -1047,14 +1047,14 @@ pub enum SyntaxKind {
 
 pub fn syntax_color(kind: SyntaxKind, theme: StudioTheme) -> gpui::Rgba {
     match kind {
-        SyntaxKind::Default => theme.syn_default,
-        SyntaxKind::Keyword => theme.syn_keyword,
-        SyntaxKind::String => theme.syn_string,
-        SyntaxKind::Comment => theme.syn_comment,
-        SyntaxKind::Number => theme.syn_number,
-        SyntaxKind::Type => theme.syn_type,
-        SyntaxKind::Function => theme.syn_fn,
-        SyntaxKind::Punct => theme.syn_punct,
+        SyntaxKind::Default => theme.prose_ink,
+        SyntaxKind::Keyword => theme.syntax_keyword,
+        SyntaxKind::String => theme.syntax_string,
+        SyntaxKind::Comment => theme.syntax_comment,
+        SyntaxKind::Number => theme.syntax_number,
+        SyntaxKind::Type => theme.syntax_type,
+        SyntaxKind::Function => theme.syntax_fn,
+        SyntaxKind::Punct => theme.syntax_punctuation,
         SyntaxKind::Attr => theme.syn_attr,
     }
 }
@@ -1491,7 +1491,7 @@ pub fn compute_highlighted_code_runs(
                     family: FONT_MONO.into(),
                     ..Default::default()
                 },
-                color: theme.syn_default.into(),
+                color: theme.prose_ink.into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -1520,17 +1520,22 @@ pub struct CodePillStyle {
 
 #[inline]
 fn inline_code_pill_colors(theme: StudioTheme) -> (Hsla, Hsla) {
-    if theme.variant.is_light() {
-        (theme.surface.into(), theme.grid_minor.into())
-    } else {
-        (theme.elevated.into(), theme.grid_major.alpha(0.85).into())
-    }
+    (theme.code_inline_bg.into(), theme.code_inline_border.into())
 }
 
 #[inline]
 fn prose_bold_color(theme: StudioTheme, base_color: gpui::Rgba) -> gpui::Rgba {
-    if base_color == theme.ink_primary {
-        theme.ink_bright
+    if base_color == theme.prose_ink || base_color == theme.ink_primary {
+        theme.prose_strong
+    } else {
+        base_color
+    }
+}
+
+#[inline]
+fn prose_italic_color(theme: StudioTheme, base_color: gpui::Rgba) -> gpui::Rgba {
+    if base_color == theme.prose_ink || base_color == theme.ink_primary {
+        theme.prose_muted
     } else {
         base_color
     }
@@ -1606,11 +1611,13 @@ pub fn build_inline_spans_runs_with_pills(
                 .as_deref()
                 .is_some_and(crate::ui::context_menu::is_safe_http_url);
         let color = if span.code {
-            theme.ink_bright
+            theme.code_inline_ink
         } else if is_safe_link {
             theme.info
         } else if span.bold {
             prose_bold_color(theme, base_color)
+        } else if span.italic {
+            prose_italic_color(theme, base_color)
         } else {
             base_color
         };
@@ -1627,7 +1634,7 @@ pub fn build_inline_spans_runs_with_pills(
             }),
             strikethrough: span.strikethrough.then_some(StrikethroughStyle {
                 thickness: px(1.0),
-                color: Some(theme.ink_muted.into()),
+                color: Some(theme.prose_muted.into()),
             }),
         });
     }
@@ -1693,11 +1700,13 @@ pub fn build_inline_spans_runs(
                 .as_deref()
                 .is_some_and(crate::ui::context_menu::is_safe_http_url);
         let color = if span.code {
-            theme.ink_bright
+            theme.code_inline_ink
         } else if is_safe_link {
             theme.info
         } else if span.bold {
             prose_bold_color(theme, base_color)
+        } else if span.italic {
+            prose_italic_color(theme, base_color)
         } else {
             base_color
         };
@@ -1706,7 +1715,7 @@ pub fn build_inline_spans_runs(
             len,
             font,
             color: color.into(),
-            background_color: span.code.then_some(theme.surface_3.into()),
+            background_color: span.code.then_some(theme.code_inline_bg.into()),
             underline: is_safe_link.then_some(UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(theme.info.alpha(0.65).into()),
@@ -1714,7 +1723,7 @@ pub fn build_inline_spans_runs(
             }),
             strikethrough: span.strikethrough.then_some(StrikethroughStyle {
                 thickness: px(1.0),
-                color: Some(theme.ink_muted.into()),
+                color: Some(theme.prose_muted.into()),
             }),
         });
     }
@@ -2943,9 +2952,11 @@ fn render_inline_paragraph(
                 }
             };
             let color = if span.code {
-                theme.ink_bright
+                theme.code_inline_ink
             } else if span.bold {
                 prose_bold_color(theme, base_color)
+            } else if span.italic {
+                prose_italic_color(theme, base_color)
             } else {
                 base_color
             };
@@ -2957,7 +2968,7 @@ fn render_inline_paragraph(
                 underline: None,
                 strikethrough: span.strikethrough.then_some(StrikethroughStyle {
                     thickness: px(1.0),
-                    color: Some(theme.ink_muted.into()),
+                    color: Some(theme.prose_muted.into()),
                 }),
             });
         }
@@ -3009,11 +3020,12 @@ fn render_block_slice(
     code_counter: &mut usize,
     opts: &MarkdownRenderOptions<'_>,
 ) -> AnyElement {
-    render_block_slice_with_color(
+    render_block_slice_with_color_and_depth(
         scope_id,
         blocks,
         theme,
-        theme.ink_primary,
+        theme.prose_ink,
+        0,
         prehighlighted,
         hl_cursor,
         code_counter,
@@ -3022,11 +3034,12 @@ fn render_block_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_block_slice_with_color(
+fn render_block_slice_with_color_and_depth(
     scope_id: &str,
     blocks: &[MdBlock],
     theme: StudioTheme,
     prose_color: gpui::Rgba,
+    list_depth: usize,
     prehighlighted: Option<&[Vec<TextRun>]>,
     hl_cursor: &mut usize,
     code_counter: &mut usize,
@@ -3043,7 +3056,7 @@ fn render_block_slice_with_color(
                     1 => (
                         TYPE_HEADING,
                         lh_tight(TYPE_HEADING),
-                        SPACE_5,
+                        SPACE_4,
                         SPACE_2,
                         FontWeight::SEMIBOLD,
                     ),
@@ -3051,7 +3064,7 @@ fn render_block_slice_with_color(
                         TYPE_HEADING,
                         lh_tight(TYPE_HEADING),
                         SPACE_4,
-                        SPACE_2,
+                        SPACE_1,
                         FontWeight::SEMIBOLD,
                     ),
                     3 => (
@@ -3062,8 +3075,8 @@ fn render_block_slice_with_color(
                         FontWeight::SEMIBOLD,
                     ),
                     _ => (
-                        TYPE_BODY,
-                        lh_tight(TYPE_BODY),
+                        TYPE_COMPACT,
+                        lh_tight(TYPE_COMPACT),
                         SPACE_3,
                         SPACE_1,
                         FontWeight::SEMIBOLD,
@@ -3071,15 +3084,26 @@ fn render_block_slice_with_color(
                 };
                 let mt = if bi > 0 { mt_after } else { SPACE_HALF };
                 let (full, runs, pills) =
-                    build_inline_spans_runs_with_pills(spans, theme, weight, theme.ink_bright);
+                    build_inline_spans_runs_with_pills(spans, theme, weight, theme.prose_strong);
                 container = container.child(
                     div()
                         .w_full()
                         .pt(px(mt))
-                        .pb(px(if is_last_block { 0.0 } else { mb }))
+                        .pb(px(if *level == 1 {
+                            SPACE_1
+                        } else if is_last_block {
+                            0.0
+                        } else {
+                            mb
+                        }))
+                        .when(*level == 1, |h| {
+                            h.mb(px(if is_last_block { 0.0 } else { mb }))
+                                .border_b_1()
+                                .border_color(theme.hairline_faint)
+                        })
                         .text_size(px(font_size))
                         .line_height(lh)
-                        .text_color(theme.ink_bright)
+                        .text_color(theme.prose_strong)
                         .child(SelectableText::styled_faded_with_pills(
                             SharedString::from(format!("{scope_id}-h-{bi}")),
                             full,
@@ -3087,7 +3111,7 @@ fn render_block_slice_with_color(
                             pills,
                             opts.selection,
                             opts.tail_fade.as_ref(),
-                            Some(theme.ink_bright),
+                            Some(theme.prose_strong),
                         )),
                 );
             }
@@ -3096,7 +3120,13 @@ fn render_block_slice_with_color(
                     div()
                         .w_full()
                         .min_w_0()
-                        .pb(px(if is_last_block { 0.0 } else { 12.0 }))
+                        .pb(px(if is_last_block {
+                            0.0
+                        } else if list_depth > 0 {
+                            SPACE_1
+                        } else {
+                            12.0
+                        }))
                         .text_size(px(TYPE_BODY))
                         .line_height(lh_prose(TYPE_BODY))
                         .text_color(prose_color)
@@ -3111,11 +3141,12 @@ fn render_block_slice_with_color(
                 );
             }
             MdBlock::BlockQuote(inner) => {
-                let inner_el = render_block_slice_with_color(
+                let inner_el = render_block_slice_with_color_and_depth(
                     &format!("{scope_id}-bq-{bi}"),
                     inner,
                     theme,
-                    theme.ink_secondary,
+                    theme.prose_muted,
+                    list_depth,
                     prehighlighted,
                     hl_cursor,
                     code_counter,
@@ -3131,7 +3162,7 @@ fn render_block_slice_with_color(
                         .rounded_r(px(RADIUS_2))
                         .bg(theme.faint.alpha(0.65))
                         .border_l_2()
-                        .border_color(theme.grid_intersect)
+                        .border_color(theme.prose_muted.alpha(0.55))
                         .child(inner_el),
                 );
             }
@@ -3153,7 +3184,7 @@ fn render_block_slice_with_color(
                     code_runs,
                     opts.selection,
                     opts.tail_fade.as_ref(),
-                    theme.syn_default,
+                    theme.prose_ink,
                 );
 
                 let is_copied = opts.copied_key == Some(block_key.as_str());
@@ -3183,7 +3214,7 @@ fn render_block_slice_with_color(
                     .min_w_0()
                     .px(px(SPACE_3))
                     .py(px(SPACE_3))
-                    .bg(theme.well)
+                    .bg(theme.code_block_bg)
                     .font_family(FONT_MONO)
                     .text_size(px(TYPE_UI))
                     .line_height(lh_ui(TYPE_UI))
@@ -3250,7 +3281,7 @@ fn render_block_slice_with_color(
                                                 .truncate()
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(TYPE_META))
-                                                .text_color(theme.ink_muted)
+                                                .text_color(theme.prose_muted)
                                                 .child(lang_label),
                                         )
                                         .when(*unclosed, |row| {
@@ -3384,13 +3415,27 @@ fn render_block_slice_with_color(
                 start,
                 items,
             } => {
+                let item_gap = if list_depth == 0 { SPACE_2 } else { SPACE_1 };
+                let indent_px = if list_depth == 0 { SPACE_HALF } else { SPACE_1 };
+                let bullet_glyph = match list_depth {
+                    0 => "•",
+                    1 => "◦",
+                    _ => "▪",
+                };
                 let mut list_col = div()
                     .w_full()
-                    .mb(px(if is_last_block { 0.0 } else { 12.0 }))
+                    .when(list_depth > 0, |l| l.pt(px(SPACE_1)))
+                    .mb(px(if is_last_block {
+                        0.0
+                    } else if list_depth > 0 {
+                        SPACE_1
+                    } else {
+                        12.0
+                    }))
                     .flex()
                     .flex_col()
-                    .gap(px(SPACE_2))
-                    .pl(px(SPACE_HALF));
+                    .gap(px(item_gap))
+                    .pl(px(indent_px));
                 for (li, item) in items.iter().enumerate() {
                     let marker: AnyElement = if let Some(checked) = item.task_checked {
                         div()
@@ -3421,25 +3466,26 @@ fn render_block_slice_with_color(
                             .font_features(tabular_nums())
                             .text_size(px(TYPE_COMPACT))
                             .line_height(lh_prose(TYPE_BODY))
-                            .text_color(theme.ink_muted)
+                            .text_color(theme.prose_muted)
                             .child(format!("{}.", start + li as u64))
                             .into_any_element()
                     } else {
                         div()
-                            .w(px(16.0))
+                            .w(px(14.0))
                             .flex_shrink_0()
                             .text_size(px(TYPE_BODY))
                             .line_height(lh_prose(TYPE_BODY))
-                            .text_color(theme.ink_muted)
-                            .child("•")
+                            .text_color(theme.prose_muted)
+                            .child(bullet_glyph)
                             .into_any_element()
                     };
 
-                    let body = render_block_slice_with_color(
+                    let body = render_block_slice_with_color_and_depth(
                         &format!("{scope_id}-li-{bi}-{li}"),
                         &item.blocks,
                         theme,
                         prose_color,
+                        list_depth + 1,
                         prehighlighted,
                         hl_cursor,
                         code_counter,
@@ -3484,7 +3530,7 @@ fn render_block_slice_with_color(
                                 cell,
                                 theme,
                                 FontWeight::SEMIBOLD,
-                                theme.ink_bright,
+                                theme.prose_strong,
                             );
                             div()
                                 .w_full()
@@ -3497,7 +3543,7 @@ fn render_block_slice_with_color(
                                     pills,
                                     opts.selection,
                                     opts.tail_fade.as_ref(),
-                                    Some(theme.ink_bright),
+                                    Some(theme.prose_strong),
                                 ))
                                 .into_any_element()
                         } else {
@@ -3516,7 +3562,7 @@ fn render_block_slice_with_color(
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_UI))
                                 .line_height(px(18.0))
-                                .text_color(theme.ink_bright)
+                                .text_color(theme.prose_strong)
                                 .child(content),
                         );
                     }
@@ -3545,7 +3591,7 @@ fn render_block_slice_with_color(
                                     cell,
                                     theme,
                                     FontWeight::NORMAL,
-                                    theme.ink_primary,
+                                    theme.prose_ink,
                                     opts,
                                 ))
                                 .into_any_element()
@@ -3564,7 +3610,7 @@ fn render_block_slice_with_color(
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_COMPACT))
                                 .line_height(lh_ui(TYPE_COMPACT))
-                                .text_color(theme.ink_primary)
+                                .text_color(theme.prose_ink)
                                 .child(content),
                         );
                     }
@@ -3600,7 +3646,7 @@ fn render_block_slice_with_color(
                         .w_full()
                         .h(px(1.0))
                         .my(px(if is_last_block { 0.0 } else { 6.0 }))
-                        .bg(theme.grid_minor),
+                        .bg(theme.prose_muted.alpha(0.35)),
                 );
             }
         }
@@ -3967,11 +4013,11 @@ Hello **bold** *italic* ~~old~~ `code`!
                 selected_bytes.push_str(&full[r_start..r_end]);
                 if run.font.weight == FontWeight::SEMIBOLD {
                     saw_bold_selected = true;
-                    assert_eq!(run.color, theme.ink_bright.into());
+                    assert_eq!(run.color, theme.prose_strong.into());
                 }
                 if run.font.family.as_ref() == FONT_MONO {
                     saw_mono_selected = true;
-                    assert_eq!(run.color, theme.ink_bright.into());
+                    assert_eq!(run.color, theme.code_inline_ink.into());
                 }
             }
         }
@@ -4205,12 +4251,19 @@ pub fn render() -> bool { true }
                 runs.iter().all(|r| r.background_color.is_none()),
                 "pill spans must not emit sharp unrounded TextRun.background_color"
             );
-            // Bold term steps up to `ink_bright` + SemiBold for scannability.
+            // Bold term steps up to `prose_strong` + SemiBold for scannability.
             let bold_run = runs
                 .iter()
                 .find(|r| r.font.weight == FontWeight::SEMIBOLD)
                 .expect("bold span must use SemiBold");
-            assert_eq!(bold_run.color, gpui::Hsla::from(t.ink_bright));
+            assert_eq!(bold_run.color, gpui::Hsla::from(t.prose_strong));
+            let code_run = runs
+                .iter()
+                .find(|r| r.font.family.as_ref() == FONT_MONO)
+                .expect("inline code must use FONT_MONO");
+            assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
+            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
+            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
 
             // Sweep every single byte offset (including mid-UTF-8 continuation bytes!)
             // as stale fade boundaries and verify zero panic + exact byte coverage.
@@ -4329,5 +4382,155 @@ pub fn render() -> bool { true }
                 w[1].base_offset
             );
         }
+    }
+
+    #[gpui::test]
+    async fn inline_code_bold_nested_bullets_and_streaming_tail_render_semantic_hierarchy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let md = "\
+## Summary
+
+- **Target:** `apps/skarn-gpui/src/markdown.rs`
+  - *Note:* nested bullet keeps hanging indent
+    - deepest item with `code_block_bg`
+- **Done!** Verified `prose_strong` contrast.
+";
+        let mut cache = MarkdownBlockCache::new();
+        for variant in ThemeVariant::ALL {
+            let t = variant.palette();
+            // Full completed parse vs streaming incremental parse both produce identical semantic tokens.
+            let blocks = parse_markdown(md);
+            assert!(matches!(&blocks[0], MdBlock::Heading { level: 2, .. }));
+            let MdBlock::List { items, .. } = &blocks[1] else {
+                panic!("expected outer list");
+            };
+            let MdBlock::Paragraph(first_spans) = &items[0].blocks[0] else {
+                panic!("expected paragraph in first bullet");
+            };
+            let (_full, runs, pills) =
+                build_inline_spans_runs_with_pills(first_spans, t, FontWeight::NORMAL, t.prose_ink);
+            let bold_run = runs
+                .iter()
+                .find(|r| r.font.weight == FontWeight::SEMIBOLD)
+                .expect("bold lead-in must use SemiBold");
+            assert_eq!(bold_run.color, gpui::Hsla::from(t.prose_strong));
+            let code_run = runs
+                .iter()
+                .find(|r| r.font.family.as_ref() == FONT_MONO)
+                .expect("inline code must use FONT_MONO");
+            assert_eq!(code_run.color, gpui::Hsla::from(t.code_inline_ink));
+            assert_eq!(pills[0].bg, gpui::Hsla::from(t.code_inline_bg));
+            assert_eq!(pills[0].border, gpui::Hsla::from(t.code_inline_border));
+
+            // Nested list item italic side-note steps down to `prose_muted`.
+            let MdBlock::List {
+                items: nested_items,
+                ..
+            } = &items[0].blocks[1]
+            else {
+                panic!("expected nested bullet list");
+            };
+            let MdBlock::Paragraph(nested_spans) = &nested_items[0].blocks[0] else {
+                panic!("expected nested paragraph");
+            };
+            let (_n_full, n_runs, _) = build_inline_spans_runs_with_pills(
+                nested_spans,
+                t,
+                FontWeight::NORMAL,
+                t.prose_ink,
+            );
+            let italic_run = n_runs
+                .iter()
+                .find(|r| r.font.style == FontStyle::Italic)
+                .expect("italic side-note must keep Italic style");
+            assert_eq!(italic_run.color, gpui::Hsla::from(t.prose_muted));
+
+            // Streaming partial prefix produces exact same bold + inline code pill styling.
+            let streaming_partial = "- **Target:** `apps/skarn-gpui/src/markdown.rs` in progress";
+            let cached = cache.parse_single_block(streaming_partial, false, t);
+            let MdBlock::List { items: s_items, .. } = &cached.blocks[0] else {
+                panic!("expected streaming list");
+            };
+            let MdBlock::Paragraph(s_spans) = &s_items[0].blocks[0] else {
+                panic!("expected streaming paragraph");
+            };
+            let (_, s_runs, s_pills) =
+                build_inline_spans_runs_with_pills(s_spans, t, FontWeight::NORMAL, t.prose_ink);
+            assert!(s_runs.iter().any(|r| r.font.weight == FontWeight::SEMIBOLD
+                && r.color == gpui::Hsla::from(t.prose_strong)));
+            assert!(s_runs.iter().any(|r| r.font.family.as_ref() == FONT_MONO
+                && r.color == gpui::Hsla::from(t.code_inline_ink)));
+            assert!(!s_pills.is_empty());
+        }
+
+        // Render nested bullets across all 3 themes headless without panic or layout collapse.
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(720.0), px(320.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                let blocks = parse_markdown(md);
+                let theme = ThemeVariant::CordieriteGalaxy.palette();
+                let copy_cb: CopyCodeCallback = Arc::new(|_, _, _, _| {});
+                struct NestedListView {
+                    blocks: Vec<MdBlock>,
+                    theme: StudioTheme,
+                    copy_cb: CopyCodeCallback,
+                }
+                impl gpui::Render for NestedListView {
+                    fn render(
+                        &mut self,
+                        _window: &mut gpui::Window,
+                        _cx: &mut gpui::Context<Self>,
+                    ) -> impl gpui::IntoElement {
+                        let opts = MarkdownRenderOptions {
+                            copied_key: None,
+                            wrapped_keys: None,
+                            on_copy_code: &self.copy_cb,
+                            on_run_code: None,
+                            on_toggle_wrap: None,
+                            on_code_context_menu: None,
+                            resolve_file_path: None,
+                            on_open_file: None,
+                            selection: None,
+                            tail_fade: None,
+                        };
+                        let mut hl = 0usize;
+                        let mut cc = 0usize;
+                        div().w(px(720.0)).p(px(SPACE_3)).child(render_block_slice(
+                            "nested-list-test",
+                            &self.blocks,
+                            self.theme,
+                            None,
+                            &mut hl,
+                            &mut cc,
+                            &opts,
+                        ))
+                    }
+                }
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| NestedListView {
+                            blocks,
+                            theme,
+                            copy_cb,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open nested list window");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
     }
 }

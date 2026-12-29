@@ -36,9 +36,9 @@ use uuid::Uuid;
 
 use crate::cli_process::{
     canonical_cwd_path, canonical_cwd_string, find_executable, finish_stderr_drain,
-    looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line, sanitize_diagnostic_text,
-    spawn_stderr_drain, write_json_line, BoundedLine, JsonRpcFrame, ManagedChild, StderrRing,
-    CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
+    looks_like_auth_error, parse_jsonrpc_frame, read_bounded_line, resolve_override_executable,
+    sanitize_diagnostic_text, spawn_stderr_drain, user_local_cli_fallback_paths, write_json_line,
+    BoundedLine, JsonRpcFrame, ManagedChild, StderrRing, CANCEL_GRACE_WINDOW, MAX_STDIO_LINE_BYTES,
 };
 use crate::plane::{
     emit_launch_state, ExecutionPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneTurnRequest,
@@ -61,6 +61,8 @@ pub struct CodexAppServerSpec {
     pub fixed_executable: Option<PathBuf>,
     /// Extra environment variables (used only by hermetic self-reexec tests).
     pub fixed_env: Vec<(String, String)>,
+    /// Shared user-configured executable path override (set from `settings.plane_binaries`).
+    pub user_override: Arc<Mutex<Option<String>>>,
     pub auth_guidance: String,
 }
 
@@ -73,9 +75,10 @@ impl CodexAppServerSpec {
             display_name: "Codex".to_owned(),
             executable_names: vec!["codex".to_owned()],
             base_args: vec!["app-server".to_owned()],
-            extra_fallbacks: Vec::new(),
+            extra_fallbacks: user_local_cli_fallback_paths("codex"),
             fixed_executable: None,
             fixed_env: Vec::new(),
+            user_override: Arc::new(Mutex::new(None)),
             auth_guidance: "Authentication required for Codex. Sign in natively by running \
                             `codex login` in your terminal (or set your own OPENAI_API_KEY), \
                             then retry."
@@ -86,6 +89,17 @@ impl CodexAppServerSpec {
     pub fn resolve_executable(&self) -> Option<PathBuf> {
         if let Some(ref fixed) = self.fixed_executable {
             return fixed.is_file().then(|| fixed.clone());
+        }
+        let override_raw = self
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(raw) = override_raw {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return resolve_override_executable(trimmed);
+            }
         }
         let names: Vec<&str> = self.executable_names.iter().map(String::as_str).collect();
         find_executable(&names, &self.extra_fallbacks)
@@ -282,13 +296,32 @@ impl Drop for CodexAppServerPlane {
 
 impl ExecutionPlane for CodexAppServerPlane {
     fn descriptor(&self) -> PlaneDescriptor {
+        let resolved = self.spec.resolve_executable();
         PlaneDescriptor {
             id: self.spec.id.clone(),
             kind: self.spec.kind,
             display_name: self.spec.display_name.clone(),
             capabilities: CodexAppServerSpec::capabilities(),
-            available: self.spec.resolve_executable().is_some(),
+            available: resolved.is_some(),
+            resolved_path: resolved.as_deref().map(skarn_fs::display_path),
         }
+    }
+
+    fn set_executable_override(&self, path: Option<String>) {
+        let cleaned = path.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        *self
+            .spec
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cleaned;
+    }
+
+    fn configured_override(&self) -> Option<String> {
+        self.spec
+            .user_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn start_turn(
@@ -300,7 +333,8 @@ impl ExecutionPlane for CodexAppServerPlane {
             return Err(ProtocolErrorDto {
                 code: "execution_plane_unavailable".into(),
                 message: format!(
-                    "{} executable was not found on PATH. Install it and run `codex login`, then retry.",
+                    "{} CLI is not installed or the configured binary path was not found. \
+                     Open Settings → Providers to install or configure a path, then retry.",
                     self.spec.display_name
                 ),
                 retryable: false,

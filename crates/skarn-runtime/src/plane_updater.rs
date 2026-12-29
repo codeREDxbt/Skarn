@@ -36,7 +36,8 @@ use skarn_protocol::{
 };
 
 use crate::cli_process::{
-    agy_fallback_paths, find_executable, run_bounded_cli_probe, sanitize_diagnostic_text,
+    agy_fallback_paths, find_executable, resolve_override_executable, run_bounded_cli_probe,
+    sanitize_diagnostic_text, user_local_cli_fallback_paths,
 };
 use crate::sessions::SessionEngine;
 use crate::state::EventLog;
@@ -124,6 +125,8 @@ pub struct PlaneCliOverride {
 #[derive(Clone, Debug)]
 pub struct PlaneUpdaterConfig {
     pub overrides: BTreeMap<PlaneId, PlaneCliOverride>,
+    /// User-configured executable path overrides loaded from `settings.plane_binaries`.
+    pub user_overrides: BTreeMap<PlaneId, String>,
     pub npm_override: Option<PathBuf>,
     pub allow_loopback_http: bool,
     pub probe_timeout: Duration,
@@ -137,6 +140,7 @@ impl Default for PlaneUpdaterConfig {
     fn default() -> Self {
         Self {
             overrides: BTreeMap::new(),
+            user_overrides: BTreeMap::new(),
             npm_override: None,
             allow_loopback_http: false,
             probe_timeout: VERSION_PROBE_TIMEOUT,
@@ -172,6 +176,13 @@ impl PlaneUpdaterConfig {
                 return path.is_file().then(|| path.clone());
             }
         }
+        if let Some(raw) = self.user_overrides.get(plane_id) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                // Strict override: never silently fall back to a different binary.
+                return resolve_override_executable(trimmed);
+            }
+        }
         if self.only_overridden_planes {
             return None;
         }
@@ -179,9 +190,15 @@ impl PlaneUpdaterConfig {
             skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => {
                 find_executable(&["agy"], &agy_fallback_paths())
             }
-            skarn_protocol::CODEX_APP_SERVER_PLANE_ID => find_executable(&["codex"], &[]),
-            skarn_protocol::CLAUDE_AGENT_PLANE_ID => find_executable(&["claude"], &[]),
-            skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => find_executable(&["gemini"], &[]),
+            skarn_protocol::CODEX_APP_SERVER_PLANE_ID => {
+                find_executable(&["codex"], &user_local_cli_fallback_paths("codex"))
+            }
+            skarn_protocol::CLAUDE_AGENT_PLANE_ID => {
+                find_executable(&["claude"], &user_local_cli_fallback_paths("claude"))
+            }
+            skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => {
+                find_executable(&["gemini"], &user_local_cli_fallback_paths("gemini"))
+            }
             _ => None,
         }
     }
@@ -587,6 +604,136 @@ impl PlaneUpdater {
     /// Replace updater config (intended for offline E2E tests).
     pub fn set_config(&self, config: PlaneUpdaterConfig) {
         *self.config.lock().unwrap_or_else(|p| p.into_inner()) = config;
+    }
+
+    /// Update persisted per-plane binary path overrides used for version and update checks.
+    pub fn set_user_binary_overrides(&self, overrides: &skarn_settings::PlaneBinaryOverrides) {
+        let mut cfg = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        cfg.user_overrides.clear();
+        for (plane_id, raw) in [
+            (PlaneId::antigravity_acp(), overrides.antigravity.as_deref()),
+            (
+                PlaneId::claude_agent_cli(),
+                overrides.claude_agent.as_deref(),
+            ),
+            (PlaneId::codex_app_server(), overrides.codex.as_deref()),
+            (PlaneId::gemini_cli_acp(), overrides.gemini_cli.as_deref()),
+        ] {
+            if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.user_overrides.insert(plane_id, trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Re-discover installed external CLI planes and probe `<cli> --version` locally
+    /// with zero outbound network requests (safe in `local_only` mode).
+    pub fn probe_local_plane_versions(self: &Arc<Self>, log: Arc<EventLog>) {
+        let updater = Arc::clone(self);
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        crate::async_rt::spawn(async move {
+            let discovery_cfg = config.clone();
+            let discovered: Vec<(PlaneId, PathBuf)> = tokio::task::spawn_blocking(move || {
+                managed_plane_ids()
+                    .into_iter()
+                    .filter_map(|pid| discovery_cfg.resolve_executable(&pid).map(|p| (pid, p)))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
+            let installed_set: std::collections::BTreeSet<PlaneId> =
+                discovered.iter().map(|(pid, _)| pid.clone()).collect();
+
+            let mut set = tokio::task::JoinSet::new();
+            for (pid, exe) in discovered {
+                let cfg = config.clone();
+                set.spawn(async move {
+                    let can_self_update = match pid.as_str() {
+                        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => {
+                            cfg.is_gemini_npm_updatable(&exe)
+                        }
+                        _ => true,
+                    };
+                    let version_args = cfg.version_args(&pid);
+                    let extra_env = cfg.extra_env(&pid);
+                    let env_refs: Vec<(&str, &str)> = extra_env
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    let cwd = std::env::temp_dir();
+                    let installed = probe_installed_version(
+                        &exe,
+                        &version_args,
+                        &cwd,
+                        &env_refs,
+                        cfg.probe_timeout,
+                    )
+                    .await;
+                    (pid, installed, can_self_update)
+                });
+            }
+
+            let mut probed = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok(item) = joined {
+                    probed.push(item);
+                }
+            }
+
+            {
+                let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
+                map.retain(|pid, info| {
+                    installed_set.contains(pid) || info.state == PlaneUpdateState::Updating
+                });
+                for (pid, installed, can_self_update) in probed {
+                    let prev = map.get(&pid).cloned();
+                    if prev
+                        .as_ref()
+                        .is_some_and(|p| p.state == PlaneUpdateState::Updating)
+                    {
+                        continue;
+                    }
+                    let latest = prev.as_ref().and_then(|p| p.latest_version.clone());
+                    let checked_at = prev.as_ref().and_then(|p| p.checked_at_epoch_secs);
+                    let (state, manual_command, message) =
+                        match (installed.as_deref(), latest.as_deref()) {
+                            (Some(cur), Some(lat)) if is_newer_version(cur, lat) => {
+                                if !can_self_update
+                                    && pid.as_str() == skarn_protocol::GEMINI_CLI_ACP_PLANE_ID
+                                {
+                                    (
+                                        PlaneUpdateState::ManualRequired,
+                                        Some(GEMINI_MANUAL_UPDATE_CMD.to_owned()),
+                                        Some("Update via npm or your package manager".to_owned()),
+                                    )
+                                } else {
+                                    (PlaneUpdateState::UpdateAvailable, None, None)
+                                }
+                            }
+                            (Some(_), Some(_)) => (PlaneUpdateState::UpToDate, None, None),
+                            _ => (PlaneUpdateState::Unknown, None, None),
+                        };
+                    map.insert(
+                        pid.clone(),
+                        PlaneUpdateInfoDto {
+                            plane_id: pid,
+                            installed_version: installed,
+                            latest_version: latest,
+                            state,
+                            can_self_update,
+                            manual_command,
+                            message,
+                            checked_at_epoch_secs: checked_at,
+                        },
+                    );
+                }
+            }
+            updater.emit_snapshot(&log);
+        });
     }
 
     /// Return the current cached update map without touching the network or disk.

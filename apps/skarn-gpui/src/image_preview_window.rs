@@ -92,6 +92,7 @@ pub struct ImagePreviewWindow {
     pinned_on_top: bool,
     copied: bool,
     _copy_reset_task: Task<()>,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl ImagePreviewWindow {
@@ -100,7 +101,13 @@ impl ImagePreviewWindow {
         bridge: Entity<RuntimeBridge>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&bridge, |_, _, cx| {
+        let initial_theme_variant = bridge.read(cx).theme_variant;
+        cx.observe(&bridge, |this, b, cx| {
+            let variant = b.read(cx).theme_variant;
+            if variant == this.last_theme_variant {
+                return;
+            }
+            this.last_theme_variant = variant;
             cx.notify();
         })
         .detach();
@@ -116,6 +123,7 @@ impl ImagePreviewWindow {
             pinned_on_top: false,
             copied: false,
             _copy_reset_task: Task::ready(()),
+            last_theme_variant: initial_theme_variant,
         }
     }
 

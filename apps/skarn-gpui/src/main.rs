@@ -14,6 +14,7 @@ mod image_preview_window;
 mod inspector_pane;
 mod live_browser;
 mod markdown;
+mod perf;
 mod question_card;
 mod runtime_bridge;
 mod settings_modal;
@@ -47,7 +48,7 @@ use editor_window::EditorWindow;
 use git_pane::GitPaneView;
 use image_preview_window::{open_image_preview_window, ImagePreviewWindow, PreviewImageData};
 use inspector_pane::InspectorPaneView;
-use runtime_bridge::{BottomDockTab, RuntimeBridge, SettingsTab, StartupSurface};
+use runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface};
 use settings_modal::SettingsModalView;
 use sidebar::SidebarView;
 use terminal_pane::TerminalPaneView;
@@ -61,10 +62,8 @@ use ui::{
 };
 use workflows_pane::WorkflowsPaneView;
 
-use crate::theme::{
-    DRAWER_HEADER_H, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TYPE_BADGE, TYPE_META, TYPE_UI,
-};
-use crate::ui::{ICON_MD, ICON_SM};
+use crate::theme::{SPACE_2, SPACE_3, SPACE_4, SPACE_6, TYPE_BADGE, TYPE_UI};
+use crate::ui::ICON_MD;
 /// Hoisted process-wide services owned by GPUI `Global` state (strict peer architecture).
 /// Neither `AgentsWindow` nor `EditorWindow` owns the other or calls `cx.quit()`.
 #[derive(Clone)]
@@ -278,7 +277,6 @@ actions!(
         ToggleSidebar,
         ToggleInspector,
         ToggleInspectorTerminal,
-        ToggleBottomDrawer,
         CycleViewMode,
         OpenSettings,
         CloseSettings,
@@ -297,8 +295,6 @@ pub struct AgentsWindow {
     composer: Entity<ComposerView>,
     inspector_pane: Entity<InspectorPaneView>,
     terminal_pane: Entity<TerminalPaneView>,
-    decisions_pane: Entity<DecisionsPaneView>,
-    workflows_pane: Entity<WorkflowsPaneView>,
     settings_modal: Entity<SettingsModalView>,
     quick_open: Entity<explorer_pane::QuickOpenModal>,
     command_palette: Entity<CommandPaletteModal>,
@@ -335,14 +331,22 @@ impl AgentsWindow {
             CommandPaletteModal::new(bridge.clone(), false, Some(on_palette_dismiss), cx)
         });
         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-        let inspector_pane = cx.new(|cx| {
-            InspectorPaneView::new(bridge.clone(), git_pane.clone(), terminal_pane.clone(), cx)
-        });
+        let terminal_pane =
+            cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true));
         let decisions_pane =
             cx.new(|cx| DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true));
         let workflows_pane =
             cx.new(|cx| WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true));
+        let inspector_pane = cx.new(|cx| {
+            InspectorPaneView::new(
+                bridge.clone(),
+                git_pane.clone(),
+                terminal_pane.clone(),
+                decisions_pane.clone(),
+                workflows_pane.clone(),
+                cx,
+            )
+        });
         let quick_open =
             cx.new(|cx| explorer_pane::QuickOpenModal::new_inline_preview(bridge.clone(), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
@@ -375,8 +379,6 @@ impl AgentsWindow {
             composer,
             inspector_pane,
             terminal_pane,
-            decisions_pane,
-            workflows_pane,
             settings_modal,
             quick_open,
             command_palette,
@@ -462,7 +464,9 @@ impl AgentsWindow {
         self.bridge
             .update(cx, |b, cx| b.toggle_inspector_terminal(cx));
         let open_term = self.bridge.read_with(cx, |b, _| {
-            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+            b.inspector_open
+                && !b.inspector_overview_mode
+                && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
         });
         if open_term {
             self.terminal_pane.update(cx, |t, cx| {
@@ -483,145 +487,6 @@ impl AgentsWindow {
             self.quick_open
                 .update(cx, |q, cx| q.focus_input(window, cx));
         }
-    }
-
-    fn on_toggle_bottom_drawer(
-        &mut self,
-        _: &ToggleBottomDrawer,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.bridge
-            .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
-        let open_term = self.bridge.read_with(cx, |b, _| {
-            b.agents_bottom_drawer_open && b.bottom_dock_tab == BottomDockTab::Terminal
-        });
-        if open_term {
-            self.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
-        }
-    }
-
-    fn render_bottom_drawer(&mut self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, height_px) = self
-            .bridge
-            .read_with(cx, |b, _| (b.bottom_dock_tab, b.bottom_dock_height_px));
-        let drawer_tab = |id: &'static str,
-                          label: &'static str,
-                          ic: StudioIcon,
-                          tab: BottomDockTab,
-                          cx: &mut Context<Self>| {
-            let active = active_tab == tab;
-            div()
-                .id(id)
-                .h(px(22.0))
-                .px(px(SPACE_2))
-                .rounded(px(RADIUS_SM))
-                .bg(if active {
-                    t.elevated
-                } else {
-                    t.surface.alpha(0.0)
-                })
-                .border_1()
-                .border_color(if active {
-                    t.grid_minor
-                } else {
-                    t.surface.alpha(0.0)
-                })
-                .hover(|s| s.bg(t.surface_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_1))
-                .text_size(px(TYPE_META))
-                .text_color(if active { t.ink_bright } else { t.ink_muted })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.bridge.update(cx, |b, cx| {
-                        b.bottom_dock_tab = tab;
-                        b.agents_bottom_drawer_open = true;
-                        cx.notify();
-                    });
-                    if tab == BottomDockTab::Terminal {
-                        this.terminal_pane.update(cx, |t, cx| t.focus(window, cx));
-                    }
-                }))
-                .child(icon(
-                    ic,
-                    ICON_SM,
-                    if active { t.pyrite } else { t.ink_muted },
-                ))
-                .child(label)
-        };
-        let term_btn = drawer_tab(
-            "agents-drawer-terminal",
-            "Terminal",
-            StudioIcon::Terminal,
-            BottomDockTab::Terminal,
-            cx,
-        );
-        let dec_btn = drawer_tab(
-            "agents-drawer-decisions",
-            "Decisions",
-            StudioIcon::Shield,
-            BottomDockTab::Decisions,
-            cx,
-        );
-        let wf_btn = drawer_tab(
-            "agents-drawer-workflows",
-            "Workflows",
-            StudioIcon::Workflow,
-            BottomDockTab::Workflows,
-            cx,
-        );
-
-        div()
-            .id("agents-bottom-drawer")
-            .flex_shrink_0()
-            .w_full()
-            .h(px(height_px))
-            .bg(t.surface)
-            .border_t_1()
-            .border_color(t.grid_minor)
-            .flex()
-            .flex_col()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .h(px(DRAWER_HEADER_H))
-                    .px(px(SPACE_2))
-                    .border_b_1()
-                    .border_color(t.grid_minor)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_1))
-                            .child(term_btn)
-                            .child(dec_btn)
-                            .child(wf_btn),
-                    )
-                    .child(
-                        StudioButton::icon_only(
-                            "agents-drawer-close",
-                            t,
-                            StudioIcon::Close,
-                            20.0,
-                            t.ink_muted,
-                            t.surface_hover,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge
-                                .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
-                        })),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().w_full().child(match active_tab {
-                BottomDockTab::Terminal => self.terminal_pane.clone().into_any_element(),
-                BottomDockTab::Decisions => self.decisions_pane.clone().into_any_element(),
-                BottomDockTab::Workflows => self.workflows_pane.clone().into_any_element(),
-            }))
     }
 
     fn on_cycle_view_mode(
@@ -647,7 +512,8 @@ impl AgentsWindow {
         let closed_overlay = if self.bridge.read(cx).lightbox_image.is_some() {
             self.bridge.update(cx, |b, cx| b.close_lightbox(cx));
             true
-        } else if self.titlebar.update(cx, |tb, cx| tb.close_view_menu(cx))
+        } else if self.bridge.update(cx, |b, cx| b.close_overview_popover(cx))
+            || self.titlebar.update(cx, |tb, cx| tb.close_view_menu(cx))
             || self
                 .sidebar
                 .update(cx, |sb, cx| sb.close_workspace_menu(cx))
@@ -892,6 +758,7 @@ impl Focusable for AgentsWindow {
 
 impl Render for AgentsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::Main);
         let win_active = window.is_window_active();
         if self.bridge.read(cx).window_focused != win_active {
             self.bridge
@@ -921,7 +788,6 @@ impl Render for AgentsWindow {
             inspector_expanded,
             inspector_resizing,
             target_inspector_open_w,
-            drawer_open,
             settings_open,
             quick_open_visible,
             command_palette_open,
@@ -938,7 +804,6 @@ impl Render for AgentsWindow {
                 b.inspector_expanded,
                 b.inspector_resizing,
                 b.effective_inspector_width(viewport_w),
-                b.agents_bottom_drawer_open,
                 b.settings_open,
                 b.quick_open_visible,
                 b.command_palette_open,
@@ -1123,7 +988,6 @@ impl Render for AgentsWindow {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_inspector))
             .on_action(cx.listener(Self::on_toggle_inspector_terminal))
-            .on_action(cx.listener(Self::on_toggle_bottom_drawer))
             .on_action(cx.listener(Self::on_cycle_view_mode))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_settings))
@@ -1217,10 +1081,7 @@ impl Render for AgentsWindow {
                                     .update(cx, |c, cx| c.attach_image_paths(dropped, cx));
                             }))
                             .child(self.transcript.clone())
-                            .child(self.composer.clone())
-                            .when(drawer_open, |col| {
-                                col.child(self.render_bottom_drawer(t, cx))
-                            }),
+                            .child(self.composer.clone()),
                     )
                     .when(show_inspector, |row| row.child(self.inspector_pane.clone())),
             )
@@ -1247,7 +1108,6 @@ fn register_global_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-o", OpenFolder, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-shift-i", ToggleInspector, Some("AgentsWorkspace")),
-        KeyBinding::new("ctrl-j", ToggleBottomDrawer, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-`", ToggleInspectorTerminal, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-p", OpenQuickOpen, Some("AgentsWorkspace")),
         KeyBinding::new("ctrl-o", CycleViewMode, Some("AgentsWorkspace")),
@@ -1764,7 +1624,7 @@ mod tests {
             .expect("read editor");
         assert!(!has_host_at_boot);
 
-        // Ctrl+J toggles bottom dock in EditorWindow and drawer in AgentsWindow.
+        // Ctrl+J toggles bottom dock in EditorWindow; Ctrl+` toggles right-sidebar Terminal in AgentsWindow.
         let _ = cx.update_window(editor_h.into(), |view, window, cx| {
             let ed = view.downcast::<EditorWindow>().expect("EditorWindow");
             let fh = ed.read(cx).focus_handle.clone();
@@ -1775,9 +1635,12 @@ mod tests {
         let _ = cx.update_window(agents_h.into(), |view, window, cx| {
             let ag = view.downcast::<AgentsWindow>().expect("AgentsWindow");
             let fh = ag.read(cx).focus_handle.clone();
-            fh.dispatch_action(&ToggleBottomDrawer, window, cx);
+            fh.dispatch_action(&ToggleInspectorTerminal, window, cx);
         });
-        assert!(cx.update(|cx| bridge.read(cx).agents_bottom_drawer_open));
+        assert!(cx.update(|cx| {
+            let b = bridge.read(cx);
+            b.inspector_open && b.inspector_tab == runtime_bridge::InspectorTab::Terminal
+        }));
 
         // Switch AgentsWindow left rail to Automations and back to Sessions.
         cx.update(|cx| {
@@ -3508,6 +3371,132 @@ mod tests {
         );
         assert_eq!(
             root.read_with(&vcx, |w, _| w.shell_active_animation_count()),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn floating_overview_popover_launches_docked_sidebar_and_agents_mounts_no_bottom_drawer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(800.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = theme::register_studio_fonts(cx);
+                register_global_keybindings(cx);
+                cx.set_reduce_motion(true);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        cx.new(|cx| AgentsWindow::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open agents overview window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut vcx).expect("agents root");
+        let (bridge, focus) =
+            root.read_with(&vcx, |w, _| (w.bridge.clone(), w.focus_handle.clone()));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("agents-bottom-drawer").is_none());
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert!(vcx.debug_bounds("overview-popover-body").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // 1. Click top-right Overview button -> opens floating Overview popover (zero layout shift).
+        let chat_w_before = f32::from(
+            vcx.debug_bounds("agents-chat-drop-surface")
+                .expect("chat surface")
+                .size
+                .width,
+        );
+        let overview_btn = vcx
+            .debug_bounds("titlebar-inspector-toggle")
+            .expect("Overview titlebar button");
+        vcx.simulate_click(overview_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.overview_popover_open));
+        assert!(!bridge.read_with(&vcx, |b, _| b.inspector_open));
+        assert!(vcx.debug_bounds("overview-popover-body").is_some());
+        let chat_w_with_popover = f32::from(
+            vcx.debug_bounds("agents-chat-drop-surface")
+                .expect("chat surface with popover")
+                .size
+                .width,
+        );
+        assert!(
+            (chat_w_with_popover - chat_w_before).abs() < 0.5,
+            "floating Overview popover must not shift chat width: before={chat_w_before}, after={chat_w_with_popover}"
+        );
+
+        // 2. Esc closes the floating Overview popover cleanly.
+        vcx.update(|window, cx| {
+            focus.dispatch_action(&CloseSettings, window, cx);
+        });
+        draw(&mut vcx);
+        assert!(!bridge.read_with(&vcx, |b, _| b.overview_popover_open));
+        assert!(vcx.debug_bounds("overview-popover-body").is_none());
+
+        // 3. Re-open popover and click Decisions launcher -> closes popover & docks right sidebar directly on Decisions.
+        let overview_btn2 = vcx
+            .debug_bounds("titlebar-inspector-toggle")
+            .expect("Overview titlebar button");
+        vcx.simulate_click(overview_btn2.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        let dec_row = vcx
+            .debug_bounds("overview-popover-launch-decisions")
+            .expect("Decisions launcher in floating popover");
+        vcx.simulate_click(dec_row.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| {
+            !b.overview_popover_open
+                && b.inspector_open
+                && !b.inspector_overview_mode
+                && b.inspector_tab == runtime_bridge::InspectorTab::Decisions
+        }));
+        assert!(vcx.debug_bounds("inspector-decisions-pane-host").is_some());
+        assert!(vcx.debug_bounds("inspector-back-overview-btn").is_some());
+        assert!(vcx.debug_bounds("agents-bottom-drawer").is_none());
+
+        // 4. Click `← Overview` -> switches docked sidebar to Overview Hub, then `Close` -> 0 idle at rest.
+        let back_btn = vcx
+            .debug_bounds("inspector-back-overview-btn")
+            .expect("back to overview btn");
+        vcx.simulate_click(back_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.inspector_overview_mode));
+        assert!(vcx.debug_bounds("inspector-overview-scroll").is_some());
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| b.close_inspector(cx));
+        });
+        draw(&mut vcx);
+        assert!(vcx.debug_bounds("agents-right-inspector").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
         );
     }

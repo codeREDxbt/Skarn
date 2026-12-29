@@ -53,6 +53,8 @@ pub struct QuestionCardView {
     custom_text: String,
     custom_input: Entity<StudioTextInput>,
     submitted: bool,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl Focusable for QuestionCardView {
@@ -137,9 +139,18 @@ impl QuestionCardView {
             })
         });
 
+        let (initial_key, initial_theme_variant) =
+            bridge.read_with(cx, |b, _| (b.question_card_observer_key(), b.theme_variant));
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.custom_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = b.read_with(cx, |br, _| (br.question_card_observer_key(), br.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.custom_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
             cx.notify();
         })
         .detach();
@@ -159,6 +170,8 @@ impl QuestionCardView {
             custom_text: String::new(),
             custom_input,
             submitted: false,
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 

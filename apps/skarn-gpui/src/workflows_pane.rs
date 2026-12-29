@@ -118,18 +118,31 @@ pub struct WorkflowsPaneView {
     cached_ws_root: Option<String>,
     cached_tree_rev: Option<u64>,
     cached_specs: Vec<WorkflowSpecDto>,
+    last_observer_key: u64,
 }
 
 impl WorkflowsPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, compact: bool, cx: &mut Context<Self>) -> Self {
-        let (ws_root, tree_rev) = bridge.read_with(cx, |b, _| {
-            (b.bootstrap.workspace.root.clone(), b.file_tree_revision)
+        let (ws_root, tree_rev, initial_key) = bridge.read_with(cx, |b, _| {
+            (
+                b.bootstrap.workspace.root.clone(),
+                b.file_tree_revision,
+                b.workflows_observer_key(),
+            )
         });
         let cached_specs = discover_workspace_workflows(ws_root.as_deref());
         cx.observe(&bridge, |this, b, cx| {
-            let (ws_root, tree_rev) = b.read_with(cx, |br, _| {
-                (br.bootstrap.workspace.root.clone(), br.file_tree_revision)
+            let (key, ws_root, tree_rev) = b.read_with(cx, |br, _| {
+                (
+                    br.workflows_observer_key(),
+                    br.bootstrap.workspace.root.clone(),
+                    br.file_tree_revision,
+                )
             });
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
             if ws_root != this.cached_ws_root || Some(tree_rev) != this.cached_tree_rev {
                 this.cached_specs = discover_workspace_workflows(ws_root.as_deref());
                 this.cached_ws_root = ws_root;
@@ -146,6 +159,7 @@ impl WorkflowsPaneView {
             cached_ws_root: ws_root,
             cached_tree_rev: Some(tree_rev),
             cached_specs,
+            last_observer_key: initial_key,
         }
     }
 

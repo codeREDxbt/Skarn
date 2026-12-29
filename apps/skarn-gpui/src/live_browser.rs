@@ -314,6 +314,8 @@ pub struct LiveBrowserView {
     #[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
     last_host_rect: Option<(f32, f32, f32, f32)>,
     focus_handle: gpui::FocusHandle,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl LiveBrowserView {
@@ -332,12 +334,27 @@ impl LiveBrowserView {
                 })
         });
 
+        let (initial_key, initial_theme_variant) =
+            bridge.read_with(cx, |b, _| (b.live_browser_observer_key(), b.theme_variant));
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.url_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t, open) = b.read_with(cx, |br, _| {
+                (
+                    br.live_browser_observer_key(),
+                    br.theme(),
+                    br.live_browser_open,
+                )
+            });
             // Strict lazy teardown: drop the child WebView2 controller immediately when closed.
-            if !b.read(cx).live_browser_open && this.host.is_some() {
+            if !open && this.host.is_some() {
                 this.teardown_host();
+            }
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.url_input.update(cx, |inp, cx| inp.set_theme(t, cx));
             }
             cx.notify();
         })
@@ -358,6 +375,8 @@ impl LiveBrowserView {
             last_slot_bounds: None,
             last_host_rect: None,
             focus_handle: cx.focus_handle(),
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 

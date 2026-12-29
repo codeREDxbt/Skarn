@@ -413,12 +413,13 @@ fn collect_palette_items_without_files(
         title: "Open Decisions Ledger".into(),
         subtitle: Some("Scoped grants & decision traces".into()),
         shortcut: None,
-        active: bridge.bottom_dock_tab == BottomDockTab::Decisions
-            && if in_editor {
-                bridge.bottom_dock_open
-            } else {
-                bridge.agents_bottom_drawer_open
-            },
+        active: if in_editor {
+            bridge.bottom_dock_open && bridge.bottom_dock_tab == BottomDockTab::Decisions
+        } else {
+            bridge.inspector_open
+                && !bridge.inspector_overview_mode
+                && bridge.inspector_tab == crate::runtime_bridge::InspectorTab::Decisions
+        },
         action: PaletteAction::OpenDecisions,
         priority: 82,
     });
@@ -427,12 +428,13 @@ fn collect_palette_items_without_files(
         title: "Open Workflows Panel".into(),
         subtitle: Some("Multi-step workflow runs & approvals".into()),
         shortcut: None,
-        active: bridge.bottom_dock_tab == BottomDockTab::Workflows
-            && if in_editor {
-                bridge.bottom_dock_open
-            } else {
-                bridge.agents_bottom_drawer_open
-            },
+        active: if in_editor {
+            bridge.bottom_dock_open && bridge.bottom_dock_tab == BottomDockTab::Workflows
+        } else {
+            bridge.inspector_open
+                && !bridge.inspector_overview_mode
+                && bridge.inspector_tab == crate::runtime_bridge::InspectorTab::Workflows
+        },
         action: PaletteAction::OpenWorkflows,
         priority: 81,
     });
@@ -516,6 +518,8 @@ pub struct CommandPaletteModal {
     cached_file_items: std::cell::RefCell<Vec<PaletteItem>>,
     focus_handle: FocusHandle,
     on_dismiss: Option<PaletteDismissCallback>,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl CommandPaletteModal {
@@ -563,9 +567,19 @@ impl CommandPaletteModal {
             })
         });
 
+        let (initial_key, initial_theme_variant) = bridge.read_with(cx, |b, _| {
+            (b.command_palette_observer_key(), b.theme_variant)
+        });
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = b.read_with(cx, |br, _| (br.command_palette_observer_key(), br.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
             cx.notify();
         })
         .detach();
@@ -581,6 +595,8 @@ impl CommandPaletteModal {
             cached_file_items: std::cell::RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
             on_dismiss,
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 
@@ -691,18 +707,14 @@ impl CommandPaletteModal {
                     if in_editor {
                         b.open_bottom_dock_tab(BottomDockTab::Decisions, cx);
                     } else {
-                        b.bottom_dock_tab = BottomDockTab::Decisions;
-                        b.agents_bottom_drawer_open = true;
-                        cx.notify();
+                        b.open_agents_decisions(cx);
                     }
                 }
                 PaletteAction::OpenWorkflows => {
                     if in_editor {
                         b.open_bottom_dock_tab(BottomDockTab::Workflows, cx);
                     } else {
-                        b.bottom_dock_tab = BottomDockTab::Workflows;
-                        b.agents_bottom_drawer_open = true;
-                        cx.notify();
+                        b.open_agents_workflows(cx);
                     }
                 }
                 PaletteAction::ToggleLiveBrowser => b.toggle_live_browser(cx),
@@ -715,9 +727,7 @@ impl CommandPaletteModal {
                     if in_editor {
                         b.open_bottom_dock_tab(BottomDockTab::Workflows, cx);
                     } else {
-                        b.bottom_dock_tab = BottomDockTab::Workflows;
-                        b.agents_bottom_drawer_open = true;
-                        cx.notify();
+                        b.open_agents_workflows(cx);
                     }
                 }
             }

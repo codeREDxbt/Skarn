@@ -256,17 +256,35 @@ pub struct TerminalPaneView {
     focus_handle: FocusHandle,
     last_viewport_px: (f32, f32),
     context_menu: Option<Entity<StudioContextMenu>>,
+    hide_new_button: bool,
+    last_observer_key: u64,
 }
 
 impl TerminalPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        let initial_key = bridge.read(cx).terminal_observer_key();
+        cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).terminal_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             focus_handle: cx.focus_handle(),
             last_viewport_px: (0.0, 0.0),
             context_menu: None,
+            hide_new_button: false,
+            last_observer_key: initial_key,
         }
+    }
+
+    pub fn with_hide_new_button(mut self, hide: bool) -> Self {
+        self.hide_new_button = hide;
+        self
     }
 
     fn clear_active_terminal(&mut self, cx: &mut Context<Self>) {
@@ -651,27 +669,31 @@ impl TerminalPaneView {
                             )),
                         )
                     })
-                    .child(
-                        StudioButton::new(
-                            "terminal-new-btn",
-                            "New",
-                            t,
-                            ButtonVariant::Ghost,
-                            Some(StudioIcon::Plus),
-                            false,
+                    .when(!self.hide_new_button, |acts| {
+                        acts.child(
+                            StudioButton::new(
+                                "terminal-new-btn",
+                                "New",
+                                t,
+                                ButtonVariant::Ghost,
+                                Some(StudioIcon::Plus),
+                                false,
+                            )
+                            .h(px(22.0))
+                            .px(px(SPACE_2))
+                            .text_size(px(TYPE_META))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let (cols, rows) = this.bridge.read_with(cx, |b, _| {
+                                        (b.last_terminal_cols, b.last_terminal_rows)
+                                    });
+                                    this.bridge
+                                        .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
+                                    this.focus(window, cx);
+                                },
+                            )),
                         )
-                        .h(px(22.0))
-                        .px(px(SPACE_2))
-                        .text_size(px(TYPE_META))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let (cols, rows) = this
-                                .bridge
-                                .read_with(cx, |b, _| (b.last_terminal_cols, b.last_terminal_rows));
-                            this.bridge
-                                .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
-                            this.focus(window, cx);
-                        })),
-                    ),
+                    }),
             )
     }
 

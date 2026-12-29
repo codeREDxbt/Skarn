@@ -59,28 +59,108 @@ pub fn canonical_cwd_string(cwd: &Path) -> String {
     skarn_fs::display_path(&resolved)
 }
 
-/// User-local fallback paths for the unmodified Antigravity CLI (`agy`).
-/// Checks only executable locations — never reads `~/.gemini` or credentials.
-pub fn agy_fallback_paths() -> Vec<PathBuf> {
+/// Build user-local fallback paths for `agy` from explicit env roots (pure helper for tests).
+pub fn agy_fallback_paths_for(
+    local_app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(
-                PathBuf::from(local_app_data)
-                    .join("agy")
-                    .join("bin")
-                    .join("agy.exe"),
-            );
+        if let Some(dir) = local_app_data {
+            paths.push(dir.join("agy").join("bin").join("agy.exe"));
         }
+        if let Some(dir) = user_profile {
+            paths.push(dir.join(".local").join("bin").join("agy.exe"));
+        }
+        let _ = home;
     }
     #[cfg(unix)]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            paths.push(PathBuf::from(home).join(".local").join("bin").join("agy"));
+        let _ = (local_app_data, user_profile);
+        if let Some(dir) = home {
+            paths.push(dir.join(".local").join("bin").join("agy"));
         }
     }
     paths
+}
+
+/// User-local fallback paths for the unmodified Antigravity CLI (`agy`).
+/// Checks only executable locations — never reads `~/.gemini` or credentials.
+pub fn agy_fallback_paths() -> Vec<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    agy_fallback_paths_for(
+        local_app_data.as_deref(),
+        user_profile.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Build user-local fallback paths for standard external CLIs (`claude`, `codex`, `gemini`)
+/// when GUI processes inherit a trimmed `PATH` (pure helper for tests).
+/// Checks only executable/shim locations — never reads credential directories.
+pub fn user_local_cli_fallback_paths_for(
+    bin_name: &str,
+    app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(dir) = user_profile {
+            paths.push(
+                dir.join(".local")
+                    .join("bin")
+                    .join(format!("{bin_name}.exe")),
+            );
+        }
+        if let Some(dir) = app_data {
+            // Prefer native `.exe` before `.cmd` shim in `%APPDATA%\npm`.
+            paths.push(dir.join("npm").join(format!("{bin_name}.exe")));
+            paths.push(dir.join("npm").join(format!("{bin_name}.cmd")));
+        }
+        let _ = home;
+    }
+    #[cfg(unix)]
+    {
+        let _ = (app_data, user_profile);
+        if let Some(dir) = home {
+            paths.push(dir.join(".local").join("bin").join(bin_name));
+            paths.push(dir.join(".npm-global").join("bin").join(bin_name));
+        }
+    }
+    paths
+}
+
+/// User-local fallback paths for external CLI binaries (`claude`, `codex`, `gemini`).
+pub fn user_local_cli_fallback_paths(bin_name: &str) -> Vec<PathBuf> {
+    let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+    let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    user_local_cli_fallback_paths_for(
+        bin_name,
+        app_data.as_deref(),
+        user_profile.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Resolve a user-configured per-plane executable path override strictly.
+/// Rejects empty or relative paths (no CWD-hijacking) and requires a runnable file.
+pub fn resolve_override_executable(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    is_runnable_file(&path).then_some(path)
 }
 
 /// Discover an executable on `PATH` followed by `extra_fallbacks`, without
@@ -1105,5 +1185,70 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = canonical_cwd_string(tmp.path());
         assert!(!cwd.starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn fallback_probing_and_strict_override_resolution_cover_user_local_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_app = tmp.path().join("localappdata");
+        let app_data = tmp.path().join("appdata");
+        let profile = tmp.path().join("profile");
+        let home = tmp.path().join("home");
+
+        let agy_paths = agy_fallback_paths_for(Some(&local_app), Some(&profile), Some(&home));
+        #[cfg(windows)]
+        {
+            assert!(agy_paths.contains(&local_app.join("agy").join("bin").join("agy.exe")));
+            let claude_paths = user_local_cli_fallback_paths_for(
+                "claude",
+                Some(&app_data),
+                Some(&profile),
+                Some(&home),
+            );
+            assert!(claude_paths.contains(&profile.join(".local").join("bin").join("claude.exe")));
+            let npm_exe = app_data.join("npm").join("claude.exe");
+            let npm_cmd = app_data.join("npm").join("claude.cmd");
+            let exe_idx = claude_paths.iter().position(|p| p == &npm_exe).unwrap();
+            let cmd_idx = claude_paths.iter().position(|p| p == &npm_cmd).unwrap();
+            assert!(exe_idx < cmd_idx, "native .exe must precede .cmd shim");
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(agy_paths, vec![home.join(".local").join("bin").join("agy")]);
+            let codex_paths = user_local_cli_fallback_paths_for(
+                "codex",
+                Some(&app_data),
+                Some(&profile),
+                Some(&home),
+            );
+            assert!(codex_paths.contains(&home.join(".local").join("bin").join("codex")));
+            assert!(codex_paths.contains(&home.join(".npm-global").join("bin").join("codex")));
+        }
+
+        // Strict override rejects relative paths and missing files; accepts runnable file.
+        assert!(resolve_override_executable("").is_none());
+        assert!(resolve_override_executable("relative/agy").is_none());
+        assert!(
+            resolve_override_executable(&tmp.path().join("missing-agy").to_string_lossy())
+                .is_none()
+        );
+
+        let fake_bin = tmp.path().join(if cfg!(windows) {
+            "custom-agy.exe"
+        } else {
+            "custom-agy"
+        });
+        std::fs::write(&fake_bin, "stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+        assert_eq!(
+            resolve_override_executable(&fake_bin.to_string_lossy()),
+            Some(fake_bin)
+        );
     }
 }

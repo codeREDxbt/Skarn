@@ -425,11 +425,18 @@ pub struct CodeEditorView {
     is_selecting: bool,
     context_menu: Option<Entity<StudioContextMenu>>,
     layout_cache: PaintLayoutCache,
+    last_observer_key: u64,
 }
 
 impl CodeEditorView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
+        let initial_key = bridge.read(cx).code_editor_observer_key();
         cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).code_editor_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
             this.sync_from_bridge(b.read(cx));
             cx.notify();
         })
@@ -443,6 +450,7 @@ impl CodeEditorView {
             is_selecting: false,
             context_menu: None,
             layout_cache: PaintLayoutCache::default(),
+            last_observer_key: initial_key,
         };
         let bridge_ref = view.bridge.clone();
         view.sync_from_bridge(bridge_ref.read(cx));

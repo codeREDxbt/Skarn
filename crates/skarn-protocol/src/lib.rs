@@ -199,6 +199,10 @@ pub struct PlaneDescriptor {
     pub capabilities: PlaneCapabilities,
     #[serde(default)]
     pub available: bool,
+    /// Resolved executable path when discovered on `PATH`, standard user-local
+    /// install directories, or a configured binary path override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
 }
 
 impl PlaneDescriptor {
@@ -209,6 +213,7 @@ impl PlaneDescriptor {
             display_name: "Native Skarn".to_owned(),
             capabilities: PlaneCapabilities::native_skarn(),
             available: true,
+            resolved_path: None,
         }
     }
 }
@@ -868,6 +873,50 @@ pub fn clamp_region_size(region: RegionId, size_px: f32) -> Result<f32, Protocol
     };
     Ok(size_px.clamp(min, max))
 }
+/// Optional per-plane CLI executable path overrides shared between Settings UI and runtime.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneBinaryOverridesDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_cli: Option<String>,
+}
+
+impl PlaneBinaryOverridesDto {
+    pub fn is_empty(&self) -> bool {
+        self.antigravity.is_none()
+            && self.claude_agent.is_none()
+            && self.codex.is_none()
+            && self.gemini_cli.is_none()
+    }
+
+    pub fn get_for_plane(&self, plane_id: &PlaneId) -> Option<&str> {
+        match plane_id.as_str() {
+            ANTIGRAVITY_ACP_PLANE_ID => self.antigravity.as_deref(),
+            CLAUDE_AGENT_PLANE_ID => self.claude_agent.as_deref(),
+            CODEX_APP_SERVER_PLANE_ID => self.codex.as_deref(),
+            GEMINI_CLI_ACP_PLANE_ID => self.gemini_cli.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn with_plane_override(mut self, plane_id: &PlaneId, value: Option<String>) -> Self {
+        let cleaned = value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        match plane_id.as_str() {
+            ANTIGRAVITY_ACP_PLANE_ID => self.antigravity = cleaned,
+            CLAUDE_AGENT_PLANE_ID => self.claude_agent = cleaned,
+            CODEX_APP_SERVER_PLANE_ID => self.codex = cleaned,
+            GEMINI_CLI_ACP_PLANE_ID => self.gemini_cli = cleaned,
+            _ => {}
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SettingsPatchDto {
     #[serde(default)]
@@ -918,6 +967,9 @@ pub struct SettingsPatchDto {
     /// Stage 4: decision provider configuration patch.
     #[serde(default)]
     pub decision_providers: Option<DecisionProviderConfigPatchDto>,
+    /// Optional per-plane CLI binary path overrides (`Some` replaces all 4 slots).
+    #[serde(default)]
+    pub plane_binaries: Option<PlaneBinaryOverridesDto>,
 }
 
 /// Default history page size for `GitLog` when the caller omits `limit`.
@@ -1349,6 +1401,7 @@ pub enum FrontendCommand {
         plane_id: PlaneId,
     },
     CheckPlaneUpdates,
+    RedetectPlanes,
     UpdatePlaneCli {
         plane_id: PlaneId,
     },
@@ -2193,6 +2246,9 @@ pub struct SettingsViewDto {
     /// Card M1: per-provider harness model allowlists and custom model IDs.
     #[serde(default)]
     pub provider_models: BTreeMap<String, ProviderHarnessConfigDto>,
+    /// Optional per-plane CLI binary path overrides.
+    #[serde(default)]
+    pub plane_binaries: PlaneBinaryOverridesDto,
 }
 /// Phase Z2 serde defaults (§5.1 / §4.2): every field is defaulted so a
 /// partial or pre-Z2 `LayoutDto` JSON deserializes — the values are §1.1's
@@ -4264,6 +4320,7 @@ mod tests {
                 custom_decision_key_configured: false,
                 decision_providers: None,
                 provider_models: BTreeMap::new(),
+                plane_binaries: PlaneBinaryOverridesDto::default(),
             },
             // §1.1: the Z1 stub values (280/220, agent dock open) were
             // diagnostic placeholders — Z2's fixture carries the table's

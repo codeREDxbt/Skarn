@@ -58,6 +58,42 @@ pub struct PlaneResolution {
     pub fallback_reason: Option<String>,
 }
 
+/// OS-accurate install and native sign-in commands for an external coding plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaneSetupCommands {
+    pub install_cmd: &'static str,
+    pub login_cmd: &'static str,
+}
+
+/// Single source of truth for OS-appropriate CLI install & native sign-in commands.
+pub fn plane_setup_commands(kind: skarn_protocol::PlaneKind) -> Option<PlaneSetupCommands> {
+    match kind {
+        skarn_protocol::PlaneKind::AntigravityAcp => Some(PlaneSetupCommands {
+            #[cfg(windows)]
+            install_cmd: "irm https://antigravity.google/cli/install.ps1 | iex",
+            #[cfg(not(windows))]
+            install_cmd: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            login_cmd: "agy acp --login",
+        }),
+        skarn_protocol::PlaneKind::ClaudeAgentCli => Some(PlaneSetupCommands {
+            #[cfg(windows)]
+            install_cmd: "irm https://claude.ai/install.ps1 | iex",
+            #[cfg(not(windows))]
+            install_cmd: "curl -fsSL https://claude.ai/install.sh | bash",
+            login_cmd: "claude auth login",
+        }),
+        skarn_protocol::PlaneKind::CodexAppServer => Some(PlaneSetupCommands {
+            install_cmd: "npm install -g @openai/codex",
+            login_cmd: "codex login",
+        }),
+        skarn_protocol::PlaneKind::GeminiCliAcp => Some(PlaneSetupCommands {
+            install_cmd: "npm install -g @google/gemini-cli",
+            login_cmd: "gemini",
+        }),
+        _ => None,
+    }
+}
+
 /// Plug-in contract implemented by Skarn's native agent runtime and future
 /// external CLI / ACP execution planes.
 ///
@@ -95,6 +131,14 @@ pub trait ExecutionPlane: Send + Sync {
     /// Notify this plane that a Skarn session was deleted or switched away so
     /// persistent subprocesses can close cleanly.
     fn close_session(&self, _session_id: &SessionId) {}
+
+    /// Apply an optional user-configured executable path override (`None` = auto-detect).
+    fn set_executable_override(&self, _path: Option<String>) {}
+
+    /// Return the currently configured executable path override, if any.
+    fn configured_override(&self) -> Option<String> {
+        None
+    }
 
     /// Close all persistent subprocesses owned by this plane and wait for exit
     /// so executable file locks are released on Windows before CLI self-updates.
@@ -457,6 +501,22 @@ impl PlaneRegistry {
         }
     }
 
+    /// Apply persisted per-plane binary path overrides across all built-in external planes.
+    pub fn apply_binary_overrides(&self, overrides: &skarn_settings::PlaneBinaryOverrides) {
+        let mappings = [
+            (PlaneId::antigravity_acp(), overrides.antigravity.clone()),
+            (PlaneId::claude_agent_cli(), overrides.claude_agent.clone()),
+            (PlaneId::codex_app_server(), overrides.codex.clone()),
+            (PlaneId::gemini_cli_acp(), overrides.gemini_cli.clone()),
+        ];
+        for (plane_id, raw) in mappings {
+            let cleaned = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            if let Some(plane) = self.get(&plane_id) {
+                plane.set_executable_override(cleaned);
+            }
+        }
+    }
+
     /// Configure Skarn's local app-data directory across all registered planes.
     pub fn configure_usage_cache_dir(&self, app_data_dir: &std::path::Path) {
         let planes: Vec<Arc<dyn ExecutionPlane>> = self
@@ -551,6 +611,7 @@ mod tests {
                 display_name: "Unavailable External Plane".into(),
                 capabilities: PlaneCapabilities::default(),
                 available: false,
+                resolved_path: None,
             }
         }
 
@@ -622,6 +683,7 @@ mod tests {
                     worktrees: false,
                 },
                 available: true,
+                resolved_path: None,
             }
         }
 
@@ -1215,5 +1277,55 @@ mod tests {
             .expect_err("non-git folder must reject worktree isolation");
         assert_eq!(err.code, "not_a_git_repo");
         assert!(!app_data_dir.join("worktrees").exists());
+    }
+
+    #[test]
+    fn binary_override_updates_plane_descriptor_and_invalid_override_fails_honestly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_agy = tmp.path().join(if cfg!(windows) {
+            "agy-custom.exe"
+        } else {
+            "agy-custom"
+        });
+        std::fs::write(&fake_agy, "stub").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_agy, perms).unwrap();
+        }
+
+        let registry = PlaneRegistry::with_builtin_planes();
+        let overrides = skarn_settings::PlaneBinaryOverrides {
+            antigravity: Some(fake_agy.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        registry.apply_binary_overrides(&overrides);
+        let agy = registry
+            .get(&PlaneId::antigravity_acp())
+            .expect("agy registered");
+        let desc = agy.descriptor();
+        assert!(desc.available);
+        assert!(desc.resolved_path.is_some());
+
+        // Missing absolute override must report unavailable (never silently fall back).
+        let bad = skarn_settings::PlaneBinaryOverrides {
+            antigravity: Some(
+                tmp.path()
+                    .join("does-not-exist")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        registry.apply_binary_overrides(&bad);
+        let bad_desc = agy.descriptor();
+        assert!(!bad_desc.available);
+        assert!(bad_desc.resolved_path.is_none());
+
+        let setup = plane_setup_commands(PlaneKind::AntigravityAcp).expect("setup cmds");
+        assert_eq!(setup.login_cmd, "agy acp --login");
+        assert!(setup.install_cmd.contains("antigravity.google/cli/install"));
     }
 }

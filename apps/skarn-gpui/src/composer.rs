@@ -53,8 +53,8 @@ use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     brand_for_model, brand_for_plane, brand_for_provider, icon, render_brand_icon, spinner_icon,
     studio_tooltip, BrandId, CalloutTone, ContextMenuEntry, ContextMenuItem, StudioCallout,
-    StudioContextMenu, StudioIcon, StudioPopover, StudioTextInput, BRAND_MD, BRAND_SM, ICON_MD,
-    ICON_SM, ICON_XS,
+    StudioContextMenu, StudioIcon, StudioKeycap, StudioPopover, StudioTextInput, BRAND_MD,
+    BRAND_SM, ICON_MD, ICON_SM, ICON_XS,
 };
 
 const COMPOSER_MIN_INPUT_HEIGHT_PX: f32 = 44.0;
@@ -1025,12 +1025,33 @@ fn plane_display_label(desc: &PlaneDescriptor) -> &str {
 
 fn plane_cli_hint(kind: PlaneKind) -> &'static str {
     match kind {
-        PlaneKind::AntigravityAcp => "Not found on PATH · agy acp --login",
-        PlaneKind::ClaudeAgentCli => "Not found on PATH · claude auth login",
-        PlaneKind::CodexAppServer => "Not found on PATH · codex login",
-        PlaneKind::GeminiCliAcp => "Not found on PATH · gemini",
+        PlaneKind::AntigravityAcp
+        | PlaneKind::ClaudeAgentCli
+        | PlaneKind::CodexAppServer
+        | PlaneKind::GeminiCliAcp => "Not installed",
         PlaneKind::NativeSkarn => "Built-in",
-        _ => "Not found on PATH · install CLI & sign in",
+        _ => "Not installed",
+    }
+}
+
+fn plane_setup_detail(kind: PlaneKind, auth_required: bool) -> String {
+    if auth_required {
+        return match skarn_runtime::plane_setup_commands(kind) {
+            Some(cmds) => format!("Installed · Sign-in required (`{}`)", cmds.login_cmd),
+            None => "Installed · Sign-in required".to_owned(),
+        };
+    }
+    match kind {
+        PlaneKind::AntigravityAcp => {
+            "Not installed · install Antigravity CLI, then sign in.".to_owned()
+        }
+        PlaneKind::ClaudeAgentCli => {
+            "Not installed · install Claude Agent CLI, then sign in.".to_owned()
+        }
+        PlaneKind::CodexAppServer => "Not installed · install Codex CLI, then sign in.".to_owned(),
+        PlaneKind::GeminiCliAcp => "Not installed · install Gemini CLI, then sign in.".to_owned(),
+        PlaneKind::NativeSkarn => "Built-in".to_owned(),
+        _ => "Not installed · install CLI and sign in.".to_owned(),
     }
 }
 
@@ -1188,6 +1209,17 @@ fn format_usage_window_row(window: &UsageWindowDto) -> String {
 
 /// Honest single-line fallback text when a plane does not have structured usage windows.
 fn usage_fallback_message(snapshot: &PlaneUsageSnapshotDto) -> String {
+    if snapshot.status == PlaneUsageStatus::Unsupported {
+        if let Some(note) = snapshot
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "API key / external quota")
+        {
+            return note.to_owned();
+        }
+        return "Managed by provider API key".to_owned();
+    }
     if let Some(note) = snapshot
         .note
         .as_deref()
@@ -1197,7 +1229,7 @@ fn usage_fallback_message(snapshot: &PlaneUsageSnapshotDto) -> String {
         return note.to_owned();
     }
     match snapshot.status {
-        PlaneUsageStatus::Unsupported => "API key / external quota".to_owned(),
+        PlaneUsageStatus::Unsupported => "Managed by provider API key".to_owned(),
         PlaneUsageStatus::AuthRequired => "Sign in natively to view quota".to_owned(),
         PlaneUsageStatus::Error => "Unable to load usage".to_owned(),
         PlaneUsageStatus::Unavailable | PlaneUsageStatus::Available => {
@@ -1514,6 +1546,8 @@ pub struct ComposerHudBounds {
     pub diff_pill: Option<Bounds<Pixels>>,
     pub tasks_pill: Option<Bounds<Pixels>>,
     pub workspace_popover: Option<Bounds<Pixels>>,
+    pub skarn_native_row: Option<Bounds<Pixels>>,
+    pub skarn_native_label: Option<Bounds<Pixels>>,
     pub tasks_popover: Option<Bounds<Pixels>>,
     pub tasks_popover_header: Option<Bounds<Pixels>>,
     pub tasks_popover_first_row: Option<Bounds<Pixels>>,
@@ -1597,6 +1631,7 @@ pub struct ComposerView {
     is_drag_over: bool,
     pending_trust_prompt_mode: Option<AgentModeDto>,
     last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
     #[cfg(test)]
     pub last_footer_bounds: std::rc::Rc<std::cell::RefCell<ComposerFooterBounds>>,
     #[cfg(test)]
@@ -1646,27 +1681,37 @@ impl ComposerView {
                 });
             })
         });
+        let initial_theme_variant = bridge.read(cx).theme_variant;
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.model_search_input
-                .update(cx, |inp, cx| inp.set_theme(t, cx));
-            let injected = b.update(cx, |br, _| br.take_composer_context());
-            if let Some(ctx_block) = injected {
-                let current = this.content.to_string();
-                let next = if current.trim().is_empty() {
-                    format!("{ctx_block}\n")
-                } else {
-                    format!("{current}\n\n{ctx_block}\n")
-                };
-                let len = next.len();
-                this.content = next.into();
-                this.selected_range = len..len;
-                this.selection_reversed = false;
-                this.last_observer_key = b.read(cx).composer_observer_key();
-                cx.notify();
-                return;
+            let (key, t, has_ctx) = b.read_with(cx, |br, _| {
+                (
+                    br.composer_observer_key(),
+                    br.theme(),
+                    br.has_pending_composer_context(),
+                )
+            });
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.model_search_input
+                    .update(cx, |inp, cx| inp.set_theme(t, cx));
             }
-            let key = b.read(cx).composer_observer_key();
+            if has_ctx {
+                if let Some(ctx_block) = b.update(cx, |br, _| br.take_composer_context()) {
+                    let current = this.content.to_string();
+                    let next = if current.trim().is_empty() {
+                        format!("{ctx_block}\n")
+                    } else {
+                        format!("{current}\n\n{ctx_block}\n")
+                    };
+                    let len = next.len();
+                    this.content = next.into();
+                    this.selected_range = len..len;
+                    this.selection_reversed = false;
+                    this.last_observer_key = b.read(cx).composer_observer_key();
+                    cx.notify();
+                    return;
+                }
+            }
             if key == this.last_observer_key {
                 return;
             }
@@ -1729,6 +1774,7 @@ impl ComposerView {
             is_drag_over: false,
             pending_trust_prompt_mode: None,
             last_observer_key: initial_observer_key,
+            last_theme_variant: initial_theme_variant,
             #[cfg(test)]
             last_footer_bounds: std::rc::Rc::new(std::cell::RefCell::new(
                 ComposerFooterBounds::default(),
@@ -3707,11 +3753,15 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let reduce_motion = cx.reduce_motion();
+        let ws_open = self.active_popover == Some(ActivePopover::Workspace);
+        let tasks_open = self.active_popover == Some(ActivePopover::Tasks);
         let (
             active_session_id,
             active_project,
             diff_stats,
             todos,
+            has_todos,
+            todo_summary,
             is_streaming,
             launch_info,
             inspector_open,
@@ -3724,29 +3774,66 @@ impl ComposerView {
             plane_updates_checking,
             plane_updates_available,
             streaming_planes,
+            auth_required_planes,
             is_worktree,
             worktree_branch,
             effective_root,
         ) = self.bridge.read_with(cx, |b, _| {
-            let todos = b
+            let session_todos = b
                 .active_session()
-                .map(|s| s.todos.clone())
-                .unwrap_or_default();
+                .map(|s| s.todos.as_slice())
+                .unwrap_or(&[]);
+            let has_todos = !session_todos.is_empty();
+            let todo_summary = summarize_todos(session_todos);
+            let todos = if tasks_open {
+                session_todos.to_vec()
+            } else {
+                Vec::new()
+            };
             let active_plane = b.active_session_plane();
             let active_plane_usage = b.plane_usage(&active_plane.id);
             let active_usage_refreshing = b.is_plane_usage_refreshing(&active_plane.id);
-            let available_planes = b.available_planes();
-            let streaming_planes: std::collections::BTreeSet<skarn_protocol::PlaneId> =
-                available_planes
+            let (
+                available_planes,
+                plane_updates,
+                streaming_planes,
+                auth_required_planes,
+                effective_root,
+            ) = if ws_open {
+                let planes = b.available_planes();
+                let streaming: std::collections::BTreeSet<skarn_protocol::PlaneId> = planes
                     .iter()
                     .filter(|p| b.is_plane_streaming(&p.id))
                     .map(|p| p.id.clone())
                     .collect();
+                let auth_req: std::collections::BTreeSet<skarn_protocol::PlaneId> = planes
+                    .iter()
+                    .filter(|p| b.is_plane_auth_required(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
+                (
+                    planes,
+                    b.plane_updates.clone(),
+                    streaming,
+                    auth_req,
+                    b.active_effective_workspace_root().map(str::to_owned),
+                )
+            } else {
+                (
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeSet::new(),
+                    std::collections::BTreeSet::new(),
+                    None,
+                )
+            };
             (
                 b.active_session_id.clone(),
                 b.active_project(),
                 b.git_diff_stats,
                 todos,
+                has_todos,
+                todo_summary,
                 b.is_active_turn_running(),
                 b.active_session_launch_state(),
                 b.inspector_open,
@@ -3755,25 +3842,23 @@ impl ComposerView {
                 active_plane,
                 active_plane_usage,
                 active_usage_refreshing,
-                b.plane_updates.clone(),
+                plane_updates,
                 b.is_plane_updates_checking(),
                 b.plane_updates_available_count(),
                 streaming_planes,
+                auth_required_planes,
                 b.active_session_is_worktree(),
                 b.active_session_worktree_branch().map(str::to_owned),
-                b.active_effective_workspace_root().map(str::to_owned),
+                effective_root,
             )
         });
+        let is_dark = !t.variant.is_light();
 
         let is_scratch = active_project.is_none();
         let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
-        let ws_open = self.active_popover == Some(ActivePopover::Workspace);
-        let tasks_open = self.active_popover == Some(ActivePopover::Tasks);
         let tasks_inspector_open = inspector_open && inspector_tab == InspectorTab::Tasks;
-        let has_todos = !todos.is_empty();
         let is_launching = launch_info.is_some();
         let show_task_peak = should_show_task_peak_pill(has_todos, is_streaming || is_launching);
-        let todo_summary = summarize_todos(&todos);
         let animate_task_peak = should_animate_task_peak(
             has_todos,
             todo_summary.has_in_progress,
@@ -3803,6 +3888,8 @@ impl ComposerView {
         {
             let mut hb = self.last_hud_bounds.borrow_mut();
             hb.workspace_popover = None;
+            hb.skarn_native_row = None;
+            hb.skarn_native_label = None;
             hb.tasks_popover = None;
             hb.tasks_popover_header = None;
             hb.tasks_popover_first_row = None;
@@ -4205,8 +4292,9 @@ impl ComposerView {
                 let body = div()
                     .id("composer-workspace-popover")
                     .relative()
-                    .w(px(320.0))
+                    .w(px(336.0))
                     .max_w_full()
+                    .min_w_0()
                     .p(px(SPACE_1))
                     .rounded(px(RADIUS_MD))
                     .bg(t.surface_floating)
@@ -4235,10 +4323,11 @@ impl ComposerView {
                     .when(cfg!(test), |el| {
                         #[cfg(test)]
                         {
+                            let pop_sink = hud_ws_pop_sink.clone();
                             el.child(
                                 gpui::canvas(
                                     move |b, _, _| {
-                                        hud_ws_pop_sink.borrow_mut().workspace_popover = Some(b);
+                                        pop_sink.borrow_mut().workspace_popover = Some(b);
                                     },
                                     |_, _, _, _| {},
                                 )
@@ -4324,28 +4413,35 @@ impl ComposerView {
                             .enumerate()
                             .map(|(idx, plane)| {
                                 let is_active = plane.id == active_plane.id;
+                                let is_auth_req =
+                                    plane.available && auth_required_planes.contains(&plane.id);
                                 let block_reason =
                                     plane_switch_block_reason(&plane, is_active, is_streaming);
                                 let is_disabled = !is_active && block_reason.is_some();
                                 let cap_pills = plane_capability_pills(plane.capabilities);
                                 let plane_label = plane_display_label(&plane).to_string();
+                                let is_skarn_native = plane.kind == PlaneKind::NativeSkarn;
                                 let target_id = plane.id.clone();
+                                let setup_id = plane.id.clone();
                                 let update_id = plane.id.clone();
                                 let update_info = plane_updates.get(&plane.id).cloned();
                                 let plane_busy_streaming = streaming_planes.contains(&plane.id);
                                 let inline_installed_tag = update_info.as_ref().and_then(|u| {
-                                    if matches!(
-                                        u.state,
-                                        PlaneUpdateState::UpToDate | PlaneUpdateState::Updated
-                                    ) {
-                                        u.installed_version.as_ref().map(|v| format!("v{v}"))
-                                    } else {
-                                        None
-                                    }
+                                    u.installed_version.as_ref().map(|v| format!("v{v}"))
                                 });
+                                let caps_tooltip = (!cap_pills.is_empty()).then(|| {
+                                    format!("Capabilities: {}", cap_pills.join(" · "))
+                                });
+                                #[cfg(test)]
+                                let native_row_sink = hud_ws_pop_sink.clone();
+                                #[cfg(test)]
+                                let native_label_sink = hud_ws_pop_sink.clone();
 
-                                div()
+                                let row = div()
                                     .id(("composer-plane-row", idx))
+                                    .relative()
+                                    .w_full()
+                                    .min_w_0()
                                     .px(px(SPACE_2))
                                     .py(px(SPACE_2))
                                     .rounded(px(RADIUS_SM))
@@ -4354,10 +4450,15 @@ impl ComposerView {
                                     } else {
                                         t.elevated
                                     })
+                                    .when_some(caps_tooltip, |row, tip| {
+                                        row.tooltip(studio_tooltip(t, tip))
+                                    })
                                     .when(!is_disabled && !is_active, |row| {
                                         row.cursor_pointer().hover(|s| s.bg(t.surface_hover))
                                     })
-                                    .when(is_disabled, |row| row.opacity(0.62))
+                                    .when(is_disabled && !is_active && plane.available, |row| {
+                                        row.opacity(0.62)
+                                    })
                                     .flex()
                                     .flex_col()
                                     .gap(px(SPACE_1))
@@ -4379,8 +4480,32 @@ impl ComposerView {
                                         }
                                         cx.notify();
                                     }))
+                                    .when(cfg!(test) && is_skarn_native, |el| {
+                                        #[cfg(test)]
+                                        {
+                                            el.child(
+                                                gpui::canvas(
+                                                    move |b, _, _| {
+                                                        native_row_sink
+                                                            .borrow_mut()
+                                                            .skarn_native_row = Some(b);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0()
+                                                .size_full(),
+                                            )
+                                        }
+                                        #[cfg(not(test))]
+                                        {
+                                            el
+                                        }
+                                    })
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -4394,36 +4519,22 @@ impl ComposerView {
                                                     .flex_1()
                                                     .child(
                                                         div()
-                                                            .w(px(12.0))
-                                                            .h(px(12.0))
+                                                            .w(px(BRAND_MD))
+                                                            .h(px(BRAND_MD))
                                                             .flex_shrink_0()
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .child(if is_active {
-                                                                icon(
-                                                                    StudioIcon::Check,
-                                                                    ICON_SM,
-                                                                    t.pyrite,
-                                                                )
-                                                                .into_any_element()
-                                                            } else {
-                                                                div()
-                                                                    .w(px(5.0))
-                                                                    .h(px(5.0))
-                                                                    .rounded(px(RADIUS_PILL))
-                                                                    .bg(if plane.available {
-                                                                        t.ink_muted.alpha(0.6)
-                                                                    } else {
-                                                                        t.ink_disabled
-                                                                    })
-                                                                    .into_any_element()
-                                                            }),
+                                                            .child(render_brand_icon(
+                                                                brand_for_plane(plane.kind),
+                                                                BRAND_SM,
+                                                                is_dark,
+                                                            )),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
+                                                    .child({
+                                                        let lbl_el = div()
+                                                            .relative()
+                                                            .flex_shrink_0()
                                                             .text_size(px(TYPE_META))
                                                             .font_weight(if is_active {
                                                                 FontWeight::SEMIBOLD
@@ -4437,60 +4548,116 @@ impl ComposerView {
                                                             } else {
                                                                 t.ink_muted
                                                             })
-                                                            .child(plane_label),
-                                                    )
+                                                            .child(plane_label);
+                                                        #[cfg(test)]
+                                                        let lbl_el = if is_skarn_native {
+                                                            lbl_el.child(
+                                                                gpui::canvas(
+                                                                    move |b, _, _| {
+                                                                        native_label_sink
+                                                                            .borrow_mut()
+                                                                            .skarn_native_label =
+                                                                            Some(b);
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .inset_0()
+                                                                .size_full(),
+                                                            )
+                                                        } else {
+                                                            lbl_el
+                                                        };
+                                                        lbl_el
+                                                    })
                                                     .when_some(
                                                         inline_installed_tag,
                                                         |name_row, ver| {
                                                             name_row.child(
-                                                                mono_label(TYPE_BADGE, t.ink_muted)
+                                                                mono_metric(TYPE_BADGE, t.ink_muted)
                                                                     .flex_shrink_0()
                                                                     .child(ver),
                                                             )
                                                         },
                                                     ),
                                             )
-                                            .when(!cap_pills.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(SPACE_1))
-                                                        .flex_shrink_0()
-                                                        .children(cap_pills.into_iter().map(
-                                                            |cap| {
-                                                                div()
-                                                                    .px(px(SPACE_1))
-                                                                    .py(px(SPACE_HALF))
-                                                                    .rounded(px(RADIUS_2))
-                                                                    .bg(t.surface)
-                                                                    .border_1()
-                                                                    .border_color(t.grid_minor)
-                                                                    .font_family(FONT_MONO)
-                                                                    .text_size(px(TYPE_BADGE))
-                                                                    .text_color(t.ink_muted)
-                                                                    .child(cap)
-                                                            },
-                                                        )),
-                                                )
-                                            }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_1))
+                                                    .flex_shrink_0()
+                                                    .when(is_active, |r| {
+                                                        r.child(icon(
+                                                            StudioIcon::Check,
+                                                            ICON_SM,
+                                                            t.pyrite,
+                                                        ))
+                                                    })
+                                                    .when(!plane.available || is_auth_req, |r| {
+                                                        let setup_target = setup_id.clone();
+                                                        r.child(
+                                                            div()
+                                                                .id((
+                                                                    "composer-plane-setup-btn",
+                                                                    idx,
+                                                                ))
+                                                                .px(px(SPACE_2))
+                                                                .py(px(SPACE_HALF))
+                                                                .rounded(px(RADIUS_2))
+                                                                .text_size(px(TYPE_BADGE))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.pyrite)
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(t.surface_hover)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.set_active_popover(
+                                                                            None,
+                                                                            cx.reduce_motion(),
+                                                                        );
+                                                                        let pid =
+                                                                            setup_target.clone();
+                                                                        this.bridge.update(
+                                                                            cx,
+                                                                            |b, cx| {
+                                                                                b.open_settings_for_plane(
+                                                                                    pid, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("Set up →"),
+                                                        )
+                                                    }),
+                                            ),
                                     )
-                                    .when_some(block_reason, |row, reason| {
-                                        row.child(
+                                    .when(is_auth_req && !is_active, |r| {
+                                        r.child(
                                             div()
-                                                .pl(px(SPACE_4))
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(FONT_MONO)
+                                                .pl(px(BRAND_MD + SPACE_2))
                                                 .text_size(px(TYPE_BADGE))
-                                                .text_color(if !plane.available {
-                                                    t.ink_muted
-                                                } else {
-                                                    t.warn
-                                                })
-                                                .child(reason),
+                                                .text_color(t.warn)
+                                                .child("Sign-in required"),
                                         )
                                     })
+                                    .when(plane.available && !is_active && is_streaming, |r| {
+                                        r.child(
+                                            div()
+                                                .pl(px(BRAND_MD + SPACE_2))
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(TYPE_BADGE))
+                                                .text_color(t.warn)
+                                                .child("Wait for turn to finish"),
+                                        )
+                                    });
+                                row
                                     .when_some(update_info, |row, info| {
                                         let delta = format_plane_version_delta(&info);
                                         match info.state {
@@ -4976,16 +5143,16 @@ impl ComposerView {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(TYPE_BADGE))
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_META))
                                         .text_color(t.ink_muted)
                                         .child(usage_fallback_message(&active_plane_usage)),
                                 )
                             })
                     })
-                    // 1px architectural hairline between Execution Plane & Workspace Isolation
+                    // 1px architectural hairline between Usage & Workspace
                     .child(div().h(px(1.0)).mx(px(SPACE_1)).my(px(SPACE_1)).bg(t.grid_minor))
-                    // Section 2: Workspace Isolation
+                    // Section 2: Workspace
                     .child(
                         div()
                             .px(px(SPACE_2))
@@ -5001,7 +5168,7 @@ impl ComposerView {
                                     .text_size(px(TYPE_BADGE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.ink_muted)
-                                    .child("WORKSPACE ISOLATION"),
+                                    .child("WORKSPACE"),
                             )
                             .when_some(effective_basename, |hdr, base| {
                                 hdr.child(
@@ -5024,19 +5191,28 @@ impl ComposerView {
                             .gap(px(SPACE_2))
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
+                                    .w(px(BRAND_MD))
+                                    .h(px(BRAND_MD))
                                     .flex_shrink_0()
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(if is_worktree { t.pyrite } else { t.ink_muted }),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(
+                                        if is_worktree {
+                                            StudioIcon::GitBranch
+                                        } else {
+                                            StudioIcon::Folder
+                                        },
+                                        ICON_SM,
+                                        if is_worktree { t.pyrite } else { t.ink_muted },
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TYPE_BADGE))
+                                    .text_size(px(TYPE_META))
                                     .text_color(if is_worktree {
                                         t.ink_bright
                                     } else {
@@ -5085,15 +5261,24 @@ impl ComposerView {
                                     } else {
                                         t.ink_muted
                                     })
-                                    .child(icon(
-                                        StudioIcon::GitBranch,
-                                        ICON_SM,
-                                        if is_git_repo {
-                                            t.pyrite
-                                        } else {
-                                            t.ink_disabled
-                                        },
-                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(BRAND_MD))
+                                            .h(px(BRAND_MD))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                StudioIcon::GitBranch,
+                                                ICON_SM,
+                                                if is_git_repo {
+                                                    t.pyrite
+                                                } else {
+                                                    t.ink_disabled
+                                                },
+                                            )),
+                                    )
                                     .child(div().truncate().child("New Worktree Session")),
                             )
                             .when(!is_git_repo, |row| {
@@ -5140,7 +5325,16 @@ impl ComposerView {
                                     };
                                     cx.notify();
                                 }))
-                                .child(icon(StudioIcon::Trash, ICON_SM, t.ink_muted))
+                                .child(
+                                    div()
+                                        .w(px(BRAND_MD))
+                                        .h(px(BRAND_MD))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(StudioIcon::Trash, ICON_SM, t.ink_muted)),
+                                )
                                 .child(div().min_w_0().truncate().child("Clean up worktree")),
                         )
                     })
@@ -5284,7 +5478,20 @@ impl ComposerView {
                                         .gap(px(SPACE_2))
                                         .text_size(px(TYPE_META))
                                         .text_color(t.ink_primary)
-                                        .child(icon(StudioIcon::Diff, ICON_SM, t.ink_secondary))
+                                        .child(
+                                            div()
+                                                .w(px(BRAND_MD))
+                                                .h(px(BRAND_MD))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(
+                                                    StudioIcon::Diff,
+                                                    ICON_SM,
+                                                    t.ink_secondary,
+                                                )),
+                                        )
                                         .child("Changes"),
                                 )
                                 .child(
@@ -5347,16 +5554,23 @@ impl ComposerView {
                                     .gap(px(SPACE_2))
                                     .text_size(px(TYPE_META))
                                     .text_color(t.ink_secondary)
-                                    .child(icon(StudioIcon::Folder, ICON_SM, t.ink_muted))
+                                    .child(
+                                        div()
+                                            .w(px(BRAND_MD))
+                                            .h(px(BRAND_MD))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(StudioIcon::Folder, ICON_SM, t.ink_muted)),
+                                    )
                                     .child(if is_scratch {
                                         "Open Folder…"
                                     } else {
                                         "Switch Folder…"
                                     }),
                             )
-                            .child(
-                                mono_label(TYPE_BADGE, t.ink_muted).child("Ctrl+Shift+O"),
-                            ),
+                            .child(StudioKeycap::render(t, "Ctrl+Shift+O")),
                     );
 
                 strip.child(
@@ -6386,6 +6600,7 @@ impl ComposerView {
         let open = self.active_popover == Some(ActivePopover::Model);
         let (
             models,
+            active_display_name,
             active_id,
             planes,
             active_plane,
@@ -6394,10 +6609,17 @@ impl ComposerView {
             active_effort,
             plane_updates_checking,
         ) = self.bridge.read_with(cx, |b, _| {
+            let active_name = b.active_model_ref().map(|m| m.display_name.clone());
+            let (models, planes) = if open {
+                (b.available_models(), b.available_planes())
+            } else {
+                (Vec::new(), Vec::new())
+            };
             (
-                b.available_models(),
+                models,
+                active_name,
                 b.effective_model_id(),
-                b.available_planes(),
+                planes,
                 b.active_session_plane(),
                 b.inferred_gateway_provider_id(),
                 b.active_reasoning_capability(),
@@ -6424,23 +6646,18 @@ impl ComposerView {
                 }
             });
 
-        let full_label = active_id
-            .as_deref()
-            .and_then(|id| {
-                models
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map(|m| m.display_name.clone())
-                    .or_else(|| {
-                        if active_plane_is_external {
-                            plane_model_entries(active_plane.kind)
-                                .into_iter()
-                                .find(|m| m.id == id)
-                                .map(|m| m.display_name)
-                        } else {
-                            None
-                        }
-                    })
+        let full_label = active_display_name
+            .or_else(|| {
+                active_id.as_deref().and_then(|id| {
+                    if active_plane_is_external {
+                        plane_model_entries(active_plane.kind)
+                            .into_iter()
+                            .find(|m| m.id == id)
+                            .map(|m| m.display_name)
+                    } else {
+                        None
+                    }
+                })
             })
             .or_else(|| active_id.clone())
             .unwrap_or_else(|| "Select model".to_string());
@@ -7215,6 +7432,26 @@ impl ComposerView {
                                 .flex_col()
                                 .gap(px(SPACE_HALF))
                                 .when(!has_rows, |list| {
+                                    let plane_desc = if is_plane_target {
+                                        planes.iter().find(|p| p.id == target_plane_id)
+                                    } else {
+                                        None
+                                    };
+                                    let plane_needs_setup = plane_desc.is_some_and(|p| !p.available);
+                                    let plane_auth_req = plane_desc.is_some_and(|p| {
+                                        p.available && self.bridge.read(cx).is_plane_auth_required(&p.id)
+                                    });
+                                    let setup_cmds = plane_desc
+                                        .and_then(|p| skarn_runtime::plane_setup_commands(p.kind));
+                                    let copy_cmd = if plane_needs_setup {
+                                        setup_cmds.map(|c| (c.install_cmd, "Copy install command", "Install command copied"))
+                                    } else if plane_auth_req {
+                                        setup_cmds.map(|c| (c.login_cmd, "Copy login command", "Login command copied"))
+                                    } else {
+                                        None
+                                    };
+                                    let setup_plane_id = target_plane_id.clone();
+
                                     list.child(
                                         div()
                                             .px(px(SPACE_2))
@@ -7225,15 +7462,109 @@ impl ComposerView {
                                             .child(
                                                 div()
                                                     .text_size(px(TYPE_META))
-                                                    .text_color(t.ink_muted)
+                                                    .text_color(if plane_auth_req {
+                                                        t.warn
+                                                    } else {
+                                                        t.ink_muted
+                                                    })
                                                     .child(if !query.is_empty() {
                                                         "No matching models.".to_string()
+                                                    } else if let Some(desc) = plane_desc {
+                                                        if !desc.available || plane_auth_req {
+                                                            plane_setup_detail(desc.kind, plane_auth_req)
+                                                        } else {
+                                                            empty_note.unwrap_or_else(|| {
+                                                                "No models available.".to_string()
+                                                            })
+                                                        }
                                                     } else {
                                                         empty_note.unwrap_or_else(|| {
                                                             "No models available.".to_string()
                                                         })
                                                     }),
                                             )
+                                            .when(is_plane_target && query.is_empty() && (plane_needs_setup || plane_auth_req), |col| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(SPACE_1))
+                                                        .child(
+                                                            div()
+                                                                .id("composer-model-setup-plane-btn")
+                                                                .debug_selector(|| {
+                                                                    "composer-model-setup-plane-btn".to_string()
+                                                                })
+                                                                .h(px(crate::theme::CONTROL_H_XS))
+                                                                .px(px(SPACE_2))
+                                                                .rounded(px(RADIUS_SM))
+                                                                .bg(t.pyrite)
+                                                                .hover(|s| s.opacity(0.9))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(px(TYPE_META))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(t.pyrite_ink)
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.set_active_popover(
+                                                                        None,
+                                                                        cx.reduce_motion(),
+                                                                    );
+                                                                    let pid = setup_plane_id.clone();
+                                                                    this.bridge.update(cx, |b, cx| {
+                                                                        b.open_settings_for_plane(pid, cx);
+                                                                    });
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("Set up in Settings"),
+                                                        )
+                                                        .when_some(copy_cmd, |row, (cmd, btn_label, toast_msg)| {
+                                                            let cmd_str = cmd.to_string();
+                                                            row.child(
+                                                                div()
+                                                                    .id("composer-model-copy-cmd-btn")
+                                                                    .h(px(crate::theme::CONTROL_H_XS))
+                                                                    .px(px(SPACE_2))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(t.surface)
+                                                                    .border_1()
+                                                                    .border_color(t.grid_minor)
+                                                                    .hover(|s| {
+                                                                        s.bg(t.surface_hover)
+                                                                            .border_color(t.grid_major)
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(TYPE_META))
+                                                                    .text_color(t.ink_secondary)
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                cmd_str.clone(),
+                                                                            ),
+                                                                        );
+                                                                        this.bridge.update(cx, |b, cx| {
+                                                                            b.push_toast(
+                                                                                ToastTone::Ok,
+                                                                                toast_msg,
+                                                                                None,
+                                                                                None,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }))
+                                                                    .child(btn_label),
+                                                            )
+                                                        }),
+                                                )
+                                            })
                                             .when(!is_plane_target && query.is_empty(), |col| {
                                                 col.child(
                                                     div()
@@ -7462,7 +7793,7 @@ impl ComposerView {
                                         .flex()
                                         .flex_row()
                                         .when(flip_left, |row| row.flex_row_reverse())
-                                        .items_end()
+                                        .items_start()
                                         .gap(px(FLYOUT_GAP_PX))
                                         .on_mouse_down_out(cx.listener(
                                             move |this, ev: &MouseDownEvent, _, cx| {
@@ -7715,8 +8046,8 @@ impl ComposerView {
         let (metrics, model_label) = self.bridge.read_with(cx, |b, _| {
             (
                 b.active_context_metrics(),
-                b.active_model()
-                    .map(|m| m.display_name)
+                b.active_model_ref()
+                    .map(|m| m.display_name.clone())
                     .or_else(|| b.effective_model_id()),
             )
         });
@@ -8256,6 +8587,7 @@ impl ComposerView {
 
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::Composer);
         if self.bridge.read(cx).pending_composer_focus {
             self.bridge.update(cx, |b, _| {
                 b.pending_composer_focus = false;
@@ -10866,6 +11198,7 @@ mod tests {
                 worktrees: true,
             },
             available: true,
+            resolved_path: None,
         };
         assert_eq!(plane_display_label(&claude), "Claude Agent");
         assert_eq!(
@@ -10884,8 +11217,7 @@ mod tests {
         };
         let missing_hint = plane_switch_block_reason(&claude_missing, false, false)
             .expect("unavailable plane must be blocked");
-        assert!(missing_hint.contains("Not found on PATH"));
-        assert!(missing_hint.contains("claude auth login"));
+        assert_eq!(missing_hint, "Not installed");
 
         let codex_missing = PlaneDescriptor {
             id: skarn_protocol::PlaneId::codex_app_server(),
@@ -10899,10 +11231,11 @@ mod tests {
                 worktrees: true,
             },
             available: false,
+            resolved_path: None,
         };
         assert_eq!(
             plane_switch_block_reason(&codex_missing, false, false),
-            Some("Not found on PATH · codex login")
+            Some("Not installed")
         );
 
         let agy_missing = PlaneDescriptor {
@@ -10917,10 +11250,11 @@ mod tests {
                 worktrees: true,
             },
             available: false,
+            resolved_path: None,
         };
         assert_eq!(
             plane_switch_block_reason(&agy_missing, false, false),
-            Some("Not found on PATH · agy acp --login")
+            Some("Not installed")
         );
 
         assert_eq!(
@@ -11156,7 +11490,7 @@ mod tests {
         assert_eq!(usage_pill_low_quota_token(&unsupported), None);
         assert_eq!(
             usage_fallback_message(&unsupported),
-            "API key / external quota"
+            "Managed by provider API key"
         );
     }
 
@@ -11266,6 +11600,7 @@ mod tests {
             display_name: "Claude Agent".into(),
             capabilities: PlaneCapabilities::default(),
             available: true,
+            resolved_path: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
     }
@@ -11395,6 +11730,7 @@ mod tests {
             display_name: "Claude Agent".into(),
             capabilities: PlaneCapabilities::default(),
             available: true,
+            resolved_path: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
         assert!(!plane_cli_hint(PlaneKind::ClaudeAgentCli).contains("Claude Code"));
@@ -11406,6 +11742,7 @@ mod tests {
             display_name: "Antigravity".into(),
             capabilities: PlaneCapabilities::default(),
             available: false,
+            resolved_path: None,
         };
         let (rows, note) = scoped_models_for_target(
             &ModelFlyoutTarget::Plane(agy_missing.id.clone()),
@@ -11414,7 +11751,9 @@ mod tests {
             "nvidia",
         );
         assert!(rows.is_empty());
-        assert!(note.is_some_and(|n| n.contains("agy acp --login")));
+        assert_eq!(note.as_deref(), Some("Not installed"));
+        assert!(plane_setup_detail(PlaneKind::AntigravityAcp, true).contains("agy acp --login"));
+        assert!(plane_setup_detail(PlaneKind::AntigravityAcp, false).contains("Not installed"));
 
         // Installed multi-model plane resolves true maker logos per row.
         let agy_ready = PlaneDescriptor {
@@ -11673,5 +12012,122 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[gpui::test]
+    async fn level2_aligns_to_top_and_setup_in_settings_opens_target_plane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
+
+        // Force Antigravity unavailable via a missing absolute override so the Setup button renders.
+        bridge.update(&mut vcx, |b, cx| {
+            let missing = ws.path().join("no-such-agy").to_string_lossy().into_owned();
+            let _ = b.save_plane_binary_override(
+                skarn_protocol::PlaneId::antigravity_acp(),
+                Some(missing),
+                cx,
+            );
+        });
+        vcx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.open_model_switcher_default(window, cx);
+                v.model_flyout_target = Some(ModelFlyoutTarget::Plane(
+                    skarn_protocol::PlaneId::antigravity_acp(),
+                ));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let l1 = vcx
+            .debug_bounds("composer-model-level1")
+            .expect("level1 bounds");
+        let l2 = vcx
+            .debug_bounds("composer-model-level2")
+            .expect("level2 bounds");
+        assert!(
+            (f32::from(l1.top()) - f32::from(l2.top())).abs() <= 1.5,
+            "level2 top ({:?}) must align cleanly with level1 top ({:?})",
+            l2.top(),
+            l1.top()
+        );
+
+        let setup_btn = vcx
+            .debug_bounds("composer-model-setup-plane-btn")
+            .expect("Set up in Settings button");
+        vcx.simulate_click(setup_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_popover), None);
+        bridge.read_with(&vcx, |b, _| {
+            assert!(b.settings_open);
+            assert_eq!(b.settings_tab, SettingsTab::Providers);
+            assert_eq!(
+                b.settings_focused_plane,
+                Some(skarn_protocol::PlaneId::antigravity_acp())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn workspace_hud_skarn_native_does_not_truncate_and_idle_footer_has_no_stray_pills(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        // Idle composer footer: zero stray capsules below context trigger or card.
+        let footer = root.read_with(&vcx, |v, _| v.last_footer_bounds.borrow().clone());
+        let card = footer.card.expect("card bounds");
+        let row = footer.row.expect("footer row bounds");
+        let context = footer.context.expect("context trigger bounds");
+        assert!(f32::from(context.bottom()) <= f32::from(row.bottom()) + 0.5);
+        assert!(f32::from(row.bottom()) <= f32::from(card.bottom()) + 0.5);
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+        assert!(vcx.debug_bounds("composer-recovery-bar").is_none());
+        assert!(root
+            .read_with(&vcx, |v, _| v.last_hud_bounds.borrow().tasks_pill)
+            .is_none());
+
+        // Open Workspace HUD popover and verify "Skarn Native" has ample un-truncated width.
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let hud = root.read_with(&vcx, |v, _| v.last_hud_bounds.borrow().clone());
+        let pop = hud.workspace_popover.expect("workspace popover");
+        let native_row = hud.skarn_native_row.expect("skarn native row");
+        let native_lbl = hud.skarn_native_label.expect("skarn native label");
+        assert!(
+            f32::from(native_lbl.size.width) >= 64.0,
+            "Skarn Native label truncated unexpectedly: width={:?} row={native_row:?} pop={pop:?}",
+            native_lbl.size.width
+        );
+        assert!(
+            f32::from(native_lbl.right()) <= f32::from(native_row.right()) + 0.5,
+            "Skarn Native label overflowed row: lbl={native_lbl:?} row={native_row:?}"
+        );
+        // Outer popover is 336px with 1px border on each side (inner inset_0 box = 334px).
+        assert!(
+            f32::from(pop.size.width) >= 334.0,
+            "workspace popover too narrow: width={:?} pop={pop:?}",
+            pop.size.width
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
     }
 }
