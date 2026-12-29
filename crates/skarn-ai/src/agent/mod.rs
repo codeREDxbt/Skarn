@@ -34,9 +34,9 @@ pub use plan::{
     new_store, PlanDraft, PlanPhase, PlanSession, PlanSnapshot, PlanStore, TodoItem, TodoStatus,
 };
 pub use router::{
-    decode_permission_mode, denied_result, encode_permission_mode, execute_approved, execute_tool,
-    plan_approved_result, revise_plan_result, tool_manifest, AgentToolSettings, ToolContext,
-    ToolDecisionTrace, ToolOutcome,
+    card_risk_reasons, decode_permission_mode, denied_result, encode_permission_mode,
+    execute_approved, execute_tool, plan_approved_result, revise_plan_result, tool_manifest,
+    AgentToolSettings, ToolContext, ToolDecisionTrace, ToolOutcome,
 };
 pub use session::{
     bound_summary, build_handoff_summary_with_fallback, compact_conversation,

@@ -14,6 +14,7 @@ use skarn_protocol::{
     PlaneDescriptor, PlaneId, PlaneInstallState, PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState,
 };
 
+use crate::composer::PERMISSION_MODE_OPTIONS;
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
 use crate::theme::{
     concentric_radius, lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, ThemeVariant,
@@ -2783,13 +2784,15 @@ impl SettingsModalView {
     }
 
     fn render_workspace_tab(&self, t: StudioTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_project, is_scratch, is_trusted) = self.bridge.read_with(cx, |b, _| {
-            (
-                b.active_project(),
-                b.is_scratch_mode(),
-                b.is_active_workspace_trusted(),
-            )
-        });
+        let (active_project, is_scratch, is_trusted, permission_mode) =
+            self.bridge.read_with(cx, |b, _| {
+                (
+                    b.active_project(),
+                    b.is_scratch_mode(),
+                    b.is_active_workspace_trusted(),
+                    b.permission_mode,
+                )
+            });
         let (project_name, project_path) = match active_project {
             Some(proj) => (proj.name, proj.root),
             None => (
@@ -2893,6 +2896,135 @@ impl SettingsModalView {
             "workspace.trust_card",
         ));
 
+        let permissions_card = div()
+            .id("settings-workspace-permissions-card")
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(SPACE_3))
+            .rounded(px(RADIUS_SM))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .text_size(px(TYPE_BADGE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.ink_muted)
+                    .child("PERMISSION MODE"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .children(PERMISSION_MODE_OPTIONS.into_iter().enumerate().map(
+                        |(idx, (opt_mode, ic, title, desc))| {
+                            let selected = permission_mode == opt_mode;
+                            let is_autopilot = opt_mode == skarn_protocol::AgentModeDto::Autopilot;
+                            let disabled = matches!(
+                                opt_mode,
+                                skarn_protocol::AgentModeDto::Auto
+                                    | skarn_protocol::AgentModeDto::Autopilot
+                            ) && (is_scratch || !is_trusted);
+                            let row_fg = if selected && is_autopilot {
+                                t.warn
+                            } else if selected {
+                                t.pyrite
+                            } else if disabled {
+                                t.ink_muted
+                            } else {
+                                t.ink_primary
+                            };
+                            let row_bg = if selected && is_autopilot {
+                                t.warn_well
+                            } else if selected {
+                                t.surface_active
+                            } else {
+                                t.surface
+                            };
+                            let row_border = if selected && is_autopilot {
+                                t.warn.alpha(0.7)
+                            } else if selected {
+                                t.pyrite
+                            } else {
+                                t.grid_minor
+                            };
+                            div()
+                                .id(("settings-workspace-perm-opt", idx))
+                                .w_full()
+                                .min_w_0()
+                                .px(px(SPACE_3))
+                                .py(px(SPACE_2))
+                                .rounded(px(RADIUS_SM))
+                                .bg(row_bg)
+                                .border_1()
+                                .border_color(row_border)
+                                .when(!disabled, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(t.surface_hover))
+                                })
+                                .when(disabled, |el| el.opacity(0.55))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_2))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if disabled {
+                                        return;
+                                    }
+                                    this.bridge.update(cx, |b, cx| {
+                                        b.set_permission_mode(opt_mode, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_2))
+                                        .child(icon(ic, ICON_SM, row_fg))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_HALF))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(TYPE_META))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(row_fg)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .line_height(lh_ui(TYPE_BADGE))
+                                                        .text_color(t.ink_muted)
+                                                        .child(desc),
+                                                ),
+                                        ),
+                                )
+                                .when(selected, |el| {
+                                    el.child(icon(
+                                        StudioIcon::Check,
+                                        ICON_SM,
+                                        if is_autopilot { t.warn } else { t.pyrite },
+                                    ))
+                                })
+                        },
+                    )),
+            );
+
         div()
             .w_full()
             .min_w_0()
@@ -2924,12 +3056,13 @@ impl SettingsModalView {
                             .text_size(px(TYPE_UI))
                             .text_color(t.ink_secondary)
                             .child(
-                                "Mutating tools still ask for approval until you trust a folder.",
+                                "Choose Review, Auto, or Autopilot. Trust a folder before enabling Auto or Autopilot.",
                             ),
                     ),
             )
             .child(project_card)
             .child(trust_card)
+            .child(permissions_card)
     }
 
     fn render_cli_updates_section(

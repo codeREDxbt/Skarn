@@ -602,7 +602,7 @@ pub struct AgentSettings {
     #[serde(default)]
     pub scoped_grants: Vec<skarn_decision::ScopedGrantEntry>,
 
-    /// Hotfix 2: Global default workspace permission mode (`ask_before_changes` safe default).
+    /// Global default workspace permission mode (`review` safe default).
     #[serde(default = "default_permission_mode")]
     pub default_permission_mode: skarn_decision::PermissionMode,
 }
@@ -758,7 +758,7 @@ fn default_agent_shell() -> String {
 }
 
 fn default_permission_mode() -> skarn_decision::PermissionMode {
-    skarn_decision::PermissionMode::AskBeforeChanges
+    skarn_decision::PermissionMode::Review
 }
 
 fn default_agent_auto_approve_commands() -> Vec<String> {
@@ -2435,7 +2435,7 @@ pub(crate) mod tests {
         assert!(!settings.is_workspace_trusted(&ws));
         assert_eq!(
             settings.agent.default_permission_mode,
-            skarn_decision::PermissionMode::AskBeforeChanges
+            skarn_decision::PermissionMode::Review
         );
 
         let normalized = settings.trust_workspace(&ws);

@@ -46,9 +46,9 @@ use crate::runtime_bridge::{
 };
 use crate::stream_pacer::StreamPacer;
 use crate::theme::{
-    lh_prose, lh_ui, tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD,
-    RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, SPACE_HALF,
-    TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
+    concentric_radius, lh_prose, lh_ui, tabular_nums, StudioTheme, FONT_MONO, FONT_UI, RADIUS_1,
+    RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
+    SPACE_6, SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_COMPACT, TYPE_HEADING, TYPE_META, TYPE_UI,
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
@@ -5004,6 +5004,43 @@ impl TranscriptView {
                             .child("Action required"),
                     ),
             )
+            .when(!approval.risk_reasons.is_empty(), |el| {
+                let reason_text = approval.risk_reasons.join(" · ");
+                let strip_fg = if is_high_risk {
+                    t.warn
+                } else {
+                    t.ink_secondary
+                };
+                let strip_bg = if is_high_risk { t.warn_well } else { t.surface };
+                el.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "approval-risk-reasons-{}",
+                            approval.approval_id.as_str()
+                        )))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
+                        .rounded(px(concentric_radius(RADIUS_MD, SPACE_3)))
+                        .bg(strip_bg)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .child(icon(StudioIcon::Warning, ICON_XS, strip_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TYPE_BADGE))
+                                .line_height(lh_ui(TYPE_BADGE))
+                                .text_color(strip_fg)
+                                .child(reason_text),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -6644,7 +6681,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -6898,7 +6935,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -7021,6 +7058,7 @@ mod tests {
             risk: Some(RiskLevelDto::Low),
             action_class: None,
             question_timeout: None,
+            risk_reasons: Vec::new(),
         });
 
         let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
@@ -7131,7 +7169,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -7402,7 +7440,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -7616,7 +7654,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -7852,7 +7890,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -8038,7 +8076,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -8248,7 +8286,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -8570,7 +8608,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -8857,7 +8895,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -8984,7 +9022,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -9177,7 +9215,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -9345,7 +9383,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -9537,7 +9575,7 @@ Final paragraph start";
             created_at: Some(1_000),
             updated_at: Some(1_000),
             model_id: Some("mock-model".into()),
-            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            mode: skarn_protocol::AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -9605,6 +9643,7 @@ Final paragraph start";
                         risk: Some(RiskLevelDto::Low),
                         action_class: Some(ActionClassDto::ReadInspect),
                         question_timeout: None,
+                        risk_reasons: Vec::new(),
                     }),
                 },
             };
@@ -9832,7 +9871,7 @@ Final paragraph start";
             created_at: Some(1_000),
             updated_at: Some(1_000),
             model_id: Some("mock-model".into()),
-            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            mode: skarn_protocol::AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -10037,7 +10076,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -10436,7 +10475,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -10698,7 +10737,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -11008,7 +11047,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -11223,7 +11262,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -11409,7 +11448,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -11679,7 +11718,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -11825,7 +11864,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -12058,7 +12097,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -12257,7 +12296,7 @@ Final paragraph start";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: Some(turn.clone()),
@@ -12582,7 +12621,7 @@ Final paragraph with café — 🌍.";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -12825,7 +12864,7 @@ Final paragraph with café — 🌍.";
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -13070,7 +13109,7 @@ Final paragraph with café — 🌍.";
             created_at: None,
             updated_at: None,
             model_id: None,
-            mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+            mode: skarn_protocol::AgentModeDto::Review,
             durable: true,
             active_request_id: Some(req.clone()),
             active_turn_id: None,
@@ -13351,6 +13390,10 @@ Final paragraph with café — 🌍.";
                             risk: Some(RiskLevelDto::High),
                             action_class: None,
                             question_timeout: None,
+                            risk_reasons: vec![
+                                "Remote script execution".into(),
+                                "Deletes outside workspace".into(),
+                            ],
                         });
                         sess.messages.push(MessageDto {
                             message_id: MessageId::new("m-user-err").unwrap(),

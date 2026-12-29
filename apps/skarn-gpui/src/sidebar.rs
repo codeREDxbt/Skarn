@@ -1541,6 +1541,7 @@ mod tests {
                 risk: None,
                 action_class: None,
                 question_timeout: None,
+                risk_reasons: Vec::new(),
             }),
         };
         let env_approval_working = EventEnvelope {

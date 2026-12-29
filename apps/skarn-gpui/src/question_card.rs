@@ -767,6 +767,7 @@ mod tests {
             risk: Some(RiskLevelDto::Low),
             action_class: None,
             question_timeout: None,
+            risk_reasons: Vec::new(),
         }
     }
 

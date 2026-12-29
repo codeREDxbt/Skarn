@@ -2164,7 +2164,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: running.then_some(req.clone()),
             active_turn_id: Some(turn_id.clone()),

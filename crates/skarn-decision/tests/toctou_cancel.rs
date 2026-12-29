@@ -64,7 +64,7 @@ fn build_edit_request(reader: &FilesystemWorkspaceReader, path: &str) -> Decisio
                 risk: RiskLevel::Medium,
                 target_path: Some(path.to_owned()),
             }],
-            permission_mode: PermissionMode::AutoEdit,
+            permission_mode: PermissionMode::Auto,
             rules_digest: None,
         },
         untrusted_evidence: vec![EvidenceItem::new(

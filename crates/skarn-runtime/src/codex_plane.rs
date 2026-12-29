@@ -387,6 +387,8 @@ impl ExecutionPlane for CodexAppServerPlane {
             .model_id
             .as_deref()
             .and_then(sanitize_codex_model_arg);
+        let mode = request.payload.mode;
+        let live_mode = engine.live_permission_mode_handle();
         let reasoning_effort = request
             .payload
             .reasoning_effort
@@ -402,6 +404,8 @@ impl ExecutionPlane for CodexAppServerPlane {
                 cwd: workspace_root,
                 prompt,
                 model_id,
+                mode,
+                live_mode,
                 reasoning_effort,
                 existing_conn,
                 shared: Arc::clone(&shared),
@@ -1013,12 +1017,37 @@ fn sanitize_codex_model_arg(raw: &str) -> Option<String> {
     }
 }
 
+/// Map Skarn's permission mode onto Codex App Server `(approvalPolicy, sandbox)`.
+pub fn codex_permission_params(mode: skarn_protocol::AgentModeDto) -> (&'static str, &'static str) {
+    match mode {
+        skarn_protocol::AgentModeDto::ReadOnly => ("on-request", "read-only"),
+        skarn_protocol::AgentModeDto::Review => ("on-request", "workspace-write"),
+        skarn_protocol::AgentModeDto::Auto => ("on-request", "workspace-write"),
+        skarn_protocol::AgentModeDto::Autopilot => ("never", "danger-full-access"),
+    }
+}
+
+fn effective_codex_mode(
+    live: &std::sync::atomic::AtomicU8,
+    _fallback: skarn_protocol::AgentModeDto,
+) -> skarn_protocol::AgentModeDto {
+    let raw = live.load(std::sync::atomic::Ordering::Acquire);
+    match skarn_ai::decode_permission_mode(raw) {
+        skarn_decision::PermissionMode::ReadOnly => skarn_protocol::AgentModeDto::ReadOnly,
+        skarn_decision::PermissionMode::Review => skarn_protocol::AgentModeDto::Review,
+        skarn_decision::PermissionMode::Auto => skarn_protocol::AgentModeDto::Auto,
+        skarn_decision::PermissionMode::Autopilot => skarn_protocol::AgentModeDto::Autopilot,
+    }
+}
+
 struct CodexTurnCtx {
     spec: CodexAppServerSpec,
     executable: PathBuf,
     cwd: PathBuf,
     prompt: String,
     model_id: Option<String>,
+    mode: skarn_protocol::AgentModeDto,
+    live_mode: Arc<std::sync::atomic::AtomicU8>,
     reasoning_effort: Option<String>,
     existing_conn: Option<CodexSessionConn>,
     shared: Arc<CodexShared>,
@@ -1295,12 +1324,16 @@ async fn ensure_codex_conn(
         launch_started_at_ms,
     );
     let thread_req_id = conn.next_id();
+    let (approval_policy, sandbox) =
+        codex_permission_params(effective_codex_mode(&ctx.live_mode, ctx.mode));
     let thread_req = json!({
         "jsonrpc": "2.0",
         "id": thread_req_id,
         "method": "thread/start",
         "params": {
             "cwd": cwd_str,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox,
         }
     });
     if let Err(err) = write_json_line(&mut conn.stdin, &thread_req).await {
@@ -1516,9 +1549,12 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
     }
 
     let turn_rpc_id = conn.next_id();
+    let (turn_approval_policy, _) =
+        codex_permission_params(effective_codex_mode(&ctx.live_mode, ctx.mode));
     let mut turn_params = json!({
         "threadId": conn.thread_id,
         "input": [{ "type": "text", "text": ctx.prompt }],
+        "approvalPolicy": turn_approval_policy,
     });
     if let Some(obj) = turn_params.as_object_mut() {
         if let Some(ref model) = ctx.model_id {
@@ -1729,6 +1765,17 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                         let _ = write_json_line(&mut conn.stdin, &resp).await;
                                         continue;
                                     }
+                                    if effective_codex_mode(&ctx.live_mode, ctx.mode)
+                                        == skarn_protocol::AgentModeDto::Autopilot
+                                    {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": codex_approval_decision_payload(DecisionDto::Approve),
+                                        });
+                                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                                        continue;
+                                    }
                                     let approval_id = ApprovalId::new(Uuid::new_v4().to_string())
                                         .expect("uuid approval id");
                                     let (tx, rx) = oneshot::channel();
@@ -1782,6 +1829,7 @@ async fn run_codex_turn(mut ctx: CodexTurnCtx) -> (CodexTurnOutcome, Option<Code
                                             risk: None,
                                             action_class: None,
                                             question_timeout: None,
+                                            risk_reasons: Vec::new(),
                                         }),
                                         Some(ctx.request_id.clone()),
                                         ctx.session_id.clone(),
@@ -2352,6 +2400,26 @@ mod tests {
             parse_codex_notification("account/rateLimits/updated", &weekly_only),
             CodexEvent::RateLimitsUpdated(_)
         ));
+    }
+
+    #[test]
+    fn codex_permission_params_maps_review_auto_autopilot() {
+        assert_eq!(
+            codex_permission_params(skarn_protocol::AgentModeDto::ReadOnly),
+            ("on-request", "read-only")
+        );
+        assert_eq!(
+            codex_permission_params(skarn_protocol::AgentModeDto::Review),
+            ("on-request", "workspace-write")
+        );
+        assert_eq!(
+            codex_permission_params(skarn_protocol::AgentModeDto::Auto),
+            ("on-request", "workspace-write")
+        );
+        assert_eq!(
+            codex_permission_params(skarn_protocol::AgentModeDto::Autopilot),
+            ("never", "danger-full-access")
+        );
     }
 
     #[test]

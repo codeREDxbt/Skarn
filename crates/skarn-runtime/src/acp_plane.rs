@@ -199,6 +199,64 @@ struct AcpSessionConn {
     next_rpc_id: u64,
     supports_model_selection: bool,
     active_model_id: Option<String>,
+    available_mode_ids: Vec<String>,
+    active_mode_id: Option<String>,
+}
+
+/// Ordered candidate ACP mode IDs matching Skarn's permission mode.
+pub fn acp_preferred_mode_ids(
+    _kind: PlaneKind,
+    mode: skarn_protocol::AgentModeDto,
+) -> &'static [&'static str] {
+    match mode {
+        skarn_protocol::AgentModeDto::ReadOnly => &["plan", "read_only", "readOnly", "ask"],
+        skarn_protocol::AgentModeDto::Review => &["review", "ask", "default", "code"],
+        skarn_protocol::AgentModeDto::Auto => &[
+            "auto",
+            "auto_edit",
+            "acceptEdits",
+            "accept_edits",
+            "autoEdit",
+        ],
+        skarn_protocol::AgentModeDto::Autopilot => &[
+            "turbo",
+            "yolo",
+            "full_access",
+            "bypassPermissions",
+            "bypass",
+            "always_proceed",
+            "agent_decides",
+        ],
+    }
+}
+
+fn effective_acp_mode(
+    live: &std::sync::atomic::AtomicU8,
+    _fallback: skarn_protocol::AgentModeDto,
+) -> skarn_protocol::AgentModeDto {
+    let raw = live.load(std::sync::atomic::Ordering::Acquire);
+    match skarn_ai::decode_permission_mode(raw) {
+        skarn_decision::PermissionMode::ReadOnly => skarn_protocol::AgentModeDto::ReadOnly,
+        skarn_decision::PermissionMode::Review => skarn_protocol::AgentModeDto::Review,
+        skarn_decision::PermissionMode::Auto => skarn_protocol::AgentModeDto::Auto,
+        skarn_decision::PermissionMode::Autopilot => skarn_protocol::AgentModeDto::Autopilot,
+    }
+}
+
+fn select_acp_mode_id(
+    kind: PlaneKind,
+    mode: skarn_protocol::AgentModeDto,
+    available: &[String],
+) -> Option<String> {
+    for candidate in acp_preferred_mode_ids(kind, mode) {
+        if let Some(found) = available
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(candidate))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
 }
 
 impl AcpSessionConn {
@@ -722,6 +780,8 @@ impl ExecutionPlane for AcpPlane {
             .model_id
             .as_deref()
             .and_then(|raw| sanitize_acp_model_arg(self.spec.kind, raw));
+        let mode = request.payload.mode;
+        let live_mode = engine.live_permission_mode_handle();
 
         crate::async_rt::spawn(async move {
             let (outcome, reusable_conn) = run_acp_turn(AcpTurnCtx {
@@ -731,6 +791,8 @@ impl ExecutionPlane for AcpPlane {
                 cwd: workspace_root,
                 prompt,
                 model_id,
+                mode,
+                live_mode,
                 existing_conn,
                 shared: Arc::clone(&shared),
                 engine: Arc::clone(&engine_clone),
@@ -978,6 +1040,8 @@ struct AcpTurnCtx {
     cwd: PathBuf,
     prompt: String,
     model_id: Option<String>,
+    mode: skarn_protocol::AgentModeDto,
+    live_mode: Arc<std::sync::atomic::AtomicU8>,
     existing_conn: Option<AcpSessionConn>,
     shared: Arc<AcpShared>,
     engine: Arc<SessionEngine>,
@@ -1191,6 +1255,8 @@ async fn ensure_acp_conn(
         next_rpc_id: 1,
         supports_model_selection: false,
         active_model_id: None,
+        available_mode_ids: Vec::new(),
+        active_mode_id: None,
     };
 
     if *cancel_rx.borrow() {
@@ -1324,6 +1390,26 @@ async fn ensure_acp_conn(
             .map(str::to_owned);
         conn.supports_model_selection = has_available || current.is_some();
         conn.active_model_id = current;
+    }
+    if let Some(modes) = session_result.get("modes") {
+        let available = modes
+            .get("availableModes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let current = modes
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        conn.available_mode_ids = available;
+        conn.active_mode_id = current;
     }
     AcpConnResult::Ready {
         conn: Box::new(conn),
@@ -1504,6 +1590,40 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                 .is_ok()
             {
                 conn.active_model_id = Some(target_model.clone());
+            }
+        }
+    }
+
+    // Best-effort mode selection when the ACP server advertises mode support.
+    let current_mode = effective_acp_mode(&ctx.live_mode, ctx.mode);
+    if let Some(target_mode_id) =
+        select_acp_mode_id(ctx.spec.kind, current_mode, &conn.available_mode_ids)
+    {
+        if conn.active_mode_id.as_deref() != Some(target_mode_id.as_str()) {
+            let set_mode_id = conn.next_id();
+            let set_mode_req = json!({
+                "jsonrpc": "2.0",
+                "id": set_mode_id,
+                "method": "session/set_mode",
+                "params": {
+                    "sessionId": conn.acp_session_id,
+                    "modeId": target_mode_id,
+                }
+            });
+            if write_json_line(&mut conn.stdin, &set_mode_req)
+                .await
+                .is_ok()
+                && wait_acp_response(
+                    &mut conn,
+                    &ctx.spec,
+                    set_mode_id,
+                    &mut buf,
+                    Some(&mut ctx.cancel_rx),
+                )
+                .await
+                .is_ok()
+            {
+                conn.active_mode_id = Some(target_mode_id);
             }
         }
     }
@@ -1696,6 +1816,20 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                                         let _ = write_json_line(&mut conn.stdin, &resp).await;
                                         continue;
                                     }
+                                    if effective_acp_mode(&ctx.live_mode, ctx.mode)
+                                        == skarn_protocol::AgentModeDto::Autopilot
+                                    {
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": build_acp_permission_response(
+                                                &options,
+                                                DecisionDto::ApproveAllThisTurn,
+                                            ),
+                                        });
+                                        let _ = write_json_line(&mut conn.stdin, &resp).await;
+                                        continue;
+                                    }
                                     let approval_id = ApprovalId::new(Uuid::new_v4().to_string())
                                         .expect("uuid approval id");
                                     let (tx, rx) = oneshot::channel();
@@ -1751,6 +1885,7 @@ async fn run_acp_turn(mut ctx: AcpTurnCtx) -> (AcpTurnOutcome, Option<AcpSession
                                             risk: None,
                                             action_class: None,
                                             question_timeout: None,
+                                            risk_reasons: Vec::new(),
                                         }),
                                         Some(ctx.request_id.clone()),
                                         ctx.session_id.clone(),
@@ -2117,6 +2252,37 @@ mod tests {
             "Run my-acp-bin login.",
         );
         assert_eq!(custom.kind, PlaneKind::CustomAcp);
+    }
+
+    #[test]
+    fn acp_preferred_mode_ids_maps_review_auto_autopilot() {
+        assert!(
+            select_acp_mode_id(
+                PlaneKind::AntigravityAcp,
+                skarn_protocol::AgentModeDto::Review,
+                &["ask".into(), "auto".into(), "turbo".into()]
+            )
+            .as_deref()
+                == Some("ask")
+        );
+        assert!(
+            select_acp_mode_id(
+                PlaneKind::AntigravityAcp,
+                skarn_protocol::AgentModeDto::Auto,
+                &["ask".into(), "auto".into(), "turbo".into()]
+            )
+            .as_deref()
+                == Some("auto")
+        );
+        assert!(
+            select_acp_mode_id(
+                PlaneKind::AntigravityAcp,
+                skarn_protocol::AgentModeDto::Autopilot,
+                &["ask".into(), "auto".into(), "turbo".into()]
+            )
+            .as_deref()
+                == Some("turbo")
+        );
     }
 
     #[test]
