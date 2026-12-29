@@ -19,7 +19,7 @@
 //!   (or `agy auth login`) and retry.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -313,6 +313,7 @@ struct AcpShared {
     approvals: Mutex<BTreeMap<ApprovalId, PendingAcpApproval>>,
     usage: Mutex<AgyUsageState>,
     discovery_cache: Mutex<Option<Arc<crate::plane_discovery::PlaneDiscoveryCache>>>,
+    app_data_dir: Mutex<Option<PathBuf>>,
 }
 
 /// Execution plane speaking standard ACP v1 JSON-RPC 2.0 over stdio.
@@ -335,6 +336,7 @@ impl AcpPlane {
                     in_flight: false,
                 }),
                 discovery_cache: Mutex::new(None),
+                app_data_dir: Mutex::new(None),
             }),
         }
     }
@@ -346,6 +348,37 @@ impl AcpPlane {
     pub fn gemini_cli() -> Self {
         Self::new(AcpPlaneSpec::gemini_cli())
     }
+}
+
+/// Resolve the isolated Antigravity profile args and env pairs for an ACP launch.
+/// Returns unchanged `base_args` and `fixed_env` for non-Antigravity planes.
+pub(crate) fn resolve_acp_launch_args_and_env(
+    spec: &AcpPlaneSpec,
+    app_data_dir: Option<&Path>,
+    base_args: &[String],
+) -> (Vec<String>, Vec<(String, String)>) {
+    if spec.kind != PlaneKind::AntigravityAcp {
+        return (base_args.to_vec(), spec.fixed_env.clone());
+    }
+    let Some(root) = app_data_dir else {
+        return (base_args.to_vec(), spec.fixed_env.clone());
+    };
+    let profile = crate::plane_discovery::antigravity_profile_paths(root);
+    let _ = crate::plane_discovery::ensure_antigravity_profile_dirs(&profile);
+    let mut args = base_args.to_vec();
+    let has_gemini_dir = args
+        .iter()
+        .any(|a| a == "--gemini-dir" || a == "--gemini_dir");
+    if !has_gemini_dir {
+        args.extend(crate::plane_discovery::antigravity_acp_profile_args(
+            &profile,
+        ));
+    }
+    let env = crate::plane_discovery::merge_env_overrides(
+        crate::plane_discovery::antigravity_isolated_env(&profile),
+        &spec.fixed_env,
+    );
+    (args, env)
 }
 
 /// Parse the JSON stdout emitted by unmodified `agy usage --json`.
@@ -587,9 +620,15 @@ fn spawn_agy_usage_probe(
         .unwrap_or_else(std::env::temp_dir);
     let args = vec!["usage".to_owned(), "--json".to_owned()];
 
+    let app_data_dir = shared
+        .app_data_dir
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let (_, merged_env) = resolve_acp_launch_args_and_env(&spec, app_data_dir.as_deref(), &[]);
+
     crate::async_rt::spawn(async move {
-        let env_refs: Vec<(&str, &str)> = spec
-            .fixed_env
+        let env_refs: Vec<(&str, &str)> = merged_env
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
@@ -669,8 +708,8 @@ impl Drop for AcpPlane {
 impl ExecutionPlane for AcpPlane {
     fn descriptor(&self) -> PlaneDescriptor {
         let resolved = self.spec.resolve_candidate().map(|(path, _)| path);
-        let (auth_state, models) = if resolved.is_none() {
-            (PlaneAuthState::NotInstalled, Vec::new())
+        let (auth_state, models, account_label) = if resolved.is_none() {
+            (PlaneAuthState::NotInstalled, Vec::new(), None)
         } else if let Some(cache) = self
             .shared
             .discovery_cache
@@ -679,12 +718,12 @@ impl ExecutionPlane for AcpPlane {
             .clone()
         {
             if let Some(entry) = cache.get(&self.spec.id) {
-                (entry.auth_state, entry.models)
+                (entry.auth_state, entry.models, entry.account_label)
             } else {
-                (PlaneAuthState::Unknown, Vec::new())
+                (PlaneAuthState::Unknown, Vec::new(), None)
             }
         } else {
-            (PlaneAuthState::Unknown, Vec::new())
+            (PlaneAuthState::Unknown, Vec::new(), None)
         };
         PlaneDescriptor {
             id: self.spec.id.clone(),
@@ -695,6 +734,7 @@ impl ExecutionPlane for AcpPlane {
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
             auth_state,
             models,
+            account_label,
         }
     }
 
@@ -704,6 +744,14 @@ impl ExecutionPlane for AcpPlane {
             .discovery_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(cache);
+    }
+
+    fn configure_usage_cache_dir(&self, app_data_dir: &std::path::Path) {
+        *self
+            .shared
+            .app_data_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(app_data_dir.to_path_buf());
     }
 
     fn set_executable_override(&self, path: Option<String>) {
@@ -1202,14 +1250,21 @@ async fn ensure_acp_conn(
         launch_started_at_ms,
     );
 
-    let env_refs: Vec<(&str, &str)> = spec
-        .fixed_env
+    let app_data_dir = ctx
+        .shared
+        .app_data_dir
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let (launch_args, merged_env) =
+        resolve_acp_launch_args_and_env(spec, app_data_dir.as_deref(), base_args);
+    let env_refs: Vec<(&str, &str)> = merged_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let mut child = match ManagedChild::spawn(
         executable,
-        base_args,
+        &launch_args,
         &canonical_cwd_path(cwd),
         &env_refs,
         true,
@@ -2478,5 +2533,42 @@ mod tests {
             sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "default"),
             None
         );
+    }
+
+    #[test]
+    fn antigravity_acp_launch_injects_isolated_profile_args_and_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spec = AcpPlaneSpec::antigravity();
+        let base_args = vec!["acp".to_owned()];
+        let (args, env) = resolve_acp_launch_args_and_env(&spec, Some(tmp.path()), &base_args);
+        let profile = crate::plane_discovery::antigravity_profile_paths(tmp.path());
+        assert_eq!(args[0], "acp");
+        assert_eq!(args[1], "--gemini-dir");
+        assert_eq!(args[2], skarn_fs::display_path(&profile.gemini_home));
+        assert_eq!(args[3], "--app-data-dir");
+        assert_eq!(args[4], skarn_fs::display_path(&profile.app_data_dir));
+        assert!(env.contains(&(
+            crate::plane_discovery::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(env.contains(&(
+            crate::plane_discovery::AGY_ACP_FORCE_FILE_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(env.contains(&(
+            crate::plane_discovery::GEMINI_HOME_ENV.to_owned(),
+            skarn_fs::display_path(&profile.gemini_home)
+        )));
+
+        // Non-Antigravity planes (Gemini CLI) keep original args/env untouched.
+        let gemini_spec = AcpPlaneSpec::gemini_cli();
+        let (g_args, g_env) =
+            resolve_acp_launch_args_and_env(&gemini_spec, Some(tmp.path()), &["--acp".to_owned()]);
+        assert_eq!(g_args, vec!["--acp".to_owned()]);
+        assert!(g_env.is_empty());
+
+        // Calling again with already-present --gemini-dir does not duplicate args.
+        let (args2, _) = resolve_acp_launch_args_and_env(&spec, Some(tmp.path()), &args);
+        assert_eq!(args2, args);
     }
 }

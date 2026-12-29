@@ -7659,7 +7659,7 @@ impl ComposerView {
                     );
 
                 let level2_panel = focused_target.as_ref().map(|target| {
-                    let (target_brand, target_title, target_plane_id, is_plane_target) =
+                    let (target_brand, target_title, target_plane_id, target_account_label, is_plane_target) =
                         match target {
                             ModelFlyoutTarget::Plane(pid) => {
                                 let desc = planes.iter().find(|p| &p.id == pid);
@@ -7670,15 +7670,27 @@ impl ComposerView {
                                     .map(plane_display_label)
                                     .unwrap_or(pid.as_str())
                                     .to_string();
-                                (brand, title, pid.clone(), true)
+                                let acct = desc.and_then(|p| p.account_label.clone());
+                                (brand, title, pid.clone(), acct, true)
                             }
                             ModelFlyoutTarget::Provider(pid) => (
                                 brand_for_provider(pid),
                                 provider_display_label(pid).to_string(),
                                 skarn_protocol::PlaneId::native_skarn(),
+                                None,
                                 false,
                             ),
                         };
+                    let (is_models_refreshing, refresh_status_msg) = if is_plane_target {
+                        self.bridge.read_with(cx, |b, _| {
+                            (
+                                b.is_plane_models_refreshing(&target_plane_id),
+                                b.plane_refresh_status(&target_plane_id).map(str::to_owned),
+                            )
+                        })
+                    } else {
+                        (false, None)
+                    };
 
                     let (all_scoped, empty_note) =
                         scoped_models_for_target(target, &planes, &models, &active_gateway_pid);
@@ -7783,11 +7795,29 @@ impl ComposerView {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .truncate()
-                                                .text_size(px(TYPE_META))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.ink_primary)
-                                                .child(target_title),
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_1))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(TYPE_META))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.ink_primary)
+                                                        .child(target_title),
+                                                )
+                                                .when_some(
+                                                    target_account_label.clone(),
+                                                    |title_row, acct| {
+                                                        title_row.child(
+                                                            mono_label(TYPE_BADGE, t.ink_muted)
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(acct),
+                                                        )
+                                                    },
+                                                ),
                                         ),
                                 )
                                 .when(is_plane_target, |hdr| {
@@ -7799,30 +7829,95 @@ impl ComposerView {
                                             .rounded(px(RADIUS_SM))
                                             .tooltip(studio_tooltip(
                                                 t,
-                                                "Refresh plane models & usage",
+                                                if is_models_refreshing {
+                                                    "Refreshing models…"
+                                                } else {
+                                                    "Refresh plane models & usage"
+                                                },
                                             ))
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .active(|s| s.bg(t.surface_active))
-                                            .cursor_pointer()
+                                            .when(!is_models_refreshing, |btn| {
+                                                btn.hover(|s| s.bg(t.surface_hover))
+                                                    .active(|s| s.bg(t.surface_active))
+                                                    .cursor_pointer()
+                                            })
+                                            .when(is_models_refreshing, |btn| btn.opacity(0.75))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
+                                                if is_models_refreshing {
+                                                    return;
+                                                }
                                                 let pid = target_plane_for_refresh.clone();
-                                                this.bridge.update(cx, |b, cx| {
-                                                    let _ = b.refresh_plane_models_with_cx(
-                                                        Some(pid.clone()),
-                                                        cx,
-                                                    );
-                                                    let _ = b.refresh_plane_usage_with_cx(pid, cx);
-                                                    let _ = b.check_plane_updates_with_cx(cx);
+                                                let bridge = this.bridge.clone();
+                                                cx.defer(move |cx| {
+                                                    bridge.update(cx, |b, cx| {
+                                                        let _ = b.refresh_plane_models_with_cx(
+                                                            Some(pid.clone()),
+                                                            cx,
+                                                        );
+                                                        let _ =
+                                                            b.refresh_plane_usage_with_cx(pid, cx);
+                                                        let _ = b.check_plane_updates_with_cx(cx);
+                                                    });
                                                 });
-                                                cx.notify();
                                             }))
-                                            .child(icon(StudioIcon::Refresh, ICON_SM, t.ink_muted)),
+                                            .child(if is_models_refreshing {
+                                                spinner_icon(
+                                                    "composer-model-level2-refresh-spin",
+                                                    ICON_SM,
+                                                    t.pyrite,
+                                                    true,
+                                                    cx.reduce_motion(),
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                icon(StudioIcon::Refresh, ICON_SM, t.ink_muted)
+                                                    .into_any_element()
+                                            }),
                                     )
                                 }),
+                        )
+                        // Inline refresh status strip when refreshing or reporting an outcome
+                        .when_some(
+                            refresh_status_msg.filter(|_| is_plane_target),
+                            |panel, status_msg| {
+                                let lower = status_msg.to_ascii_lowercase();
+                                let status_color = if is_models_refreshing {
+                                    t.pyrite
+                                } else if lower.contains("timed out")
+                                    || lower.contains("failed")
+                                    || lower.contains("error")
+                                    || lower.contains("no models")
+                                {
+                                    t.err
+                                } else if lower.contains("sign-in") {
+                                    t.warn
+                                } else if lower.starts_with("loaded") {
+                                    t.ok
+                                } else {
+                                    t.ink_secondary
+                                };
+                                panel.child(
+                                    div()
+                                        .id("composer-model-level2-refresh-status")
+                                        .debug_selector(|| {
+                                            "composer-model-level2-refresh-status".to_string()
+                                        })
+                                        .px(px(SPACE_2))
+                                        .py(px(SPACE_1))
+                                        .border_b_1()
+                                        .border_color(t.grid_minor)
+                                        .bg(t.well)
+                                        .text_size(px(TYPE_BADGE))
+                                        .font_family(FONT_MONO)
+                                        .text_color(status_color)
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(status_msg),
+                                )
+                            },
                         )
                         // Quick search ONLY when scoped target has > 10 models
                         .when(show_search, |panel| {
@@ -12275,6 +12370,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            account_label: None,
         };
         assert_eq!(plane_display_label(&claude), "Claude Agent");
         assert_eq!(
@@ -12311,6 +12407,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            account_label: None,
         };
         assert_eq!(
             plane_switch_block_reason(&codex_missing, false, false),
@@ -12333,6 +12430,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            account_label: None,
         };
         assert_eq!(
             plane_switch_block_reason(&agy_missing, false, false),
@@ -12662,6 +12760,9 @@ mod tests {
             checked_at_epoch_secs: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             available_models: Vec::new(),
+            account_label: None,
+            models_refreshing: false,
+            last_refresh_status: None,
         };
         assert_eq!(
             format_plane_version_delta(&avail),
@@ -12687,6 +12788,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            account_label: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
     }
@@ -12721,6 +12823,9 @@ mod tests {
                 checked_at_epoch_secs: Some(60_000),
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 available_models: Vec::new(),
+                account_label: None,
+                models_refreshing: false,
+                last_refresh_status: None,
             },
         );
         updates.insert(
@@ -12736,6 +12841,9 @@ mod tests {
                 checked_at_epoch_secs: Some(60_000),
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 available_models: Vec::new(),
+                account_label: None,
+                models_refreshing: false,
+                last_refresh_status: None,
             },
         );
 
@@ -12823,6 +12931,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            account_label: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
         assert!(!plane_cli_hint(PlaneKind::ClaudeAgentCli).contains("Claude Code"));
@@ -12837,6 +12946,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            account_label: None,
         };
         let (rows, note) = scoped_models_for_target(
             &ModelFlyoutTarget::Plane(agy_missing.id.clone()),
@@ -13644,6 +13754,7 @@ mod tests {
                         resolved_path: None,
                         auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                         models: Vec::new(),
+                        account_label: None,
                     }],
                     cx,
                 );

@@ -626,6 +626,7 @@ mod tests {
                 resolved_path: None,
                 auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
                 models: Vec::new(),
+                account_label: None,
             }
         }
 
@@ -701,6 +702,7 @@ mod tests {
                 resolved_path: None,
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 models: Vec::new(),
+                account_label: None,
             }
         }
 

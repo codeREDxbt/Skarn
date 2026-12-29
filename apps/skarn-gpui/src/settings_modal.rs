@@ -194,6 +194,7 @@ pub struct SettingsModalView {
     expanded_planes: HashSet<PlaneId>,
     expanded_manual_planes: HashSet<PlaneId>,
     expanded_install_errors: HashSet<PlaneId>,
+    confirm_uninstall_targets: BTreeMap<PlaneId, Result<String, String>>,
     model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
@@ -326,6 +327,7 @@ impl SettingsModalView {
             expanded_planes,
             expanded_manual_planes: HashSet::new(),
             expanded_install_errors: HashSet::new(),
+            confirm_uninstall_targets: BTreeMap::new(),
             model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
@@ -707,6 +709,10 @@ impl SettingsModalView {
                 install_state,
                 Some(PlaneInstallState::Installing { .. })
             );
+            let is_uninstalling = matches!(
+                install_state,
+                Some(PlaneInstallState::Uninstalling { .. })
+            );
             let install_failed = match install_state {
                 Some(PlaneInstallState::Failed {
                     ref error,
@@ -718,6 +724,20 @@ impl SettingsModalView {
             let is_updating = update_info
                 .as_ref()
                 .is_some_and(|u| u.state == PlaneUpdateState::Updating);
+            let is_models_refreshing = update_info
+                .as_ref()
+                .is_some_and(|u| u.models_refreshing)
+                || self.bridge.read_with(cx, |b, _| b.is_plane_models_refreshing(&pid));
+            let refresh_status_line = self
+                .bridge
+                .read_with(cx, |b, _| b.plane_refresh_status(&pid).map(str::to_owned))
+                .or_else(|| update_info.as_ref().and_then(|u| u.last_refresh_status.clone()));
+            let account_label = plane
+                .account_label
+                .clone()
+                .or_else(|| update_info.as_ref().and_then(|u| u.account_label.clone()));
+            let is_antigravity = plane.kind == PlaneKind::AntigravityAcp;
+            let uninstall_confirm = self.confirm_uninstall_targets.get(&pid).cloned();
             let has_update = update_info
                 .as_ref()
                 .is_some_and(|u| u.state == PlaneUpdateState::UpdateAvailable);
@@ -737,6 +757,8 @@ impl SettingsModalView {
 
             let (badge_label, badge_bg, badge_fg) = if is_installing {
                 ("Installing…", t.tint_accent, t.pyrite)
+            } else if is_uninstalling {
+                ("Uninstalling…", t.err_well, t.err)
             } else if !plane.available {
                 ("Not installed", t.surface_3, t.ink_muted)
             } else if is_auth_req {
@@ -833,7 +855,29 @@ impl SettingsModalView {
                                         .text_size(px(TYPE_BADGE))
                                         .text_color(badge_fg)
                                         .child(badge_label),
-                                ),
+                                )
+                                .when_some(account_label.clone().filter(|_| plane.available), |row, acct| {
+                                    row.child(
+                                        div()
+                                            .debug_selector({
+                                                let s = pid.as_str().to_owned();
+                                                move || format!("settings-plane-account-{s}")
+                                            })
+                                            .max_w(px(260.0))
+                                            .min_w_0()
+                                            .truncate()
+                                            .px(px(SPACE_2))
+                                            .py(px(SPACE_HALF))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.surface)
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.ink_secondary)
+                                            .child(acct),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -936,65 +980,112 @@ impl SettingsModalView {
                                             .child("Installing…"),
                                     )
                                 })
-                                .when(plane.available && !is_updating && !is_installing, |acts| {
+                                .when(is_uninstalling, |acts| {
                                     acts.child(
-                                        StudioButton::new(
-                                            SharedString::from(format!(
-                                                "settings-plane-login-{}",
-                                                pid.as_str()
-                                            )),
-                                            "Sign in",
-                                            t,
-                                            if is_auth_req {
-                                                ButtonVariant::Accent
-                                            } else {
-                                                ButtonVariant::Hairline
-                                            },
-                                            Some(StudioIcon::Terminal),
-                                            local_only,
-                                        )
-                                        .h(px(CONTROL_H_XS))
-                                        .px(px(SPACE_2))
-                                        .text_size(px(TYPE_META))
-                                        .tooltip(studio_tooltip(
-                                            t,
-                                            if local_only {
-                                                "Disabled in Local-only privacy mode"
-                                            } else {
-                                                "Open native browser sign-in flow in Terminal"
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let target = pid_login.clone();
-                                            let _ = this.bridge.update(cx, |b, cx| {
-                                                b.login_plane_cli_with_cx(target, cx)
-                                            });
-                                        })),
-                                    )
-                                    .when(is_login_pending, |a| {
-                                        a.child(
-                                            StudioButton::new(
+                                        div()
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(t.err_well)
+                                            .border_1()
+                                            .border_color(t.err.alpha(0.35))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.err)
+                                            .child(spinner_icon(
                                                 SharedString::from(format!(
-                                                    "settings-plane-check-login-{}",
+                                                    "settings-plane-uninstall-spin-{}",
                                                     pid.as_str()
                                                 )),
-                                                "Check login",
+                                                ICON_XS,
+                                                t.err,
+                                                true,
+                                                cx.reduce_motion(),
+                                            ))
+                                            .child("Uninstalling…"),
+                                    )
+                                })
+                                .when(
+                                    plane.available
+                                        && !is_updating
+                                        && !is_installing
+                                        && !is_uninstalling,
+                                    |acts| {
+                                        acts.child(
+                                            StudioButton::new(
+                                                SharedString::from(format!(
+                                                    "settings-plane-login-{}",
+                                                    pid.as_str()
+                                                )),
+                                                "Sign in",
                                                 t,
-                                                ButtonVariant::Hairline,
-                                                Some(StudioIcon::Refresh),
-                                                is_redetecting,
+                                                if is_auth_req {
+                                                    ButtonVariant::Accent
+                                                } else {
+                                                    ButtonVariant::Hairline
+                                                },
+                                                Some(StudioIcon::Terminal),
+                                                local_only || is_login_pending,
                                             )
                                             .h(px(CONTROL_H_XS))
                                             .px(px(SPACE_2))
                                             .text_size(px(TYPE_META))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let _ = this.bridge.update(cx, |b, cx| {
-                                                    b.redetect_planes_with_cx(cx)
+                                            .tooltip(studio_tooltip(
+                                                t,
+                                                if local_only {
+                                                    "Disabled in Local-only privacy mode"
+                                                } else if is_login_pending {
+                                                    "Sign-in already open in Terminal"
+                                                } else if is_antigravity {
+                                                    "Sign in using Skarn's isolated Antigravity profile"
+                                                } else {
+                                                    "Open native browser sign-in flow in Terminal"
+                                                },
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if local_only || is_login_pending {
+                                                    return;
+                                                }
+                                                let target = pid_login.clone();
+                                                let bridge = this.bridge.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = bridge.update(cx, |b, cx| {
+                                                        b.login_plane_cli_with_cx(target, cx)
+                                                    });
                                                 });
                                             })),
                                         )
-                                    })
-                                })
+                                        .when(is_login_pending, |a| {
+                                            a.child(
+                                                StudioButton::new(
+                                                    SharedString::from(format!(
+                                                        "settings-plane-check-login-{}",
+                                                        pid.as_str()
+                                                    )),
+                                                    "Check login",
+                                                    t,
+                                                    ButtonVariant::Hairline,
+                                                    Some(StudioIcon::Refresh),
+                                                    is_redetecting,
+                                                )
+                                                .h(px(CONTROL_H_XS))
+                                                .px(px(SPACE_2))
+                                                .text_size(px(TYPE_META))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let bridge = this.bridge.clone();
+                                                    cx.defer(move |cx| {
+                                                        let _ = bridge.update(cx, |b, cx| {
+                                                            b.redetect_planes_with_cx(cx)
+                                                        });
+                                                    });
+                                                })),
+                                            )
+                                        })
+                                    },
+                                )
                                 .when(has_update && can_self_update && !is_updating, |acts| {
                                     let latest_lbl = update_info
                                         .as_ref()
@@ -1350,6 +1441,33 @@ impl SettingsModalView {
                 .when(expanded, |col| {
                     let pid_reauth = pid.clone();
                     let pid_refresh_models = pid.clone();
+                    let pid_uninstall_open = pid.clone();
+                    let pid_uninstall_confirm = pid.clone();
+                    let pid_uninstall_cancel = pid.clone();
+                    let is_ready_auth = plane.available && !is_auth_req && !is_auth_unknown;
+                    let reauth_label = if is_ready_auth {
+                        "Switch account"
+                    } else {
+                        "Sign in / Re-auth"
+                    };
+                    let refresh_status_color = refresh_status_line.as_deref().map(|msg| {
+                        let lower = msg.to_ascii_lowercase();
+                        if is_models_refreshing {
+                            t.pyrite
+                        } else if lower.contains("timed out")
+                            || lower.contains("failed")
+                            || lower.contains("error")
+                            || lower.contains("no models")
+                        {
+                            t.err
+                        } else if lower.contains("sign-in") {
+                            t.warn
+                        } else if lower.starts_with("loaded") {
+                            t.ok
+                        } else {
+                            t.ink_secondary
+                        }
+                    });
                     col.when(plane.available, |c| {
                         c.child(
                             div()
@@ -1359,115 +1477,234 @@ impl SettingsModalView {
                                 .border_t_1()
                                 .border_color(t.grid_minor)
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(SPACE_2))
+                                .flex_col()
+                                .gap(px(SPACE_1))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_2))
-                                        .child(
-                                            div()
-                                                .text_size(px(TYPE_BADGE))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.ink_muted)
-                                                .child("ACCOUNT & MODELS"),
-                                        )
-                                        .when(live_model_count > 0, |row| {
-                                            row.child(
-                                                mono_label(TYPE_BADGE, t.ink_secondary)
-                                                    .child(format!("{live_model_count} models")),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(SPACE_1))
+                                        .justify_between()
+                                        .gap(px(SPACE_2))
                                         .child(
                                             div()
-                                                .debug_selector({
-                                                    let id = pid.as_str().to_owned();
-                                                    move || format!("settings-plane-reauth-{id}")
-                                                })
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(SPACE_2))
                                                 .child(
-                                                    StudioButton::new(
-                                                        SharedString::from(format!(
-                                                            "settings-plane-reauth-{}",
-                                                            pid.as_str()
-                                                        )),
-                                                        "Sign in / Re-auth",
-                                                        t,
-                                                        ButtonVariant::Hairline,
-                                                        Some(StudioIcon::Terminal),
-                                                        local_only,
+                                                    div()
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.ink_muted)
+                                                        .child("ACCOUNT & MODELS"),
+                                                )
+                                                .when(live_model_count > 0, |row| {
+                                                    row.child(
+                                                        mono_label(TYPE_BADGE, t.ink_secondary)
+                                                            .child(format!(
+                                                                "{live_model_count} models"
+                                                            )),
                                                     )
-                                                    .h(px(CONTROL_H_SM))
-                                                    .px(px(SPACE_2))
-                                                    .text_size(px(TYPE_META))
-                                                    .tooltip(studio_tooltip(
-                                                        t,
-                                                        if local_only {
-                                                            "Disabled in Local-only privacy mode"
-                                                        } else {
-                                                            "Sign in or switch account in Terminal"
-                                                        },
-                                                    ))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if local_only {
-                                                            return;
-                                                        }
-                                                        let target = pid_reauth.clone();
-                                                        let _ = this.bridge.update(cx, |b, cx| {
-                                                            b.login_plane_cli_with_cx(target, cx)
-                                                        });
-                                                    })),
-                                                ),
+                                                })
+                                                .when(is_antigravity, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("settings-plane-isolated-profile-note")
+                                                            .debug_selector(|| {
+                                                                "settings-plane-isolated-profile-note"
+                                                                    .to_owned()
+                                                            })
+                                                            .px(px(SPACE_2))
+                                                            .py(px(SPACE_HALF))
+                                                            .rounded(px(RADIUS_PILL))
+                                                            .bg(t.well)
+                                                            .border_1()
+                                                            .border_color(t.grid_minor)
+                                                            .text_size(px(TYPE_BADGE))
+                                                            .text_color(t.ink_muted)
+                                                            .tooltip(studio_tooltip(
+                                                                t,
+                                                                "Uses Skarn's isolated Antigravity profile so signing in or switching accounts won't affect Antigravity Desktop.",
+                                                            ))
+                                                            .child("Isolated Skarn profile"),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(SPACE_1))
+                                                .child(
+                                                    div()
+                                                        .debug_selector({
+                                                            let id = pid.as_str().to_owned();
+                                                            move || {
+                                                                format!(
+                                                                    "settings-plane-reauth-{id}"
+                                                                )
+                                                            }
+                                                        })
+                                                        .child(
+                                                            StudioButton::new(
+                                                                SharedString::from(format!(
+                                                                    "settings-plane-reauth-{}",
+                                                                    pid.as_str()
+                                                                )),
+                                                                reauth_label,
+                                                                t,
+                                                                ButtonVariant::Hairline,
+                                                                Some(StudioIcon::Terminal),
+                                                                local_only || is_login_pending,
+                                                            )
+                                                            .h(px(CONTROL_H_SM))
+                                                            .px(px(SPACE_2))
+                                                            .text_size(px(TYPE_META))
+                                                            .tooltip(studio_tooltip(
+                                                                t,
+                                                                if local_only {
+                                                                    "Disabled in Local-only privacy mode"
+                                                                } else if is_login_pending {
+                                                                    "Sign-in already open in Terminal"
+                                                                } else if is_antigravity {
+                                                                    "Sign in or switch account inside Skarn's isolated Antigravity profile"
+                                                                } else {
+                                                                    "Sign in or switch account in Terminal"
+                                                                },
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if local_only
+                                                                        || is_login_pending
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    let target = pid_reauth.clone();
+                                                                    let bridge =
+                                                                        this.bridge.clone();
+                                                                    cx.defer(move |cx| {
+                                                                        let _ = bridge.update(
+                                                                            cx,
+                                                                            |b, cx| {
+                                                                                b.login_plane_cli_with_cx(
+                                                                                    target, cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .debug_selector({
+                                                            let id = pid.as_str().to_owned();
+                                                            move || {
+                                                                format!(
+                                                                    "settings-plane-refresh-models-{id}"
+                                                                )
+                                                            }
+                                                        })
+                                                        .child(
+                                                            if is_models_refreshing {
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "settings-plane-refresh-models-{}",
+                                                                        pid.as_str()
+                                                                    )))
+                                                                    .h(px(CONTROL_H_SM))
+                                                                    .px(px(SPACE_2))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(t.surface)
+                                                                    .border_1()
+                                                                    .border_color(t.grid_minor)
+                                                                    .opacity(0.8)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(SPACE_1))
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(TYPE_META))
+                                                                    .text_color(t.pyrite)
+                                                                    .child(spinner_icon(
+                                                                        SharedString::from(format!(
+                                                                            "settings-plane-refresh-spin-{}",
+                                                                            pid.as_str()
+                                                                        )),
+                                                                        ICON_XS,
+                                                                        t.pyrite,
+                                                                        true,
+                                                                        cx.reduce_motion(),
+                                                                    ))
+                                                                    .child("Refreshing…")
+                                                                    .into_any_element()
+                                                            } else {
+                                                                StudioButton::new(
+                                                                    SharedString::from(format!(
+                                                                        "settings-plane-refresh-models-{}",
+                                                                        pid.as_str()
+                                                                    )),
+                                                                    "Refresh models",
+                                                                    t,
+                                                                    ButtonVariant::Hairline,
+                                                                    Some(StudioIcon::Refresh),
+                                                                    false,
+                                                                )
+                                                                .h(px(CONTROL_H_SM))
+                                                                .px(px(SPACE_2))
+                                                                .text_size(px(TYPE_META))
+                                                                .tooltip(studio_tooltip(
+                                                                    t,
+                                                                    "Re-check login state & live models off-thread",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let target =
+                                                                            pid_refresh_models
+                                                                                .clone();
+                                                                        let bridge =
+                                                                            this.bridge.clone();
+                                                                        cx.defer(move |cx| {
+                                                                            let _ = bridge.update(
+                                                                                cx,
+                                                                                |b, cx| {
+                                                                                    b.refresh_plane_models_with_cx(
+                                                                                        Some(target),
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                        });
+                                                                    },
+                                                                ))
+                                                                .into_any_element()
+                                                            },
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .when_some(
+                                    refresh_status_line.zip(refresh_status_color),
+                                    |box_el, (status_msg, color)| {
+                                        box_el.child(
+                                            mono_label(TYPE_BADGE, color)
                                                 .debug_selector({
                                                     let id = pid.as_str().to_owned();
                                                     move || {
                                                         format!(
-                                                            "settings-plane-refresh-models-{id}"
+                                                            "settings-plane-refresh-status-{id}"
                                                         )
                                                     }
                                                 })
-                                                .child(
-                                                    StudioButton::new(
-                                                        SharedString::from(format!(
-                                                            "settings-plane-refresh-models-{}",
-                                                            pid.as_str()
-                                                        )),
-                                                        "Refresh models",
-                                                        t,
-                                                        ButtonVariant::Hairline,
-                                                        Some(StudioIcon::Refresh),
-                                                        false,
-                                                    )
-                                                    .h(px(CONTROL_H_SM))
-                                                    .px(px(SPACE_2))
-                                                    .text_size(px(TYPE_META))
-                                                    .tooltip(studio_tooltip(
-                                                        t,
-                                                        "Re-check login state & live models off-thread",
-                                                    ))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let target = pid_refresh_models.clone();
-                                                        let _ = this.bridge.update(cx, |b, cx| {
-                                                            b.refresh_plane_models_with_cx(
-                                                                Some(target),
-                                                                cx,
-                                                            )
-                                                        });
-                                                    })),
-                                                ),
-                                        ),
+                                                .w_full()
+                                                .min_w_0()
+                                                .child(status_msg),
+                                        )
+                                    },
                                 ),
                         )
                     })
@@ -1605,6 +1842,249 @@ impl SettingsModalView {
                                     ),
                             ),
                     )
+                    .when(plane.available && !is_installing && !is_uninstalling, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt(px(SPACE_2))
+                                .border_t_1()
+                                .border_color(t.grid_minor)
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(SPACE_2))
+                                        .child(
+                                            div()
+                                                .text_size(px(TYPE_BADGE))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.ink_muted)
+                                                .child("UNINSTALL"),
+                                        )
+                                        .when(uninstall_confirm.is_none(), |row| {
+                                            row.child(
+                                                div()
+                                                    .debug_selector({
+                                                        let id = pid.as_str().to_owned();
+                                                        move || {
+                                                            format!("settings-plane-uninstall-{id}")
+                                                        }
+                                                    })
+                                                    .child(
+                                                        StudioButton::new(
+                                                            SharedString::from(format!(
+                                                                "settings-plane-uninstall-{}",
+                                                                pid.as_str()
+                                                            )),
+                                                            "Uninstall",
+                                                            t,
+                                                            ButtonVariant::Ghost,
+                                                            Some(StudioIcon::Trash),
+                                                            is_streaming,
+                                                        )
+                                                        .h(px(CONTROL_H_SM))
+                                                        .px(px(SPACE_2))
+                                                        .text_size(px(TYPE_META))
+                                                        .text_color(if is_streaming {
+                                                            t.ink_disabled
+                                                        } else {
+                                                            t.err
+                                                        })
+                                                        .tooltip(studio_tooltip(
+                                                            t,
+                                                            if is_streaming {
+                                                                "Wait for active turn to finish before uninstalling"
+                                                            } else {
+                                                                "Remove this local CLI installation"
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if is_streaming {
+                                                                    return;
+                                                                }
+                                                                let preview = this.bridge.read_with(
+                                                                    cx,
+                                                                    |b, _| {
+                                                                        b.preview_plane_uninstall(
+                                                                            &pid_uninstall_open,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                this.confirm_uninstall_targets
+                                                                    .insert(
+                                                                        pid_uninstall_open.clone(),
+                                                                        preview,
+                                                                    );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .when_some(uninstall_confirm, |box_el, target_res| {
+                                    match target_res {
+                                        Ok(target_label) => box_el.child(
+                                            div()
+                                                .debug_selector({
+                                                    let id = pid.as_str().to_owned();
+                                                    move || {
+                                                        format!(
+                                                            "settings-plane-uninstall-confirm-strip-{id}"
+                                                        )
+                                                    }
+                                                })
+                                                .w_full()
+                                                .min_w_0()
+                                                .px(px(SPACE_2))
+                                                .py(px(SPACE_2))
+                                                .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err.alpha(0.4))
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(SPACE_2))
+                                                .child(
+                                                    mono_label(TYPE_BADGE, t.err)
+                                                        .flex_1()
+                                                        .min_w(px(160.0))
+                                                        .child(format!("Remove {target_label}?")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_1))
+                                                        .child(
+                                                            StudioButton::new(
+                                                                SharedString::from(format!(
+                                                                    "settings-plane-uninstall-confirm-{}",
+                                                                    pid.as_str()
+                                                                )),
+                                                                "Confirm uninstall",
+                                                                t,
+                                                                ButtonVariant::Danger,
+                                                                None,
+                                                                false,
+                                                            )
+                                                            .h(px(CONTROL_H_XS))
+                                                            .px(px(SPACE_2))
+                                                            .text_size(px(TYPE_META))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_uninstall_targets
+                                                                        .remove(
+                                                                            &pid_uninstall_confirm,
+                                                                        );
+                                                                    let target =
+                                                                        pid_uninstall_confirm
+                                                                            .clone();
+                                                                    let bridge =
+                                                                        this.bridge.clone();
+                                                                    cx.defer(move |cx| {
+                                                                        let _ = bridge.update(
+                                                                            cx,
+                                                                            |b, cx| {
+                                                                                b.uninstall_plane_cli_with_cx(
+                                                                                    target, cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            StudioButton::new(
+                                                                SharedString::from(format!(
+                                                                    "settings-plane-uninstall-cancel-{}",
+                                                                    pid.as_str()
+                                                                )),
+                                                                "Cancel",
+                                                                t,
+                                                                ButtonVariant::Ghost,
+                                                                None,
+                                                                false,
+                                                            )
+                                                            .h(px(CONTROL_H_XS))
+                                                            .px(px(SPACE_2))
+                                                            .text_size(px(TYPE_META))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.confirm_uninstall_targets
+                                                                        .remove(
+                                                                            &pid_uninstall_cancel,
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
+                                        Err(refusal_msg) => box_el.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px(px(SPACE_2))
+                                                .py(px(SPACE_1))
+                                                .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
+                                                .bg(t.err_well)
+                                                .border_1()
+                                                .border_color(t.err.alpha(0.35))
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(SPACE_2))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(160.0))
+                                                        .text_size(px(TYPE_BADGE))
+                                                        .text_color(t.err)
+                                                        .child(refusal_msg),
+                                                )
+                                                .child(
+                                                    StudioButton::new(
+                                                        SharedString::from(format!(
+                                                            "settings-plane-uninstall-dismiss-{}",
+                                                            pid.as_str()
+                                                        )),
+                                                        "Dismiss",
+                                                        t,
+                                                        ButtonVariant::Ghost,
+                                                        None,
+                                                        false,
+                                                    )
+                                                    .h(px(CONTROL_H_XS))
+                                                    .px(px(SPACE_2))
+                                                    .text_size(px(TYPE_META))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.confirm_uninstall_targets
+                                                                .remove(&pid_uninstall_cancel);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                    }
+                                }),
+                        )
+                    })
                 });
 
             #[cfg(test)]
@@ -4766,6 +5246,9 @@ mod tests {
                                             base_id: Some("gemini-4-hydrogen".into()),
                                             effort: Some("high".into()),
                                         }],
+                                        account_label: Some(
+                                            "alice@example.com (Google OAuth)".into(),
+                                        ),
                                     },
                                 ],
                                 cx,
@@ -4805,16 +5288,138 @@ mod tests {
 
         let reauth_btn = vcx
             .debug_bounds("settings-plane-reauth-antigravity_acp")
-            .expect("expanded Ready Antigravity card must expose Sign in / Re-auth");
+            .expect("expanded Ready Antigravity card must expose Switch account");
         let refresh_btn = vcx
             .debug_bounds("settings-plane-refresh-models-antigravity_acp")
             .expect("expanded Ready Antigravity card must expose Refresh models");
+        let account_pill = vcx
+            .debug_bounds("settings-plane-account-antigravity_acp")
+            .expect("Ready Antigravity card must expose account_label");
+        let isolated_note = vcx
+            .debug_bounds("settings-plane-isolated-profile-note")
+            .expect("Antigravity card must expose Isolated Skarn profile note");
+        let uninstall_btn = vcx
+            .debug_bounds("settings-plane-uninstall-antigravity_acp")
+            .expect("installed plane must expose Uninstall button");
         assert!(f32::from(reauth_btn.size.width) > 0.0);
         assert!(f32::from(refresh_btn.size.width) > 0.0);
+        assert!(f32::from(account_pill.size.width) > 0.0);
+        assert!(f32::from(isolated_note.size.width) > 0.0);
+        assert!(f32::from(uninstall_btn.size.width) > 0.0);
         assert_eq!(
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0,
             "Ready expanded plane card must keep 0 idle animations at rest"
+        );
+
+        // Refreshing state activates spinner and status line, then settles cleanly back to 0 idle animations.
+        let mut refreshing_map = BTreeMap::new();
+        refreshing_map.insert(
+            PlaneId::antigravity_acp(),
+            PlaneUpdateInfoDto {
+                plane_id: PlaneId::antigravity_acp(),
+                installed_version: Some("1.6.4".into()),
+                latest_version: Some("1.6.4".into()),
+                state: PlaneUpdateState::UpToDate,
+                can_self_update: true,
+                manual_command: None,
+                message: None,
+                checked_at_epoch_secs: Some(60_000),
+                auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                available_models: Vec::new(),
+                account_label: Some("alice@example.com (Google OAuth)".into()),
+                models_refreshing: true,
+                last_refresh_status: Some("Refreshing…".into()),
+            },
+        );
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map.clone(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_some());
+        assert!(bridge.read_with(&vcx, |b, _| {
+            b.is_plane_models_refreshing(&PlaneId::antigravity_acp())
+                && b.plane_refresh_status(&PlaneId::antigravity_acp()) == Some("Refreshing…")
+        }));
+
+        // Settling to timeout error keeps honest error feedback and 0 idle animations.
+        let settled_timeout = refreshing_map.get_mut(&PlaneId::antigravity_acp()).unwrap();
+        settled_timeout.models_refreshing = false;
+        settled_timeout.last_refresh_status = Some("Model refresh timed out after 20s".into());
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map.clone(), cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_some());
+        assert!(bridge.read_with(&vcx, |b, _| {
+            !b.is_plane_models_refreshing(&PlaneId::antigravity_acp())
+                && b.plane_refresh_status(&PlaneId::antigravity_acp())
+                    == Some("Model refresh timed out after 20s")
+        }));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "timeout refresh status must return cleanly to 0 idle animations"
+        );
+
+        // Settling to Loaded 8 models stops animations cleanly.
+        let settled = refreshing_map.get_mut(&PlaneId::antigravity_acp()).unwrap();
+        settled.models_refreshing = false;
+        settled.last_refresh_status = Some("Loaded 8 models".into());
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_updates_for_test(refreshing_map, cx);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx
+            .debug_bounds("settings-plane-refresh-status-antigravity_acp")
+            .is_some());
+        assert!(bridge.read_with(&vcx, |b, _| {
+            !b.is_plane_models_refreshing(&PlaneId::antigravity_acp())
+                && b.plane_refresh_status(&PlaneId::antigravity_acp()) == Some("Loaded 8 models")
+        }));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "settled refresh status must return cleanly to 0 idle animations"
+        );
+
+        // Clicking Uninstall opens inline confirmation strip showing the exact target.
+        let preview = bridge
+            .read_with(&vcx, |b, _| {
+                b.preview_plane_uninstall(&PlaneId::antigravity_acp())
+            })
+            .expect("preview uninstall");
+        assert!(preview.contains("agy.exe"));
+        modal.update(&mut vcx, |m, cx| {
+            m.confirm_uninstall_targets
+                .insert(PlaneId::antigravity_acp(), Ok(preview));
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let strip = vcx
+            .debug_bounds("settings-plane-uninstall-confirm-strip-antigravity_acp")
+            .expect("inline Uninstall confirmation strip must render");
+        assert!(f32::from(strip.size.width) > 0.0);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "inline Uninstall confirmation strip must keep 0 idle animations"
         );
     }
 }

@@ -47,11 +47,17 @@ pub use plane::{
     PlaneCancelRequest, PlaneRegistry, PlaneResolution, PlaneSetupCommands, PlaneTurnRequest,
 };
 pub use plane_discovery::{
+    antigravity_acp_profile_args, antigravity_isolated_env, antigravity_profile_paths,
     classify_agy_auth_probe, classify_claude_auth_probe, classify_codex_auth_probe,
-    evergreen_plane_model_aliases, humanize_model_slug, parse_acp_available_models,
-    parse_agy_models_output, probe_gemini_local_auth_presence, probe_plane_auth_state,
-    probe_plane_models, split_model_effort_slug, strip_ansi_codes, CachedDiscovery,
-    PlaneDiscoveryCache,
+    ensure_antigravity_profile_dirs, evergreen_plane_model_aliases, extract_agy_account_label,
+    extract_claude_account_label, extract_codex_account_label, humanize_model_slug,
+    parse_acp_available_models, parse_agy_models_output, probe_gemini_local_auth_presence,
+    probe_gemini_local_auth_presence_with_label, probe_plane_auth_state,
+    probe_plane_auth_state_with_label, probe_plane_models, probe_plane_models_detailed,
+    sanitize_account_label, split_model_effort_slug, strip_ansi_codes, truncate_utf8_chars,
+    AntigravityProfilePaths, AuthProbeResult, CachedDiscovery, ModelProbeOutcome,
+    PlaneDiscoveryCache, AGY_ACP_FORCE_FILE_STORAGE_ENV, AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+    AUTH_PROBE_TIMEOUT, GEMINI_HOME_ENV, MODEL_DISCOVERY_TIMEOUT,
 };
 pub use plane_installer::{
     bin_name_for_plane, build_install_plan, build_plane_login_command,
@@ -59,6 +65,10 @@ pub use plane_installer::{
     is_inside_custom_install_root, managed_plane_display_name, npm_package_for_plane,
     npm_prefix_candidate_paths, plane_install_subdir, relocate_binary_atomic,
     relocated_binary_path, resolve_npm_prefix_executable, InstallPlan, PlaneInstaller,
+};
+pub use plane_installer::{
+    build_plane_login_command_for_profile, build_plane_login_fallback_command_for_profile,
+    plan_plane_uninstall, validate_safe_uninstall_dir, UninstallTarget,
 };
 pub use plane_updater::{
     extract_semver_string, is_newer_version, is_npm_managed_gemini_binary,
