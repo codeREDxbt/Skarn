@@ -1,0 +1,324 @@
+# Skarn - manual cloud --release build workflow (short-lived test artifacts).
+#
+# Trigger: workflow_dispatch only. Builds Windows and/or Linux x86_64 release
+# binaries on GitHub-hosted runners and uploads them as Actions artifacts
+# (retention-days: 3) without creating any tag or GitHub Release.
+
+name: Preview Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target platform to build'
+        required: true
+        default: 'windows'
+        type: choice
+        options:
+          - windows
+          - linux
+          - both
+      package_installer:
+        description: 'Also package installer / Linux archives (.exe setup, .tar.gz, .deb)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-build-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Preview Release (Windows x86_64)
+    if: inputs.target == 'windows' || inputs.target == 'both'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Set up sccache
+        id: sccache
+        timeout-minutes: 3
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        shell: pwsh
+        run: |
+          'RUSTC_WRAPPER=' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preview-release-gpui-windows
+          cache-on-failure: true
+
+      - name: Build release binary (skarn-gpui)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release -p skarn-gpui --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release -p skarn-gpui --locked failed with $LASTEXITCODE"
+          }
+          $exe = 'target\release\skarn-gpui.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Release binary not found at $exe."
+          }
+          $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
+          "Release binary: $exe ($size MiB)"
+
+      - name: Stage Visual C++ runtime DLLs (installer)
+        id: crt
+        if: inputs.package_installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw 'vswhere.exe not found on runner.'
+          }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) {
+            throw 'No MSVC x64 toolset found.'
+          }
+
+          $redist = Join-Path $vs 'VC\Redist\MSVC'
+          $crt = $null
+          $crtVersion = $null
+          foreach ($candidate in (Get-ChildItem -LiteralPath $redist -Directory |
+              Where-Object { $_.Name -match '^\d+\.' } |
+              Sort-Object { [version]$_.Name } -Descending)) {
+            $x64 = Join-Path $candidate.FullName 'x64'
+            if (-not (Test-Path -LiteralPath $x64)) { continue }
+            $dir = Get-ChildItem -LiteralPath $x64 -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'vcruntime140.dll') } |
+              Select-Object -First 1
+            if ($dir) {
+              $crt = $dir
+              $crtVersion = $candidate
+              break
+            }
+          }
+          if (-not $crt) {
+            throw "MSVC x64 CRT redist not found under $redist."
+          }
+
+          $redistDirs = @($crt.FullName) + @(
+            Get-ChildItem -LiteralPath (Join-Path $crtVersion.FullName 'x64') -Directory -ErrorAction SilentlyContinue |
+              ForEach-Object { $_.FullName }
+          )
+
+          $tools = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Tools\MSVC') -Directory |
+            Where-Object { $_.Name -match '^\d+\.' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          $dumpbin = Join-Path $tools.FullName 'bin\Hostx64\x64\dumpbin.exe'
+          if (-not (Test-Path -LiteralPath $dumpbin)) {
+            throw "dumpbin.exe not found at $dumpbin."
+          }
+
+          $exe = 'target\release\skarn-gpui.exe'
+          $imports = (& $dumpbin /nologo /dependents $exe) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin failed on $exe with $LASTEXITCODE."
+          }
+
+          $crtPattern = '^(vcruntime140|vcruntime140_1|msvcp140|msvcp140_[a-z0-9_]+|concrt140|vcomp140)\.dll$'
+          $dlls = [System.Collections.Generic.List[string]]::new()
+          foreach ($required in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $dlls.Add($required)
+          }
+          foreach ($token in ($imports -split '\s+')) {
+            $name = $token.Trim().ToLowerInvariant()
+            if ($name -match $crtPattern -and -not $dlls.Contains($name)) {
+              $dlls.Add($name)
+            }
+          }
+
+          foreach ($dll in $dlls) {
+            $source = $null
+            foreach ($dir in $redistDirs) {
+              $candidatePath = Join-Path $dir $dll
+              if (Test-Path -LiteralPath $candidatePath) {
+                $source = $candidatePath
+                break
+              }
+            }
+            if (-not $source) {
+              throw "MSVC redist has no $dll required by $exe."
+            }
+            Copy-Item -LiteralPath $source -Destination 'target\release' -Force
+          }
+
+          "DLLS=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
+
+      - name: Install Inno Setup 6 (installer)
+        id: iscc
+        if: inputs.package_installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with $LASTEXITCODE" }
+          $iscc = (& .\installer\find-iscc.ps1 | Out-String).Trim()
+          if (-not $iscc -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw 'Inno Setup installed but ISCC.exe could not be located.'
+          }
+          "ISCC=$iscc" >> $env:GITHUB_OUTPUT
+
+      - name: Build installer (optional)
+        id: installer
+        if: inputs.package_installer
+        shell: pwsh
+        env:
+          CRT_DLLS: ${{ steps.crt.outputs.DLLS }}
+          ISCC: ${{ steps.iscc.outputs.ISCC }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& .\installer\read-version.ps1 | Out-String).Trim()
+          if (-not $version) { throw 'Failed to read version from Cargo.toml' }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'installer\output'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $installer = Join-Path $out "Skarn-Setup-$version.exe"
+          Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+
+          & $env:ISCC "/DMyAppVersion=$version" "/DMyCrtDlls=$env:CRT_DLLS" "/O$out" (Join-Path $env:GITHUB_WORKSPACE 'installer\skarn.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Expected installer not found at $installer."
+          }
+          "INSTALLER_PATH=$installer" >> $env:GITHUB_OUTPUT
+
+      - name: Stage Windows preview artifacts
+        shell: pwsh
+        env:
+          PACKAGE_INSTALLER: ${{ inputs.package_installer }}
+          INSTALLER_PATH: ${{ steps.installer.outputs.INSTALLER_PATH }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:GITHUB_WORKSPACE 'preview-out\windows'
+          Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath 'target\release\skarn-gpui.exe' -Destination $stageDir -Force
+          if ($env:PACKAGE_INSTALLER -eq 'true' -and $env:INSTALLER_PATH) {
+            Copy-Item -LiteralPath $env:INSTALLER_PATH -Destination $stageDir -Force
+          }
+
+      - name: Upload Windows preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: skarn-preview-windows-x86_64
+          path: preview-out/windows/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
+  build-linux:
+    name: Preview Release (Linux x86_64)
+    if: inputs.target == 'linux' || inputs.target == 'both'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      SCCACHE_GHA_ENABLED: 'true'
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system libraries (GPUI Wayland/X11 + keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Set up sccache
+        id: sccache
+        timeout-minutes: 3
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+
+      - name: Fallback if sccache unavailable
+        if: steps.sccache.outcome != 'success'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preview-release-gpui-linux
+          cache-on-failure: true
+
+      - name: Build release binary (skarn-gpui)
+        run: cargo build --release -p skarn-gpui --locked
+
+      - name: Package Linux artifacts (optional)
+        if: inputs.package_installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = "/{gsub(/^version = "|"$/,"");print;exit}' Cargo.toml)"
+          bash packaging/linux/package-linux.sh \
+            --version "$version" \
+            --binary target/release/skarn-gpui \
+            --out-dir preview-out/linux
+
+      - name: Stage Linux preview artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p preview-out/linux
+          cp -f target/release/skarn-gpui preview-out/linux/skarn-gpui
+
+      - name: Upload Linux preview artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: skarn-preview-linux-x86_64
+          path: preview-out/linux/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
