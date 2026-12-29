@@ -1814,6 +1814,7 @@ mod tests {
         let agy_exe = agy_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
         std::fs::create_dir_all(&agy_dir).unwrap();
         std::fs::write(&agy_exe, b"fake-agy").unwrap();
+        ensure_executable_mode(&agy_exe);
 
         let make_env = |id: &str, payload| skarn_protocol::RequestEnvelope {
             protocol_version: skarn_protocol::PROTOCOL_VERSION,
