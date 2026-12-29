@@ -112,6 +112,7 @@ impl CodexAppServerSpec {
             approvals: true,
             vision: false,
             worktrees: true,
+            steering: false,
         }
     }
 }
