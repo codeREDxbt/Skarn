@@ -252,6 +252,11 @@ pub fn parse_claude_rate_limit_event(
 impl ExecutionPlane for ExternalCliPlane {
     fn descriptor(&self) -> PlaneDescriptor {
         let resolved = self.spec.resolve_executable();
+        let auth_state = if resolved.is_some() {
+            skarn_protocol::PlaneAuthState::Unknown
+        } else {
+            skarn_protocol::PlaneAuthState::NotInstalled
+        };
         PlaneDescriptor {
             id: self.spec.id.clone(),
             kind: self.spec.kind,
@@ -259,6 +264,8 @@ impl ExecutionPlane for ExternalCliPlane {
             capabilities: ExternalCliSpec::capabilities(),
             available: resolved.is_some(),
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
+            auth_state,
+            models: Vec::new(),
         }
     }
 

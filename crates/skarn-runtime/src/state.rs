@@ -1253,6 +1253,7 @@ fn settings_view_with_decisions(
     sessions: Option<&SessionEngine>,
     laya_manager: Option<&skarn_decision::LayaLifecycleManager>,
     last_self_test: Option<LayaSelfTestReportDto>,
+    app_data_dir: Option<&Path>,
 ) -> SettingsViewDto {
     let is_legacy_theme = settings.ui.theme == "selora-dark"; // skarn-v1-migration-compat
     let theme = if is_legacy_theme {
@@ -1308,7 +1309,25 @@ fn settings_view_with_decisions(
         decision_providers,
         provider_models: provider_models_to_dto(&settings.skarn.provider_models),
         plane_binaries: plane_binaries_to_dto(&settings.plane_binaries),
+        plane_install_root: settings.plane_install_root.clone(),
+        default_plane_install_root: app_data_dir
+            .map(|d| skarn_fs::display_path(&crate::plane_installer::default_tools_dir(d))),
     }
+}
+
+fn set_plane_binary_override(
+    overrides: &mut skarn_settings::PlaneBinaryOverrides,
+    plane_id: &skarn_protocol::PlaneId,
+    resolved_path: String,
+) {
+    match plane_id.as_str() {
+        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => overrides.antigravity = Some(resolved_path),
+        skarn_protocol::CLAUDE_AGENT_PLANE_ID => overrides.claude_agent = Some(resolved_path),
+        skarn_protocol::CODEX_APP_SERVER_PLANE_ID => overrides.codex = Some(resolved_path),
+        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => overrides.gemini_cli = Some(resolved_path),
+        _ => {}
+    }
+    overrides.sanitize();
 }
 
 fn plane_binaries_to_dto(
@@ -2698,6 +2717,8 @@ pub struct SkarnRuntime {
     agent_preferences: Arc<AgentPreferencesState>,
     /// Non-blocking startup version checker & explicit CLI updater for external planes.
     plane_updater: Arc<crate::plane_updater::PlaneUpdater>,
+    /// Explicit user-triggered one-click installer for external plane CLIs.
+    plane_installer: Arc<crate::plane_installer::PlaneInstaller>,
 }
 
 /// How [`SkarnRuntime::launch_workflow`] should open the durable run.
@@ -3035,6 +3056,10 @@ impl SkarnRuntime {
             .apply_binary_overrides(&settings.plane_binaries);
         let plane_updater = Arc::new(crate::plane_updater::PlaneUpdater::new());
         plane_updater.set_user_binary_overrides(&settings.plane_binaries);
+        sessions
+            .planes()
+            .set_discovery_cache(plane_updater.discovery_cache());
+        let plane_installer = Arc::new(crate::plane_installer::PlaneInstaller::new());
 
         Self {
             log,
@@ -3044,6 +3069,7 @@ impl SkarnRuntime {
                 Some(sessions.as_ref()),
                 Some(laya_manager.as_ref()),
                 None,
+                Some(hot_exit_dir.as_path()),
             ))),
             // Â§4: the bootstrap reflects the persisted layout; Â§4.3's
             // sanitization runs on load.
@@ -3090,6 +3116,7 @@ impl SkarnRuntime {
             host_services: Arc::new(std::sync::RwLock::new(Arc::new(NoopHostPlatformServices))),
             agent_preferences: Arc::new(AgentPreferencesState::default()),
             plane_updater,
+            plane_installer,
         }
     }
 
@@ -3287,12 +3314,14 @@ impl SkarnRuntime {
     }
 
     fn sync_decision_settings_view(&self, settings: &skarn_settings::Settings) -> SettingsViewDto {
+        let app_data_dir = self.hot_exit_app_data_dir();
         let next = settings_view_with_decisions(
             settings,
             &self.trust,
             Some(self.sessions.as_ref()),
             Some(self.laya_manager.as_ref()),
             self.current_laya_self_test(),
+            Some(app_data_dir.as_path()),
         );
         *self
             .settings
@@ -4140,9 +4169,32 @@ impl SkarnRuntime {
     pub fn sessions(&self) -> Arc<SessionEngine> {
         Arc::clone(&self.sessions)
     }
+    fn enrich_plane_descriptor(
+        &self,
+        mut desc: skarn_protocol::PlaneDescriptor,
+    ) -> skarn_protocol::PlaneDescriptor {
+        if desc.id.is_native_skarn() {
+            desc.auth_state = skarn_protocol::PlaneAuthState::Authenticated;
+            return desc;
+        }
+        if !desc.available {
+            desc.auth_state = skarn_protocol::PlaneAuthState::NotInstalled;
+            desc.models.clear();
+            return desc;
+        }
+        if let Some(cached) = self.plane_updater.cached_discovery(&desc.id) {
+            desc.auth_state = cached.auth_state;
+            desc.models = cached.models;
+        }
+        desc
+    }
     /// List all registered execution planes (`NativeSkarn` first, then sorted by id).
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
-        self.sessions.available_planes()
+        self.sessions
+            .available_planes()
+            .into_iter()
+            .map(|d| self.enrich_plane_descriptor(d))
+            .collect()
     }
     /// Return the current cached, secret-free usage snapshots across all registered planes.
     pub fn plane_usage_map(
@@ -4169,26 +4221,37 @@ impl SkarnRuntime {
     {
         self.plane_updater.snapshot()
     }
+    /// Return the current cached external plane CLI install state map.
+    pub fn plane_installs_map(
+        &self,
+    ) -> std::collections::BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneInstallState>
+    {
+        self.plane_installer.snapshot()
+    }
     /// Resolve a plane descriptor by id, falling back to `NativeSkarn` when unavailable.
     pub fn resolve_plane(
         &self,
         plane_id: &skarn_protocol::PlaneId,
     ) -> skarn_protocol::PlaneDescriptor {
-        self.sessions
+        let desc = self
+            .sessions
             .planes()
             .resolve_for_session(plane_id)
             .map(|r| r.plane.descriptor())
-            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn())
+            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn());
+        self.enrich_plane_descriptor(desc)
     }
     /// Resolve the active execution plane descriptor for `session_id`.
     pub fn session_plane(
         &self,
         session_id: &skarn_protocol::SessionId,
     ) -> skarn_protocol::PlaneDescriptor {
-        self.sessions
+        let desc = self
+            .sessions
             .resolve_session_plane(session_id)
             .map(|r| r.plane.descriptor())
-            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn())
+            .unwrap_or_else(|_| skarn_protocol::PlaneDescriptor::native_skarn());
+        self.enrich_plane_descriptor(desc)
     }
 
     /// Cancel a single running subagent by ID without killing its siblings or parent turn.
@@ -4612,6 +4675,7 @@ impl SkarnRuntime {
             && patch.clear_workspace_local_only.is_none()
             && patch.decision_providers.is_none()
             && patch.plane_binaries.is_none()
+            && patch.plane_install_root.is_none()
         {
             return Err(ProtocolErrorDto {
                 code: "invalid_settings_patch".into(),
@@ -4910,6 +4974,19 @@ impl SkarnRuntime {
         if let Some(ref overrides_dto) = patch.plane_binaries {
             settings.plane_binaries = plane_binaries_from_dto(overrides_dto);
         }
+        if let Some(ref raw_root) = patch.plane_install_root {
+            let sanitized = skarn_settings::sanitize_plane_install_root(Some(raw_root.as_str()));
+            if let Some(ref path_str) = sanitized {
+                if !Path::new(path_str).is_absolute() {
+                    return Err(ProtocolErrorDto::new(
+                        "invalid_install_dir",
+                        "Install directory must be an absolute path.",
+                        false,
+                    ));
+                }
+            }
+            settings.plane_install_root = sanitized;
+        }
         self.layout_store
             .save_settings(&settings)
             .map_err(|error| ProtocolErrorDto {
@@ -5097,6 +5174,7 @@ impl SkarnRuntime {
             keep_running_in_tray: self.keep_running_in_tray(),
             plane_usage: self.plane_usage_map(),
             plane_updates: self.plane_updates_map(),
+            plane_installs: self.plane_installs_map(),
         }
     }
     pub fn agents_snapshot(&self) -> skarn_protocol::AgentsSnapshotDto {
@@ -5441,12 +5519,130 @@ impl SkarnRuntime {
                 );
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
+            FrontendCommand::RefreshPlaneModels { plane_id } => {
+                self.plane_updater
+                    .refresh_plane_models(self.event_log(), plane_id);
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
             FrontendCommand::UpdatePlaneCli { plane_id } => {
-                self.plane_updater.start_plane_update(
+                let install_root = self
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .plane_install_root
+                    .as_deref()
+                    .map(PathBuf::from);
+                self.plane_updater.start_plane_update_with_policy(
                     &self.sessions,
                     self.event_log(),
                     &plane_id,
+                    self.trust.effective_local_only(),
+                    install_root,
                 )?;
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::InstallPlaneCli {
+                plane_id,
+                target_dir,
+            } => {
+                let app_data_dir = self.hot_exit_app_data_dir();
+                let default_root = crate::plane_installer::default_tools_dir(&app_data_dir);
+                let configured_root = self
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .plane_install_root
+                    .clone();
+                let explicit_root = target_dir
+                    .as_deref()
+                    .and_then(|s| skarn_settings::sanitize_plane_install_root(Some(s)))
+                    .or(configured_root);
+                let use_custom_root = explicit_root.is_some();
+                let resolved_root = explicit_root.map(PathBuf::from).unwrap_or(default_root);
+
+                let layout_store = Arc::clone(&self.layout_store);
+                let settings_io_lock = Arc::clone(&self.settings_io_lock);
+                let sessions = Arc::clone(&self.sessions);
+                let plane_updater = Arc::clone(&self.plane_updater);
+                let settings_view = Arc::clone(&self.settings);
+                let trust = Arc::clone(&self.trust);
+                let laya_manager = Arc::clone(&self.laya_manager);
+                let laya_last_self_test = Arc::clone(&self.laya_last_self_test);
+                let log = self.event_log();
+                let log_for_cb = Arc::clone(&log);
+                let app_data_cb = app_data_dir.clone();
+                let persist_settings = self.persist_settings;
+
+                self.plane_installer.start_install(
+                    log,
+                    &plane_id,
+                    resolved_root,
+                    use_custom_root,
+                    self.trust.effective_local_only(),
+                    move |installed_pid, resolved_path| {
+                        let path_str = skarn_fs::display_path(&resolved_path);
+                        let _guard = settings_io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut updated = layout_store.load_settings().unwrap_or_default();
+                        set_plane_binary_override(
+                            &mut updated.plane_binaries,
+                            &installed_pid,
+                            path_str,
+                        );
+                        if persist_settings {
+                            let _ = layout_store.save_settings(&updated);
+                        }
+                        sessions
+                            .planes()
+                            .apply_binary_overrides(&updated.plane_binaries);
+                        plane_updater.set_user_binary_overrides(&updated.plane_binaries);
+                        let last_test = laya_last_self_test
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let next_view = settings_view_with_decisions(
+                            &updated,
+                            &trust,
+                            Some(sessions.as_ref()),
+                            Some(laya_manager.as_ref()),
+                            last_test,
+                            Some(app_data_cb.as_path()),
+                        );
+                        *settings_view.lock().unwrap_or_else(|p| p.into_inner()) = next_view;
+                        drop(_guard);
+                        plane_updater.probe_local_plane_versions(log_for_cb);
+                    },
+                )?;
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::LoginPlaneCli { plane_id } => {
+                if self.trust.effective_local_only() {
+                    return Err(ProtocolErrorDto::new(
+                        "local_only_mode",
+                        "Sign-in is disabled in Local-only privacy mode.",
+                        false,
+                    ));
+                }
+                let display_name = crate::plane_installer::managed_plane_display_name(&plane_id);
+                let Some(exe) = self.plane_updater.resolve_executable(&plane_id) else {
+                    return Err(ProtocolErrorDto::new(
+                        "execution_plane_unavailable",
+                        format!("{display_name} is not installed yet. Click Install first."),
+                        false,
+                    ));
+                };
+                let Some(command) =
+                    crate::plane_installer::build_plane_login_command(&plane_id, &exe)
+                else {
+                    return Err(ProtocolErrorDto::new(
+                        "unsupported_plane_login",
+                        "One-click sign-in is only supported for external coding planes.",
+                        false,
+                    ));
+                };
+                self.record_event(
+                    FrontendEvent::PlaneLoginCommandReady { plane_id, command },
+                    Some(request_id),
+                );
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::ToggleSessionTask {
