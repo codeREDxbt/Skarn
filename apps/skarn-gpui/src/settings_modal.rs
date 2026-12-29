@@ -6,8 +6,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Render, SharedString, Window};
-use skarn_protocol::{PlaneDescriptor, PlaneId, PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState};
+use gpui::{
+    div, prelude::*, px, AsyncApp, Context, Entity, FontWeight, PathPromptOptions, Render,
+    SharedString, Window,
+};
+use skarn_protocol::{
+    PlaneDescriptor, PlaneId, PlaneInstallState, PlaneKind, PlaneUpdateInfoDto, PlaneUpdateState,
+};
 
 use crate::runtime_bridge::{RuntimeBridge, SettingsTab, StartupSurface, TranscriptViewMode};
 use crate::theme::{
@@ -186,6 +191,8 @@ pub struct SettingsModalView {
     model_filter_input: Entity<StudioTextInput>,
     plane_path_inputs: BTreeMap<PlaneId, Entity<StudioTextInput>>,
     expanded_planes: HashSet<PlaneId>,
+    expanded_manual_planes: HashSet<PlaneId>,
+    expanded_install_errors: HashSet<PlaneId>,
     model_filter_query: String,
     selected_preset: Option<&'static str>,
     reveal_key: bool,
@@ -316,6 +323,8 @@ impl SettingsModalView {
             model_filter_input,
             plane_path_inputs,
             expanded_planes,
+            expanded_manual_planes: HashSet::new(),
+            expanded_install_errors: HashSet::new(),
             model_filter_query: String::new(),
             selected_preset: None,
             reveal_key: false,
@@ -451,32 +460,155 @@ impl SettingsModalView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_dark = !t.variant.is_light();
-        let (planes, overrides, plane_updates, is_redetecting, auth_set, streaming_set) =
-            self.bridge.read_with(cx, |b, _| {
-                let coding: Vec<PlaneDescriptor> = b
-                    .available_planes()
-                    .into_iter()
-                    .filter(|p| !p.id.is_native_skarn())
-                    .collect();
-                let auth_set: HashSet<PlaneId> = coding
-                    .iter()
-                    .filter(|p| b.is_plane_auth_required(&p.id))
-                    .map(|p| p.id.clone())
-                    .collect();
-                let streaming_set: HashSet<PlaneId> = coding
-                    .iter()
-                    .filter(|p| b.is_plane_streaming(&p.id))
-                    .map(|p| p.id.clone())
-                    .collect();
-                (
-                    coding,
-                    b.plane_binary_overrides(),
-                    b.plane_updates.clone(),
-                    b.is_plane_redetecting(),
-                    auth_set,
-                    streaming_set,
-                )
-            });
+        let (
+            planes,
+            overrides,
+            plane_updates,
+            plane_installs,
+            is_redetecting,
+            auth_set,
+            streaming_set,
+            login_pending_set,
+            local_only,
+            custom_install_root,
+            effective_install_root,
+        ) = self.bridge.read_with(cx, |b, _| {
+            let coding: Vec<PlaneDescriptor> = b
+                .available_planes()
+                .into_iter()
+                .filter(|p| !p.id.is_native_skarn())
+                .collect();
+            let auth_set: HashSet<PlaneId> = coding
+                .iter()
+                .filter(|p| b.is_plane_auth_required(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
+            let streaming_set: HashSet<PlaneId> = coding
+                .iter()
+                .filter(|p| b.is_plane_streaming(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
+            let login_pending_set: HashSet<PlaneId> = coding
+                .iter()
+                .filter(|p| b.is_plane_login_pending(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
+            (
+                coding,
+                b.plane_binary_overrides(),
+                b.plane_updates.clone(),
+                b.plane_installs.clone(),
+                b.is_plane_redetecting(),
+                auth_set,
+                streaming_set,
+                login_pending_set,
+                b.local_only,
+                b.plane_install_root().map(str::to_owned),
+                b.effective_plane_install_root(),
+            )
+        });
+
+        let has_custom_root = custom_install_root.is_some();
+        let install_root_display = effective_install_root
+            .clone()
+            .unwrap_or_else(|| "Skarn default tools folder".to_owned());
+        let install_location_bar = div()
+            .id("settings-planes-install-location-bar")
+            .debug_selector(|| "settings-planes-install-location-bar".to_string())
+            .relative()
+            .w_full()
+            .min_w_0()
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .rounded(px(RADIUS_SM))
+            .bg(t.well)
+            .border_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(TYPE_BADGE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("INSTALL LOCATION"),
+                    )
+                    .child(
+                        mono_label(TYPE_BADGE, t.ink_primary)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(if has_custom_root {
+                                install_root_display
+                            } else {
+                                format!("{install_root_display} (default)")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_1))
+                    .child(
+                        StudioButton::new(
+                            "settings-planes-choose-folder-btn",
+                            "Choose Folder…",
+                            t,
+                            ButtonVariant::Hairline,
+                            Some(StudioIcon::Folder),
+                            false,
+                        )
+                        .h(px(CONTROL_H_XS))
+                        .px(px(SPACE_2))
+                        .text_size(px(TYPE_META))
+                        .tooltip(studio_tooltip(
+                            t,
+                            "Choose the folder where one-click CLI installs are stored (e.g. X:\\skarn-tools)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge.update(cx, |b, cx| {
+                                b.prompt_select_plane_install_root(cx);
+                            });
+                        })),
+                    )
+                    .child(
+                        StudioButton::new(
+                            "settings-planes-reset-folder-btn",
+                            "Reset",
+                            t,
+                            ButtonVariant::Ghost,
+                            None,
+                            !has_custom_root,
+                        )
+                        .h(px(CONTROL_H_XS))
+                        .px(px(SPACE_2))
+                        .text_size(px(TYPE_META))
+                        .tooltip(studio_tooltip(t, "Reset to Skarn's default tools folder"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.bridge.update(cx, |b, cx| {
+                                b.save_plane_install_root(None, cx)
+                            });
+                        })),
+                    ),
+            );
+        #[cfg(test)]
+        let install_location_bar = install_location_bar.child(probe_card(
+            self.bounds_capture.clone(),
+            "providers.install_location_bar",
+        ));
 
         let redetect_icon = if is_redetecting {
             spinner_icon(
@@ -551,12 +683,36 @@ impl SettingsModalView {
         let rows = planes.into_iter().map(|plane| {
             let pid = plane.id.clone();
             let pid_toggle = pid.clone();
+            let pid_manual_toggle = pid.clone();
+            let pid_err_toggle = pid.clone();
             let pid_save = pid.clone();
             let pid_clear = pid.clone();
             let pid_update = pid.clone();
+            let pid_install = pid.clone();
+            let pid_login = pid.clone();
+            let pid_browse = pid.clone();
             let label = plane_settings_label(&plane).to_string();
-            let is_auth_req = plane.available && auth_set.contains(&pid);
+            let is_auth_req = plane.available
+                && (plane.auth_state == skarn_protocol::PlaneAuthState::AuthRequired
+                    || auth_set.contains(&pid));
+            let is_auth_unknown = plane.available
+                && !is_auth_req
+                && plane.auth_state == skarn_protocol::PlaneAuthState::Unknown;
+            let live_model_count = plane.models.len();
             let is_streaming = streaming_set.contains(&pid);
+            let is_login_pending = login_pending_set.contains(&pid);
+            let install_state = plane_installs.get(&pid).cloned();
+            let is_installing = matches!(
+                install_state,
+                Some(PlaneInstallState::Installing { .. })
+            );
+            let install_failed = match install_state {
+                Some(PlaneInstallState::Failed {
+                    ref error,
+                    ref output_snippet,
+                }) => Some((error.clone(), output_snippet.clone())),
+                _ => None,
+            };
             let update_info = plane_updates.get(&pid).cloned();
             let is_updating = update_info
                 .as_ref()
@@ -574,9 +730,13 @@ impl SettingsModalView {
             let override_val = overrides.get_for_plane(&pid).map(str::to_owned);
             let has_override = override_val.as_deref().is_some_and(|s| !s.is_empty());
             let expanded = self.expanded_planes.contains(&pid);
+            let manual_expanded = self.expanded_manual_planes.contains(&pid);
+            let err_output_expanded = self.expanded_install_errors.contains(&pid);
             let setup_cmds = skarn_runtime::plane_setup_commands(plane.kind);
 
-            let (badge_label, badge_bg, badge_fg) = if !plane.available {
+            let (badge_label, badge_bg, badge_fg) = if is_installing {
+                ("Installing…", t.tint_accent, t.pyrite)
+            } else if !plane.available {
                 ("Not installed", t.surface_3, t.ink_muted)
             } else if is_auth_req {
                 ("Auth required", t.warn_well, t.warn)
@@ -584,6 +744,8 @@ impl SettingsModalView {
                 ("Updating…", t.tint_accent, t.pyrite)
             } else if has_update {
                 ("Update available", t.tint_accent, t.pyrite)
+            } else if is_auth_unknown {
+                ("Checking…", t.surface_3, t.ink_secondary)
             } else {
                 ("Ready", t.ok_well, t.ok)
             };
@@ -596,10 +758,12 @@ impl SettingsModalView {
                 None
             };
 
-            let show_setup_cmds = (!plane.available || is_auth_req) && setup_cmds.is_some();
+            let show_setup_cmds = (!plane.available || is_auth_req) && setup_cmds.is_some() && manual_expanded;
             let path_input = self.plane_path_inputs.get(&pid).cloned();
             let path_input_for_save = path_input.clone();
             let path_input_for_clear = path_input.clone();
+            let path_input_for_browse = path_input.clone();
+            let custom_target_for_install = custom_install_root.clone();
 
             let card = div()
                 .id(SharedString::from(format!("settings-plane-card-{}", pid.as_str())))
@@ -677,12 +841,166 @@ impl SettingsModalView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(SPACE_1))
+                                .when(!plane.available && !is_installing, |acts| {
+                                    let target_dir = custom_target_for_install.clone();
+                                    acts.child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-install-{}",
+                                                pid.as_str()
+                                            )),
+                                            "Install",
+                                            t,
+                                            ButtonVariant::Accent,
+                                            Some(StudioIcon::Download),
+                                            local_only,
+                                        )
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .tooltip(studio_tooltip(
+                                            t,
+                                            if local_only {
+                                                "Disabled in Local-only privacy mode"
+                                            } else {
+                                                "Download and install into the selected folder"
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let target = pid_install.clone();
+                                            let dir = target_dir.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.install_plane_cli_with_cx(target, dir, cx)
+                                            });
+                                        })),
+                                    )
+                                    .when(setup_cmds.is_some(), |a| {
+                                        a.child(
+                                            StudioButton::new(
+                                                SharedString::from(format!(
+                                                    "settings-plane-manual-{}",
+                                                    pid.as_str()
+                                                )),
+                                                if manual_expanded { "Hide cmd" } else { "Manual" },
+                                                t,
+                                                ButtonVariant::Ghost,
+                                                None,
+                                                false,
+                                            )
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .text_size(px(TYPE_META))
+                                            .tooltip(studio_tooltip(
+                                                t,
+                                                "Show or copy the manual terminal install command",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this
+                                                    .expanded_manual_planes
+                                                    .remove(&pid_manual_toggle)
+                                                {
+                                                    this.expanded_manual_planes
+                                                        .insert(pid_manual_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                })
+                                .when(is_installing, |acts| {
+                                    acts.child(
+                                        div()
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(t.surface)
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.pyrite)
+                                            .child(spinner_icon(
+                                                SharedString::from(format!(
+                                                    "settings-plane-install-spin-{}",
+                                                    pid.as_str()
+                                                )),
+                                                ICON_XS,
+                                                t.pyrite,
+                                                true,
+                                                cx.reduce_motion(),
+                                            ))
+                                            .child("Installing…"),
+                                    )
+                                })
+                                .when(plane.available && !is_updating && !is_installing, |acts| {
+                                    acts.child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-login-{}",
+                                                pid.as_str()
+                                            )),
+                                            "Sign in",
+                                            t,
+                                            if is_auth_req {
+                                                ButtonVariant::Accent
+                                            } else {
+                                                ButtonVariant::Hairline
+                                            },
+                                            Some(StudioIcon::Terminal),
+                                            local_only,
+                                        )
+                                        .h(px(CONTROL_H_XS))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .tooltip(studio_tooltip(
+                                            t,
+                                            if local_only {
+                                                "Disabled in Local-only privacy mode"
+                                            } else {
+                                                "Open native browser sign-in flow in Terminal"
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let target = pid_login.clone();
+                                            let _ = this.bridge.update(cx, |b, cx| {
+                                                b.login_plane_cli_with_cx(target, cx)
+                                            });
+                                        })),
+                                    )
+                                    .when(is_login_pending, |a| {
+                                        a.child(
+                                            StudioButton::new(
+                                                SharedString::from(format!(
+                                                    "settings-plane-check-login-{}",
+                                                    pid.as_str()
+                                                )),
+                                                "Check login",
+                                                t,
+                                                ButtonVariant::Hairline,
+                                                Some(StudioIcon::Refresh),
+                                                is_redetecting,
+                                            )
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .text_size(px(TYPE_META))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let _ = this.bridge.update(cx, |b, cx| {
+                                                    b.redetect_planes_with_cx(cx)
+                                                });
+                                            })),
+                                        )
+                                    })
+                                })
                                 .when(has_update && can_self_update && !is_updating, |acts| {
                                     let latest_lbl = update_info
                                         .as_ref()
                                         .and_then(|u| u.latest_version.as_deref())
                                         .map(|v| format!("Update to v{v}"))
                                         .unwrap_or_else(|| "Update".to_string());
+                                    let upd_disabled = is_streaming || local_only;
                                     acts.child(
                                         StudioButton::new(
                                             SharedString::from(format!(
@@ -693,16 +1011,18 @@ impl SettingsModalView {
                                             t,
                                             ButtonVariant::Accent,
                                             Some(StudioIcon::Refresh),
-                                            is_streaming,
+                                            upd_disabled,
                                         )
                                         .h(px(CONTROL_H_XS))
                                         .text_size(px(TYPE_META))
                                         .tooltip(studio_tooltip(
                                             t,
-                                            if is_streaming {
+                                            if local_only {
+                                                "Disabled in Local-only privacy mode"
+                                            } else if is_streaming {
                                                 "Wait for active turn to finish"
                                             } else {
-                                                "Run official CLI updater"
+                                                "Update in place inside the plane's install directory"
                                             },
                                         ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -776,6 +1096,87 @@ impl SettingsModalView {
                             .min_w_0()
                             .truncate()
                             .child(path_str),
+                    )
+                })
+                .when_some(install_failed, |col, (err_msg, snippet)| {
+                    let has_snippet = snippet.is_some();
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
+                            .rounded(px(concentric_radius(RADIUS_SM, SPACE_1)))
+                            .bg(t.err_well)
+                            .border_1()
+                            .border_color(t.err.alpha(0.35))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_1))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(140.0))
+                                            .text_size(px(TYPE_BADGE))
+                                            .text_color(t.err)
+                                            .child(err_msg),
+                                    )
+                                    .when(has_snippet, |row| {
+                                        row.child(
+                                            StudioButton::new(
+                                                SharedString::from(format!(
+                                                    "settings-plane-err-toggle-{}",
+                                                    pid.as_str()
+                                                )),
+                                                if err_output_expanded {
+                                                    "Hide output"
+                                                } else {
+                                                    "Show output"
+                                                },
+                                                t,
+                                                ButtonVariant::Ghost,
+                                                None,
+                                                false,
+                                            )
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_1))
+                                            .text_size(px(TYPE_BADGE))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this
+                                                    .expanded_install_errors
+                                                    .remove(&pid_err_toggle)
+                                                {
+                                                    this.expanded_install_errors
+                                                        .insert(pid_err_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .when_some(
+                                snippet.filter(|_| err_output_expanded),
+                                |box_el, text| {
+                                    box_el.child(
+                                        mono_label(TYPE_BADGE, t.ink_secondary)
+                                            .w_full()
+                                            .min_w_0()
+                                            .p(px(SPACE_2))
+                                            .rounded(px(RADIUS_2))
+                                            .bg(t.well)
+                                            .child(text),
+                                    )
+                                },
+                            ),
                     )
                 })
                 .when(show_setup_cmds, |col| {
@@ -946,7 +1347,130 @@ impl SettingsModalView {
                     },
                 )
                 .when(expanded, |col| {
-                    col.child(
+                    let pid_reauth = pid.clone();
+                    let pid_refresh_models = pid.clone();
+                    col.when(plane.available, |c| {
+                        c.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt(px(SPACE_2))
+                                .border_t_1()
+                                .border_color(t.grid_minor)
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_2))
+                                        .child(
+                                            div()
+                                                .text_size(px(TYPE_BADGE))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.ink_muted)
+                                                .child("ACCOUNT & MODELS"),
+                                        )
+                                        .when(live_model_count > 0, |row| {
+                                            row.child(
+                                                mono_label(TYPE_BADGE, t.ink_secondary)
+                                                    .child(format!("{live_model_count} models")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(SPACE_1))
+                                        .child(
+                                            div()
+                                                .debug_selector({
+                                                    let id = pid.as_str().to_owned();
+                                                    move || format!("settings-plane-reauth-{id}")
+                                                })
+                                                .child(
+                                                    StudioButton::new(
+                                                        SharedString::from(format!(
+                                                            "settings-plane-reauth-{}",
+                                                            pid.as_str()
+                                                        )),
+                                                        "Sign in / Re-auth",
+                                                        t,
+                                                        ButtonVariant::Hairline,
+                                                        Some(StudioIcon::Terminal),
+                                                        local_only,
+                                                    )
+                                                    .h(px(CONTROL_H_SM))
+                                                    .px(px(SPACE_2))
+                                                    .text_size(px(TYPE_META))
+                                                    .tooltip(studio_tooltip(
+                                                        t,
+                                                        if local_only {
+                                                            "Disabled in Local-only privacy mode"
+                                                        } else {
+                                                            "Sign in or switch account in Terminal"
+                                                        },
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if local_only {
+                                                            return;
+                                                        }
+                                                        let target = pid_reauth.clone();
+                                                        let _ = this.bridge.update(cx, |b, cx| {
+                                                            b.login_plane_cli_with_cx(target, cx)
+                                                        });
+                                                    })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector({
+                                                    let id = pid.as_str().to_owned();
+                                                    move || {
+                                                        format!(
+                                                            "settings-plane-refresh-models-{id}"
+                                                        )
+                                                    }
+                                                })
+                                                .child(
+                                                    StudioButton::new(
+                                                        SharedString::from(format!(
+                                                            "settings-plane-refresh-models-{}",
+                                                            pid.as_str()
+                                                        )),
+                                                        "Refresh models",
+                                                        t,
+                                                        ButtonVariant::Hairline,
+                                                        Some(StudioIcon::Refresh),
+                                                        false,
+                                                    )
+                                                    .h(px(CONTROL_H_SM))
+                                                    .px(px(SPACE_2))
+                                                    .text_size(px(TYPE_META))
+                                                    .tooltip(studio_tooltip(
+                                                        t,
+                                                        "Re-check login state & live models off-thread",
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let target = pid_refresh_models.clone();
+                                                        let _ = this.bridge.update(cx, |b, cx| {
+                                                            b.refresh_plane_models_with_cx(
+                                                                Some(target),
+                                                                cx,
+                                                            )
+                                                        });
+                                                    })),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
                         div()
                             .w_full()
                             .min_w_0()
@@ -980,6 +1504,54 @@ impl SettingsModalView {
                                                 .child(inp),
                                         )
                                     })
+                                    .child(
+                                        StudioButton::new(
+                                            SharedString::from(format!(
+                                                "settings-plane-browse-path-{}",
+                                                pid.as_str()
+                                            )),
+                                            "Browse…",
+                                            t,
+                                            ButtonVariant::Hairline,
+                                            Some(StudioIcon::Folder),
+                                            false,
+                                        )
+                                        .h(px(CONTROL_H_SM))
+                                        .px(px(SPACE_2))
+                                        .text_size(px(TYPE_META))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some("Select CLI Binary".into()),
+                                            });
+                                            let target = pid_browse.clone();
+                                            let inp_opt = path_input_for_browse.clone();
+                                            let bridge = this.bridge.clone();
+                                            cx.spawn(async move |_, cx: &mut AsyncApp| {
+                                                if let Ok(Ok(Some(paths))) = rx.await {
+                                                    if let Some(path) = paths.into_iter().next() {
+                                                        let clean = skarn_fs::display_path(&path);
+                                                        if let Some(inp) = inp_opt {
+                                                            let clean_val = clean.clone();
+                                                            inp.update(cx, |i, cx| {
+                                                                i.set_value(clean_val, cx)
+                                                            });
+                                                        }
+                                                        let _ = bridge.update(cx, |b, cx| {
+                                                            b.save_plane_binary_override(
+                                                                target,
+                                                                Some(clean),
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }
+                                                }
+                                            })
+                                            .detach();
+                                        })),
+                                    )
                                     .child(
                                         StudioButton::new(
                                             SharedString::from(format!(
@@ -1057,6 +1629,7 @@ impl SettingsModalView {
             .flex_col()
             .gap(px(SPACE_2))
             .child(header)
+            .child(install_location_bar)
             .children(rows);
         #[cfg(test)]
         let section = section.child(probe_card(
@@ -2611,6 +3184,7 @@ impl SettingsModalView {
                                         .child(status_label),
                                 )
                                 .when(can_update, |acts| {
+                                    let upd_disabled = is_streaming || local_only;
                                     acts.child(
                                         StudioButton::new(
                                             SharedString::from(format!(
@@ -2625,17 +3199,19 @@ impl SettingsModalView {
                                                 ButtonVariant::Accent
                                             },
                                             None,
-                                            is_streaming,
+                                            upd_disabled,
                                         )
                                         .h(px(CONTROL_H_XS))
                                         .px(px(SPACE_2))
                                         .text_size(px(TYPE_META))
                                         .tooltip(studio_tooltip(
                                             t,
-                                            if is_streaming {
+                                            if local_only {
+                                                "Disabled in Local-only privacy mode"
+                                            } else if is_streaming {
                                                 "Wait for active turn to finish"
                                             } else {
-                                                "Update via official vendor CLI"
+                                                "Update in place inside the plane's install directory"
                                             },
                                         ))
                                         .on_click(
@@ -3161,7 +3737,7 @@ impl SettingsModalView {
 }
 
 impl Render for SettingsModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = crate::perf::render_scope(crate::perf::PerfView::SettingsModal);
         #[cfg(test)]
         {
@@ -3207,7 +3783,7 @@ impl Render for SettingsModalView {
         let tab_rail = div()
             .id("settings-tab-rail")
             .relative()
-            .w(px(180.0))
+            .w(px(200.0))
             .h_full()
             .flex_shrink_0()
             .min_h_0()
@@ -3330,11 +3906,15 @@ impl Render for SettingsModalView {
         }));
         let body = body.into_any_element();
 
+        let vp = window.viewport_size();
+        let modal_w = (f32::from(vp.width) - 64.0).clamp(320.0, 900.0);
+        let modal_h = (f32::from(vp.height) - 64.0).clamp(300.0, 720.0);
+
         StudioModal::render(
             "settings-modal-overlay",
             t,
-            780.0,
-            560.0,
+            modal_w,
+            modal_h,
             body,
             move |_, _, cx| {
                 bridge_for_backdrop.update(cx, |b, cx| b.close_settings(cx));
@@ -3911,6 +4491,197 @@ mod tests {
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0,
             "Coding Plane CLIs section must keep 0 idle animations at rest"
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_providers_install_location_bar_states_and_zero_idle_at_narrow_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(520.0), px(640.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Providers, cx);
+                        });
+                        cx.new(|cx| SettingsModalView::new(b, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open narrow settings window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        // Set a custom install root and verify it persists and renders inside the Install Location bar.
+        let custom_root = dir.path().join("skarn-tools");
+        let custom_root_str = skarn_fs::display_path(&custom_root);
+        bridge.update(&mut vcx, |b, cx| {
+            b.save_plane_install_root(Some(custom_root_str.clone()), cx)
+                .expect("save custom install root");
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.plane_install_root().map(str::to_owned)),
+            Some(custom_root_str)
+        );
+
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        assert!(
+            cap.cards
+                .iter()
+                .any(|(name, _)| name == "providers.install_location_bar"),
+            "missing Install Location bar probe card"
+        );
+        for (name, b) in &cap.cards {
+            if name.starts_with("providers.") {
+                assert!(
+                    b.size.width > px(0.0),
+                    "expected positive width for {name} at narrow viewport"
+                );
+            }
+        }
+
+        // Exercise Failed install state and ensure 0 idle animations at rest.
+        let mut installs = BTreeMap::new();
+        installs.insert(
+            PlaneId::codex_app_server(),
+            PlaneInstallState::Failed {
+                error: "Node.js / npm is required to install Codex.".into(),
+                output_snippet: Some("npm: command not found".into()),
+            },
+        );
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_installs_for_test(installs, cx);
+        });
+        vcx.draw(gpui::point(px(0.0), px(0.0)), bounds.size, |_, _| div());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Coding Planes Install states must keep 0 idle animations at rest"
+        );
+
+        // Reset back to default install root.
+        bridge.update(&mut vcx, |b, cx| {
+            b.save_plane_install_root(None, cx)
+                .expect("reset install root");
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.plane_install_root().map(str::to_owned)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    async fn settings_ready_plane_exposes_reauth_and_refresh_and_modal_expands_on_desktop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            dir.path().join("settings.json"),
+        ));
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(1280.0), px(800.0)),
+        };
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                crate::ui::primitives::register_input_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        let b = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        b.update(cx, |b, cx| {
+                            b.open_settings(SettingsTab::Providers, cx);
+                            b.set_cached_planes_for_test(
+                                vec![
+                                    PlaneDescriptor::native_skarn(),
+                                    PlaneDescriptor {
+                                        id: PlaneId::antigravity_acp(),
+                                        kind: PlaneKind::AntigravityAcp,
+                                        display_name: "Antigravity".into(),
+                                        capabilities: skarn_protocol::PlaneCapabilities::default(),
+                                        available: true,
+                                        resolved_path: Some("X:\\skarn-tools\\agy\\agy.exe".into()),
+                                        auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                                        models: vec![skarn_protocol::PlaneModelOptionDto {
+                                            id: "gemini-4-hydrogen-high".into(),
+                                            display_name: "Gemini 4 Hydrogen".into(),
+                                            description: None,
+                                            base_id: Some("gemini-4-hydrogen".into()),
+                                            effort: Some("high".into()),
+                                        }],
+                                    },
+                                ],
+                                cx,
+                            );
+                        });
+                        cx.new(|cx| {
+                            let mut view = SettingsModalView::new(b, cx);
+                            view.expanded_planes.insert(PlaneId::antigravity_acp());
+                            view
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open desktop settings window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let modal = window.root(&mut vcx).expect("modal root");
+        let bridge = modal.read_with(&vcx, |m, _| m.bridge.clone());
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cap = modal.read_with(&vcx, |m, _| m.bounds_snapshot());
+        let body = cap.modal_body.expect("modal_body bounds");
+        assert!(
+            f32::from(body.size.width) >= 890.0 && f32::from(body.size.width) <= 901.0,
+            "expected generous ~900px desktop Settings width, got {:?}",
+            body.size.width
+        );
+        assert!(
+            f32::from(body.size.height) >= 710.0 && f32::from(body.size.height) <= 721.0,
+            "expected generous ~720px desktop Settings height, got {:?}",
+            body.size.height
+        );
+
+        let reauth_btn = vcx
+            .debug_bounds("settings-plane-reauth-antigravity_acp")
+            .expect("expanded Ready Antigravity card must expose Sign in / Re-auth");
+        let refresh_btn = vcx
+            .debug_bounds("settings-plane-refresh-models-antigravity_acp")
+            .expect("expanded Ready Antigravity card must expose Refresh models");
+        assert!(f32::from(reauth_btn.size.width) > 0.0);
+        assert!(f32::from(refresh_btn.size.width) > 0.0);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0,
+            "Ready expanded plane card must keep 0 idle animations at rest"
         );
     }
 }

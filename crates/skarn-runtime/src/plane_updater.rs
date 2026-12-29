@@ -32,7 +32,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use skarn_protocol::{
-    FrontendEvent, PlaneId, PlaneUpdateInfoDto, PlaneUpdateState, ProtocolErrorDto,
+    FrontendEvent, PlaneAuthState, PlaneId, PlaneModelOptionDto, PlaneUpdateInfoDto,
+    PlaneUpdateState, ProtocolErrorDto,
 };
 
 use crate::cli_process::{
@@ -242,10 +243,24 @@ impl PlaneUpdaterConfig {
         is_npm_managed_gemini_binary(gemini_exe) && self.resolve_npm().is_some()
     }
 
-    fn update_command(
+    pub fn update_command(
         &self,
         plane_id: &PlaneId,
         cli_exe: &Path,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        self.update_command_with_install_root(plane_id, cli_exe, None)
+    }
+
+    /// Location-aware update command builder:
+    /// - Local `npm --prefix <prefix>` installs update in place via
+    ///   `npm install --prefix <prefix> --no-audit --no-fund <pkg>@latest`.
+    /// - Relocated `agy` binaries living inside a custom `install_root` update
+    ///   in place cleanly rather than leaving a duplicate copy on the default drive.
+    pub fn update_command_with_install_root(
+        &self,
+        plane_id: &PlaneId,
+        cli_exe: &Path,
+        _install_root: Option<&Path>,
     ) -> Result<(PathBuf, Vec<String>), String> {
         if let Some(ov) = self.overrides.get(plane_id) {
             if let Some(ref prog) = ov.update_program {
@@ -257,6 +272,35 @@ impl PlaneUpdaterConfig {
             }
             if let Some(ref args) = ov.update_args {
                 return Ok((cli_exe.to_path_buf(), args.clone()));
+            }
+        }
+        // Location-aware npm `--prefix` in-place update for Claude, Codex, and Gemini.
+        if let Some(pkg) = crate::plane_installer::npm_package_for_plane(plane_id) {
+            if let Some(prefix) = crate::plane_installer::detect_npm_prefix_root(cli_exe, pkg) {
+                let is_local_prefix = cli_exe
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
+                    .contains("/node_modules/.bin/");
+                if is_local_prefix {
+                    if let Some(npm) = self.resolve_npm() {
+                        return Ok((
+                            npm,
+                            vec![
+                                "install".to_owned(),
+                                "--prefix".to_owned(),
+                                prefix.to_string_lossy().into_owned(),
+                                "--no-audit".to_owned(),
+                                "--no-fund".to_owned(),
+                                format!("{pkg}@latest"),
+                            ],
+                        ));
+                    }
+                    return Err(format!(
+                        "npm install --prefix {} {pkg}@latest",
+                        prefix.display()
+                    ));
+                }
             }
         }
         match plane_id.as_str() {
@@ -307,28 +351,13 @@ pub fn is_npm_managed_gemini_binary(gemini_path: &Path) -> bool {
         if normalized.contains("/node_modules/@google/gemini-cli/") {
             return true;
         }
-        if let Some(dir) = candidate.parent() {
-            if dir
-                .join("node_modules")
-                .join("@google")
-                .join("gemini-cli")
-                .join("package.json")
-                .is_file()
-            {
-                return true;
-            }
-            if let Some(prefix) = dir.parent() {
-                if prefix
-                    .join("lib")
-                    .join("node_modules")
-                    .join("@google")
-                    .join("gemini-cli")
-                    .join("package.json")
-                    .is_file()
-                {
-                    return true;
-                }
-            }
+        if crate::plane_installer::detect_npm_prefix_root(
+            candidate,
+            crate::plane_installer::GEMINI_NPM_PACKAGE,
+        )
+        .is_some()
+        {
+            return true;
         }
     }
     false
@@ -583,6 +612,7 @@ impl Drop for UpdateClaimGuard {
 pub struct PlaneUpdater {
     config: Mutex<PlaneUpdaterConfig>,
     updates: Mutex<BTreeMap<PlaneId, PlaneUpdateInfoDto>>,
+    discovery: Arc<crate::plane_discovery::PlaneDiscoveryCache>,
     check_in_flight: Arc<AtomicBool>,
 }
 
@@ -597,8 +627,29 @@ impl PlaneUpdater {
         Self {
             config: Mutex::new(PlaneUpdaterConfig::default()),
             updates: Mutex::new(BTreeMap::new()),
+            discovery: Arc::new(crate::plane_discovery::PlaneDiscoveryCache::new()),
             check_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Access the shared auth-state and live-model discovery cache.
+    pub fn discovery_cache(&self) -> Arc<crate::plane_discovery::PlaneDiscoveryCache> {
+        Arc::clone(&self.discovery)
+    }
+
+    /// Resolve the active auth state and live model list for `plane_id` from cache.
+    pub fn cached_discovery(
+        &self,
+        plane_id: &PlaneId,
+    ) -> Option<crate::plane_discovery::CachedDiscovery> {
+        self.discovery.get(plane_id)
+    }
+
+    /// Resolve the active executable path for `plane_id` honoring user overrides,
+    /// `PATH`, and user-local fallback directories.
+    pub fn resolve_executable(&self, plane_id: &PlaneId) -> Option<PathBuf> {
+        let cfg = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        cfg.resolve_executable(plane_id)
     }
 
     /// Replace updater config (intended for offline E2E tests).
@@ -625,9 +676,26 @@ impl PlaneUpdater {
         }
     }
 
-    /// Re-discover installed external CLI planes and probe `<cli> --version` locally
-    /// with zero outbound network requests (safe in `local_only` mode).
+    /// Re-discover installed external CLI planes and probe `<cli> --version`,
+    /// local auth status (`agy login --status`, `claude auth status`, `codex login status`,
+    /// Gemini local credential presence), and live models (`agy models`) off the UI thread.
+    /// Zero outbound LLM inference requests (safe in `local_only` mode).
     pub fn probe_local_plane_versions(self: &Arc<Self>, log: Arc<EventLog>) {
+        self.probe_planes_internal(log, None, true);
+    }
+
+    /// Re-query live auth status and models for a single plane (or all installed planes
+    /// when `plane_id` is `None`) off the UI thread without stalling render.
+    pub fn refresh_plane_models(self: &Arc<Self>, log: Arc<EventLog>, plane_id: Option<PlaneId>) {
+        self.probe_planes_internal(log, plane_id, false);
+    }
+
+    fn probe_planes_internal(
+        self: &Arc<Self>,
+        log: Arc<EventLog>,
+        target_plane: Option<PlaneId>,
+        probe_versions: bool,
+    ) {
         let updater = Arc::clone(self);
         let config = self
             .config
@@ -636,9 +704,11 @@ impl PlaneUpdater {
             .clone();
         crate::async_rt::spawn(async move {
             let discovery_cfg = config.clone();
+            let filter_pid = target_plane.clone();
             let discovered: Vec<(PlaneId, PathBuf)> = tokio::task::spawn_blocking(move || {
                 managed_plane_ids()
                     .into_iter()
+                    .filter(|pid| filter_pid.as_ref().is_none_or(|t| t == pid))
                     .filter_map(|pid| discovery_cfg.resolve_executable(&pid).map(|p| (pid, p)))
                     .collect()
             })
@@ -648,9 +718,18 @@ impl PlaneUpdater {
             let installed_set: std::collections::BTreeSet<PlaneId> =
                 discovered.iter().map(|(pid, _)| pid.clone()).collect();
 
+            if target_plane.is_none() {
+                updater.discovery.clear_missing(&installed_set);
+            }
+
             let mut set = tokio::task::JoinSet::new();
             for (pid, exe) in discovered {
                 let cfg = config.clone();
+                let prev_models = updater
+                    .discovery
+                    .get(&pid)
+                    .map(|d| d.models)
+                    .unwrap_or_default();
                 set.spawn(async move {
                     let can_self_update = match pid.as_str() {
                         skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => {
@@ -665,15 +744,46 @@ impl PlaneUpdater {
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
                     let cwd = std::env::temp_dir();
-                    let installed = probe_installed_version(
+                    let installed = if probe_versions {
+                        probe_installed_version(
+                            &exe,
+                            &version_args,
+                            &cwd,
+                            &env_refs,
+                            cfg.probe_timeout,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let auth_state = crate::plane_discovery::probe_plane_auth_state(
+                        &pid,
                         &exe,
-                        &version_args,
-                        &cwd,
                         &env_refs,
-                        cfg.probe_timeout,
+                        crate::plane_discovery::DISCOVERY_PROBE_TIMEOUT,
                     )
                     .await;
-                    (pid, installed, can_self_update)
+                    let models = if auth_state == PlaneAuthState::Authenticated {
+                        if let Some(live) = crate::plane_discovery::probe_plane_models(
+                            &pid,
+                            &exe,
+                            &env_refs,
+                            crate::plane_discovery::DISCOVERY_PROBE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            live
+                        } else if !prev_models.is_empty() {
+                            prev_models
+                        } else {
+                            crate::plane_discovery::evergreen_plane_model_aliases(&pid)
+                        }
+                    } else if auth_state == PlaneAuthState::AuthRequired {
+                        Vec::new()
+                    } else {
+                        prev_models
+                    };
+                    (pid, installed, can_self_update, auth_state, models)
                 });
             }
 
@@ -686,10 +796,13 @@ impl PlaneUpdater {
 
             {
                 let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
-                map.retain(|pid, info| {
-                    installed_set.contains(pid) || info.state == PlaneUpdateState::Updating
-                });
-                for (pid, installed, can_self_update) in probed {
+                if target_plane.is_none() {
+                    map.retain(|pid, info| {
+                        installed_set.contains(pid) || info.state == PlaneUpdateState::Updating
+                    });
+                }
+                for (pid, installed, can_self_update, auth_state, models) in probed {
+                    updater.discovery.replace(&pid, auth_state, models.clone());
                     let prev = map.get(&pid).cloned();
                     if prev
                         .as_ref()
@@ -697,6 +810,8 @@ impl PlaneUpdater {
                     {
                         continue;
                     }
+                    let installed = installed
+                        .or_else(|| prev.as_ref().and_then(|p| p.installed_version.clone()));
                     let latest = prev.as_ref().and_then(|p| p.latest_version.clone());
                     let checked_at = prev.as_ref().and_then(|p| p.checked_at_epoch_secs);
                     let (state, manual_command, message) =
@@ -728,6 +843,8 @@ impl PlaneUpdater {
                             manual_command,
                             message,
                             checked_at_epoch_secs: checked_at,
+                            auth_state,
+                            available_models: models,
                         },
                     );
                 }
@@ -821,6 +938,14 @@ impl PlaneUpdater {
                     let prev_installed = map.get(pid).and_then(|e| e.installed_version.clone());
                     let prev_latest = map.get(pid).and_then(|e| e.latest_version.clone());
                     let prev_checked = map.get(pid).and_then(|e| e.checked_at_epoch_secs);
+                    let prev_auth = map
+                        .get(pid)
+                        .map(|e| e.auth_state)
+                        .unwrap_or(PlaneAuthState::Unknown);
+                    let prev_models = map
+                        .get(pid)
+                        .map(|e| e.available_models.clone())
+                        .unwrap_or_default();
                     map.insert(
                         pid.clone(),
                         PlaneUpdateInfoDto {
@@ -832,6 +957,8 @@ impl PlaneUpdater {
                             manual_command: None,
                             message: None,
                             checked_at_epoch_secs: prev_checked,
+                            auth_state: prev_auth,
+                            available_models: prev_models,
                         },
                     );
                     changed = true;
@@ -847,7 +974,8 @@ impl PlaneUpdater {
             let mut set = tokio::task::JoinSet::new();
             for (pid, exe) in discovered {
                 let cfg = config.clone();
-                set.spawn(async move { check_single_plane(&cfg, pid, exe).await });
+                let prev_disc = updater.discovery.get(&pid);
+                set.spawn(async move { check_single_plane(&cfg, pid, exe, prev_disc).await });
             }
 
             let mut results = Vec::new();
@@ -885,6 +1013,26 @@ impl PlaneUpdater {
         log: Arc<EventLog>,
         plane_id: &PlaneId,
     ) -> Result<(), ProtocolErrorDto> {
+        self.start_plane_update_with_policy(engine, log, plane_id, false, None)
+    }
+
+    /// Execute an explicit, user-initiated CLI update for `plane_id`, honoring
+    /// `local_only` mode and updating custom `install_root` / `--prefix` installs in place.
+    pub fn start_plane_update_with_policy(
+        self: &Arc<Self>,
+        engine: &Arc<SessionEngine>,
+        log: Arc<EventLog>,
+        plane_id: &PlaneId,
+        local_only: bool,
+        install_root: Option<PathBuf>,
+    ) -> Result<(), ProtocolErrorDto> {
+        if local_only {
+            return Err(ProtocolErrorDto::new(
+                "local_only_mode",
+                "CLI updates are disabled in Local-only privacy mode.",
+                false,
+            ));
+        }
         if !is_managed_plane(plane_id) {
             return Err(ProtocolErrorDto::new(
                 "unsupported_plane_update",
@@ -919,7 +1067,11 @@ impl PlaneUpdater {
             ));
         };
 
-        let (update_program, update_args) = match config.update_command(plane_id, &cli_exe) {
+        let (update_program, update_args) = match config.update_command_with_install_root(
+            plane_id,
+            &cli_exe,
+            install_root.as_deref(),
+        ) {
             Ok(pair) => pair,
             Err(manual_cmd) => {
                 drop(guard);
@@ -936,6 +1088,14 @@ impl PlaneUpdater {
                         manual_command: Some(manual_cmd),
                         message: Some("Update via npm or your package manager".to_owned()),
                         checked_at_epoch_secs: Some(now_epoch_secs()),
+                        auth_state: prev
+                            .as_ref()
+                            .map(|p| p.auth_state)
+                            .unwrap_or(PlaneAuthState::Unknown),
+                        available_models: prev
+                            .as_ref()
+                            .map(|p| p.available_models.clone())
+                            .unwrap_or_default(),
                     },
                 );
                 drop(map);
@@ -959,6 +1119,14 @@ impl PlaneUpdater {
                     manual_command: None,
                     message: Some(format!("Updating {display_name}…")),
                     checked_at_epoch_secs: prev.as_ref().and_then(|p| p.checked_at_epoch_secs),
+                    auth_state: prev
+                        .as_ref()
+                        .map(|p| p.auth_state)
+                        .unwrap_or(PlaneAuthState::Unknown),
+                    available_models: prev
+                        .as_ref()
+                        .map(|p| p.available_models.clone())
+                        .unwrap_or_default(),
                 },
             );
             prev
@@ -989,6 +1157,14 @@ impl PlaneUpdater {
                 .collect();
             let cwd = std::env::temp_dir();
 
+            let prev_auth = prev_info
+                .as_ref()
+                .map(|p| p.auth_state)
+                .unwrap_or(PlaneAuthState::Unknown);
+            let prev_models = prev_info
+                .as_ref()
+                .map(|p| p.available_models.clone())
+                .unwrap_or_default();
             let next_info = match run_bounded_cli_probe(
                 &update_program,
                 &update_args,
@@ -1011,6 +1187,8 @@ impl PlaneUpdater {
                         update_timeout.as_secs()
                     )),
                     checked_at_epoch_secs: Some(now_epoch_secs()),
+                    auth_state: prev_auth,
+                    available_models: prev_models,
                 },
                 Ok(output) if output.success => {
                     // Re-probe `<cli> --version` to verify the updated installation truthfully.
@@ -1041,6 +1219,8 @@ impl PlaneUpdater {
                                         "{display_name} update finished, still on {new_ver}."
                                     )),
                                     checked_at_epoch_secs: Some(now_epoch_secs()),
+                                    auth_state: prev_auth,
+                                    available_models: prev_models,
                                 }
                             } else {
                                 PlaneUpdateInfoDto {
@@ -1052,6 +1232,8 @@ impl PlaneUpdater {
                                     manual_command: None,
                                     message: Some(format!("Updated {display_name} to {new_ver}")),
                                     checked_at_epoch_secs: Some(now_epoch_secs()),
+                                    auth_state: prev_auth,
+                                    available_models: prev_models,
                                 }
                             }
                         }
@@ -1064,6 +1246,8 @@ impl PlaneUpdater {
                             manual_command: None,
                             message: Some(format!("{display_name} update completed.")),
                             checked_at_epoch_secs: Some(now_epoch_secs()),
+                            auth_state: prev_auth,
+                            available_models: prev_models,
                         },
                     }
                 }
@@ -1095,6 +1279,8 @@ impl PlaneUpdater {
                                     .to_owned(),
                             ),
                             checked_at_epoch_secs: Some(now_epoch_secs()),
+                            auth_state: prev_auth,
+                            available_models: prev_models,
                         }
                     } else if target_plane_id.as_str() == skarn_protocol::CODEX_APP_SERVER_PLANE_ID
                         && looks_like_codex_self_update_unsupported(&combined_all)
@@ -1114,6 +1300,8 @@ impl PlaneUpdater {
                                 "Install method does not support `codex update`.".to_owned(),
                             ),
                             checked_at_epoch_secs: Some(now_epoch_secs()),
+                            auth_state: prev_auth,
+                            available_models: prev_models,
                         }
                     } else {
                         PlaneUpdateInfoDto {
@@ -1133,6 +1321,8 @@ impl PlaneUpdater {
                                 combined,
                             )),
                             checked_at_epoch_secs: Some(now_epoch_secs()),
+                            auth_state: prev_auth,
+                            available_models: prev_models,
                         }
                     }
                 }
@@ -1147,6 +1337,8 @@ impl PlaneUpdater {
                         "{display_name} update failed to start: {err}"
                     )))),
                     checked_at_epoch_secs: Some(now_epoch_secs()),
+                    auth_state: prev_auth,
+                    available_models: prev_models,
                 },
             };
 
@@ -1189,6 +1381,7 @@ async fn check_single_plane(
     config: &PlaneUpdaterConfig,
     plane_id: PlaneId,
     exe: PathBuf,
+    prev_discovery: Option<crate::plane_discovery::CachedDiscovery>,
 ) -> PlaneUpdateInfoDto {
     let checked_at = now_epoch_secs();
     let can_self_update = match plane_id.as_str() {
@@ -1207,6 +1400,13 @@ async fn check_single_plane(
     let installed_version =
         probe_installed_version(&exe, &version_args, &cwd, &env_refs, config.probe_timeout).await;
 
+    let auth_state = prev_discovery
+        .as_ref()
+        .map(|d| d.auth_state)
+        .unwrap_or(PlaneAuthState::Unknown);
+    let available_models: Vec<PlaneModelOptionDto> =
+        prev_discovery.map(|d| d.models).unwrap_or_default();
+
     let Some(installed) = installed_version.clone() else {
         return PlaneUpdateInfoDto {
             plane_id,
@@ -1217,6 +1417,8 @@ async fn check_single_plane(
             manual_command: None,
             message: None,
             checked_at_epoch_secs: Some(checked_at),
+            auth_state,
+            available_models,
         };
     };
 
@@ -1230,6 +1432,8 @@ async fn check_single_plane(
             manual_command: None,
             message: None,
             checked_at_epoch_secs: Some(checked_at),
+            auth_state,
+            available_models,
         };
     };
 
@@ -1253,6 +1457,8 @@ async fn check_single_plane(
                 manual_command: None,
                 message: None,
                 checked_at_epoch_secs: Some(checked_at),
+                auth_state,
+                available_models,
             };
         }
     };
@@ -1267,6 +1473,8 @@ async fn check_single_plane(
             manual_command: None,
             message: None,
             checked_at_epoch_secs: Some(checked_at),
+            auth_state,
+            available_models,
         };
     };
 
@@ -1281,6 +1489,8 @@ async fn check_single_plane(
                 manual_command: Some(GEMINI_MANUAL_UPDATE_CMD.to_owned()),
                 message: Some("Update via npm or your package manager".to_owned()),
                 checked_at_epoch_secs: Some(checked_at),
+                auth_state,
+                available_models,
             }
         } else {
             PlaneUpdateInfoDto {
@@ -1292,6 +1502,8 @@ async fn check_single_plane(
                 manual_command: None,
                 message: None,
                 checked_at_epoch_secs: Some(checked_at),
+                auth_state,
+                available_models,
             }
         }
     } else {
@@ -1304,6 +1516,8 @@ async fn check_single_plane(
             manual_command: None,
             message: None,
             checked_at_epoch_secs: Some(checked_at),
+            auth_state,
+            available_models,
         }
     }
 }
@@ -1461,5 +1675,102 @@ mod tests {
         let msg = concise_error_line("Claude Agent", Some(1), "Claude Code update error: failed");
         assert!(!msg.contains("Claude Code"));
         assert!(msg.contains("Claude Agent"));
+    }
+
+    #[test]
+    fn location_aware_update_targets_custom_npm_prefix_in_place() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_npm = tmp.path().join("npm");
+        std::fs::write(&fake_npm, "#!/bin/sh\n").unwrap();
+
+        let cfg = PlaneUpdaterConfig {
+            npm_override: Some(fake_npm.clone()),
+            only_overridden_planes: true,
+            ..Default::default()
+        };
+
+        for (plane_id, pkg, bin) in [
+            (
+                PlaneId::codex_app_server(),
+                crate::plane_installer::CODEX_NPM_PACKAGE,
+                "codex",
+            ),
+            (
+                PlaneId::gemini_cli_acp(),
+                crate::plane_installer::GEMINI_NPM_PACKAGE,
+                "gemini",
+            ),
+            (
+                PlaneId::claude_agent_cli(),
+                crate::plane_installer::CLAUDE_NPM_PACKAGE,
+                "claude",
+            ),
+        ] {
+            let prefix = tmp.path().join(bin);
+            let pkg_json = prefix
+                .join("node_modules")
+                .join(pkg.split('/').next().unwrap())
+                .join(pkg.split('/').nth(1).unwrap())
+                .join("package.json");
+            std::fs::create_dir_all(pkg_json.parent().unwrap()).unwrap();
+            std::fs::write(&pkg_json, "{}").unwrap();
+            let shim = prefix.join("node_modules").join(".bin").join(bin);
+            std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+            std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+
+            let (prog, args) = cfg
+                .update_command_with_install_root(&plane_id, &shim, Some(tmp.path()))
+                .expect("in-place update command");
+            assert_eq!(prog, fake_npm);
+            assert_eq!(args[0], "install");
+            assert_eq!(args[1], "--prefix");
+            assert_eq!(args[2], prefix.to_string_lossy().as_ref());
+            assert!(args.contains(&format!("{pkg}@latest")));
+            assert!(!args.contains(&"-g".to_owned()));
+        }
+    }
+
+    #[test]
+    fn local_only_blocks_plane_update_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = crate::SkarnRuntime::from_settings_path(dir.path().join("settings.json"));
+        let core_id = rt.bootstrap().core_instance_id;
+        let make_env = |payload| skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: Some(core_id.clone()),
+            request_id: skarn_protocol::RequestId::new("req-local-only").unwrap(),
+            session_id: None,
+            payload,
+        };
+        rt.dispatch_result(make_env(skarn_protocol::FrontendCommand::SettingsUpdate {
+            patch: skarn_protocol::SettingsPatchDto {
+                local_only: Some(true),
+                ..Default::default()
+            },
+        }))
+        .expect("enable local_only");
+
+        let err = rt
+            .dispatch_result(make_env(skarn_protocol::FrontendCommand::UpdatePlaneCli {
+                plane_id: PlaneId::codex_app_server(),
+            }))
+            .expect_err("local_only must block update");
+        assert_eq!(err.code, "local_only_mode");
+
+        let install_err = rt
+            .dispatch_result(make_env(skarn_protocol::FrontendCommand::InstallPlaneCli {
+                plane_id: PlaneId::codex_app_server(),
+                target_dir: Some(dir.path().to_string_lossy().into_owned()),
+            }))
+            .expect_err("local_only must block install");
+        assert_eq!(install_err.code, "local_only_mode");
+
+        let login_err = rt
+            .dispatch_result(make_env(skarn_protocol::FrontendCommand::LoginPlaneCli {
+                plane_id: PlaneId::codex_app_server(),
+            }))
+            .expect_err("local_only must block login");
+        assert_eq!(login_err.code, "local_only_mode");
     }
 }

@@ -1421,6 +1421,8 @@ impl ExecutionPlane for UnavailableTestPlane {
             capabilities: PlaneCapabilities::default(),
             available: false,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+            models: Vec::new(),
         }
     }
 

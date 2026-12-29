@@ -24,6 +24,8 @@ pub mod hot_exit;
 pub mod lsp_bridge;
 pub mod mentions;
 pub mod plane;
+pub mod plane_discovery;
+pub mod plane_installer;
 pub mod plane_updater;
 pub mod plane_usage;
 pub mod security;
@@ -43,6 +45,20 @@ pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestio
 pub use plane::{
     plane_setup_commands, ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest,
     PlaneCancelRequest, PlaneRegistry, PlaneResolution, PlaneSetupCommands, PlaneTurnRequest,
+};
+pub use plane_discovery::{
+    classify_agy_auth_probe, classify_claude_auth_probe, classify_codex_auth_probe,
+    evergreen_plane_model_aliases, humanize_model_slug, parse_acp_available_models,
+    parse_agy_models_output, probe_gemini_local_auth_presence, probe_plane_auth_state,
+    probe_plane_models, split_model_effort_slug, strip_ansi_codes, CachedDiscovery,
+    PlaneDiscoveryCache,
+};
+pub use plane_installer::{
+    bin_name_for_plane, build_install_plan, build_plane_login_command,
+    build_plane_login_fallback_command, default_tools_dir, detect_npm_prefix_root,
+    is_inside_custom_install_root, managed_plane_display_name, npm_package_for_plane,
+    npm_prefix_candidate_paths, plane_install_subdir, relocate_binary_atomic,
+    relocated_binary_path, resolve_npm_prefix_executable, InstallPlan, PlaneInstaller,
 };
 pub use plane_updater::{
     extract_semver_string, is_newer_version, is_npm_managed_gemini_binary,

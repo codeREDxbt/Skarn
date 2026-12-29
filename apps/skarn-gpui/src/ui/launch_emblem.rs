@@ -402,6 +402,8 @@ mod tests {
             capabilities: PlaneCapabilities::default(),
             available: true,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: Vec::new(),
         }
     }
 

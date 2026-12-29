@@ -140,6 +140,10 @@ pub trait ExecutionPlane: Send + Sync {
         None
     }
 
+    /// Attach a shared [`crate::plane_discovery::PlaneDiscoveryCache`] so live
+    /// ACP/app-server session discovery publishes models without blocking the UI.
+    fn set_discovery_cache(&self, _cache: Arc<crate::plane_discovery::PlaneDiscoveryCache>) {}
+
     /// Close all persistent subprocesses owned by this plane and wait for exit
     /// so executable file locks are released on Windows before CLI self-updates.
     fn close_all_sessions(
@@ -320,6 +324,14 @@ impl PlaneRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, plane);
+    }
+
+    /// Attach a shared [`crate::plane_discovery::PlaneDiscoveryCache`] to all registered planes.
+    pub fn set_discovery_cache(&self, cache: Arc<crate::plane_discovery::PlaneDiscoveryCache>) {
+        let guard = self.planes.lock().unwrap_or_else(|p| p.into_inner());
+        for plane in guard.values() {
+            plane.set_discovery_cache(Arc::clone(&cache));
+        }
     }
 
     /// Look up a registered plane by id without applying fallback rules.
@@ -612,6 +624,8 @@ mod tests {
                 capabilities: PlaneCapabilities::default(),
                 available: false,
                 resolved_path: None,
+                auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+                models: Vec::new(),
             }
         }
 
@@ -684,6 +698,8 @@ mod tests {
                 },
                 available: true,
                 resolved_path: None,
+                auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                models: Vec::new(),
             }
         }
 

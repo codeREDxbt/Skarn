@@ -26,8 +26,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use skarn_protocol::{
     AgentPhase, AgentStateDto, AgentTurnDoneDto, ApprovalDto, ApprovalId, ApprovalNeededDto,
-    ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneCapabilities, PlaneDescriptor,
-    PlaneId, PlaneKind, PlaneLaunchStage, PlaneUsageSnapshotDto, PlaneUsageStatus,
+    ChatDeltaDto, DecisionDto, FrontendEvent, MessageId, PlaneAuthState, PlaneCapabilities,
+    PlaneDescriptor, PlaneId, PlaneKind, PlaneLaunchStage, PlaneUsageSnapshotDto, PlaneUsageStatus,
     ProtocolErrorDto, RequestId, SessionId, ToolCallStartedDto, ToolResultDto, TurnId,
     UsageGroupDto, UsageWindowDto,
 };
@@ -253,6 +253,7 @@ struct AcpShared {
     cancels: Mutex<BTreeMap<RequestId, watch::Sender<bool>>>,
     approvals: Mutex<BTreeMap<ApprovalId, PendingAcpApproval>>,
     usage: Mutex<AgyUsageState>,
+    discovery_cache: Mutex<Option<Arc<crate::plane_discovery::PlaneDiscoveryCache>>>,
 }
 
 /// Execution plane speaking standard ACP v1 JSON-RPC 2.0 over stdio.
@@ -274,6 +275,7 @@ impl AcpPlane {
                     last_probed_at: None,
                     in_flight: false,
                 }),
+                discovery_cache: Mutex::new(None),
             }),
         }
     }
@@ -608,6 +610,23 @@ impl Drop for AcpPlane {
 impl ExecutionPlane for AcpPlane {
     fn descriptor(&self) -> PlaneDescriptor {
         let resolved = self.spec.resolve_candidate().map(|(path, _)| path);
+        let (auth_state, models) = if resolved.is_none() {
+            (PlaneAuthState::NotInstalled, Vec::new())
+        } else if let Some(cache) = self
+            .shared
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            if let Some(entry) = cache.get(&self.spec.id) {
+                (entry.auth_state, entry.models)
+            } else {
+                (PlaneAuthState::Unknown, Vec::new())
+            }
+        } else {
+            (PlaneAuthState::Unknown, Vec::new())
+        };
         PlaneDescriptor {
             id: self.spec.id.clone(),
             kind: self.spec.kind,
@@ -615,7 +634,17 @@ impl ExecutionPlane for AcpPlane {
             capabilities: AcpPlaneSpec::capabilities(),
             available: resolved.is_some(),
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
+            auth_state,
+            models,
         }
+    }
+
+    fn set_discovery_cache(&self, cache: Arc<crate::plane_discovery::PlaneDiscoveryCache>) {
+        *self
+            .shared
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cache);
     }
 
     fn set_executable_override(&self, path: Option<String>) {
@@ -1274,10 +1303,20 @@ async fn ensure_acp_conn(
     };
     conn.acp_session_id = acp_session_id;
     if let Some(models) = session_result.get("models") {
-        let has_available = models
-            .get("availableModels")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty());
+        let parsed_models = crate::plane_discovery::parse_acp_available_models(models);
+        let has_available = !parsed_models.is_empty();
+        if has_available {
+            if let Some(cache) = ctx
+                .shared
+                .discovery_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                cache.set_auth_state(&spec.id, PlaneAuthState::Authenticated);
+                cache.set_models(&spec.id, parsed_models);
+            }
+        }
         let current = models
             .get("currentModelId")
             .and_then(Value::as_str)
@@ -2228,6 +2267,18 @@ mod tests {
 
     #[test]
     fn sanitize_acp_model_arg_blocks_invalid_and_cross_plane_ids() {
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "gemini-4-hydrogen-high").as_deref(),
+            Some("gemini-4-hydrogen-high")
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "gemini-pro-orchestrator").as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
+        assert_eq!(
+            sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "claude-opus-5-5-xhigh").as_deref(),
+            Some("claude-opus-5-5-xhigh")
+        );
         assert_eq!(
             sanitize_acp_model_arg(PlaneKind::AntigravityAcp, "gemini-2.5-pro").as_deref(),
             Some("gemini-2.5-pro")

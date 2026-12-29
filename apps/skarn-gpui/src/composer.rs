@@ -780,6 +780,9 @@ struct SwitcherModelRow {
     display_name: String,
     tier_tag: Option<&'static str>,
     builder_brand: BrandId,
+    /// Ordered `(effort_id, exact_model_slug)` pairs when a live plane model
+    /// exposes multiple effort tiers (e.g. `low` / `medium` / `high` / `xhigh`).
+    effort_variants: Vec<(String, String)>,
 }
 
 const LEVEL1_WIDTH_PX: f32 = 252.0;
@@ -897,46 +900,133 @@ fn infer_model_tier_tag(model_id: &str) -> Option<&'static str> {
     }
 }
 
-fn plane_model_entries(kind: PlaneKind) -> Vec<SwitcherModelRow> {
-    let specs: &[(&str, &str, &str)] = match kind {
-        PlaneKind::AntigravityAcp => &[
-            ("gemini-2.5-pro", "Gemini 2.5 Pro", "Reasoning"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast"),
-            ("claude-sonnet-4-6", "Claude Sonnet 4.6", "Coding"),
-            ("claude-opus-4-6", "Claude Opus 4.6", "Deep"),
-        ],
-        PlaneKind::ClaudeAgentCli => &[
-            ("claude-sonnet-4-6", "Claude Sonnet 4.6", "Coding"),
-            ("claude-opus-4-6", "Claude Opus 4.6", "Deep"),
-            ("claude-haiku-4-5", "Claude Haiku 4.5", "Fast"),
-        ],
-        PlaneKind::CodexAppServer => &[
-            ("gpt-5.4", "GPT-5.4", "Coding"),
-            ("gpt-5.4-mini", "GPT-5.4 Mini", "Fast"),
-            ("o3-mini", "o3-mini", "Reasoning"),
-        ],
-        PlaneKind::GeminiCliAcp => &[
-            ("gemini-2.5-pro", "Gemini 2.5 Pro", "Reasoning"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast"),
-        ],
-        _ => &[],
-    };
-    let fallback = match kind {
+fn effort_sort_rank(effort: &str) -> u8 {
+    match effort.to_ascii_lowercase().as_str() {
+        "minimal" => 0,
+        "low" => 1,
+        "medium" | "med" => 2,
+        "high" => 3,
+        "xhigh" => 4,
+        "max" => 5,
+        _ => 10,
+    }
+}
+
+fn short_effort_label(effort: &str) -> String {
+    match effort.to_ascii_lowercase().as_str() {
+        "minimal" => "Min".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" | "med" => "Med".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" => "XHigh".to_owned(),
+        "max" => "Max".to_owned(),
+        other => {
+            let mut cs = other.chars();
+            match cs.next() {
+                Some(c) => {
+                    let mut s = c.to_uppercase().to_string();
+                    s.push_str(cs.as_str());
+                    s
+                }
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn plane_brand_fallback(kind: PlaneKind) -> Option<&'static str> {
+    match kind {
         PlaneKind::AntigravityAcp => Some("antigravity"),
         PlaneKind::ClaudeAgentCli => Some("claude"),
         PlaneKind::CodexAppServer => Some("openai"),
         PlaneKind::GeminiCliAcp => Some("gemini"),
         _ => None,
-    };
-    specs
-        .iter()
-        .map(|(id, name, tag)| SwitcherModelRow {
-            id: (*id).to_string(),
-            display_name: (*name).to_string(),
-            tier_tag: Some(*tag),
-            builder_brand: brand_for_model(id, fallback),
-        })
-        .collect()
+    }
+}
+
+/// Group live discovered plane models sharing a `base_id` into one clean row
+/// with ordered effort variants so Composer Level 2 avoids duplicate slug clutter
+/// while forwarding the exact slug expected by the CLI/ACP server.
+fn group_live_plane_models(
+    kind: PlaneKind,
+    models: &[skarn_protocol::PlaneModelOptionDto],
+) -> Vec<SwitcherModelRow> {
+    let fallback = plane_brand_fallback(kind);
+    let mut rows: Vec<SwitcherModelRow> = Vec::new();
+    let mut group_idx: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+
+    for m in models {
+        if let (Some(base), Some(effort)) = (m.base_id.as_deref(), m.effort.as_deref()) {
+            let key = base.to_ascii_lowercase();
+            if let Some(&idx) = group_idx.get(&key) {
+                if !rows[idx]
+                    .effort_variants
+                    .iter()
+                    .any(|(e, _)| e.eq_ignore_ascii_case(effort))
+                {
+                    rows[idx]
+                        .effort_variants
+                        .push((effort.to_owned(), m.id.clone()));
+                }
+                continue;
+            }
+            let display_name = skarn_runtime::humanize_model_slug(base);
+            let idx = rows.len();
+            group_idx.insert(key, idx);
+            rows.push(SwitcherModelRow {
+                id: m.id.clone(),
+                display_name,
+                tier_tag: infer_model_tier_tag(base),
+                builder_brand: brand_for_model(&m.id, fallback),
+                effort_variants: vec![(effort.to_owned(), m.id.clone())],
+            });
+        } else {
+            rows.push(SwitcherModelRow {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                tier_tag: infer_model_tier_tag(&m.id),
+                builder_brand: brand_for_model(&m.id, fallback),
+                effort_variants: Vec::new(),
+            });
+        }
+    }
+
+    for row in &mut rows {
+        if row.effort_variants.len() > 1 {
+            row.effort_variants
+                .sort_by_key(|(e, _)| effort_sort_rank(e));
+            // Prefer `high` or `medium` as the default slug when selecting the family row.
+            if let Some((_, slug)) = row
+                .effort_variants
+                .iter()
+                .find(|(e, _)| e.eq_ignore_ascii_case("high"))
+                .or_else(|| {
+                    row.effort_variants
+                        .iter()
+                        .find(|(e, _)| e.eq_ignore_ascii_case("medium"))
+                })
+                .or_else(|| row.effort_variants.first())
+            {
+                row.id = slug.clone();
+            }
+        } else {
+            row.effort_variants.clear();
+        }
+    }
+
+    rows
+}
+
+fn plane_model_entries(desc: &PlaneDescriptor) -> Vec<SwitcherModelRow> {
+    if !desc.models.is_empty() {
+        return group_live_plane_models(desc.kind, &desc.models);
+    }
+    let aliases = skarn_runtime::evergreen_plane_model_aliases(&desc.id);
+    if !aliases.is_empty() {
+        return group_live_plane_models(desc.kind, &aliases);
+    }
+    Vec::new()
 }
 
 fn scoped_models_for_target(
@@ -956,9 +1046,24 @@ fn scoped_models_for_target(
             if !plane.available {
                 return (Vec::new(), Some(plane_cli_hint(plane.kind).to_string()));
             }
-            let models = plane_model_entries(plane.kind);
+            if plane.auth_state == skarn_protocol::PlaneAuthState::AuthRequired {
+                return (
+                    Vec::new(),
+                    Some(format!(
+                        "Sign in to load your {} models.",
+                        plane_display_label(plane)
+                    )),
+                );
+            }
+            let models = plane_model_entries(plane);
             if models.is_empty() {
-                (Vec::new(), Some("Uses plane default model.".to_string()))
+                (
+                    Vec::new(),
+                    Some(format!(
+                        "Click refresh (↻) to load live {} models.",
+                        plane_display_label(plane)
+                    )),
+                )
             } else {
                 (models, None)
             }
@@ -974,6 +1079,7 @@ fn scoped_models_for_target(
                         display_name: model_display_name_in_group(&m.id, &m.display_name),
                         tier_tag: infer_model_tier_tag(&m.id),
                         builder_brand: brand_for_model(&m.id, Some(&norm_target)),
+                        effort_variants: Vec::new(),
                     })
                     .collect();
                 return (rows, None);
@@ -989,6 +1095,7 @@ fn scoped_models_for_target(
                     display_name: model_display_name_in_group(&m.id, &m.display_name),
                     tier_tag: infer_model_tier_tag(&m.id),
                     builder_brand: brand_for_model(&m.id, Some(&norm_target)),
+                    effort_variants: Vec::new(),
                 })
                 .collect();
             if matched.is_empty() {
@@ -1036,10 +1143,14 @@ fn plane_cli_hint(kind: PlaneKind) -> &'static str {
 
 fn plane_setup_detail(kind: PlaneKind, auth_required: bool) -> String {
     if auth_required {
-        return match skarn_runtime::plane_setup_commands(kind) {
-            Some(cmds) => format!("Installed · Sign-in required (`{}`)", cmds.login_cmd),
-            None => "Installed · Sign-in required".to_owned(),
+        let name = match kind {
+            PlaneKind::AntigravityAcp => "Antigravity",
+            PlaneKind::ClaudeAgentCli => "Claude Agent",
+            PlaneKind::CodexAppServer => "Codex",
+            PlaneKind::GeminiCliAcp => "Gemini CLI",
+            _ => "this plane",
         };
+        return format!("Sign in to load your {name} models.");
     }
     match kind {
         PlaneKind::AntigravityAcp => {
@@ -3771,10 +3882,12 @@ impl ComposerView {
             active_plane_usage,
             active_usage_refreshing,
             plane_updates,
+            plane_installs,
             plane_updates_checking,
             plane_updates_available,
             streaming_planes,
             auth_required_planes,
+            ws_local_only,
             is_worktree,
             worktree_branch,
             effective_root,
@@ -3796,6 +3909,7 @@ impl ComposerView {
             let (
                 available_planes,
                 plane_updates,
+                plane_installs,
                 streaming_planes,
                 auth_required_planes,
                 effective_root,
@@ -3814,6 +3928,7 @@ impl ComposerView {
                 (
                     planes,
                     b.plane_updates.clone(),
+                    b.plane_installs.clone(),
                     streaming,
                     auth_req,
                     b.active_effective_workspace_root().map(str::to_owned),
@@ -3821,6 +3936,7 @@ impl ComposerView {
             } else {
                 (
                     Vec::new(),
+                    std::collections::BTreeMap::new(),
                     std::collections::BTreeMap::new(),
                     std::collections::BTreeSet::new(),
                     std::collections::BTreeSet::new(),
@@ -3843,10 +3959,12 @@ impl ComposerView {
                 active_plane_usage,
                 active_usage_refreshing,
                 plane_updates,
+                plane_installs,
                 b.is_plane_updates_checking(),
                 b.plane_updates_available_count(),
                 streaming_planes,
                 auth_required_planes,
+                b.local_only,
                 b.active_session_is_worktree(),
                 b.active_session_worktree_branch().map(str::to_owned),
                 effective_root,
@@ -4423,8 +4541,14 @@ impl ComposerView {
                                 let is_skarn_native = plane.kind == PlaneKind::NativeSkarn;
                                 let target_id = plane.id.clone();
                                 let setup_id = plane.id.clone();
+                                let install_id = plane.id.clone();
+                                let login_id = plane.id.clone();
                                 let update_id = plane.id.clone();
                                 let update_info = plane_updates.get(&plane.id).cloned();
+                                let is_installing = matches!(
+                                    plane_installs.get(&plane.id),
+                                    Some(skarn_protocol::PlaneInstallState::Installing { .. })
+                                );
                                 let plane_busy_streaming = streaming_planes.contains(&plane.id);
                                 let inline_installed_tag = update_info.as_ref().and_then(|u| {
                                     u.installed_version.as_ref().map(|v| format!("v{v}"))
@@ -4594,6 +4718,154 @@ impl ComposerView {
                                                             t.pyrite,
                                                         ))
                                                     })
+                                                    .when(!plane.available && !is_installing, |r| {
+                                                        let target = install_id.clone();
+                                                        r.child(
+                                                            div()
+                                                                .id((
+                                                                    "composer-plane-install-btn",
+                                                                    idx,
+                                                                ))
+                                                                .px(px(SPACE_2))
+                                                                .py(px(SPACE_HALF))
+                                                                .rounded(px(RADIUS_2))
+                                                                .bg(if ws_local_only {
+                                                                    t.surface
+                                                                } else {
+                                                                    t.pyrite
+                                                                })
+                                                                .text_size(px(TYPE_BADGE))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if ws_local_only {
+                                                                    t.ink_disabled
+                                                                } else {
+                                                                    t.pyrite_ink
+                                                                })
+                                                                .when(!ws_local_only, |b| {
+                                                                    b.cursor_pointer()
+                                                                        .hover(|s| s.opacity(0.9))
+                                                                })
+                                                                .when(ws_local_only, |b| {
+                                                                    b.opacity(0.6)
+                                                                })
+                                                                .tooltip(studio_tooltip(
+                                                                    t,
+                                                                    if ws_local_only {
+                                                                        "Disabled in Local-only privacy mode"
+                                                                    } else {
+                                                                        "One-click install into your configured folder"
+                                                                    },
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if ws_local_only {
+                                                                            return;
+                                                                        }
+                                                                        let pid = target.clone();
+                                                                        this.bridge.update(
+                                                                            cx,
+                                                                            |b, cx| {
+                                                                                let dir = b
+                                                                                    .plane_install_root()
+                                                                                    .map(str::to_owned);
+                                                                                let _ = b.install_plane_cli_with_cx(
+                                                                                    pid, dir, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("Install"),
+                                                        )
+                                                    })
+                                                    .when(is_installing, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .px(px(SPACE_2))
+                                                                .py(px(SPACE_HALF))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(SPACE_1))
+                                                                .font_family(FONT_MONO)
+                                                                .text_size(px(TYPE_BADGE))
+                                                                .text_color(t.pyrite)
+                                                                .child(spinner_icon(
+                                                                    SharedString::from(format!(
+                                                                        "composer-plane-install-spin-{idx}"
+                                                                    )),
+                                                                    ICON_XS,
+                                                                    t.pyrite,
+                                                                    true,
+                                                                    cx.reduce_motion(),
+                                                                ))
+                                                                .child("Installing…"),
+                                                        )
+                                                    })
+                                                    .when(plane.available && is_auth_req, |r| {
+                                                        let target = login_id.clone();
+                                                        r.child(
+                                                            div()
+                                                                .id((
+                                                                    "composer-plane-login-btn",
+                                                                    idx,
+                                                                ))
+                                                                .px(px(SPACE_2))
+                                                                .py(px(SPACE_HALF))
+                                                                .rounded(px(RADIUS_2))
+                                                                .bg(if ws_local_only {
+                                                                    t.surface
+                                                                } else {
+                                                                    t.pyrite
+                                                                })
+                                                                .text_size(px(TYPE_BADGE))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if ws_local_only {
+                                                                    t.ink_disabled
+                                                                } else {
+                                                                    t.pyrite_ink
+                                                                })
+                                                                .when(!ws_local_only, |b| {
+                                                                    b.cursor_pointer()
+                                                                        .hover(|s| s.opacity(0.9))
+                                                                })
+                                                                .when(ws_local_only, |b| {
+                                                                    b.opacity(0.6)
+                                                                })
+                                                                .tooltip(studio_tooltip(
+                                                                    t,
+                                                                    if ws_local_only {
+                                                                        "Disabled in Local-only privacy mode"
+                                                                    } else {
+                                                                        "Open browser sign-in flow in Terminal"
+                                                                    },
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        if ws_local_only {
+                                                                            return;
+                                                                        }
+                                                                        let pid = target.clone();
+                                                                        this.set_active_popover(
+                                                                            None,
+                                                                            cx.reduce_motion(),
+                                                                        );
+                                                                        this.bridge.update(
+                                                                            cx,
+                                                                            |b, cx| {
+                                                                                let _ = b.login_plane_cli_with_cx(
+                                                                                    pid, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("Sign in"),
+                                                        )
+                                                    })
                                                     .when(!plane.available || is_auth_req, |r| {
                                                         let setup_target = setup_id.clone();
                                                         r.child(
@@ -4664,7 +4936,8 @@ impl ComposerView {
                                             PlaneUpdateState::UpdateAvailable => {
                                                 let note = info.message.clone();
                                                 let show_btn = info.can_self_update;
-                                                let btn_disabled = plane_busy_streaming;
+                                                let btn_disabled =
+                                                    plane_busy_streaming || ws_local_only;
                                                 let pid_for_btn = update_id.clone();
                                                 row.child(
                                                     div()
@@ -6650,10 +6923,19 @@ impl ComposerView {
             .or_else(|| {
                 active_id.as_deref().and_then(|id| {
                     if active_plane_is_external {
-                        plane_model_entries(active_plane.kind)
-                            .into_iter()
+                        active_plane
+                            .models
+                            .iter()
                             .find(|m| m.id == id)
-                            .map(|m| m.display_name)
+                            .map(|m| m.display_name.clone())
+                            .or_else(|| {
+                                plane_model_entries(&active_plane)
+                                    .into_iter()
+                                    .find(|m| {
+                                        m.id == id || m.effort_variants.iter().any(|(_, s)| s == id)
+                                    })
+                                    .map(|m| m.display_name)
+                            })
                     } else {
                         None
                     }
@@ -7300,6 +7582,21 @@ impl ComposerView {
                         })
                         .collect();
                     let has_rows = !filtered.is_empty();
+                    let active_plane_effort_variants: Vec<(String, String)> = if is_plane_target {
+                        filtered
+                            .iter()
+                            .find(|m| {
+                                active_plane.id == target_plane_id
+                                    && active_id.as_deref().is_some_and(|aid| {
+                                        m.id == aid
+                                            || m.effort_variants.iter().any(|(_, slug)| slug == aid)
+                                    })
+                            })
+                            .map(|m| m.effort_variants.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let target_matches_active =
                         effort_bar_targets_active(target, &active_plane.id, &active_gateway_pid);
                     let target_plane_for_refresh = target_plane_id.clone();
@@ -7396,6 +7693,10 @@ impl ComposerView {
                                                 cx.stop_propagation();
                                                 let pid = target_plane_for_refresh.clone();
                                                 this.bridge.update(cx, |b, cx| {
+                                                    let _ = b.refresh_plane_models_with_cx(
+                                                        Some(pid.clone()),
+                                                        cx,
+                                                    );
                                                     let _ = b.refresh_plane_usage_with_cx(pid, cx);
                                                     let _ = b.check_plane_updates_with_cx(cx);
                                                 });
@@ -7438,9 +7739,18 @@ impl ComposerView {
                                         None
                                     };
                                     let plane_needs_setup = plane_desc.is_some_and(|p| !p.available);
-                                    let plane_auth_req = plane_desc.is_some_and(|p| {
-                                        p.available && self.bridge.read(cx).is_plane_auth_required(&p.id)
-                                    });
+                                    let (plane_auth_req, model_local_only, model_installing) =
+                                        self.bridge.read_with(cx, |b, _| {
+                                            (
+                                                plane_desc.is_some_and(|p| {
+                                                    p.available && b.is_plane_auth_required(&p.id)
+                                                }),
+                                                b.local_only,
+                                                plane_desc.is_some_and(|p| {
+                                                    b.is_plane_installing(&p.id)
+                                                }),
+                                            )
+                                        });
                                     let setup_cmds = plane_desc
                                         .and_then(|p| skarn_runtime::plane_setup_commands(p.kind));
                                     let copy_cmd = if plane_needs_setup {
@@ -7451,6 +7761,7 @@ impl ComposerView {
                                         None
                                     };
                                     let setup_plane_id = target_plane_id.clone();
+                                    let action_plane_id = target_plane_id.clone();
 
                                     list.child(
                                         div()
@@ -7492,6 +7803,110 @@ impl ComposerView {
                                                         .flex_wrap()
                                                         .items_center()
                                                         .gap(px(SPACE_1))
+                                                        .when(!model_installing, |row| {
+                                                            let is_install = plane_needs_setup;
+                                                            let pid = action_plane_id.clone();
+                                                            row.child(
+                                                                div()
+                                                                    .id("composer-model-primary-action-btn")
+                                                                    .h(px(crate::theme::CONTROL_H_XS))
+                                                                    .px(px(SPACE_2))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(if model_local_only {
+                                                                        t.surface
+                                                                    } else {
+                                                                        t.pyrite
+                                                                    })
+                                                                    .text_size(px(TYPE_META))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(if model_local_only {
+                                                                        t.ink_disabled
+                                                                    } else {
+                                                                        t.pyrite_ink
+                                                                    })
+                                                                    .when(!model_local_only, |b| {
+                                                                        b.cursor_pointer()
+                                                                            .hover(|s| s.opacity(0.9))
+                                                                    })
+                                                                    .when(model_local_only, |b| {
+                                                                        b.opacity(0.6)
+                                                                    })
+                                                                    .tooltip(studio_tooltip(
+                                                                        t,
+                                                                        if model_local_only {
+                                                                            "Disabled in Local-only privacy mode"
+                                                                        } else if is_install {
+                                                                            "One-click install into your configured folder"
+                                                                        } else {
+                                                                            "Open browser sign-in flow in Terminal"
+                                                                        },
+                                                                    ))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if model_local_only {
+                                                                                return;
+                                                                            }
+                                                                            let target = pid.clone();
+                                                                            if is_install {
+                                                                                this.bridge.update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        let dir = b
+                                                                                            .plane_install_root()
+                                                                                            .map(str::to_owned);
+                                                                                        let _ = b.install_plane_cli_with_cx(
+                                                                                            target, dir, cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            } else {
+                                                                                this.set_active_popover(
+                                                                                    None,
+                                                                                    cx.reduce_motion(),
+                                                                                );
+                                                                                this.bridge.update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        let _ = b.login_plane_cli_with_cx(
+                                                                                            target, cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(if is_install {
+                                                                        "Install"
+                                                                    } else {
+                                                                        "Sign in"
+                                                                    }),
+                                                            )
+                                                        })
+                                                        .when(model_installing, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .h(px(crate::theme::CONTROL_H_XS))
+                                                                    .px(px(SPACE_2))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(SPACE_1))
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(TYPE_BADGE))
+                                                                    .text_color(t.pyrite)
+                                                                    .child(spinner_icon(
+                                                                        "composer-model-install-spin",
+                                                                        ICON_XS,
+                                                                        t.pyrite,
+                                                                        true,
+                                                                        cx.reduce_motion(),
+                                                                    ))
+                                                                    .child("Installing…"),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .id("composer-model-setup-plane-btn")
@@ -7501,14 +7916,19 @@ impl ComposerView {
                                                                 .h(px(crate::theme::CONTROL_H_XS))
                                                                 .px(px(SPACE_2))
                                                                 .rounded(px(RADIUS_SM))
-                                                                .bg(t.pyrite)
-                                                                .hover(|s| s.opacity(0.9))
+                                                                .bg(t.surface)
+                                                                .border_1()
+                                                                .border_color(t.grid_minor)
+                                                                .hover(|s| {
+                                                                    s.bg(t.surface_hover)
+                                                                        .border_color(t.grid_major)
+                                                                })
                                                                 .cursor_pointer()
                                                                 .flex()
                                                                 .items_center()
                                                                 .text_size(px(TYPE_META))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(t.pyrite_ink)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.ink_primary)
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     this.set_active_popover(
@@ -7594,7 +8014,26 @@ impl ComposerView {
                                 })
                                 .children(filtered.into_iter().map(|model| {
                                     let is_selected = active_plane.id == target_plane_id
-                                        && active_id.as_deref() == Some(model.id.as_str());
+                                        && active_id.as_deref().is_some_and(|aid| {
+                                            model.id == aid
+                                                || model
+                                                    .effort_variants
+                                                    .iter()
+                                                    .any(|(_, slug)| slug == aid)
+                                        });
+                                    let effort_count_tag: Option<String> =
+                                        if model.effort_variants.len() > 1 {
+                                            Some(
+                                                model
+                                                    .effort_variants
+                                                    .iter()
+                                                    .map(|(e, _)| short_effort_label(e))
+                                                    .collect::<Vec<_>>()
+                                                    .join("/"),
+                                            )
+                                        } else {
+                                            None
+                                        };
                                     let model_id = model.id.clone();
                                     let plane_id = target_plane_id.clone();
                                     div()
@@ -7668,7 +8107,7 @@ impl ComposerView {
                                                 .items_center()
                                                 .gap(px(SPACE_1))
                                                 .flex_shrink_0()
-                                                .when_some(model.tier_tag, |r, tag| {
+                                                .when_some(effort_count_tag.or_else(|| model.tier_tag.map(str::to_owned)), |r, tag| {
                                                     r.child(
                                                         div()
                                                             .font_family(FONT_MONO)
@@ -7687,10 +8126,128 @@ impl ComposerView {
                                         )
                                 })),
                         )
+                        // Live plane effort-tier bar when the selected model groups multiple
+                        // CLI effort slugs (e.g. `low` / `medium` / `high` / `xhigh`).
+                        .when(
+                            target_matches_active && active_plane_effort_variants.len() > 1,
+                            |panel| {
+                                let eff_plane_id = target_plane_id.clone();
+                                panel
+                                    .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
+                                    .child(
+                                        div()
+                                            .id("composer-model-live-effort-bar")
+                                            .debug_selector(|| {
+                                                "composer-model-live-effort-bar".to_string()
+                                            })
+                                            .px(px(SPACE_2))
+                                            .py(px(SPACE_2))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_1))
+                                            .child(
+                                                div()
+                                                    .text_size(px(TYPE_BADGE))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.ink_muted)
+                                                    .child("Thinking Effort"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(SPACE_1))
+                                                    .children(
+                                                        active_plane_effort_variants
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(idx, (eff, slug))| {
+                                                                let is_cur = active_id.as_deref()
+                                                                    == Some(slug.as_str());
+                                                                let target_pid =
+                                                                    eff_plane_id.clone();
+                                                                let target_slug = slug.clone();
+                                                                div()
+                                                                    .id((
+                                                                        "composer-live-effort-pill",
+                                                                        idx,
+                                                                    ))
+                                                                    .h(px(crate::theme::CONTROL_H_XS))
+                                                                    .px(px(SPACE_2))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(if is_cur {
+                                                                        t.pyrite
+                                                                    } else {
+                                                                        t.surface
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if is_cur {
+                                                                        t.pyrite
+                                                                    } else {
+                                                                        t.grid_minor
+                                                                    })
+                                                                    .hover(|s| {
+                                                                        if is_cur {
+                                                                            s
+                                                                        } else {
+                                                                            s.bg(t.surface_hover)
+                                                                                .border_color(
+                                                                                    t.grid_major,
+                                                                                )
+                                                                        }
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .font_family(FONT_MONO)
+                                                                    .text_size(px(TYPE_BADGE))
+                                                                    .font_weight(if is_cur {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .text_color(if is_cur {
+                                                                        t.pyrite_ink
+                                                                    } else {
+                                                                        t.ink_secondary
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            let pid =
+                                                                                target_pid.clone();
+                                                                            let model_slug =
+                                                                                target_slug.clone();
+                                                                            let _ = this
+                                                                                .bridge
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |b, cx| {
+                                                                                        b.select_plane_and_model(
+                                                                                            pid,
+                                                                                            model_slug,
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(short_effort_label(eff))
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                            },
+                        )
                         // Inline Thinking Effort bar at bottom of Level 2 — strictly scoped to
                         // the active plane/provider so browsing another provider never mutates it.
                         .when(
-                            target_matches_active && !reasoning_options.is_empty(),
+                            target_matches_active
+                                && active_plane_effort_variants.len() <= 1
+                                && !reasoning_options.is_empty(),
                             |panel| {
                                 panel
                                     .child(div().h(px(1.0)).mx(px(SPACE_2)).bg(t.grid_minor))
@@ -11199,6 +11756,8 @@ mod tests {
             },
             available: true,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: Vec::new(),
         };
         assert_eq!(plane_display_label(&claude), "Claude Agent");
         assert_eq!(
@@ -11232,6 +11791,8 @@ mod tests {
             },
             available: false,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+            models: Vec::new(),
         };
         assert_eq!(
             plane_switch_block_reason(&codex_missing, false, false),
@@ -11251,6 +11812,8 @@ mod tests {
             },
             available: false,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+            models: Vec::new(),
         };
         assert_eq!(
             plane_switch_block_reason(&agy_missing, false, false),
@@ -11578,6 +12141,8 @@ mod tests {
             manual_command: None,
             message: None,
             checked_at_epoch_secs: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            available_models: Vec::new(),
         };
         assert_eq!(
             format_plane_version_delta(&avail),
@@ -11601,6 +12166,8 @@ mod tests {
             capabilities: PlaneCapabilities::default(),
             available: true,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: Vec::new(),
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
     }
@@ -11633,6 +12200,8 @@ mod tests {
                 manual_command: None,
                 message: None,
                 checked_at_epoch_secs: Some(60_000),
+                auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                available_models: Vec::new(),
             },
         );
         updates.insert(
@@ -11646,6 +12215,8 @@ mod tests {
                 manual_command: None,
                 message: None,
                 checked_at_epoch_secs: Some(60_000),
+                auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                available_models: Vec::new(),
             },
         );
 
@@ -11731,6 +12302,8 @@ mod tests {
             capabilities: PlaneCapabilities::default(),
             available: true,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: Vec::new(),
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
         assert!(!plane_cli_hint(PlaneKind::ClaudeAgentCli).contains("Claude Code"));
@@ -11743,6 +12316,8 @@ mod tests {
             capabilities: PlaneCapabilities::default(),
             available: false,
             resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+            models: Vec::new(),
         };
         let (rows, note) = scoped_models_for_target(
             &ModelFlyoutTarget::Plane(agy_missing.id.clone()),
@@ -11752,12 +12327,57 @@ mod tests {
         );
         assert!(rows.is_empty());
         assert_eq!(note.as_deref(), Some("Not installed"));
-        assert!(plane_setup_detail(PlaneKind::AntigravityAcp, true).contains("agy acp --login"));
+        assert_eq!(
+            plane_setup_detail(PlaneKind::AntigravityAcp, true),
+            "Sign in to load your Antigravity models."
+        );
         assert!(plane_setup_detail(PlaneKind::AntigravityAcp, false).contains("Not installed"));
 
-        // Installed multi-model plane resolves true maker logos per row.
+        // Installed but signed-out Antigravity shows zero legacy models and prompts sign-in.
+        let agy_auth_req = PlaneDescriptor {
+            available: true,
+            auth_state: skarn_protocol::PlaneAuthState::AuthRequired,
+            ..agy_missing.clone()
+        };
+        let (auth_rows, auth_note) = scoped_models_for_target(
+            &ModelFlyoutTarget::Plane(agy_auth_req.id.clone()),
+            &[agy_auth_req],
+            &[],
+            "nvidia",
+        );
+        assert!(auth_rows.is_empty());
+        assert_eq!(
+            auth_note.as_deref(),
+            Some("Sign in to load your Antigravity models.")
+        );
+
+        // Installed authenticated Antigravity groups live Gemini 4 / Claude 5.5 effort tiers cleanly.
         let agy_ready = PlaneDescriptor {
             available: true,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: vec![
+                skarn_protocol::PlaneModelOptionDto {
+                    id: "gemini-4-hydrogen-low".into(),
+                    display_name: "Gemini 4 Hydrogen".into(),
+                    description: None,
+                    base_id: Some("gemini-4-hydrogen".into()),
+                    effort: Some("low".into()),
+                },
+                skarn_protocol::PlaneModelOptionDto {
+                    id: "gemini-4-hydrogen-high".into(),
+                    display_name: "Gemini 4 Hydrogen".into(),
+                    description: None,
+                    base_id: Some("gemini-4-hydrogen".into()),
+                    effort: Some("high".into()),
+                },
+                skarn_protocol::PlaneModelOptionDto {
+                    id: "claude-sonnet-5-5-high".into(),
+                    display_name: "Claude Sonnet 5.5".into(),
+                    description: None,
+                    base_id: Some("claude-sonnet-5-5".into()),
+                    effort: Some("high".into()),
+                },
+            ],
             ..agy_missing
         };
         let (agy_rows, agy_note) = scoped_models_for_target(
@@ -11767,8 +12387,18 @@ mod tests {
             "nvidia",
         );
         assert!(agy_note.is_none());
+        assert_eq!(agy_rows.len(), 2);
+        let h_row = agy_rows
+            .iter()
+            .find(|r| r.display_name == "Gemini 4 Hydrogen")
+            .expect("grouped Gemini 4 Hydrogen row");
+        assert_eq!(h_row.id, "gemini-4-hydrogen-high");
+        assert_eq!(h_row.effort_variants.len(), 2);
         assert!(agy_rows.iter().any(|r| r.builder_brand == BrandId::Gemini));
         assert!(agy_rows.iter().any(|r| r.builder_brand == BrandId::Claude));
+        assert!(agy_rows
+            .iter()
+            .all(|r| !r.id.contains("2.5") && !r.id.contains("4-6")));
 
         // Aggregator BYOK provider (NVIDIA NIM) resolves exact model-builder logos.
         let byok_models = vec![

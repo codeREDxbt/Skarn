@@ -5134,11 +5134,19 @@ impl TranscriptView {
                             .gap(px(SPACE_1))
                             .when_some(rendered_images, |el, strip| el.child(strip))
                             .when(!text.trim().is_empty(), |el| {
+                                let text_sel_id = id.clone();
                                 el.child(
                                     div()
                                         .debug_selector(move || {
                                             format!("user-prompt-bubble-{bubble_sel_id}")
                                         })
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .items_start()
+                                        .justify_start()
                                         .px(px(SPACE_3))
                                         .py(px(SPACE_3))
                                         .rounded(px(RADIUS_MD))
@@ -5200,14 +5208,23 @@ impl TranscriptView {
                                                 },
                                             ),
                                         )
-                                        .child(SelectableText::plain(
-                                            SharedString::from(format!("user-text-{id}")),
-                                            display_text,
-                                            FONT_UI,
-                                            FontWeight::NORMAL,
-                                            t.ink_bright,
-                                            Some(&self.make_selection_context(idx, t)),
-                                        )),
+                                        .child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("user-prompt-text-{text_sel_id}")
+                                                })
+                                                .w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(SelectableText::plain(
+                                                    SharedString::from(format!("user-text-{id}")),
+                                                    display_text,
+                                                    FONT_UI,
+                                                    FontWeight::NORMAL,
+                                                    t.ink_bright,
+                                                    Some(&self.make_selection_context(idx, t)),
+                                                )),
+                                        ),
                                 )
                             })
                             .child(
@@ -12145,6 +12162,21 @@ Final paragraph start";
         let long_collapsed_bounds = vcx
             .debug_bounds("user-prompt-bubble-m_long")
             .expect("long bubble bounds");
+        let long_text_bounds = vcx
+            .debug_bounds("user-prompt-text-m_long")
+            .expect("long collapsed text bounds");
+        assert!(
+            long_text_bounds.top() >= long_collapsed_bounds.top(),
+            "collapsed user text top {:?} spilled above bubble top {:?}",
+            long_text_bounds.top(),
+            long_collapsed_bounds.top()
+        );
+        assert!(
+            long_text_bounds.bottom() <= long_collapsed_bounds.bottom(),
+            "collapsed user text bottom {:?} spilled below bubble bottom {:?}",
+            long_text_bounds.bottom(),
+            long_collapsed_bounds.bottom()
+        );
         assert!(f32::from(short_bounds.size.width) <= 560.5);
         assert!(f32::from(long_collapsed_bounds.size.width) <= 560.5);
         let toggle_bounds = vcx

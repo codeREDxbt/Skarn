@@ -179,6 +179,11 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "PlaneBinaryOverrides::is_empty")]
     pub plane_binaries: PlaneBinaryOverrides,
 
+    /// Optional custom root directory where one-click Coding Plane CLI installs
+    /// are placed (`None` = Skarn's platform data dir `<app_data>/tools`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_install_root: Option<String>,
+
     /// Pass H1: Most recently opened project folders (newest first).
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
@@ -342,6 +347,13 @@ impl Default for DecisionProviderSettings {
             provider_order: default_decision_provider_order(),
         }
     }
+}
+
+/// Trim whitespace and convert empty strings into `None` for `plane_install_root`.
+pub fn sanitize_plane_install_root(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Optional per-plane CLI executable path overrides for external coding planes.
@@ -788,6 +800,7 @@ impl Default for Settings {
             agent: Box::new(AgentSettings::default()),
             decision_providers: DecisionProviderSettings::default(),
             plane_binaries: PlaneBinaryOverrides::default(),
+            plane_install_root: None,
             recent_projects: Vec::new(),
             trusted_workspaces: Vec::new(),
             startup_mode: StartupMode::default(),
@@ -1056,6 +1069,8 @@ impl Settings {
         settings.sanitize_scoped_grants();
         settings.sanitize_trusted_workspaces();
         settings.plane_binaries.sanitize();
+        settings.plane_install_root =
+            sanitize_plane_install_root(settings.plane_install_root.as_deref());
         Ok(settings)
     }
 
@@ -2492,5 +2507,39 @@ pub(crate) mod tests {
         // Clearing all overrides omits `plane_binaries` from serialized JSON.
         let empty_json = serde_json::to_value(Settings::default()).expect("serialize default");
         assert!(empty_json.get("plane_binaries").is_none());
+    }
+
+    #[test]
+    fn plane_install_root_is_backward_compatible_and_round_trips() {
+        // Legacy settings.json omitting `plane_install_root` loads as None.
+        let legacy: Settings = serde_json::from_str(r#"{"_v": 1}"#).expect("legacy json");
+        assert_eq!(legacy.plane_install_root, None);
+
+        // Default serialization omits `plane_install_root`.
+        let empty_json = serde_json::to_value(Settings::default()).expect("serialize default");
+        assert!(empty_json.get("plane_install_root").is_none());
+
+        // Round-trip via disk with whitespace trimming.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let s = Settings {
+            plane_install_root: Some("  X:\\skarn-tools  ".into()),
+            ..Default::default()
+        };
+        s.save_to(&path).expect("save settings");
+        let loaded = Settings::load_from(&path).expect("reload settings");
+        assert_eq!(
+            loaded.plane_install_root.as_deref(),
+            Some("X:\\skarn-tools")
+        );
+
+        // Whitespace-only values sanitize to None on load.
+        let ws = Settings {
+            plane_install_root: Some("   ".into()),
+            ..Default::default()
+        };
+        ws.save_to(&path).expect("save ws settings");
+        let reloaded = Settings::load_from(&path).expect("reload ws settings");
+        assert_eq!(reloaded.plane_install_root, None);
     }
 }

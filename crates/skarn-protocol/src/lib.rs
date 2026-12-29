@@ -188,6 +188,32 @@ impl PlaneCapabilities {
     }
 }
 
+/// Live local authentication state probed for an external execution plane.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneAuthState {
+    #[default]
+    Unknown,
+    Authenticated,
+    AuthRequired,
+    NotInstalled,
+}
+
+/// Live model option discovered from an external execution plane CLI or ACP server.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlaneModelOptionDto {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional base family slug (e.g. `"gemini-4-hydrogen"`) for grouping effort variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_id: Option<String>,
+    /// Optional thinking/reasoning effort tier (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 /// Shell-safe description of a registered execution plane.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlaneDescriptor {
@@ -203,6 +229,12 @@ pub struct PlaneDescriptor {
     /// install directories, or a configured binary path override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
+    /// Honest live local authentication state (never marks `Authenticated` purely from binary existence).
+    #[serde(default)]
+    pub auth_state: PlaneAuthState,
+    /// Live models discovered from the plane CLI or ACP `availableModels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<PlaneModelOptionDto>,
 }
 
 impl PlaneDescriptor {
@@ -214,6 +246,8 @@ impl PlaneDescriptor {
             capabilities: PlaneCapabilities::native_skarn(),
             available: true,
             resolved_path: None,
+            auth_state: PlaneAuthState::Authenticated,
+            models: Vec::new(),
         }
     }
 }
@@ -400,6 +434,29 @@ pub struct PlaneUpdateInfoDto {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at_epoch_secs: Option<i64>,
+    #[serde(default)]
+    pub auth_state: PlaneAuthState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<PlaneModelOptionDto>,
+}
+
+/// Lifecycle state of an explicit user-triggered one-click CLI install for an external plane.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PlaneInstallState {
+    #[default]
+    Idle,
+    Installing {
+        message: String,
+    },
+    Failed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_snippet: Option<String>,
+    },
+    Installed {
+        resolved_path: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -970,6 +1027,10 @@ pub struct SettingsPatchDto {
     /// Optional per-plane CLI binary path overrides (`Some` replaces all 4 slots).
     #[serde(default)]
     pub plane_binaries: Option<PlaneBinaryOverridesDto>,
+    /// Optional custom root folder for one-click Coding Plane CLI installs.
+    /// `Some("")` clears back to Skarn's default `<app_data>/tools`.
+    #[serde(default)]
+    pub plane_install_root: Option<String>,
 }
 
 /// Default history page size for `GitLog` when the caller omits `limit`.
@@ -1402,7 +1463,19 @@ pub enum FrontendCommand {
     },
     CheckPlaneUpdates,
     RedetectPlanes,
+    RefreshPlaneModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_id: Option<PlaneId>,
+    },
     UpdatePlaneCli {
+        plane_id: PlaneId,
+    },
+    InstallPlaneCli {
+        plane_id: PlaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<String>,
+    },
+    LoginPlaneCli {
         plane_id: PlaneId,
     },
     ToggleSessionTask {
@@ -2249,6 +2322,14 @@ pub struct SettingsViewDto {
     /// Optional per-plane CLI binary path overrides.
     #[serde(default)]
     pub plane_binaries: PlaneBinaryOverridesDto,
+    /// Optional custom root directory for one-click Coding Plane CLI installs
+    /// (`None` = Skarn's platform data dir `<app_data>/tools`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_install_root: Option<String>,
+    /// Effective resolved default tools directory (`<app_data>/tools`) so the UI
+    /// displays the real path when `plane_install_root` is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_plane_install_root: Option<String>,
 }
 /// Phase Z2 serde defaults (§5.1 / §4.2): every field is defaulted so a
 /// partial or pre-Z2 `LayoutDto` JSON deserializes — the values are §1.1's
@@ -2626,6 +2707,9 @@ pub struct BootstrapState {
     /// Cached per-plane external CLI version and update status (additive; secret-free).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plane_updates: BTreeMap<PlaneId, PlaneUpdateInfoDto>,
+    /// Active or recent per-plane one-click CLI install progress (additive; secret-free).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plane_installs: BTreeMap<PlaneId, PlaneInstallState>,
 }
 
 /// The reply shape of `dispatch_command` (P1 state slice).
@@ -4061,6 +4145,15 @@ pub enum FrontendEvent {
     PlaneUpdatesChanged {
         updates: BTreeMap<PlaneId, PlaneUpdateInfoDto>,
     },
+    // v0.2.0 — External execution plane one-click CLI install status change.
+    PlaneInstallsChanged {
+        installs: BTreeMap<PlaneId, PlaneInstallState>,
+    },
+    // v0.2.0 — Resolved CLI login command ready to execute in Skarn's unified Terminal pane.
+    PlaneLoginCommandReady {
+        plane_id: PlaneId,
+        command: String,
+    },
     // v0.2.0 — Cold-start execution plane launch phase transition (`None` clears atomically).
     PlaneLaunchStateChanged {
         session_id: SessionId,
@@ -4321,6 +4414,8 @@ mod tests {
                 decision_providers: None,
                 provider_models: BTreeMap::new(),
                 plane_binaries: PlaneBinaryOverridesDto::default(),
+                plane_install_root: None,
+                default_plane_install_root: None,
             },
             // §1.1: the Z1 stub values (280/220, agent dock open) were
             // diagnostic placeholders — Z2's fixture carries the table's
@@ -4366,6 +4461,7 @@ mod tests {
             keep_running_in_tray: false,
             plane_usage: BTreeMap::new(),
             plane_updates: BTreeMap::new(),
+            plane_installs: BTreeMap::new(),
         }
     }
     #[test]
@@ -7036,6 +7132,14 @@ mod tests {
             manual_command: None,
             message: None,
             checked_at_epoch_secs: Some(1_766_910_000),
+            auth_state: PlaneAuthState::Authenticated,
+            available_models: vec![PlaneModelOptionDto {
+                id: "gemini-4-hydrogen-high".into(),
+                display_name: "Gemini 4 Hydrogen".into(),
+                description: None,
+                base_id: Some("gemini-4-hydrogen".into()),
+                effort: Some("high".into()),
+            }],
         };
         let info_json = serde_json::to_string(&info).unwrap();
         assert!(info_json.contains("update_available"));
@@ -7093,5 +7197,80 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn plane_install_dtos_commands_event_and_bootstrap_round_trip() {
+        let install_cmd = FrontendCommand::InstallPlaneCli {
+            plane_id: PlaneId::codex_app_server(),
+            target_dir: Some("X:\\skarn-tools".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&install_cmd).unwrap())
+                .unwrap(),
+            install_cmd
+        );
+
+        let login_cmd = FrontendCommand::LoginPlaneCli {
+            plane_id: PlaneId::gemini_cli_acp(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(&serde_json::to_string(&login_cmd).unwrap())
+                .unwrap(),
+            login_cmd
+        );
+
+        for state in [
+            PlaneInstallState::Idle,
+            PlaneInstallState::Installing {
+                message: "Installing Codex…".into(),
+            },
+            PlaneInstallState::Failed {
+                error: "npm not found".into(),
+                output_snippet: Some("stderr tail".into()),
+            },
+            PlaneInstallState::Installed {
+                resolved_path: "X:\\skarn-tools\\codex\\node_modules\\.bin\\codex.cmd".into(),
+            },
+        ] {
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PlaneInstallState>(&encoded).unwrap(),
+                state
+            );
+        }
+
+        let mut installs = BTreeMap::new();
+        installs.insert(
+            PlaneId::codex_app_server(),
+            PlaneInstallState::Installing {
+                message: "Installing Codex…".into(),
+            },
+        );
+        let ev = FrontendEvent::PlaneInstallsChanged {
+            installs: installs.clone(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&ev).unwrap()).unwrap(),
+            ev
+        );
+
+        let login_ev = FrontendEvent::PlaneLoginCommandReady {
+            plane_id: PlaneId::antigravity_acp(),
+            command: "& 'X:\\skarn-tools\\agy\\agy.exe' acp --login".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&login_ev).unwrap())
+                .unwrap(),
+            login_ev
+        );
+
+        let mut bs = sample();
+        bs.plane_installs = installs;
+        let mut val = serde_json::to_value(&bs).unwrap();
+        assert!(val.get("plane_installs").is_some());
+        val.as_object_mut().unwrap().remove("plane_installs");
+        let decoded: BootstrapState = serde_json::from_value(val).unwrap();
+        assert!(decoded.plane_installs.is_empty());
     }
 }

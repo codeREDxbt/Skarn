@@ -3293,6 +3293,8 @@ pub struct RuntimeBridge {
     pub plane_usage_refreshing: HashSet<skarn_protocol::PlaneId>,
     pub plane_updates: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
     pub plane_updates_checking: bool,
+    pub plane_installs: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneInstallState>,
+    pub plane_login_pending: HashSet<skarn_protocol::PlaneId>,
     pub plane_redetecting: bool,
     pub plane_auth_required: HashSet<skarn_protocol::PlaneId>,
     pub git_op_in_flight: bool,
@@ -3602,6 +3604,7 @@ impl RuntimeBridge {
         let initial_checkpoints = bootstrap.turn_checkpoints.clone();
         let initial_plane_usage = bootstrap.plane_usage.clone();
         let initial_plane_updates = bootstrap.plane_updates.clone();
+        let initial_plane_installs = bootstrap.plane_installs.clone();
         let initial_runs: Vec<WorkflowRunDto> = bootstrap
             .workflows
             .iter()
@@ -3666,12 +3669,12 @@ impl RuntimeBridge {
             Task::ready(())
         };
 
-        // Trigger exactly one non-blocking external CLI version check on startup
-        // (zero periodic background timers; skipped under tests and local-only mode).
+        // Trigger lightweight off-thread local auth & model probing on startup, plus one
+        // read-only CLI version check when not in Local-only mode (zero periodic timers).
         #[cfg(not(test))]
-        if run_boot_probe && !local_only {
+        if run_boot_probe {
             let rt = Arc::clone(&runtime);
-            let req_id = RequestId::new(format!("plane-upd-boot-{}", Uuid::new_v4()))
+            let req_id = RequestId::new(format!("plane-disc-boot-{}", Uuid::new_v4()))
                 .expect("valid request id");
             let env = RequestEnvelope {
                 protocol_version: PROTOCOL_VERSION,
@@ -3679,9 +3682,22 @@ impl RuntimeBridge {
                 core_instance_id: Some(rt.event_log().core_instance_id()),
                 request_id: req_id,
                 session_id: None,
-                payload: FrontendCommand::CheckPlaneUpdates,
+                payload: FrontendCommand::RefreshPlaneModels { plane_id: None },
             };
             let _ = rt.dispatch_result(env);
+            if !local_only {
+                let req_id = RequestId::new(format!("plane-upd-boot-{}", Uuid::new_v4()))
+                    .expect("valid request id");
+                let env = RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    workspace_id: Some(bootstrap.workspace.id.clone()),
+                    core_instance_id: Some(rt.event_log().core_instance_id()),
+                    request_id: req_id,
+                    session_id: None,
+                    payload: FrontendCommand::CheckPlaneUpdates,
+                };
+                let _ = rt.dispatch_result(env);
+            }
         }
 
         let permission_mode = runtime.effective_permission_mode();
@@ -3743,6 +3759,8 @@ impl RuntimeBridge {
             plane_usage_refreshing: HashSet::new(),
             plane_updates: initial_plane_updates,
             plane_updates_checking: false,
+            plane_installs: initial_plane_installs,
+            plane_login_pending: HashSet::new(),
             plane_redetecting: false,
             plane_auth_required: HashSet::new(),
             git_op_in_flight: false,
@@ -4182,6 +4200,7 @@ impl RuntimeBridge {
                                 .plane_updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
+                            self.plane_installs = self.bootstrap.plane_installs.clone();
                             self.refresh_runtime_caches();
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
@@ -4201,12 +4220,58 @@ impl RuntimeBridge {
                                 .insert(snapshot.plane_id.clone(), snapshot.clone());
                         }
                         FrontendEvent::PlaneUpdatesChanged { updates } => {
+                            for (pid, u) in updates {
+                                match u.auth_state {
+                                    skarn_protocol::PlaneAuthState::AuthRequired => {
+                                        self.plane_auth_required.insert(pid.clone());
+                                    }
+                                    skarn_protocol::PlaneAuthState::Authenticated => {
+                                        self.plane_auth_required.remove(pid);
+                                        self.plane_login_pending.remove(pid);
+                                    }
+                                    _ => {}
+                                }
+                            }
                             self.plane_updates = updates.clone();
                             self.plane_updates_checking = updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
                             self.plane_redetecting = false;
                             self.cached_planes = self.runtime.available_planes();
+                        }
+                        FrontendEvent::PlaneInstallsChanged { installs } => {
+                            for (pid, st) in installs {
+                                if let skarn_protocol::PlaneInstallState::Installed {
+                                    resolved_path,
+                                } = st
+                                {
+                                    self.bootstrap.settings.plane_binaries = self
+                                        .bootstrap
+                                        .settings
+                                        .plane_binaries
+                                        .clone()
+                                        .with_plane_override(pid, Some(resolved_path.clone()));
+                                    self.plane_auth_required.remove(pid);
+                                }
+                            }
+                            self.plane_installs = installs.clone();
+                            self.cached_planes = self.runtime.available_planes();
+                        }
+                        FrontendEvent::PlaneLoginCommandReady { plane_id, command } => {
+                            self.settings_open = false;
+                            self.plane_login_pending.insert(plane_id.clone());
+                            self.run_command_in_terminal(command, cx);
+                            let name = skarn_runtime::managed_plane_display_name(plane_id);
+                            self.push_toast(
+                                ToastTone::Info,
+                                format!("Opening {name} sign-in in Terminal"),
+                                Some(
+                                    "Complete browser sign-in, then click Re-detect or Check login."
+                                        .to_owned(),
+                                ),
+                                None,
+                                cx,
+                            );
                         }
                         FrontendEvent::FileTreeChanged(tree) => {
                             self.file_tree = tree.clone();
@@ -4825,6 +4890,7 @@ impl RuntimeBridge {
             .plane_updates
             .values()
             .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
+        self.plane_installs = self.bootstrap.plane_installs.clone();
         self.theme_variant = ThemeVariant::from_settings_key(&self.bootstrap.settings.theme);
         self.local_only = self.bootstrap.settings.local_only;
         self.sync_workspace_from_bootstrap();
@@ -5034,6 +5100,11 @@ impl RuntimeBridge {
             p.available.hash(&mut h);
             p.resolved_path.hash(&mut h);
             self.plane_auth_required.contains(&p.id).hash(&mut h);
+        }
+        self.plane_installs.len().hash(&mut h);
+        for (pid, st) in &self.plane_installs {
+            pid.as_str().hash(&mut h);
+            st.hash(&mut h);
         }
         self.bootstrap.available_skills.len().hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
@@ -5309,6 +5380,20 @@ impl RuntimeBridge {
             pb.claude_agent.hash(&mut h);
             pb.codex.hash(&mut h);
             pb.gemini_cli.hash(&mut h);
+            self.bootstrap.settings.plane_install_root.hash(&mut h);
+            self.bootstrap
+                .settings
+                .default_plane_install_root
+                .hash(&mut h);
+            self.plane_installs.len().hash(&mut h);
+            for (pid, st) in &self.plane_installs {
+                pid.as_str().hash(&mut h);
+                st.hash(&mut h);
+            }
+            self.plane_login_pending.len().hash(&mut h);
+            for pid in &self.plane_login_pending {
+                pid.as_str().hash(&mut h);
+            }
         }
         h.finish()
     }
@@ -5765,11 +5850,172 @@ impl RuntimeBridge {
                 .plane_usage
                 .get(plane_id)
                 .is_some_and(|u| u.status == skarn_protocol::PlaneUsageStatus::AuthRequired)
+            || self
+                .plane_updates
+                .get(plane_id)
+                .is_some_and(|u| u.auth_state == skarn_protocol::PlaneAuthState::AuthRequired)
+            || self
+                .cached_planes
+                .iter()
+                .find(|p| &p.id == plane_id)
+                .is_some_and(|p| p.auth_state == skarn_protocol::PlaneAuthState::AuthRequired)
     }
 
     /// Persisted per-plane binary path overrides from `settings.json`.
     pub fn plane_binary_overrides(&self) -> skarn_protocol::PlaneBinaryOverridesDto {
         self.bootstrap.settings.plane_binaries.clone()
+    }
+
+    /// Configured custom install root (`None` = Skarn's default `<app_data>/tools`).
+    pub fn plane_install_root(&self) -> Option<&str> {
+        self.bootstrap.settings.plane_install_root.as_deref()
+    }
+
+    /// Resolved default install root (`<app_data>/tools`).
+    pub fn default_plane_install_root(&self) -> Option<&str> {
+        self.bootstrap
+            .settings
+            .default_plane_install_root
+            .as_deref()
+    }
+
+    /// Effective install root label shown in Settings → Providers.
+    pub fn effective_plane_install_root(&self) -> Option<String> {
+        self.plane_install_root()
+            .or_else(|| self.default_plane_install_root())
+            .map(str::to_owned)
+    }
+
+    /// Persist (or reset to default when `None`/empty) the custom Coding Planes install root.
+    pub fn save_plane_install_root(
+        &mut self,
+        raw_root: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let cleaned = raw_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let patch_val = cleaned.clone().unwrap_or_default();
+        let env = self.envelope(
+            FrontendCommand::SettingsUpdate {
+                patch: SettingsPatchDto {
+                    plane_install_root: Some(patch_val),
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if res.is_ok() {
+            self.bootstrap.settings.plane_install_root = cleaned.clone();
+            let toast_msg = match cleaned {
+                Some(ref dir) => format!("New installs will target {dir}"),
+                None => "Reset to Skarn default tools folder".to_owned(),
+            };
+            self.push_toast(
+                ToastTone::Ok,
+                "Install location updated",
+                Some(toast_msg),
+                None,
+                cx,
+            );
+        } else if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Could not update install location",
+                Some(err.message.clone()),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Open the native OS directory picker via GPUI `cx.prompt_for_paths` to choose
+    /// a custom Coding Planes install directory (e.g. `X:\skarn-tools`).
+    pub fn prompt_select_plane_install_root(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Coding Planes Install Folder".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let clean = skarn_fs::display_path(&path);
+                    let _ = this.update(cx, |bridge, cx| {
+                        let _ = bridge.save_plane_install_root(Some(clean), cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Whether an explicit one-click install is currently running for `plane_id`.
+    pub fn is_plane_installing(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
+        matches!(
+            self.plane_installs.get(plane_id),
+            Some(skarn_protocol::PlaneInstallState::Installing { .. })
+        )
+    }
+
+    /// Whether a one-click Terminal login flow was launched and awaits re-detection.
+    pub fn is_plane_login_pending(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
+        self.plane_login_pending.contains(plane_id)
+    }
+
+    /// Trigger an explicit user-clicked one-click CLI install for `plane_id`.
+    pub fn install_plane_cli_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        target_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let env = self.envelope(
+            FrontendCommand::InstallPlaneCli {
+                plane_id: plane_id.clone(),
+                target_dir,
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Install unavailable",
+                Some(err.message.clone()),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Trigger an explicit user-clicked CLI sign-in flow in Skarn's Terminal pane.
+    pub fn login_plane_cli_with_cx(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let env = self.envelope(FrontendCommand::LoginPlaneCli { plane_id }, None);
+        let res = self.runtime.dispatch_result(env);
+        if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Sign-in unavailable",
+                Some(err.message.clone()),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+        res.map(|_| ())
     }
 
     /// Persist (or clear when `None`/empty) a binary path override for `plane_id`.
@@ -5825,6 +6071,7 @@ impl RuntimeBridge {
         }
         self.plane_redetecting = true;
         self.plane_auth_required.clear();
+        self.plane_login_pending.clear();
         let env = self.envelope(FrontendCommand::RedetectPlanes, None);
         let res = self.runtime.dispatch_result(env);
         if res.is_err() {
@@ -5885,6 +6132,39 @@ impl RuntimeBridge {
             .values()
             .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
         self.plane_updates = updates;
+        cx.notify();
+    }
+
+    /// Re-query live auth status and models for a single plane (or all planes when `None`)
+    /// off the UI thread.
+    pub fn refresh_plane_models_with_cx(
+        &mut self,
+        plane_id: Option<skarn_protocol::PlaneId>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let env = self.envelope(FrontendCommand::RefreshPlaneModels { plane_id }, None);
+        let res = self.runtime.dispatch_result(env);
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cached_planes_for_test(
+        &mut self,
+        planes: Vec<skarn_protocol::PlaneDescriptor>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cached_planes = planes;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plane_installs_for_test(
+        &mut self,
+        installs: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneInstallState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plane_installs = installs;
         cx.notify();
     }
 
