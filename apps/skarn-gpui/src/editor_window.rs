@@ -114,6 +114,7 @@ pub struct EditorWindow {
     pub(crate) command_palette: Entity<CommandPaletteModal>,
     settings_modal: Entity<SettingsModalView>,
     resize_drag: Option<(ResizeDrag, f32, f32)>,
+    last_observer_key: u64,
     pub focus_handle: FocusHandle,
 }
 
@@ -149,8 +150,16 @@ impl EditorWindow {
             .new(|cx| CommandPaletteModal::new(bridge.clone(), true, Some(on_palette_dismiss), cx));
         let settings_modal = cx.new(|cx| SettingsModalView::new(bridge.clone(), cx));
 
+        let initial_key = bridge.read(cx).editor_window_observer_key();
         cx.observe(&bridge, |this, b, cx| {
-            if b.read(cx).settings_open {
+            let (key, settings_open) = b.read_with(cx, |br, _| {
+                (br.editor_window_observer_key(), br.settings_open)
+            });
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if settings_open {
                 this.settings_modal
                     .update(cx, |m, cx| m.sync_from_runtime(cx));
             }
@@ -173,6 +182,7 @@ impl EditorWindow {
             command_palette,
             settings_modal,
             resize_drag: None,
+            last_observer_key: initial_key,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -1293,6 +1303,7 @@ impl Focusable for EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::EditorWindow);
         let win_active = window.is_window_active();
         if self.bridge.read(cx).window_focused != win_active {
             self.bridge

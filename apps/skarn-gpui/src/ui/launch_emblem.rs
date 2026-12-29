@@ -401,6 +401,7 @@ mod tests {
             display_name: name.to_owned(),
             capabilities: PlaneCapabilities::default(),
             available: true,
+            resolved_path: None,
         }
     }
 

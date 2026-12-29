@@ -1033,6 +1033,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::Sidebar);
         let (
             t,
             groups,

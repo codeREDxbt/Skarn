@@ -74,6 +74,7 @@ impl SpringConfig {
     };
 
     /// Return a copy tuned for pixel-scale or normalized tolerances while keeping the same feel.
+    #[allow(dead_code)]
     pub const fn with_eps(self, pos_eps: f32, vel_eps: f32) -> Self {
         Self {
             stiffness: self.stiffness,

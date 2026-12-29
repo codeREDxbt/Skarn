@@ -393,6 +393,134 @@ fn tool_group_icon(tools: &[&ToolWorkItem], is_edit_group: bool) -> StudioIcon {
     }
 }
 
+/// Post-layout scrollbar thumb geometry computed directly after `gpui::list` prepaint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ScrollbarThumbGeometry {
+    pub show: bool,
+    pub top: f32,
+    pub height: f32,
+    pub fraction: f32,
+}
+
+/// Compute scrollbar thumb placement without two-frame oscillation.
+/// While `live_follow == true`, `fraction` is pinned strictly to `1.0` so the thumb
+/// remains flush at the bottom edge on every layout pass during multi-line streaming wraps.
+pub(crate) fn compute_scrollbar_thumb(
+    viewport_h: f32,
+    raw_max_offset: f32,
+    current_offset: f32,
+    live_follow: bool,
+    prev_vp_h: f32,
+    prev_max_offset: f32,
+) -> (ScrollbarThumbGeometry, f32) {
+    let vp_h = viewport_h.max(0.0);
+    let raw_max = raw_max_offset.max(0.0);
+    let same_vp = (vp_h - prev_vp_h).abs() <= 0.5 && prev_vp_h > 0.0;
+    // Guard against provisional `ListItem::Unmeasured` (0px) dips immediately after
+    // `ListState::splice` replaces a measured tail block during live streaming.
+    let effective_max = if live_follow && same_vp && raw_max < prev_max_offset {
+        prev_max_offset
+    } else {
+        raw_max
+    };
+    if effective_max <= 1.0 || vp_h <= 0.0 {
+        return (ScrollbarThumbGeometry::default(), effective_max);
+    }
+    let fraction = if live_follow {
+        1.0
+    } else {
+        (current_offset / effective_max).clamp(0.0, 1.0)
+    };
+    let total_h = vp_h + effective_max;
+    let thumb_h = ((vp_h * vp_h / total_h).max(28.0)).min(vp_h);
+    let thumb_top = ((vp_h - thumb_h) * fraction).max(0.0);
+    (
+        ScrollbarThumbGeometry {
+            show: true,
+            top: thumb_top,
+            height: thumb_h,
+            fraction,
+        },
+        effective_max,
+    )
+}
+
+/// Cached workspace path canonicalization keyed by `(workspace_root, file_tree_revision)`.
+/// Eliminates blocking UI-thread `std::fs::canonicalize` syscalls during 120 FPS rendering.
+struct FileResolveCache {
+    ws_root: Option<String>,
+    canonical_root: Option<std::path::PathBuf>,
+    tree_rev: u64,
+    entries: HashMap<String, Option<String>>,
+}
+
+impl FileResolveCache {
+    fn new() -> Self {
+        Self {
+            ws_root: None,
+            canonical_root: None,
+            tree_rev: u64::MAX,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn sync_root(&mut self, ws_root: Option<String>, tree_rev: u64) {
+        if self.ws_root != ws_root || self.tree_rev != tree_rev {
+            self.canonical_root = ws_root
+                .as_deref()
+                .and_then(|root| std::fs::canonicalize(root).ok());
+            self.ws_root = ws_root;
+            self.tree_rev = tree_rev;
+            self.entries.clear();
+        }
+    }
+
+    fn resolve(&mut self, raw: &str) -> Option<String> {
+        if let Some(cached) = self.entries.get(raw) {
+            return cached.clone();
+        }
+        let result = self.compute(raw);
+        if self.entries.len() >= 512 {
+            self.entries.clear();
+        }
+        self.entries.insert(raw.to_string(), result.clone());
+        result
+    }
+
+    fn compute(&self, raw: &str) -> Option<String> {
+        let root = self.canonical_root.as_ref()?;
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+        let cleaned = cleaned
+            .strip_prefix("./")
+            .or_else(|| cleaned.strip_prefix(".\\"))
+            .unwrap_or(cleaned);
+        let path_part = crate::runtime_bridge::strip_line_col_suffix(cleaned);
+        if path_part.is_empty()
+            || path_part.contains('\0')
+            || path_part.starts_with("http://")
+            || path_part.starts_with("https://")
+            || path_part.starts_with("mailto:")
+        {
+            return None;
+        }
+        let candidate = std::path::Path::new(path_part);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        };
+        let canonical = std::fs::canonicalize(&joined).ok()?;
+        if !canonical.starts_with(root) || !canonical.is_file() {
+            return None;
+        }
+        let rel = canonical.strip_prefix(root).ok()?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        (!rel_str.is_empty()).then_some(rel_str)
+    }
+}
+
 pub struct TranscriptView {
     bridge: Entity<RuntimeBridge>,
     in_editor: bool,
@@ -405,9 +533,19 @@ pub struct TranscriptView {
     last_has_provider: bool,
     last_answered_count: usize,
     last_timer_whole_secs: Option<u64>,
-    cached_items: Vec<TranscriptItem>,
+    cached_items: Rc<Vec<TranscriptItem>>,
     last_item_count: usize,
     live_follow: bool,
+    live_follow_shared: Rc<Cell<bool>>,
+    last_scrollbar_state: Rc<Cell<(f32, f32)>>,
+    last_painted_scrollbar: Rc<Cell<ScrollbarThumbGeometry>>,
+    file_resolve_cache: std::sync::Arc<std::sync::Mutex<FileResolveCache>>,
+    md_on_copy_code: crate::markdown::CopyCodeCallback,
+    md_on_run_code: RunCodeCallback,
+    md_on_toggle_wrap: ToggleWrapCallback,
+    md_resolve_file_path: ResolveFileChipCallback,
+    md_on_open_file: OpenFileChipCallback,
+    md_on_code_menu: crate::markdown::CodeBlockContextMenuCallback,
     last_scroll_was_down: std::rc::Rc<std::cell::Cell<bool>>,
     md_cache: MarkdownBlockCache,
     wrapped_code_blocks: HashSet<String>,
@@ -595,6 +733,117 @@ impl TranscriptView {
             }
         });
 
+        let weak_copy = cx.weak_entity();
+        let md_on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
+            move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
+                let _ = weak_copy.update(app, |view, cx| {
+                    view.copy_with_feedback(key, code, cx);
+                });
+            },
+        );
+        let bridge_run = bridge.clone();
+        let md_on_run_code: RunCodeCallback = std::sync::Arc::new(
+            move |command: String, _win: &mut Window, app: &mut gpui::App| {
+                bridge_run.update(app, |b, cx| {
+                    b.run_command_in_terminal(&command, cx);
+                });
+            },
+        );
+        let weak_wrap = cx.weak_entity();
+        let md_on_toggle_wrap: ToggleWrapCallback =
+            std::sync::Arc::new(move |key: String, _win: &mut Window, app: &mut gpui::App| {
+                let _ = weak_wrap.update(app, |view, cx| {
+                    if !view.wrapped_code_blocks.insert(key.clone()) {
+                        view.wrapped_code_blocks.remove(&key);
+                    }
+                    cx.notify();
+                });
+            });
+        let file_resolve_cache =
+            std::sync::Arc::new(std::sync::Mutex::new(FileResolveCache::new()));
+        let md_resolve_file_path: ResolveFileChipCallback = {
+            let cache = file_resolve_cache.clone();
+            std::sync::Arc::new(move |raw: &str| {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).resolve(raw)
+            })
+        };
+        let bridge_open = bridge.clone();
+        let md_on_open_file: OpenFileChipCallback = std::sync::Arc::new(
+            move |rel_path: String, _win: &mut Window, app: &mut gpui::App| {
+                bridge_open.update(app, |b, cx| {
+                    b.open_file_preview(&rel_path, false, FilePreviewMode::Preview, cx);
+                });
+            },
+        );
+        let weak_code_menu = cx.weak_entity();
+        let md_on_code_menu: crate::markdown::CodeBlockContextMenuCallback = std::sync::Arc::new(
+            move |lang: Option<String>,
+                  code: String,
+                  pos: gpui::Point<gpui::Pixels>,
+                  win: &mut Window,
+                  app: &mut gpui::App| {
+                let _ = weak_code_menu.update(app, |view, cx| {
+                    let c_sel = view.selected_text().unwrap_or_else(|| code.clone());
+                    let c_plain = code.clone();
+                    let fence_lang = lang.clone().unwrap_or_default();
+                    let fenced = format!("```{fence_lang}\n{code}\n```");
+                    let p_code = code.clone();
+                    let p_lang = lang.clone();
+                    let bridge = view.bridge.clone();
+                    let entries = vec![
+                        ContextMenuEntry::Action(
+                            ContextMenuItem::new("code-copy-sel", "Copy", move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(c_sel.clone()));
+                            })
+                            .with_shortcut("Ctrl+C")
+                            .with_icon(StudioIcon::Copy),
+                        ),
+                        ContextMenuEntry::Action(
+                            ContextMenuItem::new("code-copy", "Copy Code", move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(c_plain.clone()));
+                            })
+                            .with_icon(StudioIcon::Copy),
+                        ),
+                        ContextMenuEntry::Action(
+                            ContextMenuItem::new(
+                                "code-copy-fenced",
+                                "Copy Block with Fence",
+                                move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        fenced.clone(),
+                                    ));
+                                },
+                            )
+                            .with_icon(StudioIcon::Code),
+                        ),
+                        ContextMenuEntry::Separator,
+                        ContextMenuEntry::Action(
+                            ContextMenuItem::new(
+                                "code-open-preview",
+                                "Open in Preview",
+                                move |_, cx| {
+                                    let title = p_lang
+                                        .as_deref()
+                                        .map(|l| format!("snippet.{l}"))
+                                        .unwrap_or_else(|| "snippet.txt".into());
+                                    bridge.update(cx, |b, cx| {
+                                        b.open_inline_preview(
+                                            title,
+                                            p_code.clone(),
+                                            p_lang.clone(),
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )
+                            .with_icon(StudioIcon::File),
+                        ),
+                    ];
+                    view.show_context_menu(pos, entries, win, cx);
+                });
+            },
+        );
+
         let mut view = Self {
             bridge,
             in_editor,
@@ -607,9 +856,19 @@ impl TranscriptView {
             last_has_provider: initial_has_provider,
             last_answered_count: 0,
             last_timer_whole_secs: None,
-            cached_items: Vec::new(),
+            cached_items: Rc::new(Vec::new()),
             last_item_count: 0,
             live_follow: true,
+            live_follow_shared: Rc::new(Cell::new(true)),
+            last_scrollbar_state: Rc::new(Cell::new((0.0, 0.0))),
+            last_painted_scrollbar: Rc::new(Cell::new(ScrollbarThumbGeometry::default())),
+            file_resolve_cache,
+            md_on_copy_code,
+            md_on_run_code,
+            md_on_toggle_wrap,
+            md_resolve_file_path,
+            md_on_open_file,
+            md_on_code_menu,
             last_scroll_was_down,
             md_cache: MarkdownBlockCache::new(),
             wrapped_code_blocks: HashSet::new(),
@@ -1285,12 +1544,16 @@ impl TranscriptView {
     fn current_items(
         &self,
         cx: &gpui::App,
-    ) -> (Option<SessionId>, TranscriptViewMode, Vec<TranscriptItem>) {
+    ) -> (
+        Option<SessionId>,
+        TranscriptViewMode,
+        Rc<Vec<TranscriptItem>>,
+    ) {
         let mode = self.bridge.read(cx).view_mode;
         (
             self.last_session_id.clone(),
             mode,
-            self.cached_items.clone(),
+            Rc::clone(&self.cached_items),
         )
     }
 
@@ -1419,7 +1682,7 @@ impl TranscriptView {
     /// Collect the full concatenated markdown prose for a turn across its flattened `AssistantBlock`s.
     fn collect_turn_prose(&self, turn_id: &str) -> String {
         let mut parts: Vec<&str> = Vec::new();
-        for item in &self.cached_items {
+        for item in self.cached_items.iter() {
             if let TranscriptItem::AssistantBlock {
                 turn_id: tid,
                 raw_markdown,
@@ -1778,7 +2041,7 @@ impl TranscriptView {
         if let Some(wi) = work_idx {
             let mut work_content_changed = false;
             if let Some(TranscriptItem::AssistantWork { work: w, .. }) =
-                self.cached_items.get_mut(wi)
+                Rc::make_mut(&mut self.cached_items).get_mut(wi)
             {
                 let trimmed_thought = thought.trim();
                 let trimmed_narration = if hold_narration_in_well {
@@ -1875,7 +2138,7 @@ impl TranscriptView {
                 is_unclosed_fence,
                 is_streaming_tail,
                 ..
-            }) = self.cached_items.get_mut(tail_idx)
+            }) = Rc::make_mut(&mut self.cached_items).get_mut(tail_idx)
             {
                 if raw_markdown != last_raw
                     || *is_unclosed_fence != last_unclosed
@@ -1903,7 +2166,7 @@ impl TranscriptView {
                     is_unclosed_fence,
                     is_streaming_tail,
                     ..
-                }) = self.cached_items.get_mut(prev_idx)
+                }) = Rc::make_mut(&mut self.cached_items).get_mut(prev_idx)
                 {
                     if raw_markdown != prev_raw || *is_unclosed_fence || *is_streaming_tail {
                         *raw_markdown = prev_raw.to_string();
@@ -1940,7 +2203,7 @@ impl TranscriptView {
                     turn_finished: false,
                 });
             }
-            self.cached_items.splice(insert_idx..insert_idx, new_items);
+            Rc::make_mut(&mut self.cached_items).splice(insert_idx..insert_idx, new_items);
             self.splice_preserving_scroll(insert_idx..insert_idx, added);
             self.last_item_count = self.cached_items.len();
             any_visual_change = true;
@@ -1973,6 +2236,11 @@ impl TranscriptView {
             self.live_follow,
             self.list_state.is_following_tail(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn painted_scrollbar_snapshot(&self) -> ScrollbarThumbGeometry {
+        self.last_painted_scrollbar.get()
     }
 
     #[cfg(test)]
@@ -2603,7 +2871,8 @@ impl TranscriptView {
         let (_, items) = self.rebuild_cached_items(cx);
         let new_count = items.len();
         let prev_offset = self.list_state.logical_scroll_top();
-        self.cached_items = items;
+        self.cached_items = Rc::new(items);
+        self.last_scrollbar_state.set((0.0, 0.0));
         self.last_item_count = new_count;
         if self.live_follow {
             self.list_state.reset(new_count);
@@ -2651,23 +2920,33 @@ impl TranscriptView {
             // Update `Working · Xs` elapsed time in place on whole-second changes only;
             // CommitMono `tabular-nums` never changes row height, so do NOT call `list_state.splice`.
             let mut timer_changed = false;
-            if let Some(TranscriptItem::AssistantWork {
-                turn_id, work: w, ..
-            }) = self.cached_items.iter_mut().rev().find(|it| {
+            let streaming_work_pos = self.cached_items.iter().rposition(|it| {
                 matches!(
                     it,
                     TranscriptItem::AssistantWork { work, .. } if work.is_streaming
                 )
-            }) {
+            });
+            if let Some(wi) = streaming_work_pos {
+                let (turn_id, prev_whole) = match &self.cached_items[wi] {
+                    TranscriptItem::AssistantWork { turn_id, work, .. } => (
+                        turn_id.clone(),
+                        work.duration_seconds.max(0.0).floor() as u64,
+                    ),
+                    _ => unreachable!(),
+                };
                 let elapsed_opt = self.bridge.read_with(cx, |b, _| {
                     b.active_turn_timings()
-                        .get(turn_id)
+                        .get(&turn_id)
                         .map(|t| t.elapsed_seconds(now_unix_ms()))
                 });
                 if let Some(secs) = elapsed_opt {
                     let next_whole = secs.max(0.0).floor() as u64;
-                    w.duration_seconds = secs.max(0.0);
-                    if self.last_timer_whole_secs != Some(next_whole) {
+                    if prev_whole != next_whole {
+                        if let Some(TranscriptItem::AssistantWork { work: w, .. }) =
+                            Rc::make_mut(&mut self.cached_items).get_mut(wi)
+                        {
+                            w.duration_seconds = secs.max(0.0);
+                        }
                         self.last_timer_whole_secs = Some(next_whole);
                         timer_changed = true;
                     }
@@ -2697,11 +2976,12 @@ impl TranscriptView {
             .count();
         let old_len = self.cached_items.len();
 
-        self.cached_items = items;
+        self.cached_items = Rc::new(items);
         self.last_transcript_epoch = epoch;
         self.last_delta_seq = delta_seq;
 
         if session_changed {
+            self.last_scrollbar_state.set((0.0, 0.0));
             self.selection = None;
             self.is_dragging_selection = false;
             self.drag_origin = None;
@@ -2713,7 +2993,7 @@ impl TranscriptView {
             self.block_entrance_ages.clear();
             self.seen_block_ids.clear();
             // Seed historic/settled block ids so switching sessions never animates prior blocks.
-            for it in &self.cached_items {
+            for it in self.cached_items.iter() {
                 if let TranscriptItem::AssistantBlock { id, .. } = it {
                     self.seen_block_ids.insert(id.clone());
                 }
@@ -3210,7 +3490,8 @@ impl TranscriptView {
                                 let (_, items) = this.rebuild_cached_items(cx);
                                 let new_count = items.len();
                                 let prev_offset = this.list_state.logical_scroll_top();
-                                this.cached_items = items;
+                                this.cached_items = Rc::new(items);
+                                this.last_scrollbar_state.set((0.0, 0.0));
                                 this.last_item_count = new_count;
                                 this.list_state.reset(new_count);
                                 if this.live_follow {
@@ -3879,7 +4160,7 @@ impl TranscriptView {
                                     .truncate()
                                     .font_features(tabular_nums())
                                     .text_size(px(TYPE_UI))
-                                    .text_color(t.ink_muted)
+                                    .text_color(t.prose_muted)
                                     .child(label.to_string())
                                     .into_any_element()
                             }),
@@ -5098,158 +5379,12 @@ impl TranscriptView {
                 ..
             } => {
                 let block_turn_id = turn_id.clone();
-                let weak_self = cx.weak_entity();
-                let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
-                    move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
-                        let _ = weak_self.update(app, |view, cx| {
-                            view.copy_with_feedback(key, code, cx);
-                        });
-                    },
-                );
-                let bridge_for_run = self.bridge.clone();
-                let on_run_code: RunCodeCallback = std::sync::Arc::new(
-                    move |command: String, _win: &mut Window, app: &mut gpui::App| {
-                        bridge_for_run.update(app, |b, cx| {
-                            b.run_command_in_terminal(&command, cx);
-                        });
-                    },
-                );
-                let weak_for_wrap = cx.weak_entity();
-                let on_toggle_wrap: ToggleWrapCallback = std::sync::Arc::new(
-                    move |key: String, _win: &mut Window, app: &mut gpui::App| {
-                        let _ = weak_for_wrap.update(app, |view, cx| {
-                            if !view.wrapped_code_blocks.insert(key.clone()) {
-                                view.wrapped_code_blocks.remove(&key);
-                            }
-                            cx.notify();
-                        });
-                    },
-                );
-                let bridge_for_resolve = self.bridge.clone();
-                let ws_root_snapshot = bridge_for_resolve.read(cx).bootstrap.workspace.root.clone();
-                let resolve_file_path: ResolveFileChipCallback =
-                    std::sync::Arc::new(move |raw: &str| {
-                        let root_str = ws_root_snapshot.as_deref()?;
-                        let root = std::fs::canonicalize(root_str).ok()?;
-                        let cleaned = raw
-                            .trim()
-                            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
-                        let cleaned = cleaned
-                            .strip_prefix("./")
-                            .or_else(|| cleaned.strip_prefix(".\\"))
-                            .unwrap_or(cleaned);
-                        let path_part = crate::runtime_bridge::strip_line_col_suffix(cleaned);
-                        if path_part.is_empty()
-                            || path_part.contains('\0')
-                            || path_part.starts_with("http://")
-                            || path_part.starts_with("https://")
-                            || path_part.starts_with("mailto:")
-                        {
-                            return None;
-                        }
-                        let candidate = std::path::Path::new(path_part);
-                        let joined = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            root.join(candidate)
-                        };
-                        let canonical = std::fs::canonicalize(&joined).ok()?;
-                        if !canonical.starts_with(&root) || !canonical.is_file() {
-                            return None;
-                        }
-                        let rel = canonical.strip_prefix(&root).ok()?;
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        (!rel_str.is_empty()).then_some(rel_str)
-                    });
-                let bridge_for_open = self.bridge.clone();
-                let on_open_file: OpenFileChipCallback = std::sync::Arc::new(
-                    move |rel_path: String, _win: &mut Window, app: &mut gpui::App| {
-                        bridge_for_open.update(app, |b, cx| {
-                            b.open_file_preview(&rel_path, false, FilePreviewMode::Preview, cx);
-                        });
-                    },
-                );
-                let weak_for_code_menu = cx.weak_entity();
-                let on_code_menu: crate::markdown::CodeBlockContextMenuCallback =
-                    std::sync::Arc::new(
-                        move |lang: Option<String>,
-                              code: String,
-                              pos: gpui::Point<gpui::Pixels>,
-                              win: &mut Window,
-                              app: &mut gpui::App| {
-                            let _ = weak_for_code_menu.update(app, |view, cx| {
-                                let c_sel = view.selected_text().unwrap_or_else(|| code.clone());
-                                let c_plain = code.clone();
-                                let fence_lang = lang.clone().unwrap_or_default();
-                                let fenced = format!("```{fence_lang}\n{code}\n```");
-                                let p_code = code.clone();
-                                let p_lang = lang.clone();
-                                let bridge = view.bridge.clone();
-                                let entries = vec![
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy-sel",
-                                            "Copy",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    c_sel.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_shortcut("Ctrl+C")
-                                        .with_icon(StudioIcon::Copy),
-                                    ),
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy",
-                                            "Copy Code",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    c_plain.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::Copy),
-                                    ),
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy-fenced",
-                                            "Copy Block with Fence",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    fenced.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::Code),
-                                    ),
-                                    ContextMenuEntry::Separator,
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-open-preview",
-                                            "Open in Preview",
-                                            move |_, cx| {
-                                                let title = p_lang
-                                                    .as_deref()
-                                                    .map(|l| format!("snippet.{l}"))
-                                                    .unwrap_or_else(|| "snippet.txt".into());
-                                                bridge.update(cx, |b, cx| {
-                                                    b.open_inline_preview(
-                                                        title,
-                                                        p_code.clone(),
-                                                        p_lang.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::File),
-                                    ),
-                                ];
-                                view.show_context_menu(pos, entries, win, cx);
-                            });
-                        },
-                    );
+                let on_copy_code = &self.md_on_copy_code;
+                let on_run_code = &self.md_on_run_code;
+                let on_toggle_wrap = &self.md_on_toggle_wrap;
+                let resolve_file_path = &self.md_resolve_file_path;
+                let on_open_file = &self.md_on_open_file;
+                let on_code_menu = &self.md_on_code_menu;
 
                 let use_pacer = *is_streaming_tail
                     && !*turn_finished
@@ -5277,12 +5412,12 @@ impl TranscriptView {
                 let opts = MarkdownRenderOptions {
                     copied_key: self.copied_key.as_deref(),
                     wrapped_keys: Some(&self.wrapped_code_blocks),
-                    on_copy_code: &on_copy_code,
-                    on_run_code: Some(&on_run_code),
-                    on_toggle_wrap: Some(&on_toggle_wrap),
-                    on_code_context_menu: Some(&on_code_menu),
-                    resolve_file_path: Some(&resolve_file_path),
-                    on_open_file: Some(&on_open_file),
+                    on_copy_code,
+                    on_run_code: Some(on_run_code),
+                    on_toggle_wrap: Some(on_toggle_wrap),
+                    on_code_context_menu: Some(on_code_menu),
+                    resolve_file_path: Some(resolve_file_path),
+                    on_open_file: Some(on_open_file),
                     selection: Some(&sel_ctx),
                     tail_fade,
                 };
@@ -5535,163 +5670,32 @@ impl TranscriptView {
                 } else {
                     None
                 };
-                let weak_self = cx.weak_entity();
-                let on_copy_code: crate::markdown::CopyCodeCallback = std::sync::Arc::new(
-                    move |key: String, code: String, _win: &mut Window, app: &mut gpui::App| {
-                        let _ = weak_self.update(app, |view, cx| {
-                            view.copy_with_feedback(key, code, cx);
-                        });
-                    },
-                );
-                let bridge_for_run = self.bridge.clone();
-                let on_run_code: RunCodeCallback = std::sync::Arc::new(
-                    move |command: String, _win: &mut Window, app: &mut gpui::App| {
-                        bridge_for_run.update(app, |b, cx| {
-                            b.run_command_in_terminal(&command, cx);
-                        });
-                    },
-                );
-                let weak_for_wrap = cx.weak_entity();
-                let on_toggle_wrap: ToggleWrapCallback = std::sync::Arc::new(
-                    move |key: String, _win: &mut Window, app: &mut gpui::App| {
-                        let _ = weak_for_wrap.update(app, |view, cx| {
-                            if !view.wrapped_code_blocks.insert(key.clone()) {
-                                view.wrapped_code_blocks.remove(&key);
-                            }
-                            cx.notify();
-                        });
-                    },
-                );
-                let bridge_for_resolve = self.bridge.clone();
-                let ws_root_snapshot = bridge_for_resolve.read(cx).bootstrap.workspace.root.clone();
-                let resolve_file_path: ResolveFileChipCallback =
-                    std::sync::Arc::new(move |raw: &str| {
-                        let root_str = ws_root_snapshot.as_deref()?;
-                        let root = std::fs::canonicalize(root_str).ok()?;
-                        let cleaned = raw
-                            .trim()
-                            .trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
-                        let cleaned = cleaned
-                            .strip_prefix("./")
-                            .or_else(|| cleaned.strip_prefix(".\\"))
-                            .unwrap_or(cleaned);
-                        let path_part = crate::runtime_bridge::strip_line_col_suffix(cleaned);
-                        if path_part.is_empty()
-                            || path_part.contains('\0')
-                            || path_part.starts_with("http://")
-                            || path_part.starts_with("https://")
-                            || path_part.starts_with("mailto:")
-                        {
-                            return None;
-                        }
-                        let candidate = std::path::Path::new(path_part);
-                        let joined = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            root.join(candidate)
-                        };
-                        let canonical = std::fs::canonicalize(&joined).ok()?;
-                        if !canonical.starts_with(&root) || !canonical.is_file() {
-                            return None;
-                        }
-                        let rel = canonical.strip_prefix(&root).ok()?;
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        (!rel_str.is_empty()).then_some(rel_str)
-                    });
-                let bridge_for_open = self.bridge.clone();
-                let on_open_file: OpenFileChipCallback = std::sync::Arc::new(
-                    move |rel_path: String, _win: &mut Window, app: &mut gpui::App| {
-                        bridge_for_open.update(app, |b, cx| {
-                            b.open_file_preview(&rel_path, false, FilePreviewMode::Preview, cx);
-                        });
-                    },
-                );
-                let weak_for_code_menu = cx.weak_entity();
-                let on_code_menu: crate::markdown::CodeBlockContextMenuCallback =
-                    std::sync::Arc::new(
-                        move |lang: Option<String>,
-                              code: String,
-                              pos: gpui::Point<gpui::Pixels>,
-                              win: &mut Window,
-                              app: &mut gpui::App| {
-                            let _ = weak_for_code_menu.update(app, |view, cx| {
-                                let c_sel = view.selected_text().unwrap_or_else(|| code.clone());
-                                let c_plain = code.clone();
-                                let fence_lang = lang.clone().unwrap_or_default();
-                                let fenced = format!("```{fence_lang}\n{code}\n```");
-                                let p_code = code.clone();
-                                let p_lang = lang.clone();
-                                let bridge = view.bridge.clone();
-                                let entries = vec![
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy-sel",
-                                            "Copy",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    c_sel.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_shortcut("Ctrl+C")
-                                        .with_icon(StudioIcon::Copy),
-                                    ),
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy",
-                                            "Copy Code",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    c_plain.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::Copy),
-                                    ),
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-copy-fenced",
-                                            "Copy Block with Fence",
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    fenced.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::Code),
-                                    ),
-                                    ContextMenuEntry::Separator,
-                                    ContextMenuEntry::Action(
-                                        ContextMenuItem::new(
-                                            "code-open-preview",
-                                            "Open in Preview",
-                                            move |_, cx| {
-                                                let title = p_lang
-                                                    .as_deref()
-                                                    .map(|l| format!("snippet.{l}"))
-                                                    .unwrap_or_else(|| "snippet.txt".into());
-                                                bridge.update(cx, |b, cx| {
-                                                    b.open_inline_preview(
-                                                        title,
-                                                        p_code.clone(),
-                                                        p_lang.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        )
-                                        .with_icon(StudioIcon::File),
-                                    ),
-                                ];
-                                view.show_context_menu(pos, entries, win, cx);
-                            });
-                        },
-                    );
-
                 let cached_blocks = if prose.is_empty() {
                     Vec::new()
                 } else {
                     self.md_cache.parse_incremental(prose, t).blocks
+                };
+                let work_el = work.as_deref().map(|w| {
+                    let sel_ctx = self.make_selection_context(idx, t);
+                    self.render_work_summary(w, mode, false, Some(&sel_ctx), t, cx)
+                });
+                let md_el = if !cached_blocks.is_empty() {
+                    let sel_ctx = self.make_selection_context(idx, t);
+                    let opts = MarkdownRenderOptions {
+                        copied_key: self.copied_key.as_deref(),
+                        wrapped_keys: Some(&self.wrapped_code_blocks),
+                        on_copy_code: &self.md_on_copy_code,
+                        on_run_code: Some(&self.md_on_run_code),
+                        on_toggle_wrap: Some(&self.md_on_toggle_wrap),
+                        on_code_context_menu: Some(&self.md_on_code_menu),
+                        resolve_file_path: Some(&self.md_resolve_file_path),
+                        on_open_file: Some(&self.md_on_open_file),
+                        selection: Some(&sel_ctx),
+                        tail_fade: None,
+                    };
+                    Some(render_cached_markdown_blocks(id, &cached_blocks, t, &opts))
+                } else {
+                    None
                 };
                 let has_code_or_artifact = cached_blocks.iter().any(|cb| {
                     cb.blocks
@@ -5790,26 +5794,8 @@ impl TranscriptView {
                             }),
                         )
                     })
-                    .when_some(work.as_deref(), |el, w| {
-                        let sel_ctx = self.make_selection_context(idx, t);
-                        el.child(self.render_work_summary(w, mode, false, Some(&sel_ctx), t, cx))
-                    })
-                    .when(!cached_blocks.is_empty(), |el| {
-                        let sel_ctx = self.make_selection_context(idx, t);
-                        let opts = MarkdownRenderOptions {
-                            copied_key: self.copied_key.as_deref(),
-                            wrapped_keys: Some(&self.wrapped_code_blocks),
-                            on_copy_code: &on_copy_code,
-                            on_run_code: Some(&on_run_code),
-                            on_toggle_wrap: Some(&on_toggle_wrap),
-                            on_code_context_menu: Some(&on_code_menu),
-                            resolve_file_path: Some(&resolve_file_path),
-                            on_open_file: Some(&on_open_file),
-                            selection: Some(&sel_ctx),
-                            tail_fade: None,
-                        };
-                        el.child(render_cached_markdown_blocks(id, &cached_blocks, t, &opts))
-                    })
+                    .when_some(work_el, |el, w_el| el.child(w_el))
+                    .when_some(md_el, |el, m_el| el.child(m_el))
                     .when_some(extracted_plan, |el, plan| {
                         el.child(self.render_plan_card(&plan, plan_approved, None, t, cx))
                     })
@@ -6028,6 +6014,7 @@ impl TranscriptView {
 
 impl Render for TranscriptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::Transcript);
         #[cfg(test)]
         {
             self.render_count += 1;
@@ -6035,8 +6022,19 @@ impl Render for TranscriptView {
         self.advance_motion(window, cx);
         let t = self.theme(cx);
         let (_, mode, items) = self.current_items(cx);
-        let has_provider = self.bridge.read(cx).has_configured_provider();
-        let launch_info = self.bridge.read(cx).active_session_launch_state();
+        let (has_provider, launch_info, ws_root, tree_rev) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.has_configured_provider(),
+                b.active_session_launch_state(),
+                b.bootstrap.workspace.root.clone(),
+                b.file_tree_revision,
+            )
+        });
+        self.file_resolve_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_root(ws_root, tree_rev);
+        self.live_follow_shared.set(self.live_follow);
         let reduce_motion = self.motion_reduce;
 
         if items.is_empty() && launch_info.is_none() {
@@ -6115,21 +6113,10 @@ impl Render for TranscriptView {
         // deltas, timer ticks, and pre-layout scroll offsets can momentarily
         // report `dist_from_bottom <= 24.0` after the user scrolled upward.
         let show_jump_pill = show_scrollbar && !self.live_follow && dist_from_bottom > 24.0;
-        let fraction = if max_offset > px(0.0) {
-            (current_offset / max_offset).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let total_height = viewport_height + max_offset;
-        let thumb_height = if total_height > px(0.0) {
-            px(
-                (viewport_height.as_f32() * viewport_height.as_f32() / total_height.as_f32())
-                    .max(28.0),
-            )
-        } else {
-            px(28.0)
-        };
-        let thumb_top = (viewport_height - thumb_height) * fraction;
+        let list_for_scrollbar = self.list_state.clone();
+        let live_follow_for_scrollbar = self.live_follow_shared.clone();
+        let last_sb_state = self.last_scrollbar_state.clone();
+        let last_sb_geom = self.last_painted_scrollbar.clone();
 
         let list_entity = cx.entity().clone();
         let items_for_render = items;
@@ -6398,15 +6385,14 @@ impl Render for TranscriptView {
             )
             .when_some(search_bar, |el, bar| el.child(bar))
             .when(show_copied_selection, |el| {
-                let bottom_px = if show_jump_pill { 48.0 } else { 14.0 };
+                let bottom_px = if show_jump_pill { 42.0 } else { SPACE_2 };
                 el.child(
                     div()
                         .absolute()
                         .bottom(px(bottom_px))
-                        .left_0()
-                        .right_0()
+                        .right(px(SPACE_4))
                         .flex()
-                        .justify_center()
+                        .justify_end()
                         .child(
                             div()
                                 .id("transcript-copied-selection-pill")
@@ -6433,15 +6419,14 @@ impl Render for TranscriptView {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(14.0))
-                        .left_0()
-                        .right_0()
+                        .bottom(px(SPACE_2))
+                        .right(px(SPACE_4))
                         .flex()
-                        .justify_center()
+                        .justify_end()
                         .child(
                             div()
                                 .id("transcript-jump-to-latest")
-                                .h(px(28.0))
+                                .h(px(26.0))
                                 .px(px(SPACE_3))
                                 .rounded(px(RADIUS_PILL))
                                 .bg(t.surface_floating)
@@ -6465,28 +6450,50 @@ impl Render for TranscriptView {
                         ),
                 )
             })
-            .when(show_scrollbar, |el| {
-                el.child(
-                    div()
-                        .w(px(6.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .bg(t.ground)
-                        .border_l_1()
-                        .border_color(t.grid_minor)
-                        .relative()
-                        .child(
-                            div()
-                                .absolute()
-                                .top(thumb_top)
-                                .left(px(1.0))
-                                .w(px(4.0))
-                                .h(thumb_height)
-                                .rounded(px(RADIUS_PILL))
-                                .bg(t.grid_intersect),
-                        ),
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        let vp_h = f32::from(list_for_scrollbar.viewport_bounds().size.height);
+                        let raw_max = f32::from(list_for_scrollbar.max_offset_for_scrollbar().y);
+                        let cur_off =
+                            f32::from(-list_for_scrollbar.scroll_px_offset_for_scrollbar().y);
+                        let live = live_follow_for_scrollbar.get();
+                        let (prev_vp_h, prev_max) = last_sb_state.get();
+                        let (geom, next_max) = compute_scrollbar_thumb(
+                            vp_h, raw_max, cur_off, live, prev_vp_h, prev_max,
+                        );
+                        last_sb_state.set((vp_h, next_max));
+                        last_sb_geom.set(geom);
+                        if !geom.show {
+                            return;
+                        }
+                        let track_bounds = gpui::Bounds::new(
+                            gpui::point(bounds.origin.x, bounds.origin.y),
+                            gpui::size(px(6.0), bounds.size.height),
+                        );
+                        window.paint_quad(gpui::fill(track_bounds, t.ground));
+                        let border_bounds = gpui::Bounds::new(
+                            gpui::point(bounds.origin.x, bounds.origin.y),
+                            gpui::size(px(1.0), bounds.size.height),
+                        );
+                        window.paint_quad(gpui::fill(border_bounds, t.grid_minor));
+                        let thumb_bounds = gpui::Bounds::new(
+                            gpui::point(bounds.origin.x + px(1.0), bounds.origin.y + px(geom.top)),
+                            gpui::size(px(4.0), px(geom.height)),
+                        );
+                        window.paint_quad(
+                            gpui::fill(thumb_bounds, t.grid_intersect)
+                                .corner_radii(gpui::Corners::all(px(RADIUS_PILL))),
+                        );
+                    },
                 )
-            })
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(6.0)),
+            )
             .when_some(menu_el, |el, menu| el.child(menu))
             .into_any_element()
     }

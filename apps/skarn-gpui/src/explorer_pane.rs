@@ -333,6 +333,8 @@ pub struct ExplorerPaneView {
     inline_input: Entity<StudioTextInput>,
     confirm_delete_rel: Option<String>,
     context_menu: Option<Entity<StudioContextMenu>>,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl ExplorerPaneView {
@@ -405,10 +407,19 @@ impl ExplorerPaneView {
             }
         }
 
+        let (initial_key, initial_theme_variant) =
+            bridge.read_with(cx, |b, _| (b.explorer_observer_key(), b.theme_variant));
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.path_input.update(cx, |inp, cx| inp.set_theme(t, cx));
-            this.inline_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = b.read_with(cx, |br, _| (br.explorer_observer_key(), br.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.path_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+                this.inline_input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
             cx.notify();
         })
         .detach();
@@ -424,6 +435,8 @@ impl ExplorerPaneView {
             confirm_delete_rel: None,
             context_menu: None,
             switcher_trigger_bounds: Rc::new(Cell::new(None)),
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 
@@ -1456,6 +1469,8 @@ pub struct QuickOpenModal {
     cached_tree_rev: Cell<Option<u64>>,
     cached_all_files: RefCell<Vec<(PathBuf, String)>>,
     focus_handle: FocusHandle,
+    last_observer_key: u64,
+    last_theme_variant: crate::theme::ThemeVariant,
 }
 
 impl QuickOpenModal {
@@ -1505,9 +1520,18 @@ impl QuickOpenModal {
                 })
         });
 
+        let (initial_key, initial_theme_variant) =
+            bridge.read_with(cx, |b, _| (b.quick_open_observer_key(), b.theme_variant));
         cx.observe(&bridge, |this, b, cx| {
-            let t = b.read(cx).theme();
-            this.input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            let (key, t) = b.read_with(cx, |br, _| (br.quick_open_observer_key(), br.theme()));
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            if t.variant != this.last_theme_variant {
+                this.last_theme_variant = t.variant;
+                this.input.update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
             cx.notify();
         })
         .detach();
@@ -1522,6 +1546,8 @@ impl QuickOpenModal {
             cached_tree_rev: Cell::new(None),
             cached_all_files: RefCell::new(Vec::new()),
             focus_handle: cx.focus_handle(),
+            last_observer_key: initial_key,
+            last_theme_variant: initial_theme_variant,
         }
     }
 

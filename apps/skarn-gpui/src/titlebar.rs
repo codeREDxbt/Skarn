@@ -13,11 +13,12 @@ use gpui::{
     WindowControlArea,
 };
 
+use crate::inspector_pane::{render_overview_hub_body, OverviewSnapshot};
 use crate::open_or_focus_editor_window;
-use crate::runtime_bridge::{RuntimeBridge, SettingsTab, TranscriptViewMode};
+use crate::runtime_bridge::{InspectorTab, RuntimeBridge, SettingsTab, TranscriptViewMode};
 use crate::theme::{
-    tabular_nums, StudioTheme, CONTROL_H_MD, RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
-    SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
+    tabular_nums, StudioTheme, CONTROL_H_MD, CONTROL_H_XS, RADIUS_PILL, RADIUS_SM, SPACE_1,
+    SPACE_2, SPACE_3, SPACE_HALF, TITLEBAR_HEIGHT_PX, TYPE_COMPACT, TYPE_META, TYPE_UI,
 };
 use crate::ui::{
     icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioIcon, StudioKeycap,
@@ -29,6 +30,7 @@ pub struct TitlebarView {
     bridge: Entity<RuntimeBridge>,
     view_menu_open: bool,
     view_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    overview_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     last_observer_key: u64,
 }
 
@@ -48,6 +50,7 @@ impl TitlebarView {
             bridge,
             view_menu_open: false,
             view_trigger_bounds: Rc::new(Cell::new(None)),
+            overview_trigger_bounds: Rc::new(Cell::new(None)),
             last_observer_key: initial_observer_key,
         }
     }
@@ -60,6 +63,182 @@ impl TitlebarView {
         } else {
             false
         }
+    }
+
+    fn render_overview_control(
+        &mut self,
+        inspector_open: bool,
+        overview_open: bool,
+        running_subagents: usize,
+        changed_count: usize,
+        t: StudioTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let reduce_motion = cx.reduce_motion();
+        let insp_fg = if inspector_open || overview_open {
+            t.ink_bright
+        } else if running_subagents > 0 {
+            t.pyrite
+        } else {
+            t.ink_secondary
+        };
+        let insp_icon = if running_subagents > 0 {
+            spinner_icon(
+                "titlebar-agents-spinner",
+                ICON_MD,
+                insp_fg,
+                true,
+                reduce_motion,
+            )
+        } else {
+            icon(StudioIcon::PanelRight, ICON_MD, insp_fg).into_any_element()
+        };
+        let insp_label = if changed_count > 0 {
+            format!("Overview ({changed_count})")
+        } else {
+            "Overview".to_string()
+        };
+        let trigger = StudioButton::new_with_icon_element(
+            "titlebar-inspector-toggle",
+            insp_label,
+            t,
+            ButtonVariant::Ghost,
+            insp_icon,
+            false,
+        )
+        .debug_selector(|| "titlebar-inspector-toggle".to_string())
+        .tooltip(studio_tooltip(
+            t,
+            if inspector_open {
+                "Close sidebar (Ctrl+Shift+I)".to_string()
+            } else if running_subagents > 0 {
+                format!(
+                    "Overview — {running_subagents} subagent{} running (Ctrl+Shift+I)",
+                    if running_subagents == 1 { "" } else { "s" }
+                )
+            } else {
+                "Overview (Ctrl+Shift+I)".to_string()
+            },
+        ))
+        .font_features(tabular_nums())
+        .h(px(CONTROL_H_MD))
+        .px(px(SPACE_2))
+        .bg(if inspector_open || overview_open {
+            t.elevated
+        } else {
+            t.surface.alpha(0.0)
+        })
+        .border_color(if inspector_open || overview_open {
+            t.grid_major
+        } else {
+            t.surface.alpha(0.0)
+        })
+        .text_color(insp_fg)
+        .when(running_subagents > 0, |btn| {
+            btn.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(SPACE_1))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(t.tint_accent)
+                    .font_features(tabular_nums())
+                    .text_size(px(TYPE_META))
+                    .text_color(t.pyrite)
+                    .child(running_subagents.to_string()),
+            )
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.view_menu_open = false;
+            this.bridge
+                .update(cx, |b, cx| b.toggle_overview_popover(cx));
+        }))
+        .into_any_element();
+
+        let body = (overview_open && !inspector_open).then(|| {
+            let snap = self
+                .bridge
+                .read_with(cx, |b, _| OverviewSnapshot::capture(b));
+            let bridge_for_dock = self.bridge.clone();
+            let bridge_for_body = self.bridge.clone();
+            let header = div()
+                .w_full()
+                .min_w_0()
+                .px(px(SPACE_2))
+                .py(px(SPACE_1))
+                .mb(px(SPACE_HALF))
+                .border_b_1()
+                .border_color(t.grid_minor)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TYPE_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_bright)
+                        .child("Overview"),
+                )
+                .child(
+                    StudioButton::icon_only(
+                        "overview-popover-dock-btn",
+                        t,
+                        StudioIcon::PanelRight,
+                        CONTROL_H_XS,
+                        t.ink_secondary,
+                        t.surface_hover,
+                    )
+                    .debug_selector(|| "overview-popover-dock-btn".to_string())
+                    .tooltip(studio_tooltip(t, "Dock sidebar"))
+                    .on_click(move |_, _, cx| {
+                        bridge_for_dock.update(cx, |b, cx| b.dock_inspector_overview(cx));
+                    }),
+                );
+
+            let content = render_overview_hub_body(
+                "overview-popover",
+                &snap,
+                5,
+                t,
+                reduce_motion,
+                bridge_for_body,
+                None,
+            );
+
+            div()
+                .id("overview-popover-body")
+                .debug_selector(|| "overview-popover-body".to_string())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(content)
+                .into_any_element()
+        });
+
+        let bridge_for_dismiss = self.bridge.clone();
+        StudioPopover::render_anchored_trigger(
+            "titlebar-overview-root",
+            "overview-popover",
+            t,
+            Anchor::TopRight,
+            4.0,
+            292.0,
+            overview_open && !inspector_open,
+            reduce_motion,
+            trigger,
+            self.overview_trigger_bounds.clone(),
+            None,
+            body,
+            move |_, cx| {
+                bridge_for_dismiss.update(cx, |b, cx| {
+                    let _ = b.close_overview_popover(cx);
+                });
+            },
+        )
     }
 
     fn render_view_mode_switcher(
@@ -90,6 +269,11 @@ impl TitlebarView {
             .text_color(t.ink_primary)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.view_menu_open = !this.view_menu_open;
+                if this.view_menu_open {
+                    this.bridge.update(cx, |b, cx| {
+                        let _ = b.close_overview_popover(cx);
+                    });
+                }
                 cx.notify();
             }))
             .child(
@@ -189,6 +373,7 @@ impl TitlebarView {
 
 impl Render for TitlebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::Titlebar);
         let (
             t,
             title,
@@ -196,7 +381,8 @@ impl Render for TitlebarView {
             view_mode,
             settings_open,
             inspector_open,
-            drawer_open,
+            overview_open,
+            terminal_open,
             running_subagents,
             changed_count,
             has_pending_update,
@@ -215,7 +401,10 @@ impl Render for TitlebarView {
                 b.view_mode,
                 b.settings_open,
                 b.inspector_open,
-                b.agents_bottom_drawer_open,
+                b.overview_popover_open,
+                b.inspector_open
+                    && !b.inspector_overview_mode
+                    && b.inspector_tab == InspectorTab::Terminal,
                 b.running_subagents_count(),
                 b.git_entries.len(),
                 pending_upd,
@@ -323,104 +512,38 @@ impl Render for TitlebarView {
                             t,
                             StudioIcon::Terminal,
                             28.0,
-                            if drawer_open {
+                            if terminal_open {
                                 t.pyrite
                             } else {
                                 t.ink_secondary
                             },
                             t.surface_hover,
                         )
-                        .tooltip(studio_tooltip(t, "Toggle terminal drawer (Ctrl+J)"))
-                        .bg(if drawer_open {
+                        .tooltip(studio_tooltip(t, "Toggle terminal (Ctrl+`)"))
+                        .bg(if terminal_open {
                             t.elevated
                         } else {
                             t.surface.alpha(0.0)
                         })
                         .border_1()
-                        .border_color(if drawer_open {
+                        .border_color(if terminal_open {
                             t.grid_minor
                         } else {
                             t.surface.alpha(0.0)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.bridge
-                                .update(cx, |b, cx| b.toggle_agents_bottom_drawer(cx));
+                                .update(cx, |b, cx| b.toggle_inspector_terminal(cx));
                         })),
                     )
-                    .child({
-                        let insp_fg = if inspector_open {
-                            t.ink_bright
-                        } else if running_subagents > 0 {
-                            t.pyrite
-                        } else {
-                            t.ink_secondary
-                        };
-                        let insp_icon = if running_subagents > 0 {
-                            spinner_icon(
-                                "titlebar-agents-spinner",
-                                ICON_MD,
-                                insp_fg,
-                                true,
-                                reduce_motion,
-                            )
-                        } else {
-                            icon(StudioIcon::Spark, ICON_MD, insp_fg).into_any_element()
-                        };
-                        let insp_label = if changed_count > 0 {
-                            format!("Inspector ({changed_count})")
-                        } else {
-                            "Inspector".to_string()
-                        };
-                        StudioButton::new_with_icon_element(
-                            "titlebar-inspector-toggle",
-                            insp_label,
-                            t,
-                            ButtonVariant::Ghost,
-                            insp_icon,
-                            false,
-                        )
-                        .tooltip(studio_tooltip(
-                            t,
-                            if running_subagents > 0 {
-                                format!(
-                                    "Toggle inspector — {running_subagents} subagent{} running (Ctrl+Shift+I)",
-                                    if running_subagents == 1 { "" } else { "s" }
-                                )
-                            } else {
-                                "Toggle inspector (Ctrl+Shift+I)".to_string()
-                            },
-                        ))
-                        .font_features(tabular_nums())
-                        .h(px(CONTROL_H_MD))
-                        .px(px(SPACE_2))
-                        .bg(if inspector_open {
-                            t.elevated
-                        } else {
-                            t.surface.alpha(0.0)
-                        })
-                        .border_color(if inspector_open {
-                            t.grid_major
-                        } else {
-                            t.surface.alpha(0.0)
-                        })
-                        .text_color(insp_fg)
-                        .when(running_subagents > 0, |btn| {
-                            btn.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(SPACE_1))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(t.tint_accent)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_META))
-                                    .text_color(t.pyrite)
-                                    .child(running_subagents.to_string()),
-                            )
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| b.toggle_inspector(cx));
-                        }))
-                    })
+                    .child(self.render_overview_control(
+                        inspector_open,
+                        overview_open,
+                        running_subagents,
+                        changed_count,
+                        t,
+                        cx,
+                    ))
                     // Single hairline-bordered peer button opening/focusing EditorWindow in the same process
                     .child(
                         StudioButton::new(

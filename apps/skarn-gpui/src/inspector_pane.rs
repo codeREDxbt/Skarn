@@ -1,39 +1,39 @@
-//! Studio v3 Dockable Right Multi-Tab Inspector (`Agents | Tasks | Changes | Files | Terminal`).
+//! Studio v3 Unified Right Sidebar & Overview Hub (`Overview | Changes | Files | Terminal | Tasks | Decisions | Workflows | Agents`).
 //!
-//! Replaces the single-purpose right-side `Changes` drawer inside `AgentsWindow`
-//! with a calm, matte, hairline-divided inspector panel spanning all 3 mineral
-//! themes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`).
+//! Shares the exact same `render_overview_hub_body` launcher + live sections with
+//! the floating `Overview` popover anchored below the titlebar, spanning all 3
+//! mineral themes (`BasaltDark`, `AlabasterDaylight`, `CordieriteGalaxy`).
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, Context,
-    CursorStyle, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Render, SharedString, Window,
+    div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, Context, CursorStyle,
+    Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    SharedString, Window,
 };
 use skarn_protocol::{PlanPhaseDto, SubagentTerminalStatus, TodoDto, TodoStatusDto};
 
+use crate::decisions_pane::DecisionsPaneView;
 use crate::diff_view::{flatten_file_diff, parse_unified_diff, render_diff_panel};
 use crate::explorer_pane::ExplorerPaneView;
 use crate::file_preview_pane::FilePreviewPaneView;
 use crate::git_pane::GitPaneView;
 use crate::runtime_bridge::{
-    InspectorTab, RuntimeBridge, SubagentCardState, SubagentLogKind, INSPECTOR_MIN_WIDTH_PX,
-    TRANSCRIPT_MIN_WIDTH_PX,
+    leaf_filename, FilePreviewMode, InspectorTab, RuntimeBridge, SubagentCardState,
+    SubagentLogKind, INSPECTOR_MIN_WIDTH_PX, TRANSCRIPT_MIN_WIDTH_PX,
 };
 use crate::terminal_pane::TerminalPaneView;
 use crate::theme::{
-    lh_ui, tabular_nums, StudioTheme, FONT_MONO, PANE_HEADER_H, RADIUS_2, RADIUS_PILL, RADIUS_SM,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
+    concentric_radius, lh_ui, mono_metric, tabular_nums, StudioTheme, CONTROL_H_MD, CONTROL_H_SM,
+    CONTROL_H_XS, FONT_MONO, PANE_HEADER_H, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACE_1,
+    SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_META, TYPE_UI,
 };
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
 use crate::ui::{
     icon, spinner_icon, studio_tooltip, ButtonVariant, StudioButton, StudioEmptyState, StudioIcon,
-    ICON_SM, ICON_XS,
+    ICON_LG, ICON_SM, ICON_XS,
 };
+use crate::workflows_pane::WorkflowsPaneView;
 
 /// Returns `true` strictly when an active todo row should pulse opacity.
 #[inline]
@@ -282,25 +282,649 @@ impl Render for PaneTooltip {
     }
 }
 
+/// Live snapshot of Workspace Hub launcher counts and contextual preview rows
+/// shared identically between the floating `Overview` popover and the docked
+/// `Overview Hub` sidebar.
+#[derive(Clone, Debug)]
+pub struct OverviewSnapshot {
+    pub changed_count: usize,
+    pub running_terminals: usize,
+    pub pending_decisions: usize,
+    pub running_workflows: usize,
+    pub is_streaming: bool,
+    pub modified_files: Vec<(String, char, bool)>,
+    pub subagents: Vec<(String, String, bool, Option<SubagentTerminalStatus>, String)>,
+    pub open_todos: Vec<(String, TodoStatusDto)>,
+    pub terminal_rows: Vec<(String, String, Option<i32>)>,
+}
+
+impl OverviewSnapshot {
+    pub fn capture(b: &RuntimeBridge) -> Self {
+        let changed_count = b.git_entries.len();
+        let running_terminals = b.running_terminals_count();
+        let pending_decisions = b.pending_decisions_count();
+        let running_workflows = b.running_workflows_count();
+        let is_streaming = b.is_active_turn_running();
+        let modified_files = b
+            .git_entries
+            .iter()
+            .map(|e| {
+                let rel = e.path.to_string_lossy().replace('\\', "/");
+                let (letter, staged) = if e.is_staged() {
+                    (e.staged.letter(), true)
+                } else if e.is_untracked() {
+                    ('U', false)
+                } else {
+                    (e.worktree.letter(), false)
+                };
+                (rel, letter, staged)
+            })
+            .collect();
+        let subagents = b
+            .session_subagents()
+            .into_iter()
+            .map(|sa| {
+                (
+                    sa.id.clone(),
+                    sa.mission.clone(),
+                    sa.is_running(),
+                    sa.status,
+                    sa.step_ratio(),
+                )
+            })
+            .collect();
+        let open_todos = b
+            .active_session()
+            .map(|s| {
+                s.todos
+                    .iter()
+                    .filter(|td| td.status != TodoStatusDto::Completed)
+                    .map(|td| (td.title.clone(), td.status))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let terminal_rows = b
+            .terminals
+            .iter()
+            .filter(|tm| tm.exit_code.is_none())
+            .map(|tm| (tm.terminal_id.clone(), tm.title.clone(), tm.exit_code))
+            .collect();
+        Self {
+            changed_count,
+            running_terminals,
+            pending_decisions,
+            running_workflows,
+            is_streaming,
+            modified_files,
+            subagents,
+            open_todos,
+            terminal_rows,
+        }
+    }
+
+    pub fn background_tasks_total(&self) -> usize {
+        self.subagents.len() + self.open_todos.len() + self.terminal_rows.len()
+    }
+}
+
+fn overview_count_pill(t: StudioTheme, count: usize, accent: bool, err: bool) -> AnyElement {
+    let (bg, fg) = if err {
+        (t.err_well, t.err)
+    } else if accent {
+        (t.tint_accent, t.pyrite)
+    } else {
+        (t.elevated, t.ink_secondary)
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(SPACE_1))
+        .py(px(1.0))
+        .rounded(px(RADIUS_PILL))
+        .bg(bg)
+        .child(mono_metric(TYPE_BADGE, fg).child(count.to_string()))
+        .into_any_element()
+}
+
+pub type OverviewNavCallback = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// Shared matte `Overview` launcher + contextual Modified Files + Background Tasks body.
+/// Reused by both the floating `Overview` popover (titlebar) and docked `Overview Hub`.
+pub fn render_overview_hub_body(
+    id_prefix: &'static str,
+    snap: &OverviewSnapshot,
+    max_modified_rows: usize,
+    t: StudioTheme,
+    reduce_motion: bool,
+    bridge: Entity<RuntimeBridge>,
+    on_before_navigate: Option<OverviewNavCallback>,
+) -> AnyElement {
+    let row_radius = concentric_radius(RADIUS_MD, SPACE_1);
+    let make_launcher = |key: &'static str,
+                         label: &'static str,
+                         ic: StudioIcon,
+                         tab: InspectorTab,
+                         count: usize,
+                         accent_count: bool,
+                         err_count: bool| {
+        let br = bridge.clone();
+        let after_nav = on_before_navigate.clone();
+        let el_id = format!("{id_prefix}-launch-{key}");
+        let dbg_id = el_id.clone();
+        div()
+            .id(SharedString::from(el_id))
+            .debug_selector(move || dbg_id.clone())
+            .w_full()
+            .min_w_0()
+            .h(px(CONTROL_H_MD))
+            .px(px(SPACE_2))
+            .rounded(px(row_radius))
+            .hover(|s| s.bg(t.surface_hover))
+            .active(|s| s.bg(t.surface_active))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .on_click(move |_, window, cx| {
+                br.update(cx, |b, cx| b.open_inspector_tool(tab, cx));
+                if let Some(cb) = &after_nav {
+                    cb(window, cx);
+                }
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .w(px(ICON_LG))
+                            .h(px(ICON_LG))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(ic, ICON_SM, t.ink_secondary)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TYPE_UI))
+                            .text_color(t.ink_primary)
+                            .child(label),
+                    ),
+            )
+            .when(count > 0, |row| {
+                row.child(overview_count_pill(t, count, accent_count, err_count))
+            })
+    };
+
+    let launchers = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_HALF))
+        .child(make_launcher(
+            "changes",
+            "Changes",
+            StudioIcon::Diff,
+            InspectorTab::Changes,
+            snap.changed_count,
+            snap.changed_count > 0,
+            false,
+        ))
+        .child(make_launcher(
+            "files",
+            "Files",
+            StudioIcon::Files,
+            InspectorTab::Files,
+            0,
+            false,
+            false,
+        ))
+        .child(make_launcher(
+            "terminal",
+            "Terminal",
+            StudioIcon::Terminal,
+            InspectorTab::Terminal,
+            snap.running_terminals,
+            snap.running_terminals > 0,
+            false,
+        ))
+        .child(make_launcher(
+            "decisions",
+            "Decisions",
+            StudioIcon::Shield,
+            InspectorTab::Decisions,
+            snap.pending_decisions,
+            false,
+            snap.pending_decisions > 0,
+        ))
+        .child(make_launcher(
+            "workflows",
+            "Workflows",
+            StudioIcon::Workflow,
+            InspectorTab::Workflows,
+            snap.running_workflows,
+            snap.running_workflows > 0,
+            false,
+        ));
+
+    let modified_section = (!snap.modified_files.is_empty()).then(|| {
+        let shown = snap.modified_files.len().min(max_modified_rows);
+        let overflow = snap.modified_files.len().saturating_sub(shown);
+        let br_all = bridge.clone();
+        let after_all = on_before_navigate.clone();
+        div()
+            .w_full()
+            .min_w_0()
+            .pt(px(SPACE_2))
+            .mt(px(SPACE_1))
+            .border_t_1()
+            .border_color(t.grid_minor)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_HALF))
+            .child(
+                div()
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_HALF))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(TYPE_BADGE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink_muted)
+                            .child("MODIFIED FILES"),
+                    )
+                    .child(overview_count_pill(
+                        t,
+                        snap.modified_files.len(),
+                        false,
+                        false,
+                    )),
+            )
+            .children(snap.modified_files.iter().take(shown).enumerate().map(
+                |(i, (path, letter, staged))| {
+                    let p_click = path.clone();
+                    let st = *staged;
+                    let br = bridge.clone();
+                    let after = on_before_navigate.clone();
+                    let badge_color = match letter {
+                        'A' | '?' => t.ok,
+                        'D' => t.err,
+                        _ => t.pyrite,
+                    };
+                    let leaf = leaf_filename(path).to_string();
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-mod-{i}")))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CONTROL_H_SM))
+                        .px(px(SPACE_2))
+                        .rounded(px(row_radius))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .active(|s| s.bg(t.surface_active))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .tooltip(studio_tooltip(t, path.clone()))
+                        .on_click(move |_, window, cx| {
+                            br.update(cx, |b, cx| {
+                                b.open_file_preview(&p_click, st, FilePreviewMode::Diff, cx);
+                            });
+                            if let Some(cb) = &after {
+                                cb(window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .w(px(ICON_LG))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            mono_metric(TYPE_BADGE, badge_color)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(letter.to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TYPE_META))
+                                        .text_color(t.ink_primary)
+                                        .child(leaf),
+                                ),
+                        )
+                        .when(st, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(TYPE_BADGE))
+                                    .text_color(t.ok)
+                                    .child("staged"),
+                            )
+                        })
+                },
+            ))
+            .when(overflow > 0, |col| {
+                col.child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-mod-more")))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CONTROL_H_XS))
+                        .px(px(SPACE_2))
+                        .rounded(px(row_radius))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(TYPE_BADGE))
+                        .text_color(t.ink_muted)
+                        .on_click(move |_, window, cx| {
+                            br_all.update(cx, |b, cx| {
+                                b.open_inspector_tool(InspectorTab::Changes, cx);
+                            });
+                            if let Some(cb) = &after_all {
+                                cb(window, cx);
+                            }
+                        })
+                        .child(format!("+{overflow} more in Changes")),
+                )
+            })
+    });
+
+    let tasks_total = snap.background_tasks_total();
+    let bg_section = div()
+        .w_full()
+        .min_w_0()
+        .pt(px(SPACE_2))
+        .mt(px(SPACE_1))
+        .border_t_1()
+        .border_color(t.grid_minor)
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_HALF))
+        .child(
+            div()
+                .px(px(SPACE_2))
+                .pb(px(SPACE_HALF))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TYPE_BADGE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_muted)
+                        .child("BACKGROUND TASKS"),
+                )
+                .child(overview_count_pill(
+                    t,
+                    tasks_total,
+                    snap.subagents.iter().any(|(_, _, run, _, _)| *run)
+                        || snap.running_terminals > 0,
+                    false,
+                )),
+        )
+        .when(tasks_total == 0, |col| {
+            col.child(
+                div()
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
+                    .text_size(px(TYPE_META))
+                    .text_color(t.ink_muted)
+                    .child("No active background tasks"),
+            )
+        })
+        .children(snap.subagents.iter().take(4).enumerate().map(
+            |(i, (sa_id, mission, running, status, ratio))| {
+                let target_id = sa_id.clone();
+                let br = bridge.clone();
+                let after = on_before_navigate.clone();
+                let (ic, ic_color) = match status {
+                    None => (StudioIcon::Spinner, t.pyrite),
+                    Some(SubagentTerminalStatus::Completed) => (StudioIcon::Check, t.ok),
+                    Some(SubagentTerminalStatus::IterationCapReached) => {
+                        (StudioIcon::Warning, t.warn)
+                    }
+                    Some(SubagentTerminalStatus::Failed) => (StudioIcon::Error, t.err),
+                    Some(SubagentTerminalStatus::Cancelled) => (StudioIcon::Minus, t.ink_muted),
+                };
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-sa-{i}")))
+                    .w_full()
+                    .min_w_0()
+                    .h(px(CONTROL_H_SM))
+                    .px(px(SPACE_2))
+                    .rounded(px(row_radius))
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .on_click(move |_, window, cx| {
+                        br.update(cx, |b, cx| b.focus_subagent(&target_id, cx));
+                        if let Some(cb) = &after {
+                            cb(window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .w(px(ICON_LG))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if *running {
+                                        spinner_icon(
+                                            SharedString::from(format!("{id_prefix}-sa-spin-{i}")),
+                                            ICON_SM,
+                                            ic_color,
+                                            true,
+                                            reduce_motion,
+                                        )
+                                    } else {
+                                        icon(ic, ICON_SM, ic_color).into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TYPE_META))
+                                    .text_color(t.ink_primary)
+                                    .child(mission.clone()),
+                            ),
+                    )
+                    .child(mono_metric(TYPE_BADGE, t.ink_muted).child(ratio.clone()))
+            },
+        ))
+        .children(
+            snap.open_todos
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, (title, status))| {
+                    let br = bridge.clone();
+                    let after = on_before_navigate.clone();
+                    let active_now = *status == TodoStatusDto::InProgress && snap.is_streaming;
+                    let (ic, ic_color) = match status {
+                        TodoStatusDto::InProgress if snap.is_streaming => {
+                            (StudioIcon::Spinner, t.pyrite)
+                        }
+                        TodoStatusDto::InProgress => (StudioIcon::Minus, t.warn),
+                        TodoStatusDto::Blocked => (StudioIcon::Warning, t.warn),
+                        TodoStatusDto::Pending => (StudioIcon::Minus, t.ink_muted),
+                        TodoStatusDto::Completed => (StudioIcon::Check, t.ok),
+                    };
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-todo-{i}")))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CONTROL_H_SM))
+                        .px(px(SPACE_2))
+                        .rounded(px(row_radius))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .on_click(move |_, window, cx| {
+                            br.update(cx, |b, cx| b.open_inspector_tool(InspectorTab::Tasks, cx));
+                            if let Some(cb) = &after {
+                                cb(window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .w(px(ICON_LG))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if active_now {
+                                    spinner_icon(
+                                        SharedString::from(format!("{id_prefix}-todo-spin-{i}")),
+                                        ICON_SM,
+                                        ic_color,
+                                        true,
+                                        reduce_motion,
+                                    )
+                                } else {
+                                    icon(ic, ICON_SM, ic_color).into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TYPE_META))
+                                .text_color(t.ink_primary)
+                                .child(title.clone()),
+                        )
+                }),
+        )
+        .children(
+            snap.terminal_rows
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(i, (tid, title, _))| {
+                    let target_tid = tid.clone();
+                    let br = bridge.clone();
+                    let after = on_before_navigate.clone();
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-term-{i}")))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(CONTROL_H_SM))
+                        .px(px(SPACE_2))
+                        .rounded(px(row_radius))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .on_click(move |_, window, cx| {
+                            br.update(cx, |b, cx| {
+                                b.active_terminal_id = Some(target_tid.clone());
+                                b.open_inspector_terminal(cx);
+                            });
+                            if let Some(cb) = &after {
+                                cb(window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .w(px(ICON_LG))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(StudioIcon::Terminal, ICON_SM, t.pyrite)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TYPE_META))
+                                        .text_color(t.ink_primary)
+                                        .child(title.clone()),
+                                ),
+                        )
+                        .child(mono_metric(TYPE_BADGE, t.pyrite).child("live"))
+                }),
+        );
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(launchers)
+        .when_some(modified_section, |col, sec| col.child(sec))
+        .child(bg_section)
+        .into_any_element()
+}
+
 pub struct InspectorPaneView {
     bridge: Entity<RuntimeBridge>,
     git_pane: Entity<GitPaneView>,
     explorer_pane: Entity<ExplorerPaneView>,
     file_preview_pane: Entity<FilePreviewPaneView>,
     terminal_pane: Entity<TerminalPaneView>,
+    decisions_pane: Entity<DecisionsPaneView>,
+    workflows_pane: Entity<WorkflowsPaneView>,
     last_observer_key: u64,
     width_spring: SpringValue,
     width_spring_initialized: bool,
     /// Optional `(outer_clip_w, pinned_inner_w)` supplied by `AgentsWindow` so the
-    /// Right Inspector shares the exact zero-reflow clip-container architecture as
+    /// Right Sidebar shares the exact zero-reflow clip-container architecture as
     /// `SidebarView` without double-springing.
     animated_clip_px: Option<(f32, f32)>,
-    tab_indicator_x: SpringValue,
-    tab_indicator_w: SpringValue,
-    tab_indicator_initialized: bool,
-    last_effective_tab: Option<InspectorTab>,
-    tab_strip_left: Rc<Cell<f32>>,
-    tab_bounds: Rc<RefCell<HashMap<InspectorTab, (f32, f32)>>>,
     motion_clock: FrameTickClock,
 }
 
@@ -309,6 +933,8 @@ impl InspectorPaneView {
         bridge: Entity<RuntimeBridge>,
         git_pane: Entity<GitPaneView>,
         terminal_pane: Entity<TerminalPaneView>,
+        decisions_pane: Entity<DecisionsPaneView>,
+        workflows_pane: Entity<WorkflowsPaneView>,
         cx: &mut Context<Self>,
     ) -> Self {
         let explorer_pane = cx.new(|cx| ExplorerPaneView::new_inline_preview(bridge.clone(), cx));
@@ -330,22 +956,18 @@ impl InspectorPaneView {
             explorer_pane,
             file_preview_pane,
             terminal_pane,
+            decisions_pane,
+            workflows_pane,
             last_observer_key: initial_observer_key,
             width_spring: SpringValue::new(initial_width, SpringConfig::PANEL),
             width_spring_initialized: false,
             animated_clip_px: None,
-            tab_indicator_x: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
-            tab_indicator_w: SpringValue::new(0.0, SpringConfig::SNAPPY.with_eps(0.25, 10.0)),
-            tab_indicator_initialized: false,
-            last_effective_tab: None,
-            tab_strip_left: Rc::new(Cell::new(0.0)),
-            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             motion_clock: FrameTickClock::new(),
         }
     }
 
     /// Override outer clip width and pinned inner content width during `AgentsWindow`'s
-    /// `PANEL` spring open/close transition (zero reflow on tabs, diffs, previews, or terminal).
+    /// `PANEL` spring open/close transition (zero reflow on diffs, previews, or terminal).
     pub fn set_animated_clip(&mut self, clip: Option<(f32, f32)>) {
         self.animated_clip_px =
             clip.map(|(outer_w, inner_w)| (outer_w.max(0.0), inner_w.max(INSPECTOR_MIN_WIDTH_PX)));
@@ -359,17 +981,6 @@ impl InspectorPaneView {
     #[cfg(test)]
     pub(crate) fn active_animation_count(&self) -> usize {
         usize::from(!self.width_spring.is_settled())
-            + usize::from(!self.tab_indicator_x.is_settled() || !self.tab_indicator_w.is_settled())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tab_indicator_snapshot(&self) -> (f32, f32, f32, f32) {
-        (
-            self.tab_indicator_x.value,
-            self.tab_indicator_x.target,
-            self.tab_indicator_w.value,
-            self.tab_indicator_w.target,
-        )
     }
 
     #[cfg(test)]
@@ -378,121 +989,195 @@ impl InspectorPaneView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_tab_bar(
+    fn render_header(
         &self,
+        overview_mode: bool,
         active_tab: InspectorTab,
         is_expanded: bool,
-        has_subagents: bool,
         running_subagents: usize,
         changed_count: usize,
         todos_open_count: usize,
+        running_terminals: usize,
+        pending_decisions: usize,
+        running_workflows: usize,
         t: StudioTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let make_tab =
-            |tab: InspectorTab, label: String, badge_active: bool, cx: &mut Context<Self>| {
-                let active = active_tab == tab;
-                let sel_name = format!("inspector-tab-{}", tab.label().to_ascii_lowercase());
-                let strip_left = self.tab_strip_left.clone();
-                let tab_bounds_map = self.tab_bounds.clone();
-                div()
-                    .id(SharedString::from(sel_name.clone()))
-                    .debug_selector(move || sel_name.clone())
-                    .relative()
-                    .h(px(26.0))
-                    .px(px(SPACE_2))
-                    .rounded(px(RADIUS_SM))
-                    .hover(|s| s.bg(t.surface_hover))
-                    .active(|s| s.bg(t.surface_active))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_1))
-                    .flex_shrink_0()
-                    .font_features(tabular_nums())
-                    .text_size(px(TYPE_META))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        t.ink_bright
-                    } else if badge_active {
-                        t.ink_primary
-                    } else {
-                        t.ink_muted
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.bridge.update(cx, |b, cx| b.set_inspector_tab(tab, cx));
-                        if tab == InspectorTab::Terminal {
+        let right_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_HALF))
+            .flex_shrink_0()
+            .when(
+                !overview_mode && active_tab == InspectorTab::Terminal,
+                |acts| {
+                    acts.child(
+                        StudioButton::new(
+                            "inspector-terminal-new-btn",
+                            "New",
+                            t,
+                            ButtonVariant::Ghost,
+                            Some(StudioIcon::Plus),
+                            false,
+                        )
+                        .debug_selector(|| "inspector-terminal-new-btn".to_string())
+                        .h(px(CONTROL_H_XS))
+                        .px(px(SPACE_2))
+                        .text_size(px(TYPE_META))
+                        .tooltip(studio_tooltip(t, "New terminal"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let (cols, rows) = this
+                                .bridge
+                                .read_with(cx, |b, _| (b.last_terminal_cols, b.last_terminal_rows));
+                            this.bridge
+                                .update(cx, |b, cx| b.create_terminal(cols, rows, cx));
                             this.terminal_pane.update(cx, |term, cx| {
-                                term.ensure_initial_terminal(cx);
                                 term.focus(window, cx);
                             });
-                        }
-                    }))
-                    .when(badge_active && tab == InspectorTab::Agents, |el| {
-                        el.child(spinner_icon(
-                            "inspector-agents-tab-spinner",
-                            ICON_XS,
-                            t.pyrite,
-                            true,
-                            cx.reduce_motion(),
-                        ))
-                    })
-                    .child(label)
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                let rel_x =
-                                    (f32::from(bounds.origin.x) - strip_left.get()).max(0.0);
-                                let w = f32::from(bounds.size.width).max(0.0);
-                                tab_bounds_map.borrow_mut().insert(tab, (rel_x, w));
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
+                        })),
                     )
+                },
+            )
+            .child({
+                let expand_tooltip = if is_expanded {
+                    "Restore pane"
+                } else {
+                    "Expand pane"
+                };
+                let expand_icon = if is_expanded {
+                    StudioIcon::Minimize2
+                } else {
+                    StudioIcon::Maximize2
+                };
+                StudioButton::icon_only(
+                    "inspector-expand-btn",
+                    t,
+                    expand_icon,
+                    CONTROL_H_XS,
+                    if is_expanded {
+                        t.ink_bright
+                    } else {
+                        t.ink_muted
+                    },
+                    t.surface_hover,
+                )
+                .debug_selector(|| "inspector-expand-btn".to_string())
+                .when(is_expanded, |b| b.bg(t.surface_hover))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| PaneTooltip {
+                        text: expand_tooltip,
+                        t,
+                    })
+                    .into()
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    this.bridge.update(cx, |b, cx| {
+                        b.toggle_inspector_expanded_for_viewport(vp_w, cx);
+                    });
+                }))
+            })
+            .child(
+                StudioButton::icon_only(
+                    "inspector-close-btn",
+                    t,
+                    StudioIcon::Close,
+                    CONTROL_H_XS,
+                    t.ink_muted,
+                    t.surface_hover,
+                )
+                .tooltip(studio_tooltip(t, "Close sidebar (Ctrl+Shift+I)"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bridge.update(cx, |b, cx| b.close_inspector(cx));
+                })),
+            );
+
+        let left_controls = if overview_mode {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(icon(StudioIcon::PanelRight, ICON_SM, t.ink_secondary))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TYPE_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_bright)
+                        .child("Overview"),
+                )
+                .into_any_element()
+        } else {
+            let (badge_count, accent_badge, err_badge) = match active_tab {
+                InspectorTab::Agents => (running_subagents, running_subagents > 0, false),
+                InspectorTab::Tasks => (todos_open_count, false, false),
+                InspectorTab::Changes => (changed_count, changed_count > 0, false),
+                InspectorTab::Files => (0, false, false),
+                InspectorTab::Terminal => (running_terminals, running_terminals > 0, false),
+                InspectorTab::Decisions => (pending_decisions, false, pending_decisions > 0),
+                InspectorTab::Workflows => (running_workflows, running_workflows > 0, false),
             };
-
-        let agents_label = if running_subagents > 0 {
-            format!("Agents ({running_subagents})")
-        } else {
-            "Agents".to_string()
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .id("inspector-back-overview-btn")
+                        .debug_selector(|| "inspector-back-overview-btn".to_string())
+                        .h(px(CONTROL_H_XS))
+                        .px(px(SPACE_1))
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.bg(t.surface_hover))
+                        .active(|s| s.bg(t.surface_active))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .text_size(px(TYPE_META))
+                        .text_color(t.ink_secondary)
+                        .tooltip(studio_tooltip(t, "Back to Overview"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .update(cx, |b, cx| b.open_inspector_overview_mode(cx));
+                        }))
+                        .child(icon(StudioIcon::ArrowLeft, ICON_SM, t.ink_muted))
+                        .child("Overview"),
+                )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .bg(t.grid_minor),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .pl(px(SPACE_1))
+                        .text_size(px(TYPE_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_bright)
+                        .child(active_tab.label()),
+                )
+                .when(badge_count > 0, |row| {
+                    row.child(overview_count_pill(t, badge_count, accent_badge, err_badge))
+                })
+                .into_any_element()
         };
-        let tasks_label = if todos_open_count > 0 {
-            format!("Tasks ({todos_open_count})")
-        } else {
-            "Tasks".to_string()
-        };
-        let changes_label = if changed_count > 0 {
-            format!("Changes ({changed_count})")
-        } else {
-            "Changes".to_string()
-        };
-
-        let agents_btn = make_tab(
-            InspectorTab::Agents,
-            agents_label,
-            running_subagents > 0,
-            cx,
-        );
-        let tasks_btn = make_tab(InspectorTab::Tasks, tasks_label, false, cx);
-        let changes_btn = make_tab(InspectorTab::Changes, changes_label, false, cx);
-        let files_btn = make_tab(InspectorTab::Files, "Files".to_string(), false, cx);
-        let terminal_btn = make_tab(InspectorTab::Terminal, "Terminal".to_string(), false, cx);
-
-        let strip_left_probe = self.tab_strip_left.clone();
-        let show_indicator = self.tab_indicator_w.value > 1.0;
-        let ind_x = self.tab_indicator_x.value;
-        let ind_w = self.tab_indicator_w.value;
 
         div()
             .id("inspector-tab-bar")
             .h(px(PANE_HEADER_H))
+            .w_full()
+            .min_w_0()
             .px(px(SPACE_2))
             .flex_shrink_0()
             .border_b_1()
@@ -501,110 +1186,35 @@ impl InspectorPaneView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(SPACE_1))
-            .child(
-                div()
-                    .id("inspector-tab-strip-scroll")
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_HALF))
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                strip_left_probe.set(f32::from(bounds.origin.x));
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                    )
-                    .when(has_subagents, |el| el.child(agents_btn))
-                    .child(tasks_btn)
-                    .child(changes_btn)
-                    .child(files_btn)
-                    .child(terminal_btn)
-                    .when(show_indicator, |el| {
-                        el.child(
-                            div()
-                                .id("inspector-tab-indicator")
-                                .debug_selector(|| "inspector-tab-indicator".to_string())
-                                .absolute()
-                                .bottom_0()
-                                .left(px(ind_x))
-                                .w(px(ind_w))
-                                .h(px(1.5))
-                                .bg(t.pyrite),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_HALF))
-                    .flex_shrink_0()
-                    .child({
-                        let expand_tooltip = if is_expanded {
-                            "Restore pane"
-                        } else {
-                            "Expand pane"
-                        };
-                        let expand_icon = if is_expanded {
-                            StudioIcon::Minimize2
-                        } else {
-                            StudioIcon::Maximize2
-                        };
-                        StudioButton::icon_only(
-                            "inspector-expand-btn",
-                            t,
-                            expand_icon,
-                            22.0,
-                            if is_expanded {
-                                t.ink_bright
-                            } else {
-                                t.ink_muted
-                            },
-                            t.surface_hover,
-                        )
-                        .debug_selector(|| "inspector-expand-btn".to_string())
-                        .when(is_expanded, |b| b.bg(t.surface_hover))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| PaneTooltip {
-                                text: expand_tooltip,
-                                t,
-                            })
-                            .into()
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let vp_w = f32::from(window.viewport_size().width);
-                            this.bridge.update(cx, |b, cx| {
-                                b.toggle_inspector_expanded_for_viewport(vp_w, cx);
-                            });
-                        }))
-                    })
-                    .child(
-                        StudioButton::icon_only(
-                            "inspector-close-btn",
-                            t,
-                            StudioIcon::Close,
-                            22.0,
-                            t.ink_muted,
-                            t.surface_hover,
-                        )
-                        .tooltip(studio_tooltip(t, "Close inspector (Ctrl+Shift+I)"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| b.close_inspector(cx));
-                        })),
-                    ),
-            )
+            .gap(px(SPACE_2))
+            .child(left_controls)
+            .child(right_controls)
+            .into_any_element()
+    }
+
+    fn render_overview_hub(&self, t: StudioTheme, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self
+            .bridge
+            .read_with(cx, |b, _| OverviewSnapshot::capture(b));
+        let body = render_overview_hub_body(
+            "inspector-overview",
+            &snap,
+            12,
+            t,
+            cx.reduce_motion(),
+            self.bridge.clone(),
+            None,
+        );
+        div()
+            .id("inspector-overview-scroll")
+            .debug_selector(|| "inspector-overview-scroll".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .p(px(SPACE_2))
+            .child(body)
             .into_any_element()
     }
 
@@ -1254,13 +1864,40 @@ impl InspectorPaneView {
             .child(self.terminal_pane.clone())
             .into_any_element()
     }
+    fn render_decisions_tab(&self) -> AnyElement {
+        div()
+            .id("inspector-decisions-pane-host")
+            .debug_selector(|| "inspector-decisions-pane-host".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(self.decisions_pane.clone())
+            .into_any_element()
+    }
+
+    fn render_workflows_tab(&self) -> AnyElement {
+        div()
+            .id("inspector-workflows-pane-host")
+            .debug_selector(|| "inspector-workflows-pane-host".to_string())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(self.workflows_pane.clone())
+            .into_any_element()
+    }
 }
 
 impl Render for InspectorPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::render_scope(crate::perf::PerfView::InspectorPane);
         let viewport_w = f32::from(window.viewport_size().width);
         let (
             t,
+            overview_mode,
             active_tab,
             target_width_px,
             is_expanded,
@@ -1268,6 +1905,9 @@ impl Render for InspectorPaneView {
             running_subagents,
             changed_count,
             todos_open_count,
+            running_terminals,
+            pending_decisions,
+            running_workflows,
             subagents,
             focused_id,
             live_sidebar_w,
@@ -1286,6 +1926,7 @@ impl Render for InspectorPaneView {
                 .unwrap_or(0);
             (
                 b.theme(),
+                b.inspector_overview_mode,
                 b.inspector_tab,
                 b.effective_inspector_width(viewport_w),
                 b.inspector_expanded,
@@ -1293,6 +1934,9 @@ impl Render for InspectorPaneView {
                 running,
                 b.git_entries.len(),
                 todos_open,
+                b.running_terminals_count(),
+                b.pending_decisions_count(),
+                b.running_workflows_count(),
                 list,
                 b.focused_subagent_id.clone(),
                 b.live_sidebar_width_px(),
@@ -1316,31 +1960,16 @@ impl Render for InspectorPaneView {
         }
 
         let has_subagents = !subagents.is_empty();
-        let effective_tab = if active_tab == InspectorTab::Agents && !has_subagents {
-            if todos_open_count > 0 {
-                InspectorTab::Tasks
+        let effective_tab =
+            if !overview_mode && active_tab == InspectorTab::Agents && !has_subagents {
+                if todos_open_count > 0 {
+                    InspectorTab::Tasks
+                } else {
+                    InspectorTab::Changes
+                }
             } else {
-                InspectorTab::Changes
-            }
-        } else {
-            active_tab
-        };
-
-        let tab_changed = self.last_effective_tab != Some(effective_tab);
-        self.last_effective_tab = Some(effective_tab);
-        if let Some(&(tx, tw)) = self.tab_bounds.borrow().get(&effective_tab) {
-            if !self.tab_indicator_initialized || reduce_motion {
-                self.tab_indicator_x.snap_to(tx);
-                self.tab_indicator_w.snap_to(tw);
-                self.tab_indicator_initialized = true;
-            } else if tab_changed
-                || (self.tab_indicator_x.target - tx).abs() > 0.25
-                || (self.tab_indicator_w.target - tw).abs() > 0.25
-            {
-                self.tab_indicator_x.set_target(tx, false);
-                self.tab_indicator_w.set_target(tw, false);
-            }
-        }
+                active_tab
+            };
 
         let width_active = if externally_driven {
             false
@@ -1349,41 +1978,28 @@ impl Render for InspectorPaneView {
         } else {
             !self.width_spring.is_settled()
         };
-        let ind_x_active = if dt_secs > 0.0 {
-            self.tab_indicator_x.step_dt(dt_secs)
-        } else {
-            !self.tab_indicator_x.is_settled()
-        };
-        let ind_w_active = if dt_secs > 0.0 {
-            self.tab_indicator_w.step_dt(dt_secs)
-        } else {
-            !self.tab_indicator_w.is_settled()
-        };
-        // If we haven't measured the initial active tab yet, schedule one frame to snap indicator.
-        let needs_initial_tab_measure =
-            !self.tab_indicator_initialized && self.tab_bounds.borrow().is_empty();
-        let active_todo_pulses = if effective_tab == InspectorTab::Tasks && !reduce_motion {
-            self.bridge.read_with(cx, |b, _| {
-                if !b.is_active_turn_running() {
-                    return 0;
-                }
-                b.active_session()
-                    .map(|s| {
-                        s.todos
-                            .iter()
-                            .filter(|td| todo_row_is_animating(td.status, true, reduce_motion))
-                            .count()
-                    })
-                    .unwrap_or(0)
-            })
-        } else {
-            0
-        };
+        let active_todo_pulses =
+            if !overview_mode && effective_tab == InspectorTab::Tasks && !reduce_motion {
+                self.bridge.read_with(cx, |b, _| {
+                    if !b.is_active_turn_running() {
+                        return 0;
+                    }
+                    b.active_session()
+                        .map(|s| {
+                            s.todos
+                                .iter()
+                                .filter(|td| todo_row_is_animating(td.status, true, reduce_motion))
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+            } else {
+                0
+            };
         telemetry.set_todo_pulse_active(active_todo_pulses);
-        let active_anim_count =
-            usize::from(width_active) + usize::from(ind_x_active || ind_w_active);
+        let active_anim_count = usize::from(width_active);
         telemetry.set_inspector_active(active_anim_count);
-        if active_anim_count > 0 || needs_initial_tab_measure {
+        if active_anim_count > 0 {
             window.request_animation_frame();
         } else {
             self.motion_clock.reset();
@@ -1408,12 +2024,18 @@ impl Render for InspectorPaneView {
             };
         let drag_width_px = inner_width_px;
 
-        let body = match effective_tab {
-            InspectorTab::Agents => self.render_agents_tab(subagents, focused_id, t, cx),
-            InspectorTab::Tasks => self.render_tasks_tab(t, cx),
-            InspectorTab::Changes => self.render_changes_tab(t, cx),
-            InspectorTab::Files => self.render_files_tab(t, cx),
-            InspectorTab::Terminal => self.render_terminal_tab(),
+        let body = if overview_mode {
+            self.render_overview_hub(t, cx)
+        } else {
+            match effective_tab {
+                InspectorTab::Agents => self.render_agents_tab(subagents, focused_id, t, cx),
+                InspectorTab::Tasks => self.render_tasks_tab(t, cx),
+                InspectorTab::Changes => self.render_changes_tab(t, cx),
+                InspectorTab::Files => self.render_files_tab(t, cx),
+                InspectorTab::Terminal => self.render_terminal_tab(),
+                InspectorTab::Decisions => self.render_decisions_tab(),
+                InspectorTab::Workflows => self.render_workflows_tab(),
+            }
         };
 
         let resize_group = SharedString::from("inspector-resize-rail-group");
@@ -1464,7 +2086,7 @@ impl Render for InspectorPaneView {
                             .group_hover(resize_group, move |s| s.bg(rail_hover_color)),
                     ),
             )
-            // Inspector content column
+            // Sidebar content column
             .child(
                 div()
                     .flex_1()
@@ -1473,13 +2095,16 @@ impl Render for InspectorPaneView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_tab_bar(
+                    .child(self.render_header(
+                        overview_mode,
                         effective_tab,
                         is_expanded,
-                        has_subagents,
                         running_subagents,
                         changed_count,
                         todos_open_count,
+                        running_terminals,
+                        pending_decisions,
+                        running_workflows,
                         t,
                         cx,
                     ))
@@ -1735,8 +2360,25 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                        let terminal_pane = cx.new(|cx| {
+                            TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true)
+                        });
+                        let decisions_pane = cx.new(|cx| {
+                            DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true)
+                        });
+                        let workflows_pane = cx.new(|cx| {
+                            WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true)
+                        });
+                        cx.new(|cx| {
+                            InspectorPaneView::new(
+                                bridge,
+                                git_pane,
+                                terminal_pane,
+                                decisions_pane,
+                                workflows_pane,
+                                cx,
+                            )
+                        })
                     },
                 )
             })
@@ -1834,8 +2476,25 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                        let terminal_pane = cx.new(|cx| {
+                            TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true)
+                        });
+                        let decisions_pane = cx.new(|cx| {
+                            DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true)
+                        });
+                        let workflows_pane = cx.new(|cx| {
+                            WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true)
+                        });
+                        cx.new(|cx| {
+                            InspectorPaneView::new(
+                                bridge,
+                                git_pane,
+                                terminal_pane,
+                                decisions_pane,
+                                workflows_pane,
+                                cx,
+                            )
+                        })
                     },
                 )
             })
@@ -1980,8 +2639,25 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                        let terminal_pane = cx.new(|cx| {
+                            TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true)
+                        });
+                        let decisions_pane = cx.new(|cx| {
+                            DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true)
+                        });
+                        let workflows_pane = cx.new(|cx| {
+                            WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true)
+                        });
+                        cx.new(|cx| {
+                            InspectorPaneView::new(
+                                bridge,
+                                git_pane,
+                                terminal_pane,
+                                decisions_pane,
+                                workflows_pane,
+                                cx,
+                            )
+                        })
                     },
                 )
             })
@@ -2107,8 +2783,25 @@ mod tests {
                         });
                         *bridge_cell_clone.borrow_mut() = Some(bridge.clone());
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                        let terminal_pane = cx.new(|cx| {
+                            TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true)
+                        });
+                        let decisions_pane = cx.new(|cx| {
+                            DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true)
+                        });
+                        let workflows_pane = cx.new(|cx| {
+                            WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true)
+                        });
+                        cx.new(|cx| {
+                            InspectorPaneView::new(
+                                bridge,
+                                git_pane,
+                                terminal_pane,
+                                decisions_pane,
+                                workflows_pane,
+                                cx,
+                            )
+                        })
                     },
                 )
             })
@@ -2152,11 +2845,23 @@ mod tests {
             });
         });
 
-        // Terminal tab button renders in Right Inspector tab bar (`inspector-tab-terminal`).
-        let term_tab = vcx
-            .debug_bounds("inspector-tab-terminal")
-            .expect("Terminal tab must render in Right Inspector");
-        vcx.simulate_click(term_tab.center(), gpui::Modifiers::none());
+        // Click `← Overview` to reach Overview Hub, then launch `Terminal` from quick launcher.
+        let back_btn = vcx
+            .debug_bounds("inspector-back-overview-btn")
+            .expect("← Overview button must render in focused tool header");
+        vcx.simulate_click(back_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            bridge.read_with(&vcx, |b, _| b.inspector_overview_mode),
+            "← Overview must switch right sidebar into Overview Hub mode"
+        );
+        let term_launch = vcx
+            .debug_bounds("inspector-overview-launch-terminal")
+            .expect("Terminal launcher row must render in Overview Hub");
+        vcx.simulate_click(term_launch.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.refresh();
@@ -2167,8 +2872,16 @@ mod tests {
             InspectorTab::Terminal
         );
         assert!(
+            !bridge.read_with(&vcx, |b, _| b.inspector_overview_mode),
+            "clicking tool row must exit Overview Hub into focused tool view"
+        );
+        assert!(
             vcx.debug_bounds("inspector-terminal-pane-host").is_some(),
             "Terminal pane host must mount inside Right Inspector"
+        );
+        assert!(
+            vcx.debug_bounds("inspector-terminal-new-btn").is_some(),
+            "+ New button must appear in focused Terminal header"
         );
 
         // Toggle via `toggle_inspector_terminal` (backing `Ctrl+` shortcut).
@@ -2251,8 +2964,25 @@ mod tests {
                             b.inspector_tab = InspectorTab::Tasks;
                         });
                         let git_pane = cx.new(|cx| GitPaneView::new(bridge.clone(), true, cx));
-                        let terminal_pane = cx.new(|cx| TerminalPaneView::new(bridge.clone(), cx));
-                        cx.new(|cx| InspectorPaneView::new(bridge, git_pane, terminal_pane, cx))
+                        let terminal_pane = cx.new(|cx| {
+                            TerminalPaneView::new(bridge.clone(), cx).with_hide_new_button(true)
+                        });
+                        let decisions_pane = cx.new(|cx| {
+                            DecisionsPaneView::new(bridge.clone(), cx).with_embedded(true)
+                        });
+                        let workflows_pane = cx.new(|cx| {
+                            WorkflowsPaneView::new(bridge.clone(), false, cx).with_embedded(true)
+                        });
+                        cx.new(|cx| {
+                            InspectorPaneView::new(
+                                bridge,
+                                git_pane,
+                                terminal_pane,
+                                decisions_pane,
+                                workflows_pane,
+                                cx,
+                            )
+                        })
                     },
                 )
             })
@@ -2263,52 +2993,46 @@ mod tests {
         let root = window.root(&mut vcx).expect("inspector root");
         let bridge = root.read_with(&vcx, |v, _| v.bridge.clone());
 
-        // Initial frame measures tabs and snaps indicator without animating from x=0.
+        // Initial render settles cleanly with 0 idle animations.
         vcx.update(|window, cx| {
             window.refresh();
             let _ = window.draw(cx);
         });
-        vcx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
-        });
-        let (ind_x0, _, ind_w0, _) = root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
-        assert!(
-            ind_w0 > 10.0,
-            "expected measured Tasks tab width, got {ind_w0}"
-        );
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
 
-        // Switch tab Tasks -> Files -> slides indicator smoothly to target.
+        // Switch Overview Hub -> Focused Tool (Files) -> Decisions -> Workflows with zero idle animations.
         vcx.update(|_, cx| {
-            bridge.update(cx, |b, cx| b.set_inspector_tab(InspectorTab::Files, cx));
+            bridge.update(cx, |b, cx| b.open_inspector_overview_mode(cx));
         });
         vcx.update(|window, cx| {
             window.refresh();
             let _ = window.draw(cx);
         });
-        let (ind_x_mid, ind_x_target, _, _) =
-            root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
-        assert!(
-            ind_x_target > ind_x0 + 10.0,
-            "expected Files tab target {ind_x_target} > Tasks {ind_x0}"
-        );
-        assert!(
-            ind_x_mid < ind_x_target,
-            "expected indicator to animate mid-flight"
-        );
+        assert!(vcx.debug_bounds("inspector-overview-scroll").is_some());
+        assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
 
-        // Advance past SNAPPY settle (~180ms) -> settles cleanly to exact target & 0 idle animations.
-        for _ in 0..25 {
-            vcx.background_executor
-                .advance_clock(Duration::from_millis(10));
-            vcx.update(|window, cx| {
-                window.refresh();
-                let _ = window.draw(cx);
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_inspector_tool(InspectorTab::Decisions, cx)
             });
-        }
-        let (ind_x_end, ind_x_tgt2, _, _) = root.read_with(&vcx, |v, _| v.tab_indicator_snapshot());
-        assert!((ind_x_end - ind_x_tgt2).abs() < 0.25);
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("inspector-decisions-pane-host").is_some());
+        assert!(vcx.debug_bounds("inspector-back-overview-btn").is_some());
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.open_inspector_tool(InspectorTab::Workflows, cx)
+            });
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("inspector-workflows-pane-host").is_some());
         assert_eq!(root.read_with(&vcx, |v, _| v.active_animation_count()), 0);
 
         // Expand inspector at 1280px while sidebar auto-collapses -> 480px transcript floor holds every frame.

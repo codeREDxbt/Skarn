@@ -194,6 +194,22 @@ pub struct StudioTheme {
     pub ink_muted: Rgba,     // --fg-faint
     pub ink_disabled: Rgba,  // --fg-disabled
 
+    // Semantic prose & inline code readability tokens (WCAG 2.1 AA verified)
+    pub prose_ink: Rgba,
+    pub prose_strong: Rgba,
+    pub prose_muted: Rgba,
+    pub code_inline_ink: Rgba,
+    pub code_inline_bg: Rgba,
+    pub code_inline_border: Rgba,
+    pub code_block_bg: Rgba,
+    pub syntax_keyword: Rgba,
+    pub syntax_string: Rgba,
+    pub syntax_type: Rgba,
+    pub syntax_fn: Rgba,
+    pub syntax_number: Rgba,
+    pub syntax_comment: Rgba,
+    pub syntax_punctuation: Rgba,
+
     // Brand accent & semantic truth
     pub pyrite: Rgba,             // --accent
     pub pyrite_ink: Rgba,         // --accent-ink
@@ -268,6 +284,21 @@ impl StudioTheme {
             ink_muted: rgb(0xa09a90),
             ink_disabled: rgb(0x666057),
 
+            prose_ink: rgb(0xd8d3c9),
+            prose_strong: rgb(0xf2efe9),
+            prose_muted: rgb(0xa49e93),
+            code_inline_ink: rgb(0x9cc2e8),
+            code_inline_bg: rgb(0x1e242b),
+            code_inline_border: rgb(0x2e3a47),
+            code_block_bg: rgb(0x11100e),
+            syntax_keyword: rgb(0xe5a95c),
+            syntax_string: rgb(0x88cca5),
+            syntax_type: rgb(0x9cc2e8),
+            syntax_fn: rgb(0xf0ede6),
+            syntax_number: rgb(0xe3b46f),
+            syntax_comment: rgb(0x9a9489),
+            syntax_punctuation: rgb(0xaba497),
+
             pyrite: rgb(0xd99b52),
             pyrite_ink: rgb(0x0d0c0b),
             ok: rgb(0x4ebf8b),
@@ -338,6 +369,21 @@ impl StudioTheme {
             ink_muted: rgb(0x655e54),
             ink_disabled: rgb(0x8e877b),
 
+            prose_ink: rgb(0x2b2722),
+            prose_strong: rgb(0x12100e),
+            prose_muted: rgb(0x5f594f),
+            code_inline_ink: rgb(0x1e4d7b),
+            code_inline_bg: rgb(0xe9eff5),
+            code_inline_border: rgb(0xcbd7e3),
+            code_block_bg: rgb(0xf2efe8),
+            syntax_keyword: rgb(0x874f0b),
+            syntax_string: rgb(0x196943),
+            syntax_type: rgb(0x1e4d7b),
+            syntax_fn: rgb(0x1b1815),
+            syntax_number: rgb(0x8a4e00),
+            syntax_comment: rgb(0x625b51),
+            syntax_punctuation: rgb(0x544e45),
+
             pyrite: rgb(0x855512),
             pyrite_ink: rgb(0xfdfcf9),
             ok: rgb(0x1b6c46),
@@ -407,6 +453,21 @@ impl StudioTheme {
             ink_secondary: rgb(0x9694b2),
             ink_muted: rgb(0x9391af),
             ink_disabled: rgb(0x5d5b78),
+
+            prose_ink: rgb(0xcac7de),
+            prose_strong: rgb(0xebe9f7),
+            prose_muted: rgb(0x9896b5),
+            code_inline_ink: rgb(0xa6c8f0),
+            code_inline_bg: rgb(0x181c2e),
+            code_inline_border: rgb(0x2a3250),
+            code_block_bg: rgb(0x0a0a12),
+            syntax_keyword: rgb(0xe0ae62),
+            syntax_string: rgb(0x7cd6ab),
+            syntax_type: rgb(0xa6c8f0),
+            syntax_fn: rgb(0xe8e6f5),
+            syntax_number: rgb(0xe3b66a),
+            syntax_comment: rgb(0x8e8cad),
+            syntax_punctuation: rgb(0x9a98b8),
 
             pyrite: rgb(0xd4a359),
             pyrite_ink: rgb(0x08080e),
@@ -900,5 +961,84 @@ mod tests {
         // Floors safely at RADIUS_1 when padding meets or exceeds outer radius.
         assert_eq!(concentric_radius(RADIUS_2, SPACE_1), RADIUS_1);
         assert_eq!(concentric_radius(RADIUS_1, SPACE_2), RADIUS_1);
+    }
+
+    #[test]
+    fn markdown_readability_and_syntax_tokens_meet_wcag_aa_across_all_themes() {
+        for variant in ThemeVariant::ALL {
+            let t = variant.palette();
+            for (name, fg, bg, floor) in [
+                ("prose_ink on ground", t.prose_ink, t.ground, 4.5),
+                ("prose_strong on ground", t.prose_strong, t.ground, 7.0),
+                ("prose_muted on ground", t.prose_muted, t.ground, 4.5),
+                ("prose_ink on surface", t.prose_ink, t.surface, 4.5),
+                ("prose_strong on surface", t.prose_strong, t.surface, 7.0),
+                (
+                    "code_inline_ink on code_inline_bg",
+                    t.code_inline_ink,
+                    t.code_inline_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_keyword on code_block_bg",
+                    t.syntax_keyword,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_string on code_block_bg",
+                    t.syntax_string,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_type on code_block_bg",
+                    t.syntax_type,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_fn on code_block_bg",
+                    t.syntax_fn,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_number on code_block_bg",
+                    t.syntax_number,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_comment on code_block_bg",
+                    t.syntax_comment,
+                    t.code_block_bg,
+                    4.5,
+                ),
+                (
+                    "syntax_punctuation on code_block_bg",
+                    t.syntax_punctuation,
+                    t.code_block_bg,
+                    4.5,
+                ),
+            ] {
+                let ratio = StudioTheme::contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= floor,
+                    "{variant:?}: {name} contrast {ratio:.2} < {floor}"
+                );
+            }
+            // Visual separation: prose_strong must exceed prose_ink contrast,
+            // and inline code ink must differ from flat prose_ink.
+            assert_ne!(t.code_inline_ink, t.prose_ink);
+            assert_ne!(t.code_inline_bg, t.ground);
+            assert!(
+                StudioTheme::contrast_ratio(t.prose_strong, t.ground)
+                    > StudioTheme::contrast_ratio(t.prose_ink, t.ground),
+                "{variant:?}: prose_strong must step up contrast above prose_ink"
+            );
+        }
+        let galaxy = StudioTheme::cordierite_galaxy();
+        assert!(StudioTheme::relative_luminance(galaxy.prose_strong) < 0.95);
     }
 }

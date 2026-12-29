@@ -107,14 +107,25 @@ fn phase_label(phase: DecisionPhaseDto) -> &'static str {
 pub struct DecisionsPaneView {
     bridge: Entity<RuntimeBridge>,
     embedded: bool,
+    last_observer_key: u64,
 }
 
 impl DecisionsPaneView {
     pub fn new(bridge: Entity<RuntimeBridge>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&bridge, |_, _, cx| cx.notify()).detach();
+        let initial_key = bridge.read(cx).decisions_observer_key();
+        cx.observe(&bridge, |this, b, cx| {
+            let key = b.read(cx).decisions_observer_key();
+            if key == this.last_observer_key {
+                return;
+            }
+            this.last_observer_key = key;
+            cx.notify();
+        })
+        .detach();
         Self {
             bridge,
             embedded: false,
+            last_observer_key: initial_key,
         }
     }
 

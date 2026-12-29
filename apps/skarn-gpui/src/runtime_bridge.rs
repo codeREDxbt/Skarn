@@ -321,7 +321,7 @@ pub enum AgentsSidebarTab {
     Automations,
 }
 
-/// Active tab inside the `AgentsWindow` right-side Inspector (`Agents` | `Tasks` | `Changes` | `Files` | `Terminal`).
+/// Active tool inside the `AgentsWindow` right-side Unified Sidebar.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum InspectorTab {
     #[default]
@@ -330,16 +330,20 @@ pub enum InspectorTab {
     Changes,
     Files,
     Terminal,
+    Decisions,
+    Workflows,
 }
 
 impl InspectorTab {
     #[allow(dead_code)]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Agents,
         Self::Tasks,
         Self::Changes,
         Self::Files,
         Self::Terminal,
+        Self::Decisions,
+        Self::Workflows,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -349,6 +353,8 @@ impl InspectorTab {
             Self::Changes => "Changes",
             Self::Files => "Files",
             Self::Terminal => "Terminal",
+            Self::Decisions => "Decisions",
+            Self::Workflows => "Workflows",
         }
     }
 }
@@ -1045,8 +1051,8 @@ fn default_true() -> bool {
     true
 }
 
-/// Coalescing window for high-frequency token streaming deltas (20 Hz smooth bursts).
-pub const STREAM_COALESCE_MS: u64 = 50;
+/// Coalescing window for high-frequency token streaming deltas (~60 Hz pacing).
+pub const STREAM_COALESCE_MS: u64 = 16;
 
 fn default_inspector_width_px() -> f32 {
     INSPECTOR_DEFAULT_WIDTH_PX
@@ -3265,6 +3271,8 @@ pub struct RuntimeBridge {
     pub sidebar_search: String,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    /// Optional plane id to expand/focus when opening `SettingsTab::Providers`.
+    pub settings_focused_plane: Option<skarn_protocol::PlaneId>,
     pub is_provider_connecting: bool,
     pub provider_feedback: Option<Result<String, String>>,
     pub selected_model_id: Option<String>,
@@ -3285,6 +3293,8 @@ pub struct RuntimeBridge {
     pub plane_usage_refreshing: HashSet<skarn_protocol::PlaneId>,
     pub plane_updates: BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUpdateInfoDto>,
     pub plane_updates_checking: bool,
+    pub plane_redetecting: bool,
+    pub plane_auth_required: HashSet<skarn_protocol::PlaneId>,
     pub git_op_in_flight: bool,
     pub last_editor_handoff_path: Option<String>,
 
@@ -3307,6 +3317,8 @@ pub struct RuntimeBridge {
     pub quick_open_visible: bool,
     pub command_palette_open: bool,
     pub agents_changes_open: bool,
+    pub overview_popover_open: bool,
+    pub inspector_overview_mode: bool,
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
     pub inspector_width_px: f32,
@@ -3344,7 +3356,6 @@ pub struct RuntimeBridge {
     pub window_focused: bool,
     pub toasts: ToastQueue,
     pub agents_sidebar_tab: AgentsSidebarTab,
-    pub agents_bottom_drawer_open: bool,
     pub pending_terminal_focus: bool,
     pub bottom_dock_open: bool,
     pub bottom_dock_tab: BottomDockTab,
@@ -3372,6 +3383,12 @@ pub struct RuntimeBridge {
     active_turn_anchor: HashMap<SessionId, (String, u64)>,
     pending_turn_start_ms: HashMap<SessionId, u64>,
     pub lightbox_image: Option<crate::image_preview_window::PreviewImageData>,
+
+    // Cached runtime snapshots to keep render()/observer hot paths free of CredReadW,
+    // %PATH% scans, and Path::is_dir() syscalls.
+    cached_api_key_status: ApiKeyStatusDto,
+    cached_planes: Vec<skarn_protocol::PlaneDescriptor>,
+    cached_dir_exists: std::cell::RefCell<HashMap<String, bool>>,
 
     // Frame-paced coalesced streaming counters
     pub transcript_epoch: u64,
@@ -3521,6 +3538,9 @@ impl RuntimeBridge {
                             .update(cx, |bridge, cx| {
                                 let should_notify = bridge.apply_runtime_events(batch, cx);
                                 if should_notify {
+                                    crate::perf::record_bridge_notify(
+                                        crate::perf::NotifyTrigger::Events,
+                                    );
                                     cx.notify();
                                 }
                             })
@@ -3679,6 +3699,10 @@ impl RuntimeBridge {
                 last_auto_opened_task_turn_key.insert(sid, Self::session_task_turn_key(session));
             }
         }
+        let cached_api_key_status = runtime.api_key_status();
+        let cached_planes = runtime.available_planes();
+        let frame_telemetry = Arc::new(crate::ui::motion::FrameTelemetry::new());
+        crate::perf::register_telemetry(&frame_telemetry);
         Self {
             runtime,
             gpui_prefs_path,
@@ -3700,6 +3724,7 @@ impl RuntimeBridge {
             sidebar_search: String::new(),
             settings_open: false,
             settings_tab: SettingsTab::Providers,
+            settings_focused_plane: None,
             is_provider_connecting: false,
             provider_feedback: None,
             selected_model_id,
@@ -3718,6 +3743,8 @@ impl RuntimeBridge {
             plane_usage_refreshing: HashSet::new(),
             plane_updates: initial_plane_updates,
             plane_updates_checking: false,
+            plane_redetecting: false,
+            plane_auth_required: HashSet::new(),
             git_op_in_flight: false,
             last_editor_handoff_path: None,
             file_tree,
@@ -3738,6 +3765,8 @@ impl RuntimeBridge {
             quick_open_visible: false,
             command_palette_open: false,
             agents_changes_open: false,
+            overview_popover_open: false,
+            inspector_overview_mode: false,
             inspector_open: false,
             inspector_tab: InspectorTab::Agents,
             inspector_width_px: if loaded_prefs.inspector_width_px.is_finite()
@@ -3775,12 +3804,11 @@ impl RuntimeBridge {
             check_updates_on_startup,
             update_status: initial_update_status,
             frame_timing_hud_visible: false,
-            frame_telemetry: Arc::new(crate::ui::motion::FrameTelemetry::new()),
+            frame_telemetry,
             live_sidebar_width_bits: std::sync::atomic::AtomicU32::new(SIDEBAR_WIDTH_PX.to_bits()),
             window_focused: true,
             toasts: ToastQueue::new(),
             agents_sidebar_tab: AgentsSidebarTab::Sessions,
-            agents_bottom_drawer_open: false,
             pending_terminal_focus: false,
             bottom_dock_open: false,
             bottom_dock_tab: BottomDockTab::Terminal,
@@ -3808,6 +3836,9 @@ impl RuntimeBridge {
             active_turn_anchor: HashMap::new(),
             pending_turn_start_ms: HashMap::new(),
             lightbox_image: None,
+            cached_api_key_status,
+            cached_planes,
+            cached_dir_exists: std::cell::RefCell::new(HashMap::new()),
             transcript_epoch: 0,
             streaming_delta_seq: 0,
             last_delta_only_session_id: None,
@@ -3899,6 +3930,9 @@ impl RuntimeBridge {
                             let running = bridge.is_active_turn_running()
                                 || !bridge.pending_turn_start_ms.is_empty();
                             if running {
+                                crate::perf::record_bridge_notify(
+                                    crate::perf::NotifyTrigger::TurnTimer,
+                                );
                                 cx.notify();
                             } else {
                                 bridge.turn_timer_running = false;
@@ -3984,6 +4018,23 @@ impl RuntimeBridge {
                                 self.active_turn_anchor.remove(sid);
                                 self.pending_turn_start_ms.remove(sid);
                                 self.last_stream_message_id = None;
+                                if let Some(pid) = self
+                                    .snapshot
+                                    .sessions
+                                    .iter()
+                                    .find(|s| &s.session_id == sid)
+                                    .map(|s| s.plane_id.clone())
+                                {
+                                    if !pid.is_native_skarn() {
+                                        if done.error.as_ref().is_some_and(|e| {
+                                            e.is_auth_error || e.code == "cli_auth_required"
+                                        }) {
+                                            self.plane_auth_required.insert(pid);
+                                        } else if done.completed {
+                                            self.plane_auth_required.remove(&pid);
+                                        }
+                                    }
+                                }
                             }
                             FrontendEvent::ChatFailed(fail) => {
                                 self.record_turn_event_timing(sid, fail.turn_id.as_str(), true);
@@ -4131,11 +4182,21 @@ impl RuntimeBridge {
                                 .plane_updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
+                            self.refresh_runtime_caches();
                             self.sync_workspace_from_bootstrap();
                             needs_snapshot = true;
                         }
                         FrontendEvent::PlaneUsageUpdated { snapshot } => {
                             self.plane_usage_refreshing.remove(&snapshot.plane_id);
+                            match snapshot.status {
+                                skarn_protocol::PlaneUsageStatus::AuthRequired => {
+                                    self.plane_auth_required.insert(snapshot.plane_id.clone());
+                                }
+                                skarn_protocol::PlaneUsageStatus::Available => {
+                                    self.plane_auth_required.remove(&snapshot.plane_id);
+                                }
+                                _ => {}
+                            }
                             self.plane_usage
                                 .insert(snapshot.plane_id.clone(), snapshot.clone());
                         }
@@ -4144,10 +4205,13 @@ impl RuntimeBridge {
                             self.plane_updates_checking = updates
                                 .values()
                                 .any(|u| u.state == skarn_protocol::PlaneUpdateState::Checking);
+                            self.plane_redetecting = false;
+                            self.cached_planes = self.runtime.available_planes();
                         }
                         FrontendEvent::FileTreeChanged(tree) => {
                             self.file_tree = tree.clone();
                             self.file_tree_revision = self.file_tree_revision.wrapping_add(1);
+                            self.cached_dir_exists.borrow_mut().clear();
                         }
                         FrontendEvent::BufferSnapshot(buf) => {
                             self.upsert_buffer_snapshot(buf.clone());
@@ -4724,10 +4788,33 @@ impl RuntimeBridge {
         self.prune_resolved_approvals();
         self.streaming_delta_seq = self.streaming_delta_seq.wrapping_add(1);
         self.last_delta_only_session_id = self.pending_delta_session.take();
+        crate::perf::record_bridge_notify(crate::perf::NotifyTrigger::StreamFlush);
         cx.notify();
     }
 
+    /// Refresh cached OS-keyring, execution-plane, and directory-existence snapshots.
+    /// Never call from `render()` or `cx.observe()`.
+    pub fn refresh_runtime_caches(&mut self) {
+        self.cached_api_key_status = self.runtime.api_key_status();
+        self.cached_planes = self.runtime.available_planes();
+        self.cached_dir_exists.borrow_mut().clear();
+    }
+
+    fn dir_exists_cached(&self, path: &str) -> bool {
+        if let Some(&exists) = self.cached_dir_exists.borrow().get(path) {
+            return exists;
+        }
+        let exists = Path::new(path).is_dir();
+        let mut cache = self.cached_dir_exists.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), exists);
+        exists
+    }
+
     pub fn resync_from_runtime(&mut self) {
+        self.refresh_runtime_caches();
         self.bootstrap = self.runtime.bootstrap();
         self.turn_checkpoints = self.bootstrap.turn_checkpoints.clone();
         for (pid, snap) in &self.bootstrap.plane_usage {
@@ -4833,6 +4920,8 @@ impl RuntimeBridge {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.theme_variant.hash(&mut h);
         self.inspector_open.hash(&mut h);
+        self.inspector_overview_mode.hash(&mut h);
+        self.overview_popover_open.hash(&mut h);
         (self.inspector_tab as u8).hash(&mut h);
         self.inspector_width_px.to_bits().hash(&mut h);
         self.inspector_expanded.hash(&mut h);
@@ -4875,6 +4964,15 @@ impl RuntimeBridge {
         }
         self.git_branch.hash(&mut h);
         self.is_active_turn_running().hash(&mut h);
+        self.workflow_runs.len().hash(&mut h);
+        for run in &self.workflow_runs {
+            run.run_id.hash(&mut h);
+            std::mem::discriminant(&run.status).hash(&mut h);
+        }
+        self.workflow_approvals.len().hash(&mut h);
+        self.pending_decisions_count().hash(&mut h);
+        self.decision_traces.len().hash(&mut h);
+        self.scoped_grants.len().hash(&mut h);
         self.file_tree
             .root
             .as_ref()
@@ -4931,9 +5029,11 @@ impl RuntimeBridge {
         self.bootstrap.active_provider_id.hash(&mut h);
         self.bootstrap.models.len().hash(&mut h);
         self.bootstrap.discovered_models.len().hash(&mut h);
-        for p in self.available_planes() {
+        for p in &self.cached_planes {
             p.id.as_str().hash(&mut h);
             p.available.hash(&mut h);
+            p.resolved_path.hash(&mut h);
+            self.plane_auth_required.contains(&p.id).hash(&mut h);
         }
         self.bootstrap.available_skills.len().hash(&mut h);
         self.bootstrap.workspace.root.hash(&mut h);
@@ -5085,10 +5185,37 @@ impl RuntimeBridge {
         self.active_session_title().hash(&mut h);
         self.sidebar_open.hash(&mut h);
         self.inspector_open.hash(&mut h);
+        self.inspector_overview_mode.hash(&mut h);
+        self.overview_popover_open.hash(&mut h);
+        (self.inspector_tab as u8).hash(&mut h);
         self.bottom_dock_open.hash(&mut h);
         self.window_focused.hash(&mut h);
         self.is_active_turn_running().hash(&mut h);
         self.running_subagents_count().hash(&mut h);
+        self.git_entries.len().hash(&mut h);
+        for entry in &self.git_entries {
+            entry.path.hash(&mut h);
+            (entry.staged as u8).hash(&mut h);
+        }
+        self.running_terminals_count().hash(&mut h);
+        self.terminals.len().hash(&mut h);
+        self.pending_decisions_count().hash(&mut h);
+        self.running_workflows_count().hash(&mut h);
+        self.subagent_order.len().hash(&mut h);
+        for id in &self.subagent_order {
+            id.hash(&mut h);
+            if let Some(sa) = self.subagents.get(id) {
+                sa.status.map(|s| s.label()).hash(&mut h);
+                sa.step.hash(&mut h);
+            }
+        }
+        if let Some(session) = self.active_session() {
+            session.todos.len().hash(&mut h);
+            for todo in &session.todos {
+                todo.id.hash(&mut h);
+                std::mem::discriminant(&todo.status).hash(&mut h);
+            }
+        }
         self.workspace_badge_label().hash(&mut h);
         std::mem::discriminant(&self.update_status).hash(&mut h);
         h.finish()
@@ -5102,11 +5229,12 @@ impl RuntimeBridge {
         self.theme_variant.hash(&mut h);
         self.sidebar_open.hash(&mut h);
         self.inspector_open.hash(&mut h);
+        self.inspector_overview_mode.hash(&mut h);
+        self.overview_popover_open.hash(&mut h);
         self.inspector_width_px.to_bits().hash(&mut h);
         self.inspector_expanded.hash(&mut h);
         self.inspector_resizing.hash(&mut h);
         self.bottom_dock_open.hash(&mut h);
-        self.agents_bottom_drawer_open.hash(&mut h);
         self.pending_terminal_focus.hash(&mut h);
         (self.bottom_dock_tab as u8).hash(&mut h);
         self.bottom_dock_height_px.to_bits().hash(&mut h);
@@ -5130,6 +5258,267 @@ impl RuntimeBridge {
         self.bootstrap.workspace.root.hash(&mut h);
         self.frame_timing_hud_visible.hash(&mut h);
         h.finish()
+    }
+
+    /// Lightweight per-view state digests eliminating unconditional `cx.observe(&bridge, ...)` storms.
+    pub fn settings_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.settings_open.hash(&mut h);
+        if self.settings_open || self.settings_focused_plane.is_some() {
+            (self.settings_tab as u8).hash(&mut h);
+            self.settings_focused_plane
+                .as_ref()
+                .map(|p| p.as_str())
+                .hash(&mut h);
+            self.local_only.hash(&mut h);
+            self.sound_cues_enabled.hash(&mut h);
+            self.rich_composer_enabled.hash(&mut h);
+            self.auto_open_task_list.hash(&mut h);
+            self.check_updates_on_startup.hash(&mut h);
+            self.is_provider_connecting.hash(&mut h);
+            self.provider_feedback.hash(&mut h);
+            self.cached_api_key_status.connected.hash(&mut h);
+            self.cached_api_key_status.has_key.hash(&mut h);
+            self.cached_api_key_status.base_url.hash(&mut h);
+            self.cached_api_key_status.key_hint.hash(&mut h);
+            self.bootstrap.models.len().hash(&mut h);
+            self.bootstrap.discovered_models.len().hash(&mut h);
+            self.effective_model_id().hash(&mut h);
+            self.bootstrap.workspace.root.hash(&mut h);
+            self.is_active_workspace_trusted().hash(&mut h);
+            std::mem::discriminant(&self.update_status).hash(&mut h);
+            self.plane_updates_checking.hash(&mut h);
+            self.plane_redetecting.hash(&mut h);
+            self.plane_updates.len().hash(&mut h);
+            for (pid, info) in &self.plane_updates {
+                pid.as_str().hash(&mut h);
+                info.state.hash(&mut h);
+                info.installed_version.hash(&mut h);
+                info.latest_version.hash(&mut h);
+                info.message.hash(&mut h);
+            }
+            for p in &self.cached_planes {
+                p.id.as_str().hash(&mut h);
+                p.available.hash(&mut h);
+                p.resolved_path.hash(&mut h);
+            }
+            let pb = &self.bootstrap.settings.plane_binaries;
+            pb.antigravity.hash(&mut h);
+            pb.claude_agent.hash(&mut h);
+            pb.codex.hash(&mut h);
+            pb.gemini_cli.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn decisions_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.local_only.hash(&mut h);
+        self.scoped_grants.len().hash(&mut h);
+        for g in &self.scoped_grants {
+            std::mem::discriminant(&g.action_class).hash(&mut h);
+            g.target_pattern.hash(&mut h);
+            std::mem::discriminant(&g.decision).hash(&mut h);
+            std::mem::discriminant(&g.max_risk).hash(&mut h);
+        }
+        self.decision_traces.len().hash(&mut h);
+        if let Some(first) = self.decision_traces.first() {
+            first.trace_id.hash(&mut h);
+            std::mem::discriminant(&first.phase).hash(&mut h);
+        }
+        if let Some(last) = self.decision_traces.last() {
+            last.trace_id.hash(&mut h);
+            std::mem::discriminant(&last.phase).hash(&mut h);
+        }
+        self.pending_decisions_count().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn terminal_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.active_terminal_id.hash(&mut h);
+        self.terminals.len().hash(&mut h);
+        for tm in &self.terminals {
+            tm.terminal_id.hash(&mut h);
+            tm.title.hash(&mut h);
+            tm.exit_code.hash(&mut h);
+            tm.scroll_offset.hash(&mut h);
+            tm.cols.hash(&mut h);
+            tm.rows.hash(&mut h);
+            tm.parser.screen().contents().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn workflows_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.bootstrap.workspace.root.hash(&mut h);
+        self.file_tree_revision.hash(&mut h);
+        self.active_workflow_run_id.hash(&mut h);
+        self.workflow_approvals.len().hash(&mut h);
+        self.workflow_runs.len().hash(&mut h);
+        for r in &self.workflow_runs {
+            r.run_id.hash(&mut h);
+            std::mem::discriminant(&r.status).hash(&mut h);
+            r.steps.len().hash(&mut h);
+            r.phases.len().hash(&mut h);
+            r.reports.len().hash(&mut h);
+            r.artifacts.len().hash(&mut h);
+            r.tokens.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn command_palette_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.command_palette_open.hash(&mut h);
+        if self.command_palette_open {
+            self.file_tree_revision.hash(&mut h);
+            self.active_session_id
+                .as_ref()
+                .map(SessionId::as_str)
+                .hash(&mut h);
+            self.snapshot.sessions.len().hash(&mut h);
+            self.bootstrap.models.len().hash(&mut h);
+            self.effective_model_id().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn explorer_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.file_tree_revision.hash(&mut h);
+        self.bootstrap.workspace.root.hash(&mut h);
+        self.git_entries.len().hash(&mut h);
+        self.active_buffer_id
+            .as_ref()
+            .map(|b| b.as_str())
+            .hash(&mut h);
+        h.finish()
+    }
+
+    pub fn quick_open_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.quick_open_visible.hash(&mut h);
+        if self.quick_open_visible {
+            self.file_tree_revision.hash(&mut h);
+            self.bootstrap.workspace.root.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn file_preview_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.file_preview_revision.hash(&mut h);
+        self.file_tree_revision.hash(&mut h);
+        self.file_preview
+            .as_ref()
+            .map(|fp| (&fp.rel_path, fp.mode as u8, fp.staged))
+            .hash(&mut h);
+        self.git_entries.len().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn git_pane_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.git_op_in_flight.hash(&mut h);
+        self.git_branch.hash(&mut h);
+        self.git_is_repo.hash(&mut h);
+        self.git_feedback.hash(&mut h);
+        self.git_entries.len().hash(&mut h);
+        for e in &self.git_entries {
+            e.path.hash(&mut h);
+            (e.staged as u8).hash(&mut h);
+            (e.worktree as u8).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn code_editor_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.active_buffer_id
+            .as_ref()
+            .map(|b| b.as_str())
+            .hash(&mut h);
+        self.open_buffers.len().hash(&mut h);
+        for buf in &self.open_buffers {
+            buf.buffer_id.as_str().hash(&mut h);
+            buf.version.hash(&mut h);
+            buf.dirty.hash(&mut h);
+        }
+        self.diagnostics.len().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn editor_window_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.editor_left_sidebar_open.hash(&mut h);
+        (self.editor_left_tab as u8).hash(&mut h);
+        self.editor_right_dock_open.hash(&mut h);
+        self.editor_left_width_px.to_bits().hash(&mut h);
+        self.editor_right_width_px.to_bits().hash(&mut h);
+        self.bottom_dock_open.hash(&mut h);
+        (self.bottom_dock_tab as u8).hash(&mut h);
+        self.bottom_dock_height_px.to_bits().hash(&mut h);
+        self.quick_open_visible.hash(&mut h);
+        self.command_palette_open.hash(&mut h);
+        self.settings_open.hash(&mut h);
+        self.live_browser_open.hash(&mut h);
+        self.active_buffer_id
+            .as_ref()
+            .map(|b| b.as_str())
+            .hash(&mut h);
+        self.open_tabs.len().hash(&mut h);
+        self.active_tab.hash(&mut h);
+        self.last_error.hash(&mut h);
+        self.toasts.items().len().hash(&mut h);
+        for toast in self.toasts.items() {
+            toast.id.hash(&mut h);
+        }
+        self.window_focused.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn live_browser_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.live_browser_open.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn question_card_observer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.theme_variant.hash(&mut h);
+        self.is_active_turn_running().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn has_pending_composer_context(&self) -> bool {
+        self.pending_composer_context.is_some()
     }
 
     pub fn active_session_title(&self) -> String {
@@ -5179,13 +5568,12 @@ impl RuntimeBridge {
     }
 
     pub fn api_key_status(&self) -> ApiKeyStatusDto {
-        self.runtime.api_key_status()
+        self.cached_api_key_status.clone()
     }
 
     pub fn has_configured_provider(&self) -> bool {
-        let status = self.runtime.api_key_status();
-        status.connected
-            || status.has_key
+        self.cached_api_key_status.connected
+            || self.cached_api_key_status.has_key
             || !self.bootstrap.models.is_empty()
             || !self.bootstrap.discovered_models.is_empty()
     }
@@ -5227,7 +5615,7 @@ impl RuntimeBridge {
     /// Infer the canonical BYOK provider id from the connected gateway base URL
     /// (extending `skarn_ai::infer_provider_id` with NVIDIA NIM & Google Gemini).
     pub fn inferred_gateway_provider_id(&self) -> String {
-        let raw_base_url = self.api_key_status().base_url;
+        let raw_base_url = self.cached_api_key_status.base_url.as_str();
         let base_url = raw_base_url.to_ascii_lowercase();
         if base_url.contains("integrate.api.nvidia.com") || base_url.contains("nvidia.com") {
             return "nvidia".to_string();
@@ -5258,19 +5646,31 @@ impl RuntimeBridge {
                 return pid;
             }
         }
-        skarn_ai::infer_provider_id(&raw_base_url).to_string()
+        skarn_ai::infer_provider_id(raw_base_url).to_string()
+    }
+
+    fn models_slice(&self) -> &[ModelDto] {
+        if !self.bootstrap.models.is_empty() {
+            &self.bootstrap.models
+        } else {
+            &self.bootstrap.discovered_models
+        }
+    }
+
+    pub fn active_model_ref(&self) -> Option<&ModelDto> {
+        let id = self.effective_model_id()?;
+        self.models_slice().iter().find(|m| m.id == id)
     }
 
     pub fn active_model(&self) -> Option<ModelDto> {
-        let id = self.effective_model_id()?;
-        self.available_models().into_iter().find(|m| m.id == id)
+        self.active_model_ref().cloned()
     }
 
     /// True when the active model supports multimodal image inputs.
     /// Honors explicit provider metadata (`ModelDto::supports_vision`) when
     /// available and falls back to `skarn_ai::reasoning::infer_vision_support`.
     pub fn active_model_supports_vision(&self) -> bool {
-        if let Some(model) = self.active_model() {
+        if let Some(model) = self.active_model_ref() {
             return model.supports_vision || skarn_ai::reasoning::infer_vision_support(&model.id);
         }
         self.effective_model_id()
@@ -5278,10 +5678,15 @@ impl RuntimeBridge {
     }
 
     /// Read-only list of execution planes registered on the runtime
-    /// (`NativeSkarn` first, then sorted by plane id). Ready for PR 4's
-    /// Composer Workspace HUD popover.
+    /// (`NativeSkarn` first, then sorted by plane id). Cached on `RuntimeBridge`
+    /// so `render()` and `cx.observe()` never rescan `%PATH%`.
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
-        self.runtime.available_planes()
+        self.cached_planes.clone()
+    }
+
+    /// Zero-clone slice view of cached execution planes.
+    pub fn available_planes_slice(&self) -> &[skarn_protocol::PlaneDescriptor] {
+        &self.cached_planes
     }
 
     /// Read-only cached usage snapshot for `plane_id`.
@@ -5348,6 +5753,87 @@ impl RuntimeBridge {
         self.plane_updates_checking
     }
 
+    /// Whether a local plane re-detection probe is currently running.
+    pub fn is_plane_redetecting(&self) -> bool {
+        self.plane_redetecting
+    }
+
+    /// Whether the last probe or turn reported native sign-in required for `plane_id`.
+    pub fn is_plane_auth_required(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
+        self.plane_auth_required.contains(plane_id)
+            || self
+                .plane_usage
+                .get(plane_id)
+                .is_some_and(|u| u.status == skarn_protocol::PlaneUsageStatus::AuthRequired)
+    }
+
+    /// Persisted per-plane binary path overrides from `settings.json`.
+    pub fn plane_binary_overrides(&self) -> skarn_protocol::PlaneBinaryOverridesDto {
+        self.bootstrap.settings.plane_binaries.clone()
+    }
+
+    /// Persist (or clear when `None`/empty) a binary path override for `plane_id`.
+    pub fn save_plane_binary_override(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        raw_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let next = self
+            .bootstrap
+            .settings
+            .plane_binaries
+            .clone()
+            .with_plane_override(&plane_id, raw_path);
+        let env = self.envelope(
+            FrontendCommand::SettingsUpdate {
+                patch: SettingsPatchDto {
+                    plane_binaries: Some(next.clone()),
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        let res = self.runtime.dispatch_result(env);
+        if res.is_ok() {
+            self.bootstrap.settings.plane_binaries = next;
+            self.plane_auth_required.remove(&plane_id);
+            self.plane_redetecting = true;
+            let _ = self.plane_updates.remove(&plane_id);
+            self.cached_planes = self.runtime.available_planes();
+            self.push_toast(ToastTone::Ok, "Binary path updated", None, None, cx);
+        } else if let Err(ref err) = res {
+            self.push_toast(
+                ToastTone::Error,
+                "Could not save binary path",
+                Some(err.message.clone()),
+                Some(SoundCue::Error),
+                cx,
+            );
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
+    /// Re-run local plane availability and CLI `--version` probes (zero network calls).
+    pub fn redetect_planes_with_cx(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ProtocolErrorDto> {
+        if self.plane_redetecting {
+            return Ok(());
+        }
+        self.plane_redetecting = true;
+        self.plane_auth_required.clear();
+        let env = self.envelope(FrontendCommand::RedetectPlanes, None);
+        let res = self.runtime.dispatch_result(env);
+        if res.is_err() {
+            self.plane_redetecting = false;
+        }
+        cx.notify();
+        res.map(|_| ())
+    }
+
     /// Whether any session currently has an active streaming turn on `plane_id`.
     pub fn is_plane_streaming(&self, plane_id: &skarn_protocol::PlaneId) -> bool {
         self.snapshot
@@ -5404,7 +5890,7 @@ impl RuntimeBridge {
 
     /// Read-only descriptor for the active session's execution plane, falling
     /// back cleanly to `NativeSkarn` when no session is selected or its plane
-    /// is unavailable.
+    /// is unavailable. Reads from `cached_planes` (zero `%PATH%` scans).
     pub fn active_session_plane(&self) -> skarn_protocol::PlaneDescriptor {
         let Some(session_id) = self.active_session_id.as_ref() else {
             return skarn_protocol::PlaneDescriptor::native_skarn();
@@ -5415,13 +5901,24 @@ impl RuntimeBridge {
             .iter()
             .find(|s| &s.session_id == session_id)
         {
-            return self.runtime.resolve_plane(&session.plane_id);
+            if let Some(found) = self
+                .cached_planes
+                .iter()
+                .find(|p| p.id == session.plane_id && p.available)
+            {
+                return found.clone();
+            }
+            return skarn_protocol::PlaneDescriptor::native_skarn();
         }
-        self.runtime.session_plane(session_id)
+        self.cached_planes
+            .iter()
+            .find(|p| p.id.is_native_skarn())
+            .cloned()
+            .unwrap_or_else(skarn_protocol::PlaneDescriptor::native_skarn)
     }
 
     /// Return the active session's resolved plane descriptor and active cold-start
-    /// launch state, if currently launching.
+    /// launch state, if currently launching. Reads from `cached_planes`.
     pub fn active_session_launch_state(
         &self,
     ) -> Option<(
@@ -5430,7 +5927,12 @@ impl RuntimeBridge {
     )> {
         let session = self.active_session()?;
         let launch = session.launch_state.clone()?;
-        let plane = self.runtime.resolve_plane(&launch.plane_id);
+        let plane = self
+            .cached_planes
+            .iter()
+            .find(|p| p.id == launch.plane_id)
+            .cloned()
+            .unwrap_or_else(skarn_protocol::PlaneDescriptor::native_skarn);
         Some((plane, launch))
     }
 
@@ -5645,8 +6147,8 @@ impl RuntimeBridge {
     }
 
     pub fn active_reasoning_capability(&self) -> ReasoningCapabilityDto {
-        if let Some(model) = self.active_model() {
-            return model.reasoning_capability;
+        if let Some(model) = self.active_model_ref() {
+            return model.reasoning_capability.clone();
         }
         let Some(model_id) = self.effective_model_id() else {
             return ReasoningCapabilityDto::default();
@@ -5691,7 +6193,7 @@ impl RuntimeBridge {
 
     pub fn active_context_metrics(&self) -> ContextWindowMetrics {
         let session = self.active_session();
-        let fallback_window = self.active_model().and_then(|m| m.context_window);
+        let fallback_window = self.active_model_ref().and_then(|m| m.context_window);
         compute_live_context_metrics(session, fallback_window, self.is_active_turn_running())
     }
 
@@ -5826,6 +6328,23 @@ impl RuntimeBridge {
         self.settings_open = true;
         self.provider_feedback = None;
         cx.notify();
+    }
+
+    /// Open `Settings → Providers` and expand/focus the given coding plane card.
+    pub fn open_settings_for_plane(
+        &mut self,
+        plane_id: skarn_protocol::PlaneId,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_tab = SettingsTab::Providers;
+        self.settings_focused_plane = Some(plane_id);
+        self.settings_open = true;
+        self.provider_feedback = None;
+        cx.notify();
+    }
+
+    pub fn take_settings_focused_plane(&mut self) -> Option<skarn_protocol::PlaneId> {
+        self.settings_focused_plane.take()
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -7589,7 +8108,7 @@ impl RuntimeBridge {
                 .relinked_missing_folder_sessions
                 .get(&session.session_id)
                 .is_some_and(|old| project_key(Some(old)) == project_key(Some(&clean)));
-            if !clean.is_empty() && !already_relinked && !Path::new(&clean).is_dir() {
+            if !clean.is_empty() && !already_relinked && !self.dir_exists_cached(&clean) {
                 return Some(ComposerRecoveryState::FolderMissing {
                     path: clean,
                     session_id: session.session_id.clone(),
@@ -7597,7 +8116,7 @@ impl RuntimeBridge {
             }
         } else if let Some(root) = self.workspace_root() {
             let clean = skarn_fs::strip_verbatim_prefix(root.trim()).into_owned();
-            if !clean.is_empty() && !Path::new(&clean).is_dir() {
+            if !clean.is_empty() && !self.dir_exists_cached(&clean) {
                 return Some(ComposerRecoveryState::FolderMissing {
                     path: clean,
                     session_id: session.session_id.clone(),
@@ -8143,6 +8662,8 @@ impl RuntimeBridge {
             .compute_preview_diff_counts(&normalized, staged)
             .unwrap_or((0, 0));
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = if staged || mode == FilePreviewMode::Diff {
             InspectorTab::Changes
@@ -8176,6 +8697,8 @@ impl RuntimeBridge {
         cx: &mut Context<Self>,
     ) {
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Files;
         if let Some(sid) = self.active_session_id.clone() {
@@ -8261,7 +8784,66 @@ impl RuntimeBridge {
         }
     }
 
+    pub fn toggle_overview_popover(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_open {
+            self.close_inspector(cx);
+            return;
+        }
+        self.overview_popover_open = !self.overview_popover_open;
+        if self.overview_popover_open {
+            self.reload_git_repo_entries();
+        }
+        cx.notify();
+    }
+
+    pub fn close_overview_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.overview_popover_open {
+            self.overview_popover_open = false;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dock_inspector_overview(&mut self, cx: &mut Context<Self>) {
+        self.overview_popover_open = false;
+        self.inspector_open = true;
+        self.inspector_overview_mode = true;
+        self.agents_changes_open = true;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        self.reload_git_repo_entries();
+        cx.notify();
+    }
+
+    pub fn open_inspector_overview_mode(&mut self, cx: &mut Context<Self>) {
+        self.overview_popover_open = false;
+        self.inspector_open = true;
+        self.inspector_overview_mode = true;
+        self.agents_changes_open = true;
+        self.file_preview = None;
+        self.agents_selected_diff = None;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        self.reload_git_repo_entries();
+        cx.notify();
+    }
+
+    pub fn open_inspector_tool(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.overview_popover_open = false;
+        self.inspector_overview_mode = false;
+        if tab == InspectorTab::Terminal {
+            self.open_inspector_terminal(cx);
+        } else {
+            self.set_inspector_tab(tab, cx);
+        }
+    }
+
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.overview_popover_open = false;
         if self.inspector_open {
             self.close_inspector(cx);
         } else {
@@ -8270,7 +8852,7 @@ impl RuntimeBridge {
             if let Some(sid) = self.active_session_id.clone() {
                 self.inspector_pinned_closed_sessions.remove(&sid);
             }
-            if self.inspector_tab == InspectorTab::Changes {
+            if self.inspector_overview_mode || self.inspector_tab == InspectorTab::Changes {
                 self.reload_git_repo_entries();
             } else if self.inspector_tab == InspectorTab::Files {
                 self.refresh_tree(cx);
@@ -8280,6 +8862,7 @@ impl RuntimeBridge {
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        self.overview_popover_open = false;
         self.inspector_open = false;
         self.agents_changes_open = false;
         self.auto_surface_inspector_pending = false;
@@ -8296,6 +8879,8 @@ impl RuntimeBridge {
     pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.inspector_tab = tab;
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.file_preview = None;
         if let Some(sid) = self.active_session_id.clone() {
@@ -8412,6 +8997,8 @@ impl RuntimeBridge {
     pub fn focus_subagent(&mut self, id: &str, cx: &mut Context<Self>) {
         self.inspector_tab = InspectorTab::Agents;
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.focused_subagent_id = Some(id.to_owned());
         if let Some(sid) = self.active_session_id.clone() {
@@ -8468,6 +9055,8 @@ impl RuntimeBridge {
             }
         }
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Agents;
         true
@@ -8572,6 +9161,8 @@ impl RuntimeBridge {
         }
         self.last_auto_opened_task_turn_key.insert(sid, turn_key);
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.agents_changes_open = true;
         self.inspector_tab = InspectorTab::Tasks;
         true
@@ -8594,6 +9185,51 @@ impl RuntimeBridge {
             .into_iter()
             .filter(|s| s.is_running())
             .count()
+    }
+
+    pub fn running_terminals_count(&self) -> usize {
+        self.terminals
+            .iter()
+            .filter(|t| t.exit_code.is_none())
+            .count()
+    }
+
+    pub fn pending_decisions_count(&self) -> usize {
+        let session_approvals = self
+            .active_session_id
+            .as_ref()
+            .map(|sid| self.projection.pending_approvals(sid).len())
+            .unwrap_or(0);
+        session_approvals + self.workflow_approvals.len()
+    }
+
+    pub fn running_workflows_count(&self) -> usize {
+        self.workflow_runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    WorkflowStatus::Running
+                        | WorkflowStatus::AwaitingApproval
+                        | WorkflowStatus::Pending
+                )
+            })
+            .count()
+    }
+
+    pub fn overview_background_tasks_count(&self) -> usize {
+        let subagents = self.session_subagents().len();
+        let todos = self
+            .active_session()
+            .map(|s| {
+                s.todos
+                    .iter()
+                    .filter(|td| td.status != skarn_protocol::TodoStatusDto::Completed)
+                    .count()
+            })
+            .unwrap_or(0);
+        let running_terms = self.running_terminals_count();
+        subagents + todos + running_terms
     }
 
     /// Match a `spawn_subagent` transcript tool call to its live `SubagentCardState`.
@@ -8793,6 +9429,8 @@ impl RuntimeBridge {
             return;
         }
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         self.pending_terminal_focus = true;
         let payload = if trimmed.ends_with('\n') || trimmed.ends_with('\r') {
@@ -8819,6 +9457,63 @@ impl RuntimeBridge {
         self.create_terminal(cols, rows, cx);
     }
 
+    /// Open Skarn's terminal pane with `command` staged at the prompt (NO trailing Enter)
+    /// so the user can review and confirm before running. Never executes silently.
+    pub fn open_terminal_ready_with_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.settings_open = false;
+        self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
+        self.inspector_tab = InspectorTab::Terminal;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.inspector_pinned_closed_sessions.remove(&sid);
+        }
+        self.pending_terminal_focus = true;
+        let staged = trimmed.replace(['\r', '\n'], " ");
+        if let Some(term_id) = self.active_terminal_id.clone() {
+            if self.terminals.iter().any(|t| t.terminal_id == term_id) {
+                self.send_terminal_input(&term_id, &staged);
+                self.push_toast(
+                    ToastTone::Info,
+                    "Ready in terminal",
+                    Some("Review the command and press Enter to run.".into()),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(first_id) = self.terminals.first().map(|t| t.terminal_id.clone()) {
+            self.active_terminal_id = Some(first_id.clone());
+            self.send_terminal_input(&first_id, &staged);
+            self.push_toast(
+                ToastTone::Info,
+                "Ready in terminal",
+                Some("Review the command and press Enter to run.".into()),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.pending_terminal_command = Some(staged);
+        let cols = self.last_terminal_cols;
+        let rows = self.last_terminal_rows;
+        self.create_terminal(cols, rows, cx);
+        self.push_toast(
+            ToastTone::Info,
+            "Ready in terminal",
+            Some("Review the command and press Enter to run.".into()),
+            None,
+            cx,
+        );
+    }
+
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
     }
@@ -8837,11 +9532,13 @@ impl RuntimeBridge {
             play_cue(c, self.sound_cues_enabled);
         }
         self.ensure_toast_timer(cx);
+        crate::perf::record_bridge_notify(crate::perf::NotifyTrigger::Toast);
         cx.notify();
     }
 
     pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         self.toasts.dismiss(id);
+        crate::perf::record_bridge_notify(crate::perf::NotifyTrigger::Toast);
         cx.notify();
     }
 
@@ -8849,11 +9546,9 @@ impl RuntimeBridge {
         if self
             .toasts
             .set_hovered(id, hovered, std::time::Instant::now())
+            && !hovered
         {
-            if !hovered {
-                self.ensure_toast_timer(cx);
-            }
-            cx.notify();
+            self.ensure_toast_timer(cx);
         }
     }
 
@@ -8869,6 +9564,7 @@ impl RuntimeBridge {
                 let keep_going = this
                     .update(cx, |bridge, cx| {
                         if bridge.toasts.tick(std::time::Instant::now()) {
+                            crate::perf::record_bridge_notify(crate::perf::NotifyTrigger::Toast);
                             cx.notify();
                         }
                         !bridge.toasts.is_empty() && !bridge.toasts.all_hovered()
@@ -8903,17 +9599,10 @@ impl RuntimeBridge {
         cx.notify();
     }
 
-    pub fn toggle_agents_bottom_drawer(&mut self, cx: &mut Context<Self>) {
-        self.agents_bottom_drawer_open = !self.agents_bottom_drawer_open;
-        cx.notify();
-    }
-
-    pub fn open_agents_terminal_drawer(&mut self, cx: &mut Context<Self>) {
-        self.open_inspector_terminal(cx);
-    }
-
     pub fn open_inspector_terminal(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = true;
+        self.inspector_overview_mode = false;
+        self.overview_popover_open = false;
         self.inspector_tab = InspectorTab::Terminal;
         if let Some(sid) = self.active_session_id.clone() {
             self.inspector_pinned_closed_sessions.remove(&sid);
@@ -8923,7 +9612,10 @@ impl RuntimeBridge {
     }
 
     pub fn toggle_inspector_terminal(&mut self, cx: &mut Context<Self>) {
-        if self.inspector_open && self.inspector_tab == InspectorTab::Terminal {
+        if self.inspector_open
+            && !self.inspector_overview_mode
+            && self.inspector_tab == InspectorTab::Terminal
+        {
             self.inspector_open = false;
             if let Some(sid) = self.active_session_id.clone() {
                 self.inspector_pinned_closed_sessions.insert(sid);
@@ -8934,10 +9626,12 @@ impl RuntimeBridge {
         }
     }
 
-    pub fn open_agents_workflows_drawer(&mut self, cx: &mut Context<Self>) {
-        self.bottom_dock_tab = BottomDockTab::Workflows;
-        self.agents_bottom_drawer_open = true;
-        cx.notify();
+    pub fn open_agents_decisions(&mut self, cx: &mut Context<Self>) {
+        self.set_inspector_tab(InspectorTab::Decisions, cx);
+    }
+
+    pub fn open_agents_workflows(&mut self, cx: &mut Context<Self>) {
+        self.set_inspector_tab(InspectorTab::Workflows, cx);
     }
 
     pub fn create_terminal(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {

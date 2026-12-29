@@ -41,8 +41,8 @@ pub use cli_plane::{ExternalCliPlane, ExternalCliSpec};
 pub use codex_plane::{CodexAppServerPlane, CodexAppServerSpec};
 pub use events::{replay_after, AgentsProjection, RuntimeEvent, SubmitUserQuestionAnswer};
 pub use plane::{
-    ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest, PlaneCancelRequest, PlaneRegistry,
-    PlaneResolution, PlaneTurnRequest,
+    plane_setup_commands, ExecutionPlane, NativeSkarnPlane, PlaneApprovalRequest,
+    PlaneCancelRequest, PlaneRegistry, PlaneResolution, PlaneSetupCommands, PlaneTurnRequest,
 };
 pub use plane_updater::{
     extract_semver_string, is_newer_version, is_npm_managed_gemini_binary,
