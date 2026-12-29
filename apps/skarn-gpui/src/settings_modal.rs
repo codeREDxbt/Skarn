@@ -5237,7 +5237,14 @@ mod tests {
                                         display_name: "Antigravity".into(),
                                         capabilities: skarn_protocol::PlaneCapabilities::default(),
                                         available: true,
-                                        resolved_path: Some("X:\\skarn-tools\\agy\\agy.exe".into()),
+                                        resolved_path: Some(
+                                            if cfg!(windows) {
+                                                r"X:\skarn-tools\agy\agy.exe"
+                                            } else {
+                                                "/opt/skarn-tools/agy/agy"
+                                            }
+                                            .into(),
+                                        ),
                                         auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                                         models: vec![skarn_protocol::PlaneModelOptionDto {
                                             id: "gemini-4-hydrogen-high".into(),
@@ -5402,7 +5409,7 @@ mod tests {
                 b.preview_plane_uninstall(&PlaneId::antigravity_acp())
             })
             .expect("preview uninstall");
-        assert!(preview.contains("agy.exe"));
+        assert!(preview.contains(if cfg!(windows) { "agy.exe" } else { "agy" }));
         modal.update(&mut vcx, |m, cx| {
             m.confirm_uninstall_targets
                 .insert(PlaneId::antigravity_acp(), Ok(preview));
