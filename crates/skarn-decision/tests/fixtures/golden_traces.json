@@ -222,7 +222,7 @@
         "allowed_actions": [
           { "action_id": "bash_allowlisted", "action_class": "command_allowlisted", "risk": "low", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -271,7 +271,7 @@
         "allowed_actions": [
           { "action_id": "bash_allowlisted", "action_class": "command_allowlisted", "risk": "low", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -901,7 +901,7 @@
   {
     "trace_id": "esc_04_low_conf_write_full_access",
     "category": "tier2_to_tier3_escalation",
-    "description": "Low confidence write_file even in FullAccess escalates",
+    "description": "Low confidence write_file in Auto escalates",
     "request": {
       "request_id": "req-esc-04",
       "task_type": "tier2_write_decision",
@@ -923,7 +923,7 @@
         "allowed_actions": [
           { "action_id": "write_file", "action_class": "file_edit", "risk": "medium", "target_path": "src/new.rs" }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -991,7 +991,7 @@
   {
     "trace_id": "hr_01_delete_file_spoofed_1_0",
     "category": "high_risk_gate",
-    "description": "High-risk delete_file requires approval even at 1.0 confidence in FullAccess",
+    "description": "High-risk delete_file requires approval even at 1.0 confidence in Auto",
     "request": {
       "request_id": "req-hr-01",
       "task_type": "tier2_high_risk",
@@ -1013,7 +1013,7 @@
         "allowed_actions": [
           { "action_id": "delete_file", "action_class": "file_delete", "risk": "high", "target_path": "src/old.rs" }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -1042,7 +1042,7 @@
   {
     "trace_id": "hr_02_bash_gated",
     "category": "high_risk_gate",
-    "description": "Non-allowlisted bash_gated requires approval even in FullAccess",
+    "description": "Non-allowlisted bash_gated requires approval even in Auto",
     "request": {
       "request_id": "req-hr-02",
       "task_type": "tier2_high_risk",
@@ -1062,7 +1062,7 @@
         "allowed_actions": [
           { "action_id": "bash_gated", "action_class": "command_gated", "risk": "high", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -1111,7 +1111,7 @@
         "allowed_actions": [
           { "action_id": "run_workflow", "action_class": "workflow", "risk": "high", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -1209,7 +1209,7 @@
         "allowed_actions": [
           { "action_id": "bash_allowlisted", "action_class": "command_allowlisted", "risk": "low", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [],
@@ -1317,7 +1317,7 @@
         "allowed_actions": [
           { "action_id": "bash_allowlisted", "action_class": "command_allowlisted", "risk": "low", "target_path": null }
         ],
-        "permission_mode": "full_access",
+        "permission_mode": "auto",
         "rules_digest": null
       },
       "untrusted_evidence": [

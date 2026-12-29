@@ -12,11 +12,17 @@ pub type DecisionRequestId = String;
 pub enum PermissionMode {
     #[serde(alias = "explore")]
     ReadOnly,
-    #[serde(alias = "execute")]
-    AskBeforeChanges,
-    #[serde(alias = "auto")]
-    AutoEdit,
-    FullAccess,
+    #[serde(
+        alias = "execute",
+        alias = "ask",
+        alias = "ask_before_changes",
+        alias = "default"
+    )]
+    Review,
+    #[serde(alias = "auto_edit", alias = "accept_edits", alias = "auto_edits")]
+    Auto,
+    #[serde(alias = "full_access", alias = "yolo", alias = "turbo")]
+    Autopilot,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

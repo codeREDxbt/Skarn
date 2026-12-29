@@ -130,7 +130,7 @@ impl SubagentSession {
         let input = TurnInput::new(self.model.clone(), self.conversation.clone())
             .with_caps(self.caps.clone())
             .with_manifest(self.manifest())
-            .with_permission_mode(skarn_decision::PermissionMode::AskBeforeChanges);
+            .with_permission_mode(skarn_decision::PermissionMode::Review);
         let report = run_agent_turn(input, chat, tools, events, decisions).await;
         self.conversation = report.conversation.clone();
         report
@@ -154,7 +154,7 @@ pub async fn run_subagent_turn(
         .with_caps(caps)
         .with_manifest(policy.manifest())
         // A child never inherits the parent session's auto-approve grant.
-        .with_permission_mode(skarn_decision::PermissionMode::AskBeforeChanges);
+        .with_permission_mode(skarn_decision::PermissionMode::Review);
     run_agent_turn(input, chat, tools, events, decisions).await
 }
 

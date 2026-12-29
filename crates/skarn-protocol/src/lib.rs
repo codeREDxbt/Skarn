@@ -731,19 +731,26 @@ pub struct EditorContextDto {
     /// Whether the buffer has unsaved edits at send time.
     pub dirty: bool,
 }
-/// Canonical 4-mode permission model (Stage 3). Legacy wire names
-/// (`explore`, `execute`, `auto`) deserialize via serde aliases.
+/// Canonical 3-tier permission model (`Review`, `Auto`, `Autopilot`) plus
+/// internal `ReadOnly` (used by Plan mode). Legacy wire names deserialize via
+/// serde aliases for backward compatibility.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentModeDto {
     #[serde(alias = "explore")]
     ReadOnly,
     #[default]
-    #[serde(alias = "execute")]
-    AskBeforeChanges,
-    #[serde(alias = "auto")]
-    AutoEdit,
-    FullAccess,
+    #[serde(
+        alias = "execute",
+        alias = "ask",
+        alias = "ask_before_changes",
+        alias = "default"
+    )]
+    Review,
+    #[serde(alias = "auto_edit", alias = "accept_edits", alias = "auto_edits")]
+    Auto,
+    #[serde(alias = "full_access", alias = "yolo", alias = "turbo")]
+    Autopilot,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2938,6 +2945,9 @@ pub struct ApprovalNeededDto {
     /// Stage 3: clocked question timeout metadata (present on non-destructive Question cards).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_timeout: Option<QuestionTimeoutDto>,
+    /// Concise, human-readable reasons explaining why this action paused for approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_reasons: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3077,6 +3087,9 @@ pub struct DecisionTraceDto {
     pub estimated_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// Concise, human-readable risk reasons when policy evaluated or paused a call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_reasons: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5064,7 +5077,7 @@ mod tests {
                     session_id: sid("session-1"),
                     prompt: "fix it".into(),
                     model_id: None,
-                    mode: AgentModeDto::AskBeforeChanges,
+                    mode: AgentModeDto::Review,
                     reasoning_effort: None,
                     system_instructions: None,
                     temperature: None,
@@ -5074,7 +5087,7 @@ mod tests {
                 },
             })
             .unwrap(),
-            r#"{"type":"send_agent","payload":{"request_id":"request-1","request":{"session_id":"session-1","prompt":"fix it","model_id":null,"mode":"ask_before_changes"}}}"#
+            r#"{"type":"send_agent","payload":{"request_id":"request-1","request":{"session_id":"session-1","prompt":"fix it","model_id":null,"mode":"review"}}}"#
         );
         assert_eq!(
             serde_json::to_string(&FrontendCommand::AgentDecision {
@@ -5130,6 +5143,7 @@ mod tests {
                 risk: None,
                 action_class: None,
                 question_timeout: None,
+                risk_reasons: Vec::new(),
             }))
             .unwrap(),
             r#"{"type":"approval_needed","payload":{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","approval_id":"approval-1","tool_name":"write_file","path_or_command":"src/main.rs","diff_or_input":"+fn main() {}"}}"#
@@ -5151,6 +5165,7 @@ mod tests {
                 risk: None,
                 action_class: None,
                 question_timeout: None,
+                risk_reasons: Vec::new(),
             }))
             .unwrap(),
             r#"{"type":"approval_needed","payload":{"request_id":"request-1","session_id":"session-1","turn_id":"turn-1","approval_id":"approval-1","tool_name":"bash","path_or_command":"cargo test"}}"#
@@ -5178,6 +5193,7 @@ mod tests {
             risk: None,
             action_class: None,
             question_timeout: None,
+            risk_reasons: Vec::new(),
         };
         let workflow_json =
             serde_json::to_string(&FrontendEvent::ApprovalNeeded(workflow_card.clone())).unwrap();
@@ -5403,7 +5419,7 @@ mod tests {
             r#"{"session_id":"s","prompt":"p","model_id":null}"#,
         )
         .unwrap();
-        assert!(matches!(request.mode, AgentModeDto::AskBeforeChanges));
+        assert!(matches!(request.mode, AgentModeDto::Review));
     }
     #[test]
     fn editor_context_round_trips_and_old_payloads_default() {
@@ -5411,7 +5427,7 @@ mod tests {
             session_id: sid("session-1"),
             prompt: "fix it".into(),
             model_id: None,
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             reasoning_effort: None,
             system_instructions: None,
             temperature: None,
@@ -6116,6 +6132,7 @@ mod tests {
             risk: None,
             action_class: None,
             question_timeout: None,
+            risk_reasons: Vec::new(),
         };
         let json = serde_json::to_string(&FrontendEvent::ApprovalNeeded(card.clone())).unwrap();
         assert!(json.contains("\"plan\""));
@@ -6152,6 +6169,7 @@ mod tests {
             risk: None,
             action_class: None,
             question_timeout: None,
+            risk_reasons: Vec::new(),
         };
         let question_json =
             serde_json::to_string(&FrontendEvent::ApprovalNeeded(question_card.clone())).unwrap();
@@ -6376,19 +6394,37 @@ mod tests {
             serde_json::from_str::<AgentModeDto>(r#""explore""#).unwrap(),
             AgentModeDto::ReadOnly
         );
-        assert_eq!(
-            serde_json::from_str::<AgentModeDto>(r#""execute""#).unwrap(),
-            AgentModeDto::AskBeforeChanges
-        );
-        assert_eq!(
-            serde_json::from_str::<AgentModeDto>(r#""auto""#).unwrap(),
-            AgentModeDto::AutoEdit
-        );
+        for legacy_review in [
+            r#""execute""#,
+            r#""ask""#,
+            r#""ask_before_changes""#,
+            r#""default""#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<AgentModeDto>(legacy_review).unwrap(),
+                AgentModeDto::Review,
+                "legacy review alias {legacy_review}"
+            );
+        }
+        for legacy_auto in [r#""auto_edit""#, r#""accept_edits""#, r#""auto_edits""#] {
+            assert_eq!(
+                serde_json::from_str::<AgentModeDto>(legacy_auto).unwrap(),
+                AgentModeDto::Auto,
+                "legacy auto alias {legacy_auto}"
+            );
+        }
+        for legacy_autopilot in [r#""full_access""#, r#""yolo""#, r#""turbo""#] {
+            assert_eq!(
+                serde_json::from_str::<AgentModeDto>(legacy_autopilot).unwrap(),
+                AgentModeDto::Autopilot,
+                "legacy autopilot alias {legacy_autopilot}"
+            );
+        }
         for (mode, wire) in [
             (AgentModeDto::ReadOnly, r#""read_only""#),
-            (AgentModeDto::AskBeforeChanges, r#""ask_before_changes""#),
-            (AgentModeDto::AutoEdit, r#""auto_edit""#),
-            (AgentModeDto::FullAccess, r#""full_access""#),
+            (AgentModeDto::Review, r#""review""#),
+            (AgentModeDto::Auto, r#""auto""#),
+            (AgentModeDto::Autopilot, r#""autopilot""#),
         ] {
             let encoded = serde_json::to_string(&mode).unwrap();
             assert_eq!(encoded, wire);
@@ -6458,6 +6494,7 @@ mod tests {
             validation_errors: vec![],
             estimated_cost_usd: None,
             latency_ms: Some(2),
+            risk_reasons: Vec::new(),
         });
         assert_eq!(
             serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&trace).unwrap()).unwrap(),

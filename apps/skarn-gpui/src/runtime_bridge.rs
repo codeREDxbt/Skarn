@@ -6829,7 +6829,7 @@ impl RuntimeBridge {
 
     /// Attempt to set the active workspace permission mode (live + persisted).
     /// Returns `false` if blocked by the workspace trust gate (`Untrusted` or `Scratch`
-    /// when selecting `AutoEdit` / `FullAccess`).
+    /// when selecting `Auto` / `Autopilot`).
     pub fn set_permission_mode(&mut self, mode: AgentModeDto, cx: &mut Context<Self>) -> bool {
         match self.runtime.set_permission_mode(mode) {
             Ok(applied) => {
@@ -6992,7 +6992,7 @@ impl RuntimeBridge {
         self.approved_plan_ids.insert(plan_id);
         self.work_mode = ComposerWorkMode::Build;
         if self.permission_mode == AgentModeDto::ReadOnly {
-            self.permission_mode = AgentModeDto::AskBeforeChanges;
+            self.permission_mode = AgentModeDto::Review;
         }
         let checklist = steps
             .iter()
@@ -10760,7 +10760,7 @@ mod tests {
             created_at: None,
             updated_at: None,
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,

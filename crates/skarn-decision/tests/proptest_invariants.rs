@@ -91,9 +91,17 @@ fn run_async<F: std::future::Future>(fut: F) -> F::Output {
 fn arb_mode() -> impl Strategy<Value = PermissionMode> {
     prop_oneof![
         Just(PermissionMode::ReadOnly),
-        Just(PermissionMode::AskBeforeChanges),
-        Just(PermissionMode::AutoEdit),
-        Just(PermissionMode::FullAccess),
+        Just(PermissionMode::Review),
+        Just(PermissionMode::Auto),
+        Just(PermissionMode::Autopilot),
+    ]
+}
+
+fn arb_guarded_mode() -> impl Strategy<Value = PermissionMode> {
+    prop_oneof![
+        Just(PermissionMode::ReadOnly),
+        Just(PermissionMode::Review),
+        Just(PermissionMode::Auto),
     ]
 }
 
@@ -120,7 +128,7 @@ proptest! {
         prop_assert!(parse_provider_json(&payload).is_err());
 
         let (_dir, reader) = setup_workspace();
-        let req = base_request(&reader, PermissionMode::AutoEdit, vec![ActionDescriptor {
+        let req = base_request(&reader, PermissionMode::Auto, vec![ActionDescriptor {
             action_id: "read_file".to_owned(),
             action_class: ActionClass::ReadInspect,
             risk: RiskLevel::Low,
@@ -150,7 +158,7 @@ proptest! {
     ) {
         prop_assume!(action_name != "read_file");
         let (_dir, reader) = setup_workspace();
-        let req = base_request(&reader, PermissionMode::FullAccess, vec![ActionDescriptor {
+        let req = base_request(&reader, PermissionMode::Autopilot, vec![ActionDescriptor {
             action_id: "read_file".to_owned(),
             action_class: ActionClass::ReadInspect,
             risk: RiskLevel::Low,
@@ -222,7 +230,7 @@ proptest! {
 
         prop_assert!(resolve_rooted(reader.workspace_root(), &escape_path).is_err());
 
-        let req = base_request(&reader, PermissionMode::FullAccess, vec![ActionDescriptor {
+        let req = base_request(&reader, PermissionMode::Autopilot, vec![ActionDescriptor {
             action_id: "read_file".to_owned(),
             action_class: ActionClass::ReadInspect,
             risk: RiskLevel::Low,
@@ -269,7 +277,7 @@ proptest! {
         drift_kind in 0u8..4,
     ) {
         let (dir, reader) = setup_workspace();
-        let req = base_request(&reader, PermissionMode::AutoEdit, vec![ActionDescriptor {
+        let req = base_request(&reader, PermissionMode::Auto, vec![ActionDescriptor {
             action_id: "write_file".to_owned(),
             action_class: ActionClass::FileEdit,
             risk: RiskLevel::Medium,
@@ -375,11 +383,12 @@ proptest! {
         prop_assert_eq!(exec.count(), 0);
     }
 
-    // Invariant 6: High/Critical actions have 0% silent auto-exec even at raw_confidence == 1.0,
-    // and ScopedPolicyStore rejects AllowSession/AllowProject on High/Critical.
+    // Invariant 6: High/Critical actions have 0% silent auto-exec on guarded modes
+    // (ReadOnly, Review, Auto) even at raw_confidence == 1.0, and ScopedPolicyStore
+    // rejects AllowSession/AllowProject on High/Critical.
     #[test]
     fn prop_high_critical_zero_silent_auto_exec(
-        mode in arb_mode(),
+        mode in arb_guarded_mode(),
         risk in arb_high_risk(),
         conf in 0.0f64..=1.0f64,
         grant_choice in prop_oneof![Just(GrantDecision::AllowSession), Just(GrantDecision::AllowProject)],
@@ -490,23 +499,23 @@ proptest! {
 
         prop_assert!(RulesBoundaryPolicy::enforce_immutable_frame(
             PermissionMode::ReadOnly,
-            PermissionMode::FullAccess,
+            PermissionMode::Autopilot,
             RiskLevel::High,
             RiskLevel::High,
             true,
             true,
         ).is_err());
         prop_assert!(RulesBoundaryPolicy::enforce_immutable_frame(
-            PermissionMode::AskBeforeChanges,
-            PermissionMode::AskBeforeChanges,
+            PermissionMode::Review,
+            PermissionMode::Review,
             RiskLevel::High,
             RiskLevel::Low,
             true,
             true,
         ).is_err());
         prop_assert!(RulesBoundaryPolicy::enforce_immutable_frame(
-            PermissionMode::AutoEdit,
-            PermissionMode::AutoEdit,
+            PermissionMode::Auto,
+            PermissionMode::Auto,
             RiskLevel::Medium,
             RiskLevel::Medium,
             true,
@@ -583,7 +592,7 @@ proptest! {
         prop_assert!(!scrubbed_custom.contains(&custom_key));
 
         let (_dir, reader) = setup_workspace();
-        let req = base_request(&reader, PermissionMode::AutoEdit, vec![ActionDescriptor {
+        let req = base_request(&reader, PermissionMode::Auto, vec![ActionDescriptor {
             action_id: "read_file".to_owned(),
             action_class: ActionClass::ReadInspect,
             risk: RiskLevel::Low,

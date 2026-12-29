@@ -514,7 +514,7 @@ mod tests {
             created_at: None,
             updated_at: None,
             model_id: None,
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: false,
             active_request_id: None,
             active_turn_id: None,
@@ -829,6 +829,7 @@ mod tests {
                 risk: None,
                 action_class: None,
                 question_timeout: None,
+                risk_reasons: Vec::new(),
             }),
         );
         let question_env = envelope(
@@ -855,6 +856,7 @@ mod tests {
                 risk: None,
                 action_class: None,
                 question_timeout: None,
+                risk_reasons: Vec::new(),
             }),
         );
 

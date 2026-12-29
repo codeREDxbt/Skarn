@@ -159,6 +159,7 @@ pub struct ToolDecisionTrace {
     pub candidate_probabilities: Vec<skarn_decision::CandidateProbability>,
     pub evidence_items: Vec<skarn_decision::EvidenceItem>,
     pub validation_errors: Vec<skarn_decision::ValidationError>,
+    pub risk_reasons: Vec<String>,
 }
 
 impl ToolDecisionTrace {
@@ -178,7 +179,34 @@ impl ToolDecisionTrace {
             candidate_probabilities: Vec::new(),
             evidence_items: Vec::new(),
             validation_errors: Vec::new(),
+            risk_reasons: Vec::new(),
         }
+    }
+
+    pub fn with_risk_reasons(mut self, reasons: Vec<String>) -> Self {
+        self.risk_reasons = reasons;
+        self
+    }
+}
+
+/// Derive concise, human-readable risk reasons for an approval card.
+pub fn card_risk_reasons(card: &ApprovalCard) -> Vec<String> {
+    match card {
+        ApprovalCard::Diff { .. } => vec!["Modifies workspace file".to_owned()],
+        ApprovalCard::Delete { .. } => vec!["Deletes file from workspace".to_owned()],
+        ApprovalCard::Command { command } => {
+            let class = bash::classify_bash_command(command);
+            if !class.risk_reasons.is_empty() {
+                class.risk_reasons.into_iter().map(str::to_owned).collect()
+            } else if class.risk >= RiskLevel::High {
+                vec!["High-risk shell command".to_owned()]
+            } else {
+                vec!["Runs shell command".to_owned()]
+            }
+        }
+        ApprovalCard::Workflow { .. } => vec!["Runs multi-step workflow".to_owned()],
+        ApprovalCard::Plan { .. } => vec!["Requires plan review".to_owned()],
+        ApprovalCard::Question(_) => Vec::new(),
     }
 }
 
@@ -295,7 +323,7 @@ impl ToolContext {
             subagent_backend: None,
             subagent_model: None,
             subagent_caps: None,
-            permission_mode: PermissionMode::AskBeforeChanges,
+            permission_mode: PermissionMode::Review,
             live_permission_mode: None,
             workspace_reader: reader,
             orchestrator,
@@ -936,20 +964,20 @@ fn build_tier1_explanation(
 pub const fn encode_permission_mode(mode: PermissionMode) -> u8 {
     match mode {
         PermissionMode::ReadOnly => 0,
-        PermissionMode::AskBeforeChanges => 1,
-        PermissionMode::AutoEdit => 2,
-        PermissionMode::FullAccess => 3,
+        PermissionMode::Review => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::Autopilot => 3,
     }
 }
 
-/// Inverse of [`encode_permission_mode`] (fails closed to `AskBeforeChanges`).
+/// Inverse of [`encode_permission_mode`] (fails closed to `Review`).
 pub const fn decode_permission_mode(raw: u8) -> PermissionMode {
     match raw {
         0 => PermissionMode::ReadOnly,
-        1 => PermissionMode::AskBeforeChanges,
-        2 => PermissionMode::AutoEdit,
-        3 => PermissionMode::FullAccess,
-        _ => PermissionMode::AskBeforeChanges,
+        1 => PermissionMode::Review,
+        2 => PermissionMode::Auto,
+        3 => PermissionMode::Autopilot,
+        _ => PermissionMode::Review,
     }
 }
 
@@ -1192,6 +1220,7 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                 candidate_probabilities: outcome.candidate_probabilities,
                 evidence_items: orch_request.untrusted_evidence,
                 validation_errors: outcome.validation_errors,
+                risk_reasons: Vec::new(),
             });
             Ok(ToolOutcome::Ready(result))
         }
@@ -1878,13 +1907,23 @@ async fn route(ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutcome, String
                                 DecisionPhase::ApprovalPending,
                             ],
                         );
-                        ctx.push_trace(ToolDecisionTrace::simple(
-                            call.id.clone(),
-                            action_id,
-                            classification.risk,
-                            DecisionPhase::ApprovalPending,
-                            explanation.clone(),
-                        ));
+                        ctx.push_trace(
+                            ToolDecisionTrace::simple(
+                                call.id.clone(),
+                                action_id,
+                                classification.risk,
+                                DecisionPhase::ApprovalPending,
+                                explanation.clone(),
+                            )
+                            .with_risk_reasons(
+                                classification
+                                    .risk_reasons
+                                    .iter()
+                                    .copied()
+                                    .map(str::to_owned)
+                                    .collect(),
+                            ),
+                        );
                         ctx.pending_executions
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())

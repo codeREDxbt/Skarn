@@ -57,6 +57,16 @@ pub struct ExternalCliSpec {
     pub build_args: ArgBuilder,
 }
 
+/// Map Skarn's permission mode onto Claude Code CLI permission flags.
+pub fn claude_permission_args(mode: skarn_protocol::AgentModeDto) -> &'static [&'static str] {
+    match mode {
+        skarn_protocol::AgentModeDto::ReadOnly => &["--permission-mode", "plan"],
+        skarn_protocol::AgentModeDto::Review => &[],
+        skarn_protocol::AgentModeDto::Auto => &["--permission-mode", "acceptEdits"],
+        skarn_protocol::AgentModeDto::Autopilot => &["--dangerously-skip-permissions"],
+    }
+}
+
 impl ExternalCliSpec {
     /// Built-in preset for the unmodified user-installed `claude` CLI.
     pub fn claude_agent() -> Self {
@@ -324,6 +334,9 @@ impl ExecutionPlane for ExternalCliPlane {
 
         let mut args = (self.spec.build_args)(&request.payload.prompt);
         if self.spec.kind == PlaneKind::ClaudeAgentCli {
+            for flag in claude_permission_args(request.payload.mode) {
+                args.push((*flag).to_owned());
+            }
             if let Some(model_arg) = request
                 .payload
                 .model_id
@@ -1436,6 +1449,26 @@ mod tests {
         assert_eq!(loaded.plane_id, pid);
         assert_eq!(loaded.status, PlaneUsageStatus::Available);
         assert_eq!(loaded.groups[0].windows.len(), 2);
+    }
+
+    #[test]
+    fn claude_permission_args_maps_all_modes() {
+        assert_eq!(
+            claude_permission_args(skarn_protocol::AgentModeDto::ReadOnly),
+            &["--permission-mode", "plan"]
+        );
+        assert_eq!(
+            claude_permission_args(skarn_protocol::AgentModeDto::Review),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            claude_permission_args(skarn_protocol::AgentModeDto::Auto),
+            &["--permission-mode", "acceptEdits"]
+        );
+        assert_eq!(
+            claude_permission_args(skarn_protocol::AgentModeDto::Autopilot),
+            &["--dangerously-skip-permissions"]
+        );
     }
 
     #[test]

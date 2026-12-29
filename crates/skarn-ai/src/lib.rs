@@ -27,7 +27,7 @@ pub mod updates;
 
 pub use agent::turn::estimate_conversation_tokens;
 pub use agent::{
-    bound_summary, build_handoff_summary_with_fallback, classify_bash_command,
+    bound_summary, build_handoff_summary_with_fallback, card_risk_reasons, classify_bash_command,
     compact_conversation, compacted_conversation, current_local_date_line, days_from_civil,
     decode_permission_mode, denied_result, encode_permission_mode, execute_approved, execute_tool,
     extractive_handoff_summary, format_local_date_line, handoff_summary_request, new_store,

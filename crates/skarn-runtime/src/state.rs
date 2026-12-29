@@ -1419,11 +1419,9 @@ fn is_ollama_base_url(raw: &str) -> bool {
 fn permission_mode_to_dto(mode: skarn_decision::PermissionMode) -> skarn_protocol::AgentModeDto {
     match mode {
         skarn_decision::PermissionMode::ReadOnly => skarn_protocol::AgentModeDto::ReadOnly,
-        skarn_decision::PermissionMode::AskBeforeChanges => {
-            skarn_protocol::AgentModeDto::AskBeforeChanges
-        }
-        skarn_decision::PermissionMode::AutoEdit => skarn_protocol::AgentModeDto::AutoEdit,
-        skarn_decision::PermissionMode::FullAccess => skarn_protocol::AgentModeDto::FullAccess,
+        skarn_decision::PermissionMode::Review => skarn_protocol::AgentModeDto::Review,
+        skarn_decision::PermissionMode::Auto => skarn_protocol::AgentModeDto::Auto,
+        skarn_decision::PermissionMode::Autopilot => skarn_protocol::AgentModeDto::Autopilot,
     }
 }
 
@@ -1432,11 +1430,9 @@ fn permission_mode_from_dto_state(
 ) -> skarn_decision::PermissionMode {
     match mode {
         skarn_protocol::AgentModeDto::ReadOnly => skarn_decision::PermissionMode::ReadOnly,
-        skarn_protocol::AgentModeDto::AskBeforeChanges => {
-            skarn_decision::PermissionMode::AskBeforeChanges
-        }
-        skarn_protocol::AgentModeDto::AutoEdit => skarn_decision::PermissionMode::AutoEdit,
-        skarn_protocol::AgentModeDto::FullAccess => skarn_decision::PermissionMode::FullAccess,
+        skarn_protocol::AgentModeDto::Review => skarn_decision::PermissionMode::Review,
+        skarn_protocol::AgentModeDto::Auto => skarn_decision::PermissionMode::Auto,
+        skarn_protocol::AgentModeDto::Autopilot => skarn_decision::PermissionMode::Autopilot,
     }
 }
 
@@ -4380,7 +4376,7 @@ impl SkarnRuntime {
             self.layout_store
                 .load_settings()
                 .map(|s| s.agent.default_permission_mode)
-                .unwrap_or(skarn_decision::PermissionMode::AskBeforeChanges),
+                .unwrap_or(skarn_decision::PermissionMode::Review),
         )
     }
 
@@ -4391,8 +4387,7 @@ impl SkarnRuntime {
     }
 
     /// Return the effective permission mode for the current workspace (or global default),
-    /// clamping `AutoEdit` / `FullAccess` to `AskBeforeChanges` whenever an open workspace
-    /// is untrusted.
+    /// clamping `Auto` / `Autopilot` to `Review` whenever an open workspace is untrusted.
     pub fn effective_permission_mode(&self) -> skarn_protocol::AgentModeDto {
         let stored = self
             .workspace_permission_mode()
@@ -4402,17 +4397,17 @@ impl SkarnRuntime {
             && !self.trust.is_trusted()
             && matches!(
                 stored,
-                skarn_protocol::AgentModeDto::AutoEdit | skarn_protocol::AgentModeDto::FullAccess
+                skarn_protocol::AgentModeDto::Auto | skarn_protocol::AgentModeDto::Autopilot
             )
         {
-            skarn_protocol::AgentModeDto::AskBeforeChanges
+            skarn_protocol::AgentModeDto::Review
         } else {
             stored
         }
     }
 
     /// Persist the permission mode for the currently open workspace (or update the global
-    /// default when in Scratch / No Project mode). Refuses `AutoEdit` / `FullAccess` while
+    /// default when in Scratch / No Project mode). Refuses `Auto` / `Autopilot` while
     /// a workspace is open and untrusted, or when in Scratch mode.
     pub fn set_permission_mode(
         &self,
@@ -4420,16 +4415,15 @@ impl SkarnRuntime {
     ) -> Result<skarn_protocol::AgentModeDto, ProtocolErrorDto> {
         let elevated = matches!(
             mode,
-            skarn_protocol::AgentModeDto::AutoEdit | skarn_protocol::AgentModeDto::FullAccess
+            skarn_protocol::AgentModeDto::Auto | skarn_protocol::AgentModeDto::Autopilot
         );
         let ws_id = self.current_workspace_id();
         if elevated {
             if ws_id.is_none() {
                 return Err(ProtocolErrorDto {
                     code: "scratch_workspace".into(),
-                    message:
-                        "Open and trust a project folder before enabling Accept Edits or Turbo."
-                            .into(),
+                    message: "Open and trust a project folder before enabling Auto or Autopilot."
+                        .into(),
                     retryable: false,
                     ..Default::default()
                 });
@@ -4437,7 +4431,7 @@ impl SkarnRuntime {
             if !self.trust.is_trusted() {
                 return Err(ProtocolErrorDto {
                     code: "workspace_untrusted".into(),
-                    message: "Trust this workspace before enabling Accept Edits or Turbo.".into(),
+                    message: "Trust this workspace before enabling Auto or Autopilot.".into(),
                     retryable: false,
                     ..Default::default()
                 });
@@ -8781,14 +8775,14 @@ mod tests {
         );
         assert_eq!(
             state
-                .set_permission_mode(skarn_protocol::AgentModeDto::AutoEdit)
+                .set_permission_mode(skarn_protocol::AgentModeDto::Auto)
                 .unwrap_err()
                 .code,
             "workspace_untrusted"
         );
         assert_eq!(
             state
-                .set_permission_mode(skarn_protocol::AgentModeDto::FullAccess)
+                .set_permission_mode(skarn_protocol::AgentModeDto::Autopilot)
                 .unwrap_err()
                 .code,
             "workspace_untrusted"
@@ -8800,7 +8794,7 @@ mod tests {
             skarn_protocol::AgentModeDto::ReadOnly
         );
 
-        // Trust workspace -> persists normalized path and unlocks AutoEdit / FullAccess.
+        // Trust workspace -> persists normalized path and unlocks Auto / Autopilot.
         state
             .trust_workspace(&ws_dir)
             .expect("trust workspace succeeds");
@@ -8808,9 +8802,9 @@ mod tests {
         assert!(state.trust.is_trusted());
         assert_eq!(
             state
-                .set_permission_mode(skarn_protocol::AgentModeDto::AutoEdit)
-                .expect("AutoEdit allowed after trust"),
-            skarn_protocol::AgentModeDto::AutoEdit
+                .set_permission_mode(skarn_protocol::AgentModeDto::Auto)
+                .expect("Auto allowed after trust"),
+            skarn_protocol::AgentModeDto::Auto
         );
 
         // Reload fresh runtime -> trust + permission mode persist.
@@ -8834,7 +8828,7 @@ mod tests {
         assert!(!reloaded.trust.is_trusted());
         assert_eq!(
             reloaded.effective_permission_mode(),
-            skarn_protocol::AgentModeDto::AskBeforeChanges
+            skarn_protocol::AgentModeDto::Review
         );
     }
 

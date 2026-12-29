@@ -908,7 +908,7 @@ impl ChatSession {
             created_at: now,
             updated_at: now,
             model: None,
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             plan_store: skarn_ai::new_store(),
             auto_approve: false,
             durable_entries: 0,
@@ -1109,7 +1109,7 @@ impl SessionEngine {
             turn_checkpoints: Mutex::new(Vec::new()),
             active_cancel_tokens: Mutex::new(BTreeMap::new()),
             live_permission_mode: Arc::new(std::sync::atomic::AtomicU8::new(
-                skarn_ai::encode_permission_mode(PermissionMode::AskBeforeChanges),
+                skarn_ai::encode_permission_mode(PermissionMode::Review),
             )),
             question_timeouts: Mutex::new(BTreeMap::new()),
             rules_state: Mutex::new((Vec::new(), String::new(), None)),
@@ -1486,8 +1486,14 @@ impl SessionEngine {
         }
     }
 
+    /// Shared atomic handle tracking the live permission mode for running turns
+    /// and external execution planes.
+    pub(crate) fn live_permission_mode_handle(&self) -> Arc<std::sync::atomic::AtomicU8> {
+        Arc::clone(&self.live_permission_mode)
+    }
+
     /// Propagate a validated permission mode change into running turns and the
-    /// active session immediately (including mid-turn switches to `Turbo`).
+    /// active session immediately (including mid-turn switches to `Autopilot`).
     pub(crate) fn set_live_permission_mode(&self, mode: AgentModeDto) {
         let perm = permission_mode_from_dto(mode);
         self.live_permission_mode.store(
@@ -1502,14 +1508,14 @@ impl SessionEngine {
         if let Some(sid) = active_sid {
             if let Some(session) = inner.sessions.get_mut(&sid) {
                 session.mode = persist_mode(mode);
-                session.auto_approve = matches!(mode, AgentModeDto::FullAccess);
+                session.auto_approve = matches!(mode, AgentModeDto::Autopilot);
             }
         }
     }
 
     pub(crate) fn revoke_live_trust(&self) {
         self.live_permission_mode.store(
-            skarn_ai::encode_permission_mode(PermissionMode::AskBeforeChanges),
+            skarn_ai::encode_permission_mode(PermissionMode::Review),
             std::sync::atomic::Ordering::Release,
         );
         {
@@ -1519,11 +1525,8 @@ impl SessionEngine {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for session in inner.sessions.values_mut() {
                 session.auto_approve = false;
-                if matches!(
-                    session.mode,
-                    AgentModeDto::AutoEdit | AgentModeDto::FullAccess
-                ) {
-                    session.mode = AgentModeDto::AskBeforeChanges;
+                if matches!(session.mode, AgentModeDto::Auto | AgentModeDto::Autopilot) {
+                    session.mode = AgentModeDto::Review;
                 }
             }
         }
@@ -2830,7 +2833,7 @@ impl SessionEngine {
         };
 
         let mut session = ChatSession::new(title, now);
-        session.mode = AgentModeDto::AskBeforeChanges;
+        session.mode = AgentModeDto::Review;
         session.model = state.model.clone();
         session.durable = true;
         session.branch_name = Some(managed.branch_name.clone());
@@ -2984,7 +2987,7 @@ impl SessionEngine {
                 .map_err(|error| session_persistence_error(&error))?;
         }
         let mut session = ChatSession::new(title, now);
-        session.mode = AgentModeDto::AskBeforeChanges;
+        session.mode = AgentModeDto::Review;
         session.model = state.model.clone();
         session.durable = true;
         session.branch_name = branch_name;
@@ -4607,6 +4610,11 @@ impl SessionEngine {
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .get(&approval.approval_id)
                             .cloned();
+                        let risk_reasons = session
+                            .pending_card
+                            .as_ref()
+                            .map(skarn_ai::card_risk_reasons)
+                            .unwrap_or_default();
                         ApprovalNeededDto {
                             request_id: approval.request_id.clone(),
                             session_id: session_id.clone(),
@@ -4622,6 +4630,7 @@ impl SessionEngine {
                             risk,
                             action_class,
                             question_timeout,
+                            risk_reasons,
                         }
                     })
                     .into_iter()
@@ -4644,6 +4653,11 @@ impl SessionEngine {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .get(&question.approval_id)
                         .cloned();
+                    let risk_reasons = session
+                        .pending_question_card
+                        .as_ref()
+                        .map(skarn_ai::card_risk_reasons)
+                        .unwrap_or_default();
                     approvals.push(ApprovalNeededDto {
                         request_id: question.request_id.clone(),
                         session_id: session_id.clone(),
@@ -4662,6 +4676,7 @@ impl SessionEngine {
                         risk,
                         action_class,
                         question_timeout,
+                        risk_reasons,
                     });
                 }
                 AgentSessionLiveDto {
@@ -5543,22 +5558,20 @@ impl SessionEngine {
             prior_len,
             &open_todos,
         );
-        // Mode and model are durable session facts. Full access is not: the
+        // Mode and model are durable session facts. Autopilot is not: the
         // flag lives only in this `ChatSession` and is reset on switch/new.
-        // Hard trust gate: untrusted workspaces can NEVER run AutoEdit or FullAccess.
+        // Hard trust gate: untrusted workspaces can NEVER run Auto or Autopilot.
         let effective_mode = if has_workspace
             && !self.trust.is_trusted()
-            && matches!(
-                payload.mode,
-                AgentModeDto::AutoEdit | AgentModeDto::FullAccess
-            ) {
-            AgentModeDto::AskBeforeChanges
+            && matches!(payload.mode, AgentModeDto::Auto | AgentModeDto::Autopilot)
+        {
+            AgentModeDto::Review
         } else {
             payload.mode
         };
         session.model = Some(model.id.clone());
         session.mode = persist_mode(effective_mode);
-        session.auto_approve = matches!(effective_mode, AgentModeDto::FullAccess);
+        session.auto_approve = matches!(effective_mode, AgentModeDto::Autopilot);
         session.durable = true;
         session.updated_at = skarn_ai::now_millis();
         if session.project_path.is_none() && project_meta.0.is_some() {
@@ -7750,6 +7763,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 } else {
                     engine.set_pending_approval(&session_id, dto, card.clone(), tool_name.clone());
                 }
+                let risk_reasons = skarn_ai::card_risk_reasons(&card);
                 log.record_session(
                     FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
                         request_id: request_id.clone(),
@@ -7766,6 +7780,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                         risk: Some(risk_dto),
                         action_class: Some(action_class_dto),
                         question_timeout,
+                        risk_reasons,
                     }),
                     Some(request_id.clone()),
                     session_id.clone(),
@@ -8568,6 +8583,7 @@ async fn subagent_relay(ctx: SubagentRelayCtx) {
                     );
                 let (action_class_dto, risk_dto) =
                     pending_card_classification(&card, engine.trust.is_trusted());
+                let risk_reasons = skarn_ai::card_risk_reasons(&card);
                 log.record_session(
                     FrontendEvent::ApprovalNeeded(ApprovalNeededDto {
                         request_id: request_id.clone(),
@@ -8584,6 +8600,7 @@ async fn subagent_relay(ctx: SubagentRelayCtx) {
                         risk: Some(risk_dto),
                         action_class: Some(action_class_dto),
                         question_timeout: None,
+                        risk_reasons,
                     }),
                     Some(request_id),
                     session_id,
@@ -8794,16 +8811,16 @@ fn system_prompt_for_scope_with_mentions(
     // The prompt must match the mode: auto-applied writes never show the
     // approval card the default prompt describes.
     let approval_note = match payload.mode {
-        AgentModeDto::AutoEdit => {
-            "File writes and edits apply immediately with turn checkpoints; deletes and bash commands still pause for approval."
+        AgentModeDto::Auto => {
+            "Safe workspace edits and reversible commands apply automatically; high-risk, destructive, or out-of-workspace operations pause for approval."
         }
-        AgentModeDto::FullAccess => {
-            "Low/medium-risk edits and trusted allowlisted commands apply immediately; high/critical actions still pause for approval."
+        AgentModeDto::Autopilot => {
+            "Autopilot is active: all tool calls and commands execute without prompting unless blocked by an explicit user Deny rule."
         }
         AgentModeDto::ReadOnly => {
             "This session is read-only: inspect and report, but do not attempt a write."
         }
-        AgentModeDto::AskBeforeChanges => {
+        AgentModeDto::Review => {
             "Writes, deletes, and non-allowlisted commands pause for the user's approval card; explain what you are doing while the card is pending."
         }
     };
@@ -9678,10 +9695,10 @@ fn title_from(text: &str) -> String {
     derive_session_title(text)
 }
 
-/// Persisted mode: `FullAccess` is session trust, not a durable mode.
+/// Persisted mode: `Autopilot` is session trust, not a durable mode.
 fn persist_mode(mode: AgentModeDto) -> AgentModeDto {
     match mode {
-        AgentModeDto::FullAccess => AgentModeDto::AskBeforeChanges,
+        AgentModeDto::Autopilot => AgentModeDto::Review,
         other => other,
     }
 }
@@ -9689,16 +9706,16 @@ fn persist_mode(mode: AgentModeDto) -> AgentModeDto {
 fn durable_mode(mode: AgentModeDto) -> AgentSessionMode {
     match persist_mode(mode) {
         AgentModeDto::ReadOnly => AgentSessionMode::Explore,
-        AgentModeDto::AutoEdit => AgentSessionMode::AutoEdit,
-        AgentModeDto::AskBeforeChanges | AgentModeDto::FullAccess => AgentSessionMode::Execute,
+        AgentModeDto::Auto => AgentSessionMode::AutoEdit,
+        AgentModeDto::Review | AgentModeDto::Autopilot => AgentSessionMode::Execute,
     }
 }
 
 fn mode_from_disk(mode: AgentSessionMode) -> AgentModeDto {
     match mode {
         AgentSessionMode::Explore => AgentModeDto::ReadOnly,
-        AgentSessionMode::AutoEdit => AgentModeDto::AutoEdit,
-        AgentSessionMode::Execute | AgentSessionMode::Plan => AgentModeDto::AskBeforeChanges,
+        AgentSessionMode::AutoEdit => AgentModeDto::Auto,
+        AgentSessionMode::Execute | AgentSessionMode::Plan => AgentModeDto::Review,
     }
 }
 
@@ -10447,7 +10464,7 @@ pub fn empty_catalog_protocol_error(base_url: &str) -> ProtocolErrorDto {
 
 fn manifest_for(mode: AgentModeDto) -> Vec<ToolSpec> {
     match mode {
-        AgentModeDto::AskBeforeChanges | AgentModeDto::AutoEdit | AgentModeDto::FullAccess => {
+        AgentModeDto::Review | AgentModeDto::Auto | AgentModeDto::Autopilot => {
             skarn_ai::tool_manifest()
         }
         AgentModeDto::ReadOnly => skarn_ai::tool_manifest()
@@ -10755,9 +10772,9 @@ fn map_decision(decision: DecisionDto, answer: Option<String>) -> skarn_ai::Agen
 fn permission_mode_from_dto(mode: AgentModeDto) -> PermissionMode {
     match mode {
         AgentModeDto::ReadOnly => PermissionMode::ReadOnly,
-        AgentModeDto::AskBeforeChanges => PermissionMode::AskBeforeChanges,
-        AgentModeDto::AutoEdit => PermissionMode::AutoEdit,
-        AgentModeDto::FullAccess => PermissionMode::FullAccess,
+        AgentModeDto::Review => PermissionMode::Review,
+        AgentModeDto::Auto => PermissionMode::Auto,
+        AgentModeDto::Autopilot => PermissionMode::Autopilot,
     }
 }
 
@@ -10951,6 +10968,11 @@ fn decision_trace_dto(
             .collect(),
         estimated_cost_usd: expl.usage.map(|u| u.estimated_cost_usd),
         latency_ms: Some(expl.latency_ms),
+        risk_reasons: trace
+            .risk_reasons
+            .iter()
+            .map(|r| redact_with_keys(r, keys))
+            .collect(),
     }
 }
 
@@ -11286,7 +11308,7 @@ mod tests {
                 session_id: SessionId::new(session).expect("valid id"),
                 prompt: prompt.into(),
                 model_id: Some("test-model".into()),
-                mode: AgentModeDto::AskBeforeChanges,
+                mode: AgentModeDto::Review,
                 reasoning_effort: None,
                 system_instructions: None,
                 temperature: None,
@@ -12564,7 +12586,7 @@ mod tests {
 
         let mut command = send_agent("agent-auto", "session-auto", "append a line");
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
-            request.mode = AgentModeDto::AutoEdit;
+            request.mode = AgentModeDto::Auto;
         }
         state
             .dispatch(envelope(&state, command))
@@ -13466,7 +13488,7 @@ mod tests {
             session_id: SessionId::new("session-1").expect("valid id"),
             prompt: "do the thing".into(),
             model_id: Some("test-model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             reasoning_effort: None,
             system_instructions: None,
             temperature: None,
@@ -15064,7 +15086,7 @@ mod tests {
                 skarn_protocol::AgentRequestDto {
                     session_id: session_id.clone(),
                     prompt: "edit".into(),
-                    mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+                    mode: skarn_protocol::AgentModeDto::Review,
                     model_id: Some("chat/only".into()),
                     reasoning_effort: None,
                     system_instructions: None,
@@ -15117,7 +15139,7 @@ mod tests {
                 skarn_protocol::AgentRequestDto {
                     session_id: session_id.clone(),
                     prompt: "hi".into(),
-                    mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+                    mode: skarn_protocol::AgentModeDto::Review,
                     model_id: Some("meta/muse-glimmer-30b".into()),
                     reasoning_effort: None,
                     system_instructions: None,
@@ -15140,7 +15162,7 @@ mod tests {
                     skarn_protocol::AgentRequestDto {
                         session_id: session_id.clone(),
                         prompt: format!("run {idx}"),
-                        mode: skarn_protocol::AgentModeDto::AskBeforeChanges,
+                        mode: skarn_protocol::AgentModeDto::Review,
                         model_id: Some("unknown/probed-ok".into()),
                         reasoning_effort: None,
                         system_instructions: None,
@@ -15297,7 +15319,7 @@ mod tests {
 
         let mut command = send_agent("req-dirty-refresh", "sess-dirty", "dirty and clean test");
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
-            request.mode = AgentModeDto::AutoEdit;
+            request.mode = AgentModeDto::Auto;
         }
         state.trust_workspace(&root).expect("trust workspace");
         state
@@ -15548,7 +15570,7 @@ mod tests {
 
         let mut command = send_agent("req-cp-1", "sess-cp", "checkpoint two files");
         if let FrontendCommand::SendAgent { request, .. } = &mut command {
-            request.mode = AgentModeDto::AutoEdit;
+            request.mode = AgentModeDto::Auto;
         }
         state.trust_workspace(&root).expect("trust workspace");
         state
@@ -16944,7 +16966,7 @@ mod tests {
                 session_id: sess_id.clone(),
                 prompt: "Inspect these context items".into(),
                 model_id: Some("test-model".into()),
-                mode: AgentModeDto::AskBeforeChanges,
+                mode: AgentModeDto::Review,
                 reasoning_effort: None,
                 system_instructions: None,
                 temperature: None,
@@ -16999,7 +17021,7 @@ mod tests {
                 session_id: sess_id,
                 prompt: "Leak outside file".into(),
                 model_id: Some("test-model".into()),
-                mode: AgentModeDto::AskBeforeChanges,
+                mode: AgentModeDto::Review,
                 reasoning_effort: None,
                 system_instructions: None,
                 temperature: None,
@@ -17560,7 +17582,7 @@ mod tests {
                         session_id: sess_id.clone(),
                         prompt: "describe this".into(),
                         model_id: Some("test-model".into()),
-                        mode: AgentModeDto::AskBeforeChanges,
+                        mode: AgentModeDto::Review,
                         reasoning_effort: None,
                         system_instructions: None,
                         temperature: None,
@@ -17596,7 +17618,7 @@ mod tests {
                         session_id: local_sess,
                         prompt: "describe this".into(),
                         model_id: Some("test-model".into()),
-                        mode: AgentModeDto::AskBeforeChanges,
+                        mode: AgentModeDto::Review,
                         reasoning_effort: None,
                         system_instructions: None,
                         temperature: None,
@@ -17866,8 +17888,7 @@ mod tests {
 
     #[test]
     fn set_session_expected_branch_persists_and_context_breakdown_sums_cleanly() {
-        let (sys_rules, tools) =
-            estimate_system_and_tools_breakdown(AgentModeDto::AskBeforeChanges, 800);
+        let (sys_rules, tools) = estimate_system_and_tools_breakdown(AgentModeDto::Review, 800);
         assert_eq!(sys_rules, 600);
         assert!(tools > 0);
 

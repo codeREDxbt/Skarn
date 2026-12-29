@@ -1665,15 +1665,38 @@ pub struct ComposerHudBounds {
 }
 
 /// Returns the canonical Constitution v2 permission mode label (`Read-only`,
-/// `Ask before changes`, `Auto-edit`, `Full access`).
+/// Canonical 3-tier permission mode labels (`Review`, `Auto`, `Autopilot`),
+/// plus `Read-only` for internal Plan-mode enforcement. Zero emojis.
 pub(crate) const fn canonical_permission_label(mode: AgentModeDto) -> &'static str {
     match mode {
         AgentModeDto::ReadOnly => "Read-only",
-        AgentModeDto::AskBeforeChanges => "Ask before changes",
-        AgentModeDto::AutoEdit => "Auto-edit",
-        AgentModeDto::FullAccess => "Full access",
+        AgentModeDto::Review => "Review",
+        AgentModeDto::Auto => "Auto",
+        AgentModeDto::Autopilot => "Autopilot",
     }
 }
+
+/// Exact 3-tier user-selectable permission modes shared between composer and Settings.
+pub(crate) const PERMISSION_MODE_OPTIONS: [(AgentModeDto, StudioIcon, &str, &str); 3] = [
+    (
+        AgentModeDto::Review,
+        StudioIcon::Shield,
+        canonical_permission_label(AgentModeDto::Review),
+        "Ask before edits and commands",
+    ),
+    (
+        AgentModeDto::Auto,
+        StudioIcon::Spark,
+        canonical_permission_label(AgentModeDto::Auto),
+        "Auto-approve safe work; ask on high-risk actions",
+    ),
+    (
+        AgentModeDto::Autopilot,
+        StudioIcon::Bolt,
+        canonical_permission_label(AgentModeDto::Autopilot),
+        "Run everything without asking",
+    ),
+];
 
 /// Returns `true` strictly when the Level 2 flyout target matches the currently
 /// active execution plane/provider so the Effort bar never mutates a different model.
@@ -6171,29 +6194,27 @@ impl ComposerView {
         let in_plan_override =
             work_mode == ComposerWorkMode::Plan && mode != AgentModeDto::ReadOnly;
         let open = self.active_popover == Some(ActivePopover::PermissionMode);
-        let (pill_icon, pill_label, is_turbo) = if in_plan_override {
+        let (pill_icon, pill_label, is_autopilot) = if in_plan_override {
             (StudioIcon::Lock, "Read-only (Plan)", false)
         } else {
             match mode {
                 AgentModeDto::ReadOnly => {
                     (StudioIcon::Lock, canonical_permission_label(mode), false)
                 }
-                AgentModeDto::AskBeforeChanges => {
+                AgentModeDto::Review => {
                     (StudioIcon::Shield, canonical_permission_label(mode), false)
                 }
-                AgentModeDto::AutoEdit => {
-                    (StudioIcon::Edit, canonical_permission_label(mode), false)
-                }
-                AgentModeDto::FullAccess => {
+                AgentModeDto::Auto => (StudioIcon::Spark, canonical_permission_label(mode), false),
+                AgentModeDto::Autopilot => {
                     (StudioIcon::Bolt, canonical_permission_label(mode), true)
                 }
             }
         };
         let fg = if in_plan_override {
             t.ink_muted
-        } else if is_turbo {
+        } else if is_autopilot {
             t.warn
-        } else if mode == AgentModeDto::AutoEdit {
+        } else if mode == AgentModeDto::Auto {
             t.pyrite
         } else if open {
             t.ink_bright
@@ -6202,52 +6223,27 @@ impl ComposerView {
         };
         let bg = if in_plan_override {
             t.faint
-        } else if is_turbo {
+        } else if is_autopilot {
             t.warn_well
         } else if open {
             t.surface_active
-        } else if mode == AgentModeDto::AutoEdit {
+        } else if mode == AgentModeDto::Auto {
             t.tint_accent
         } else {
             t.surface
         };
         let border = if in_plan_override {
             t.grid_minor
-        } else if is_turbo {
+        } else if is_autopilot {
             t.warn.alpha(0.7)
-        } else if open || mode == AgentModeDto::AutoEdit {
+        } else if open || mode == AgentModeDto::Auto {
             t.pyrite
         } else {
             t.grid_minor
         };
 
         let pending_trust_mode = self.pending_trust_prompt_mode;
-        let options: [(AgentModeDto, StudioIcon, &'static str, &'static str); 4] = [
-            (
-                AgentModeDto::ReadOnly,
-                StudioIcon::Lock,
-                canonical_permission_label(AgentModeDto::ReadOnly),
-                "Read, search, and plan only; blocks edits and shell commands.",
-            ),
-            (
-                AgentModeDto::AskBeforeChanges,
-                StudioIcon::Shield,
-                canonical_permission_label(AgentModeDto::AskBeforeChanges),
-                "Prompts for approval on file writes and shell commands (default).",
-            ),
-            (
-                AgentModeDto::AutoEdit,
-                StudioIcon::Edit,
-                canonical_permission_label(AgentModeDto::AutoEdit),
-                "Auto-approves scoped edits in trusted workspaces; asks on shell.",
-            ),
-            (
-                AgentModeDto::FullAccess,
-                StudioIcon::Bolt,
-                canonical_permission_label(AgentModeDto::FullAccess),
-                "Auto-approves edits & non-destructive commands. Hard safety limits stay on.",
-            ),
-        ];
+        let options = PERMISSION_MODE_OPTIONS;
 
         let perm_probe_sink = self.perm_trigger_bounds.clone();
         let perm_out_check = self.perm_trigger_bounds.clone();
@@ -6268,7 +6264,7 @@ impl ComposerView {
                     .bg(bg)
                     .border_1()
                     .border_color(border)
-                    .hover(|s| s.border_color(if is_turbo { t.warn } else { t.grid_major }))
+                    .hover(|s| s.border_color(if is_autopilot { t.warn } else { t.grid_major }))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -6314,7 +6310,7 @@ impl ComposerView {
                             StudioIcon::ChevronUp
                         },
                         ICON_XS,
-                        if is_turbo { t.warn } else { t.ink_muted },
+                        if is_autopilot { t.warn } else { t.ink_muted },
                     )),
             )
             .when(open, |el| {
@@ -6346,10 +6342,10 @@ impl ComposerView {
                     )
                     .children(options.into_iter().enumerate().map(|(idx, (opt_mode, ic, title, desc))| {
                         let is_selected = mode == opt_mode;
-                        let opt_is_turbo = opt_mode == AgentModeDto::FullAccess;
+                        let opt_is_autopilot = opt_mode == AgentModeDto::Autopilot;
                         let needs_trust = matches!(
                             opt_mode,
-                            AgentModeDto::AutoEdit | AgentModeDto::FullAccess
+                            AgentModeDto::Auto | AgentModeDto::Autopilot
                         ) && (is_scratch || !is_trusted);
                         div()
                             .id(("composer-perm-opt", idx))
@@ -6357,7 +6353,7 @@ impl ComposerView {
                             .px(px(SPACE_2))
                             .py(px(SPACE_2))
                             .rounded(px(RADIUS_SM))
-                            .bg(if is_selected && opt_is_turbo {
+                            .bg(if is_selected && opt_is_autopilot {
                                 t.warn_well
                             } else if is_selected {
                                 t.surface_active
@@ -6399,7 +6395,7 @@ impl ComposerView {
                                             .child(icon(
                                                 ic,
                                                 ICON_SM,
-                                                if opt_is_turbo {
+                                                if opt_is_autopilot {
                                                     t.warn
                                                 } else if is_selected {
                                                     t.pyrite
@@ -6418,7 +6414,7 @@ impl ComposerView {
                                                 div()
                                                     .text_size(px(TYPE_META))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if opt_is_turbo {
+                                                    .text_color(if opt_is_autopilot {
                                                         t.warn
                                                     } else if is_selected {
                                                         t.ink_bright
@@ -6440,15 +6436,15 @@ impl ComposerView {
                                 row.child(icon(
                                     StudioIcon::Check,
                                     ICON_SM,
-                                    if opt_is_turbo { t.warn } else { t.pyrite },
+                                    if opt_is_autopilot { t.warn } else { t.pyrite },
                                 ))
                             })
                     }))
                     .when_some(pending_trust_mode, |col, requested_mode| {
                         let prompt_label = if is_scratch {
-                            "Open and trust a project folder first to enable Auto-edit or Full access."
+                            "Open and trust a project folder first to enable Auto or Autopilot."
                         } else {
-                            "This workspace is untrusted. Trust it first to enable Auto-edit or Full access."
+                            "This workspace is untrusted. Trust it first to enable Auto or Autopilot."
                         };
                         col.child(div().h(px(1.0)).mx(px(SPACE_2)).my(px(SPACE_HALF)).bg(t.grid_minor))
                             .child(
@@ -10124,35 +10120,32 @@ mod tests {
         let root = window.root(&mut vcx).expect("composer root");
         let bridge = root.read_with(&vcx, |v, _| v.bridge.clone());
 
-        // Open untrusted folder -> trust banner shows, AutoEdit & FullAccess are blocked.
+        // Open untrusted folder -> trust banner shows, Auto & Autopilot are blocked.
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 b.open_folder_at(ws.to_string_lossy().into_owned(), cx);
                 assert!(b.should_show_trust_banner());
                 assert!(!b.is_active_workspace_trusted());
-                assert!(!b.set_permission_mode(AgentModeDto::AutoEdit, cx));
-                assert!(!b.set_permission_mode(AgentModeDto::FullAccess, cx));
-                assert_eq!(b.permission_mode, AgentModeDto::AskBeforeChanges);
+                assert!(!b.set_permission_mode(AgentModeDto::Auto, cx));
+                assert!(!b.set_permission_mode(AgentModeDto::Autopilot, cx));
+                assert_eq!(b.permission_mode, AgentModeDto::Review);
                 assert!(b.set_permission_mode(AgentModeDto::ReadOnly, cx));
                 assert_eq!(b.permission_mode, AgentModeDto::ReadOnly);
             });
         });
 
-        // Trust workspace -> banner disappears and Accept Edits / Turbo unlock live.
+        // Trust workspace -> banner disappears and Auto / Autopilot unlock live.
         vcx.update(|_, cx| {
             bridge.update(cx, |b, cx| {
                 b.trust_active_workspace(cx);
                 assert!(!b.should_show_trust_banner());
                 assert!(b.is_active_workspace_trusted());
-                assert!(b.set_permission_mode(AgentModeDto::AutoEdit, cx));
+                assert!(b.set_permission_mode(AgentModeDto::Auto, cx));
+                assert_eq!(b.runtime().effective_permission_mode(), AgentModeDto::Auto);
+                assert!(b.set_permission_mode(AgentModeDto::Autopilot, cx));
                 assert_eq!(
                     b.runtime().effective_permission_mode(),
-                    AgentModeDto::AutoEdit
-                );
-                assert!(b.set_permission_mode(AgentModeDto::FullAccess, cx));
-                assert_eq!(
-                    b.runtime().effective_permission_mode(),
-                    AgentModeDto::FullAccess
+                    AgentModeDto::Autopilot
                 );
             });
         });
@@ -10497,7 +10490,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,
@@ -11124,7 +11117,7 @@ mod tests {
                 b.reload_git_repo_entries();
                 // Trigger workspace_untrusted by attempting a mutating permission mode on an untrusted repo.
                 assert!(!b.is_active_workspace_trusted());
-                assert!(!b.set_permission_mode(AgentModeDto::AutoEdit, cx));
+                assert!(!b.set_permission_mode(AgentModeDto::Auto, cx));
                 sid
             })
         });
@@ -11427,18 +11420,18 @@ mod tests {
             canonical_permission_label(AgentModeDto::ReadOnly),
             "Read-only"
         );
+        assert_eq!(canonical_permission_label(AgentModeDto::Review), "Review");
+        assert_eq!(canonical_permission_label(AgentModeDto::Auto), "Auto");
         assert_eq!(
-            canonical_permission_label(AgentModeDto::AskBeforeChanges),
-            "Ask before changes"
+            canonical_permission_label(AgentModeDto::Autopilot),
+            "Autopilot"
         );
-        assert_eq!(
-            canonical_permission_label(AgentModeDto::AutoEdit),
-            "Auto-edit"
-        );
-        assert_eq!(
-            canonical_permission_label(AgentModeDto::FullAccess),
-            "Full access"
-        );
+        for (_, _, label, desc) in PERMISSION_MODE_OPTIONS {
+            assert!(!label.contains('\u{26a1}'), "no lightning emoji in {label}");
+            assert!(!desc.contains('\u{26a1}'), "no lightning emoji in {desc}");
+            assert!(label.is_ascii(), "expected crisp ASCII label: {label}");
+            assert!(desc.is_ascii(), "expected crisp ASCII subtitle: {desc}");
+        }
 
         let native = skarn_protocol::PlaneId::native_skarn();
         let claude = skarn_protocol::PlaneId::claude_agent_cli();
@@ -11527,7 +11520,7 @@ mod tests {
             created_at: Some(1),
             updated_at: Some(2),
             model_id: Some("test/model".into()),
-            mode: AgentModeDto::AskBeforeChanges,
+            mode: AgentModeDto::Review,
             durable: true,
             active_request_id: None,
             active_turn_id: None,

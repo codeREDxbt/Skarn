@@ -137,18 +137,23 @@ pub fn current_local_date_line(utc_offset_minutes: Option<i32>) -> String {
     format_local_date_line(utc_secs, utc_offset_minutes.unwrap_or(0))
 }
 
-/// The persisted session mode. `FullAccess` is deliberately absent: full access is
-/// session-scoped trust, never a durable mode.
+/// The persisted session mode. `Autopilot` is deliberately absent: unrestricted
+/// autopilot is session-scoped trust, never a durable agent-session-store mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentSessionMode {
     #[default]
-    #[serde(alias = "ask_before_changes")]
+    #[serde(alias = "ask_before_changes", alias = "review", alias = "ask")]
     Execute,
     #[serde(alias = "read_only")]
     Explore,
     Plan,
-    #[serde(alias = "auto_edit")]
+    #[serde(
+        alias = "auto_edit",
+        alias = "auto",
+        alias = "accept_edits",
+        alias = "auto_edits"
+    )]
     AutoEdit,
 }
 
