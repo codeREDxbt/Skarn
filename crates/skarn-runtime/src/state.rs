@@ -1330,6 +1330,20 @@ fn set_plane_binary_override(
     overrides.sanitize();
 }
 
+fn clear_plane_binary_override(
+    overrides: &mut skarn_settings::PlaneBinaryOverrides,
+    plane_id: &skarn_protocol::PlaneId,
+) {
+    match plane_id.as_str() {
+        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => overrides.antigravity = None,
+        skarn_protocol::CLAUDE_AGENT_PLANE_ID => overrides.claude_agent = None,
+        skarn_protocol::CODEX_APP_SERVER_PLANE_ID => overrides.codex = None,
+        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => overrides.gemini_cli = None,
+        _ => {}
+    }
+    overrides.sanitize();
+}
+
 fn plane_binaries_to_dto(
     src: &skarn_settings::PlaneBinaryOverrides,
 ) -> skarn_protocol::PlaneBinaryOverridesDto {
@@ -3052,6 +3066,7 @@ impl SkarnRuntime {
             .apply_binary_overrides(&settings.plane_binaries);
         let plane_updater = Arc::new(crate::plane_updater::PlaneUpdater::new());
         plane_updater.set_user_binary_overrides(&settings.plane_binaries);
+        plane_updater.set_app_data_dir(hot_exit_dir.clone());
         sessions
             .planes()
             .set_discovery_cache(plane_updater.discovery_cache());
@@ -3366,6 +3381,7 @@ impl SkarnRuntime {
     #[cfg(test)]
     fn set_hot_exit_dir(&self, dir: PathBuf) {
         self.sessions.set_app_data_dir(dir.clone());
+        self.plane_updater.set_app_data_dir(dir.clone());
         *self
             .hot_exit_dir
             .lock()
@@ -4176,11 +4192,13 @@ impl SkarnRuntime {
         if !desc.available {
             desc.auth_state = skarn_protocol::PlaneAuthState::NotInstalled;
             desc.models.clear();
+            desc.account_label = None;
             return desc;
         }
         if let Some(cached) = self.plane_updater.cached_discovery(&desc.id) {
             desc.auth_state = cached.auth_state;
             desc.models = cached.models;
+            desc.account_label = cached.account_label;
         }
         desc
     }
@@ -5639,9 +5657,20 @@ impl SkarnRuntime {
                         false,
                     ));
                 };
-                let Some(command) =
-                    crate::plane_installer::build_plane_login_command(&plane_id, &exe)
-                else {
+                let agy_profile = if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                    let profile = crate::plane_discovery::antigravity_profile_paths(
+                        &self.hot_exit_app_data_dir(),
+                    );
+                    let _ = crate::plane_discovery::ensure_antigravity_profile_dirs(&profile);
+                    Some(profile)
+                } else {
+                    None
+                };
+                let Some(command) = crate::plane_installer::build_plane_login_command_for_profile(
+                    &plane_id,
+                    &exe,
+                    agy_profile.as_ref(),
+                ) else {
                     return Err(ProtocolErrorDto::new(
                         "unsupported_plane_login",
                         "One-click sign-in is only supported for external coding planes.",
@@ -5652,6 +5681,73 @@ impl SkarnRuntime {
                     FrontendEvent::PlaneLoginCommandReady { plane_id, command },
                     Some(request_id),
                 );
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::UninstallPlaneCli { plane_id } => {
+                // Intentionally allowed when `local_only == true` (removing local files is offline).
+                let display_name = crate::plane_installer::managed_plane_display_name(&plane_id);
+                let Some(exe) = self.plane_updater.resolve_executable(&plane_id) else {
+                    return Err(ProtocolErrorDto::new(
+                        "execution_plane_unavailable",
+                        format!("{display_name} is not installed."),
+                        false,
+                    ));
+                };
+                let custom_install_root = self
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .plane_install_root
+                    .as_deref()
+                    .map(PathBuf::from);
+                let layout_store = Arc::clone(&self.layout_store);
+                let settings_io_lock = Arc::clone(&self.settings_io_lock);
+                let sessions = Arc::clone(&self.sessions);
+                let plane_updater = Arc::clone(&self.plane_updater);
+                let settings_view = Arc::clone(&self.settings);
+                let trust = Arc::clone(&self.trust);
+                let laya_manager = Arc::clone(&self.laya_manager);
+                let laya_last_self_test = Arc::clone(&self.laya_last_self_test);
+                let log = self.event_log();
+                let log_for_cb = Arc::clone(&log);
+                let app_data_cb = self.hot_exit_app_data_dir();
+                let persist_settings = self.persist_settings;
+
+                self.plane_installer.start_uninstall(
+                    &self.sessions,
+                    log,
+                    &plane_id,
+                    &exe,
+                    custom_install_root,
+                    move |uninstalled_pid| {
+                        let _guard = settings_io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut updated = layout_store.load_settings().unwrap_or_default();
+                        clear_plane_binary_override(&mut updated.plane_binaries, &uninstalled_pid);
+                        if persist_settings {
+                            let _ = layout_store.save_settings(&updated);
+                        }
+                        sessions
+                            .planes()
+                            .apply_binary_overrides(&updated.plane_binaries);
+                        plane_updater.set_user_binary_overrides(&updated.plane_binaries);
+                        plane_updater.clear_plane_state(&uninstalled_pid);
+                        let last_test = laya_last_self_test
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let next_view = settings_view_with_decisions(
+                            &updated,
+                            &trust,
+                            Some(sessions.as_ref()),
+                            Some(laya_manager.as_ref()),
+                            last_test,
+                            Some(app_data_cb.as_path()),
+                        );
+                        *settings_view.lock().unwrap_or_else(|p| p.into_inner()) = next_view;
+                        drop(_guard);
+                        plane_updater.probe_local_plane_versions(log_for_cb);
+                    },
+                )?;
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
             FrontendCommand::ToggleSessionTask {

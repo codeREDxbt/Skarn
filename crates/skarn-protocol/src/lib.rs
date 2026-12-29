@@ -238,6 +238,9 @@ pub struct PlaneDescriptor {
     /// Live models discovered from the plane CLI or ACP `availableModels`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<PlaneModelOptionDto>,
+    /// Safe, non-secret display identity of the signed-in account (email, org/tier, or auth mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
 }
 
 impl PlaneDescriptor {
@@ -251,6 +254,7 @@ impl PlaneDescriptor {
             resolved_path: None,
             auth_state: PlaneAuthState::Authenticated,
             models: Vec::new(),
+            account_label: None,
         }
     }
 }
@@ -441,15 +445,27 @@ pub struct PlaneUpdateInfoDto {
     pub auth_state: PlaneAuthState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<PlaneModelOptionDto>,
+    /// Safe, non-secret display identity of the signed-in account (email, org/tier, or auth mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    /// True strictly while an off-thread auth/model refresh probe is in flight for this plane.
+    #[serde(default)]
+    pub models_refreshing: bool,
+    /// Honest outcome of the latest model refresh (`"Loaded 8 models"`, `"Model refresh timed out after 20s"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_status: Option<String>,
 }
 
-/// Lifecycle state of an explicit user-triggered one-click CLI install for an external plane.
+/// Lifecycle state of an explicit user-triggered one-click CLI install or uninstall for an external plane.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PlaneInstallState {
     #[default]
     Idle,
     Installing {
+        message: String,
+    },
+    Uninstalling {
         message: String,
     },
     Failed {
@@ -1486,6 +1502,9 @@ pub enum FrontendCommand {
         target_dir: Option<String>,
     },
     LoginPlaneCli {
+        plane_id: PlaneId,
+    },
+    UninstallPlaneCli {
         plane_id: PlaneId,
     },
     ToggleSessionTask {
@@ -7180,6 +7199,9 @@ mod tests {
                 base_id: Some("gemini-4-hydrogen".into()),
                 effort: Some("high".into()),
             }],
+            account_label: Some("alice@example.com (Google OAuth)".into()),
+            models_refreshing: false,
+            last_refresh_status: Some("Loaded 1 model".into()),
         };
         let info_json = serde_json::to_string(&info).unwrap();
         assert!(info_json.contains("update_available"));
@@ -7260,10 +7282,24 @@ mod tests {
             login_cmd
         );
 
+        let uninstall_cmd = FrontendCommand::UninstallPlaneCli {
+            plane_id: PlaneId::antigravity_acp(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrontendCommand>(
+                &serde_json::to_string(&uninstall_cmd).unwrap()
+            )
+            .unwrap(),
+            uninstall_cmd
+        );
+
         for state in [
             PlaneInstallState::Idle,
             PlaneInstallState::Installing {
                 message: "Installing Codex…".into(),
+            },
+            PlaneInstallState::Uninstalling {
+                message: "Uninstalling Antigravity…".into(),
             },
             PlaneInstallState::Failed {
                 error: "npm not found".into(),

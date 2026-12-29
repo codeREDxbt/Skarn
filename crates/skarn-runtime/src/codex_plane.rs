@@ -312,6 +312,7 @@ impl ExecutionPlane for CodexAppServerPlane {
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
             auth_state,
             models: Vec::new(),
+            account_label: None,
         }
     }
 

@@ -13,25 +13,126 @@
 //! - Zero hardcoded legacy `Gemini 2.5` or `Claude 4.6` model slugs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
 use skarn_protocol::{PlaneAuthState, PlaneId, PlaneModelOptionDto};
 
-use crate::cli_process::{looks_like_auth_error, run_bounded_cli_probe};
+use crate::cli_process::{looks_like_auth_error, run_bounded_cli_probe, sanitize_diagnostic_text};
 
 /// Maximum stdout/stderr bytes captured from auth/model CLI probes (64 KiB).
 pub const MAX_DISCOVERY_PROBE_BYTES: usize = 64 * 1024;
 
-/// Default wall-clock timeout for lightweight auth/model probes.
-pub const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Fast wall-clock timeout for lightweight local auth status probes.
+pub const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Generous wall-clock timeout for live CLI model listing (`agy models` takes ~6–8s cold).
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Legacy alias matching [`AUTH_PROBE_TIMEOUT`].
+pub const DISCOVERY_PROBE_TIMEOUT: Duration = AUTH_PROBE_TIMEOUT;
+
+/// Environment variables forcing `agy` to store and read tokens strictly inside
+/// Skarn's isolated profile directory instead of Windows Credential Manager / OS keychain.
+pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub const AGY_ACP_FORCE_FILE_STORAGE_ENV: &str = "AGY_ACP_FORCE_FILE_STORAGE";
+pub const GEMINI_HOME_ENV: &str = "GEMINI_HOME";
+
+/// Canonical Skarn-managed isolated Antigravity profile directories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AntigravityProfilePaths {
+    pub root: PathBuf,
+    pub gemini_home: PathBuf,
+    pub app_data_dir: PathBuf,
+}
+
+/// Derive Skarn's isolated Antigravity profile directory pair under `skarn_app_data_dir`.
+pub fn antigravity_profile_paths(skarn_app_data_dir: &Path) -> AntigravityProfilePaths {
+    let root = skarn_app_data_dir.join("profiles").join("antigravity");
+    let gemini_home = root.join("gemini");
+    let app_data_dir = root.join("app-data");
+    AntigravityProfilePaths {
+        root,
+        gemini_home,
+        app_data_dir,
+    }
+}
+
+/// Ensure Skarn's isolated Antigravity profile directories exist with owner-only
+/// permissions (`0o700`) on Unix.
+pub fn ensure_antigravity_profile_dirs(paths: &AntigravityProfilePaths) -> io::Result<()> {
+    for dir in [&paths.root, &paths.gemini_home, &paths.app_data_dir] {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical isolated environment pairs injected into every `agy` subprocess Skarn launches.
+pub fn antigravity_isolated_env(paths: &AntigravityProfilePaths) -> Vec<(String, String)> {
+    let gemini = skarn_fs::display_path(&paths.gemini_home);
+    vec![
+        (
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned(),
+        ),
+        (AGY_ACP_FORCE_FILE_STORAGE_ENV.to_owned(), "1".to_owned()),
+        (GEMINI_HOME_ENV.to_owned(), gemini),
+    ]
+}
+
+/// Consistent `--gemini-dir` / `--app-data-dir` argv pair passed to every `agy acp` invocation.
+pub fn antigravity_acp_profile_args(paths: &AntigravityProfilePaths) -> Vec<String> {
+    vec![
+        "--gemini-dir".to_owned(),
+        skarn_fs::display_path(&paths.gemini_home),
+        "--app-data-dir".to_owned(),
+        skarn_fs::display_path(&paths.app_data_dir),
+    ]
+}
+
+/// Merge `overrides` onto `base`, letting later entries override matching keys cleanly.
+pub fn merge_env_overrides(
+    mut base: Vec<(String, String)>,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    for (k, v) in overrides {
+        if let Some(existing) = base.iter_mut().find(|(ek, _)| ek == k) {
+            existing.1 = v.clone();
+        } else {
+            base.push((k.clone(), v.clone()));
+        }
+    }
+    base
+}
+
+/// UTF-8-safe truncation to at most `max_chars` Unicode scalar values (never slices raw bytes).
+pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = input.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        trimmed.push('…');
+        trimmed
+    } else {
+        head
+    }
+}
 
 /// Canonical reasoning/thinking effort suffix tiers recognized in live model slugs.
 const EFFORT_SUFFIXES: &[&str] = &["xhigh", "high", "medium", "low", "minimal", "max"];
 
-/// Thread-safe, zero-I/O cache of probed auth state and live discovered models
+/// Thread-safe, zero-I/O cache of probed auth state, account label, and live discovered models
 /// shared between `PlaneUpdater`, `AcpPlane`, and `SkarnRuntime::available_planes`.
 #[derive(Default)]
 pub struct PlaneDiscoveryCache {
@@ -41,7 +142,25 @@ pub struct PlaneDiscoveryCache {
 #[derive(Clone, Debug, Default)]
 pub struct CachedDiscovery {
     pub auth_state: PlaneAuthState,
+    pub account_label: Option<String>,
     pub models: Vec<PlaneModelOptionDto>,
+    pub last_refresh_status: Option<String>,
+}
+
+/// Outcome of a lightweight local auth status probe (strictly secret-free).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthProbeResult {
+    pub state: PlaneAuthState,
+    pub account_label: Option<String>,
+}
+
+/// Honest outcome of a bounded live model discovery query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelProbeOutcome {
+    Loaded(Vec<PlaneModelOptionDto>),
+    TimedOut(Duration),
+    Failed(String),
+    Unsupported,
 }
 
 impl PlaneDiscoveryCache {
@@ -66,6 +185,7 @@ impl PlaneDiscoveryCache {
             PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
         ) {
             entry.models.clear();
+            entry.account_label = None;
         }
     }
 
@@ -81,10 +201,27 @@ impl PlaneDiscoveryCache {
         &self,
         plane_id: &PlaneId,
         auth_state: PlaneAuthState,
+        account_label: Option<String>,
         models: Vec<PlaneModelOptionDto>,
+        last_refresh_status: Option<String>,
     ) {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(plane_id.clone(), CachedDiscovery { auth_state, models });
+        map.insert(
+            plane_id.clone(),
+            CachedDiscovery {
+                auth_state,
+                account_label,
+                models,
+                last_refresh_status,
+            },
+        );
+    }
+
+    pub fn remove(&self, plane_id: &PlaneId) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(plane_id);
     }
 
     pub fn clear_missing(&self, installed: &BTreeSet<PlaneId>) {
@@ -122,9 +259,12 @@ pub fn split_model_effort_slug(slug: &str) -> (Option<String>, Option<String>) {
     for &effort in EFFORT_SUFFIXES {
         let suffix = format!("-{effort}");
         if lower.ends_with(&suffix) && slug.len() > suffix.len() {
-            let base = &slug[..slug.len() - suffix.len()];
-            if !base.is_empty() && !base.ends_with('-') {
-                return (Some(base.to_owned()), Some(effort.to_owned()));
+            let cut = slug.len() - suffix.len();
+            if slug.is_char_boundary(cut) {
+                let base = &slug[..cut];
+                if !base.is_empty() && !base.ends_with('-') {
+                    return (Some(base.to_owned()), Some(effort.to_owned()));
+                }
             }
         }
     }
@@ -377,7 +517,7 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<PlaneModelOptionDto> {
                 Some(f) => f,
                 None => continue,
             };
-            let rest = line[first.len()..].trim();
+            let rest = line.strip_prefix(first).unwrap_or("").trim();
             let label = if rest.is_empty() {
                 None
             } else {
@@ -501,19 +641,212 @@ pub fn classify_codex_auth_probe(
     }
 }
 
-/// Probe Gemini CLI local credential *presence* ONLY (never reads or parses file contents).
-pub fn probe_gemini_local_auth_presence() -> PlaneAuthState {
+/// Maximum character length for displayed safe `account_label` values.
+const MAX_ACCOUNT_LABEL_CHARS: usize = 64;
+
+/// Strictly sanitize a candidate display identity so tokens, API keys (even masked
+/// `sk-...` fragments), JWTs, bearer headers, and control characters never appear in UI.
+pub fn sanitize_account_label(raw: &str) -> Option<String> {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches('.')
+        .trim()
+        .to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const FORBIDDEN_NEEDLES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "eyj",
+        "ya29.",
+        "aiza",
+        "bearer ",
+        "authorization:",
+        "access_token",
+        "refresh_token",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "***",
+    ];
+    if FORBIDDEN_NEEDLES.iter().any(|n| lower.contains(n)) {
+        return None;
+    }
+    Some(truncate_utf8_chars(&trimmed, MAX_ACCOUNT_LABEL_CHARS))
+}
+
+fn extract_signed_in_prefix_label(output: &str) -> Option<String> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        for prefix in ["signed in as ", "logged in as "] {
+            if lower.starts_with(prefix) && line.len() > prefix.len() {
+                if let Some(after) = line
+                    .chars()
+                    .skip(prefix.chars().count())
+                    .collect::<String>()
+                    .split(" - ")
+                    .next()
+                {
+                    if let Some(clean) = sanitize_account_label(after) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a safe, non-secret display identity from `agy login --status` output
+/// (e.g. `"Signed in as user@example.com (Google OAuth)."`).
+pub fn extract_agy_account_label(stdout: &str, stderr: &str) -> Option<String> {
+    extract_signed_in_prefix_label(stdout).or_else(|| extract_signed_in_prefix_label(stderr))
+}
+
+/// Extract a safe, non-secret display identity from `claude auth status` output
+/// (JSON fields `email`, `orgName`, `subscriptionType`, or clean auth method fallback).
+pub fn extract_claude_account_label(stdout: &str, stderr: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        if val.get("loggedIn").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let email = val
+            .get("email")
+            .or_else(|| val.get("accountEmail"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_account_label);
+        let org = val
+            .get("orgName")
+            .or_else(|| val.get("organization"))
+            .or_else(|| val.get("org"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_account_label);
+        let tier = val
+            .get("subscriptionType")
+            .or_else(|| val.get("plan"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_account_label);
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(e) = email {
+            parts.push(e);
+        }
+        if let Some(o) = org {
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(&o)) {
+                parts.push(o);
+            }
+        }
+        if let Some(t) = tier {
+            parts.push(t);
+        }
+        if !parts.is_empty() {
+            return sanitize_account_label(&parts.join(" · "));
+        }
+
+        if let Some(method) = val.get("authMethod").and_then(Value::as_str) {
+            let method_label = match method.trim().to_ascii_lowercase().as_str() {
+                "oauth_token" | "oauth" => Some("OAuth".to_owned()),
+                "api_key" | "apikey" => Some("API key configured".to_owned()),
+                other => sanitize_account_label(other),
+            };
+            if let Some(label) = method_label {
+                let provider = val
+                    .get("apiProvider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("firstParty"))
+                    .and_then(sanitize_account_label);
+                return match provider {
+                    Some(p) => sanitize_account_label(&format!("{label} · {p}")),
+                    None => Some(label),
+                };
+            }
+        }
+        if val.get("apiKeySource").and_then(Value::as_str).is_some() {
+            return Some("API key configured".to_owned());
+        }
+    }
+    extract_signed_in_prefix_label(stdout).or_else(|| extract_signed_in_prefix_label(stderr))
+}
+
+/// Extract a safe, non-secret display identity from `codex login status` output.
+/// Strictly strips masked key fragments (`API key configured - sk-...` -> `"API key configured"`).
+pub fn extract_codex_account_label(stdout: &str, stderr: &str) -> Option<String> {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("not logged in")
+        || lower.contains("logged out")
+        || lower.contains("sign in required")
+    {
+        return None;
+    }
+    if lower.contains("api key configured")
+        || lower.contains("logged in using api key")
+        || lower.contains("using an api key")
+        || lower.contains("using api key")
+    {
+        return Some("API key configured".to_owned());
+    }
+    if let Some(prefixed) = extract_signed_in_prefix_label(&combined) {
+        return Some(prefixed);
+    }
+    if lower.contains("chatgpt") {
+        let email = combined
+            .split_whitespace()
+            .find(|tok| tok.contains('@') && !tok.contains("://"))
+            .map(|tok| tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '<' | '>')))
+            .and_then(sanitize_account_label);
+        return match email {
+            Some(e) => sanitize_account_label(&format!("{e} (ChatGPT)")),
+            None => Some("ChatGPT".to_owned()),
+        };
+    }
+    None
+}
+
+/// Probe Gemini CLI local credential *presence* ONLY (never reads or parses file contents)
+/// and return a metadata-only label.
+pub fn probe_gemini_local_auth_presence_with_label() -> AuthProbeResult {
     if std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("GOOGLE_API_KEY").is_some_and(|v| !v.is_empty())
     {
-        return PlaneAuthState::Authenticated;
+        return AuthProbeResult {
+            state: PlaneAuthState::Authenticated,
+            account_label: Some("API key configured".to_owned()),
+        };
     }
     if let Some(home) = dirs_home_dir() {
         if home.join(".gemini").join("oauth_creds.json").is_file() {
-            return PlaneAuthState::Authenticated;
+            return AuthProbeResult {
+                state: PlaneAuthState::Authenticated,
+                account_label: Some("Google OAuth".to_owned()),
+            };
         }
     }
-    PlaneAuthState::AuthRequired
+    AuthProbeResult {
+        state: PlaneAuthState::AuthRequired,
+        account_label: None,
+    }
+}
+
+/// Probe Gemini CLI local credential *presence* ONLY (never reads or parses file contents).
+pub fn probe_gemini_local_auth_presence() -> PlaneAuthState {
+    probe_gemini_local_auth_presence_with_label().state
 }
 
 fn dirs_home_dir() -> Option<std::path::PathBuf> {
@@ -558,13 +891,13 @@ pub fn evergreen_plane_model_aliases(plane_id: &PlaneId) -> Vec<PlaneModelOption
     }
 }
 
-/// Run a bounded, token-free local auth probe for `plane_id`.
-pub async fn probe_plane_auth_state(
+/// Run a bounded, token-free local auth probe returning both auth state and safe display identity.
+pub async fn probe_plane_auth_state_with_label(
     plane_id: &PlaneId,
     exe: &Path,
     extra_env: &[(&str, &str)],
     timeout: Duration,
-) -> PlaneAuthState {
+) -> AuthProbeResult {
     let cwd = std::env::temp_dir();
     match plane_id.as_str() {
         skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => {
@@ -579,8 +912,22 @@ pub async fn probe_plane_auth_state(
             )
             .await
             {
-                Ok(out) => classify_agy_auth_probe(out.exit_code, out.timed_out),
-                Err(_) => PlaneAuthState::Unknown,
+                Ok(out) => {
+                    let state = classify_agy_auth_probe(out.exit_code, out.timed_out);
+                    let account_label = if state == PlaneAuthState::Authenticated {
+                        extract_agy_account_label(&out.stdout, &out.stderr)
+                    } else {
+                        None
+                    };
+                    AuthProbeResult {
+                        state,
+                        account_label,
+                    }
+                }
+                Err(_) => AuthProbeResult {
+                    state: PlaneAuthState::Unknown,
+                    account_label: None,
+                },
             }
         }
         skarn_protocol::CLAUDE_AGENT_PLANE_ID => {
@@ -595,13 +942,27 @@ pub async fn probe_plane_auth_state(
             )
             .await
             {
-                Ok(out) => classify_claude_auth_probe(
-                    out.exit_code,
-                    out.timed_out,
-                    &out.stdout,
-                    &out.stderr,
-                ),
-                Err(_) => PlaneAuthState::Unknown,
+                Ok(out) => {
+                    let state = classify_claude_auth_probe(
+                        out.exit_code,
+                        out.timed_out,
+                        &out.stdout,
+                        &out.stderr,
+                    );
+                    let account_label = if state == PlaneAuthState::Authenticated {
+                        extract_claude_account_label(&out.stdout, &out.stderr)
+                    } else {
+                        None
+                    };
+                    AuthProbeResult {
+                        state,
+                        account_label,
+                    }
+                }
+                Err(_) => AuthProbeResult {
+                    state: PlaneAuthState::Unknown,
+                    account_label: None,
+                },
             }
         }
         skarn_protocol::CODEX_APP_SERVER_PLANE_ID => {
@@ -616,17 +977,111 @@ pub async fn probe_plane_auth_state(
             )
             .await
             {
-                Ok(out) => classify_codex_auth_probe(
-                    out.exit_code,
-                    out.timed_out,
-                    &out.stdout,
-                    &out.stderr,
-                ),
-                Err(_) => PlaneAuthState::Unknown,
+                Ok(out) => {
+                    let state = classify_codex_auth_probe(
+                        out.exit_code,
+                        out.timed_out,
+                        &out.stdout,
+                        &out.stderr,
+                    );
+                    let account_label = if state == PlaneAuthState::Authenticated {
+                        extract_codex_account_label(&out.stdout, &out.stderr)
+                    } else {
+                        None
+                    };
+                    AuthProbeResult {
+                        state,
+                        account_label,
+                    }
+                }
+                Err(_) => AuthProbeResult {
+                    state: PlaneAuthState::Unknown,
+                    account_label: None,
+                },
             }
         }
-        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => probe_gemini_local_auth_presence(),
-        _ => PlaneAuthState::Unknown,
+        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => probe_gemini_local_auth_presence_with_label(),
+        _ => AuthProbeResult {
+            state: PlaneAuthState::Unknown,
+            account_label: None,
+        },
+    }
+}
+
+/// Run a bounded, token-free local auth probe for `plane_id`.
+pub async fn probe_plane_auth_state(
+    plane_id: &PlaneId,
+    exe: &Path,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> PlaneAuthState {
+    probe_plane_auth_state_with_label(plane_id, exe, extra_env, timeout)
+        .await
+        .state
+}
+
+/// Run a bounded, token-free live model list query returning an honest outcome
+/// (distinguishing timeout, CLI stderr failure, empty output, and loaded models).
+pub async fn probe_plane_models_detailed(
+    plane_id: &PlaneId,
+    exe: &Path,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> ModelProbeOutcome {
+    match plane_id.as_str() {
+        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => {
+            let cwd = std::env::temp_dir();
+            let args = vec!["models".to_owned()];
+            let out = match run_bounded_cli_probe(
+                exe,
+                &args,
+                &cwd,
+                extra_env,
+                timeout,
+                MAX_DISCOVERY_PROBE_BYTES,
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    return ModelProbeOutcome::Failed(truncate_utf8_chars(
+                        &sanitize_diagnostic_text(&format!("Model refresh failed: {err}")),
+                        120,
+                    ));
+                }
+            };
+            if out.timed_out {
+                return ModelProbeOutcome::TimedOut(timeout);
+            }
+            if !out.success {
+                let raw = if !out.stderr.trim().is_empty() {
+                    out.stderr.as_str()
+                } else {
+                    out.stdout.as_str()
+                };
+                let sanitized = sanitize_diagnostic_text(raw);
+                let first_line = sanitized
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let msg = if !first_line.is_empty() {
+                    truncate_utf8_chars(first_line, 120)
+                } else if let Some(code) = out.exit_code {
+                    format!("Model refresh failed (exit {code})")
+                } else {
+                    "Model refresh failed".to_owned()
+                };
+                return ModelProbeOutcome::Failed(msg);
+            }
+            let parsed = parse_agy_models_output(&out.stdout);
+            if parsed.is_empty() {
+                ModelProbeOutcome::Failed("No models returned".to_owned())
+            } else {
+                ModelProbeOutcome::Loaded(parsed)
+            }
+        }
+        _ => ModelProbeOutcome::Unsupported,
     }
 }
 
@@ -637,26 +1092,8 @@ pub async fn probe_plane_models(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Option<Vec<PlaneModelOptionDto>> {
-    match plane_id.as_str() {
-        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => {
-            let cwd = std::env::temp_dir();
-            let args = vec!["models".to_owned()];
-            let out = run_bounded_cli_probe(
-                exe,
-                &args,
-                &cwd,
-                extra_env,
-                timeout,
-                MAX_DISCOVERY_PROBE_BYTES,
-            )
-            .await
-            .ok()?;
-            if out.timed_out || !out.success {
-                return None;
-            }
-            let parsed = parse_agy_models_output(&out.stdout);
-            (!parsed.is_empty()).then_some(parsed)
-        }
+    match probe_plane_models_detailed(plane_id, exe, extra_env, timeout).await {
+        ModelProbeOutcome::Loaded(models) => Some(models),
         _ => None,
     }
 }
@@ -777,6 +1214,150 @@ mod tests {
             classify_codex_auth_probe(Some(1), false, "", "Not logged in"),
             PlaneAuthState::AuthRequired
         );
+    }
+
+    #[test]
+    fn parse_agy_models_output_handles_captured_live_tab_separated_models() {
+        let raw = "Fetching available models...\n\
+gemini-helium-high\tGemini Helium (High)\n\
+gemini-helium-xhigh\tGemini Helium (XHigh)\n\
+gemini-helium-medium\tGemini Helium (Medium)\n\
+gemini-helium-low\tGemini Helium (Low)\n\
+gemini-4-hydrogen-high\tGemini Hydrogen (High)\n\
+gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\n\
+gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)\n\
+gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
+        let models = parse_agy_models_output(raw);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-helium-high",
+                "gemini-helium-xhigh",
+                "gemini-helium-medium",
+                "gemini-helium-low",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-xhigh",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-low",
+            ]
+        );
+        assert_eq!(models[0].base_id.as_deref(), Some("gemini-helium"));
+        assert_eq!(models[0].effort.as_deref(), Some("high"));
+        assert_eq!(models[0].display_name, "Gemini Helium (High)");
+        assert_eq!(models[4].base_id.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(models[4].effort.as_deref(), Some("high"));
+        assert_eq!(models[4].display_name, "Gemini Hydrogen (High)");
+    }
+
+    #[test]
+    fn discovery_timeouts_are_split_for_auth_and_live_models() {
+        assert_eq!(AUTH_PROBE_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(MODEL_DISCOVERY_TIMEOUT, Duration::from_secs(20));
+        assert!(MODEL_DISCOVERY_TIMEOUT > AUTH_PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn account_label_extraction_is_accurate_and_never_leaks_secrets() {
+        // Real captured `agy login --status` format.
+        assert_eq!(
+            extract_agy_account_label("Signed in as alice@example.com (Google OAuth).\n", ""),
+            Some("alice@example.com (Google OAuth)".to_owned())
+        );
+        assert_eq!(
+            extract_agy_account_label("", "Error: not signed in; run 'agy.exe login' to sign in"),
+            None
+        );
+
+        // Real captured `claude auth status` JSON without email/org.
+        let claude_real = r#"{
+            "loggedIn": true,
+            "authMethod": "oauth_token",
+            "apiProvider": "firstParty",
+            "apiKeySource": "ANTHROPIC_API_KEY"
+        }"#;
+        assert_eq!(
+            extract_claude_account_label(claude_real, ""),
+            Some("OAuth".to_owned())
+        );
+        // JSON with email + org + subscriptionType.
+        let claude_rich = r#"{
+            "loggedIn": true,
+            "email": "bob@acme.io",
+            "orgName": "Acme",
+            "subscriptionType": "max"
+        }"#;
+        assert_eq!(
+            extract_claude_account_label(claude_rich, ""),
+            Some("bob@acme.io · Acme · max".to_owned())
+        );
+        assert_eq!(
+            extract_claude_account_label(r#"{"loggedIn":false,"email":"bob@acme.io"}"#, ""),
+            None
+        );
+
+        // Simulated `codex login status` with masked API key — NEVER echo the key fragment!
+        let codex_key = "API key configured - sk-test-***redacted\nAuthentication is checked when you send a request.";
+        let codex_label = extract_codex_account_label(codex_key, "").expect("codex label");
+        assert_eq!(codex_label, "API key configured");
+        assert!(!codex_label.contains("sk-"));
+        assert!(!codex_label.contains("redacted"));
+        assert_eq!(
+            extract_codex_account_label("Logged in using ChatGPT", ""),
+            Some("ChatGPT".to_owned())
+        );
+        assert_eq!(
+            extract_codex_account_label("Logged in using ChatGPT (dev@example.com)", ""),
+            Some("dev@example.com (ChatGPT)".to_owned())
+        );
+
+        // Secret tokens are always rejected by sanitize_account_label.
+        assert_eq!(sanitize_account_label("sk-1234567890abcdef"), None);
+        assert_eq!(sanitize_account_label("Bearer secret_token"), None);
+        assert_eq!(sanitize_account_label("ya29.a0AfH6SM"), None);
+        assert_eq!(sanitize_account_label("eyJhbGciOiJIUzI1NiJ9"), None);
+    }
+
+    #[test]
+    fn antigravity_isolated_profile_helper_sets_required_env_and_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = antigravity_profile_paths(tmp.path());
+        assert!(paths
+            .gemini_home
+            .ends_with(Path::new("profiles").join("antigravity").join("gemini")));
+        assert!(paths
+            .app_data_dir
+            .ends_with(Path::new("profiles").join("antigravity").join("app-data")));
+        ensure_antigravity_profile_dirs(&paths).expect("create isolated profile dirs");
+        assert!(paths.gemini_home.is_dir());
+        assert!(paths.app_data_dir.is_dir());
+
+        let env = antigravity_isolated_env(&paths);
+        assert!(env.contains(&(
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_owned(),
+            "1".to_owned()
+        )));
+        assert!(env.contains(&(AGY_ACP_FORCE_FILE_STORAGE_ENV.to_owned(), "1".to_owned())));
+        assert!(env.contains(&(
+            GEMINI_HOME_ENV.to_owned(),
+            skarn_fs::display_path(&paths.gemini_home)
+        )));
+
+        let args = antigravity_acp_profile_args(&paths);
+        assert_eq!(args[0], "--gemini-dir");
+        assert_eq!(args[1], skarn_fs::display_path(&paths.gemini_home));
+        assert_eq!(args[2], "--app-data-dir");
+        assert_eq!(args[3], skarn_fs::display_path(&paths.app_data_dir));
+    }
+
+    #[test]
+    fn truncate_utf8_chars_handles_multibyte_text_without_panicking() {
+        let s = "héllo 🌍世界 — error";
+        let cut = truncate_utf8_chars(s, 8);
+        assert!(cut.chars().count() <= 8);
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate_utf8_chars("ok", 10), "ok");
+        assert_eq!(truncate_utf8_chars("ok", 0), "");
     }
 
     #[test]

@@ -1423,6 +1423,7 @@ impl ExecutionPlane for UnavailableTestPlane {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            account_label: None,
         }
     }
 

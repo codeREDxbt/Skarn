@@ -297,52 +297,474 @@ fn ensure_executable_mode(_path: &Path) {}
 
 /// Quote a binary path and build the interactive login command string to run
 /// inside Skarn's unified right-hand Terminal pane.
+///
+/// For Antigravity, when `agy_profile` is supplied, injects Skarn's isolated
+/// file-storage environment (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`,
+/// `AGY_ACP_FORCE_FILE_STORAGE=1`, `GEMINI_HOME=<profile_gemini_home>`) and
+/// runs `agy acp --gemini-dir <gem> --app-data-dir <app> --login` so signing in
+/// or switching accounts never touches Antigravity Desktop's shared keyring session.
 pub fn build_plane_login_command(plane_id: &PlaneId, resolved_exe: &Path) -> Option<String> {
-    let args: &[&str] = match plane_id.as_str() {
-        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => &["login"],
-        skarn_protocol::CLAUDE_AGENT_PLANE_ID => &["auth", "login"],
-        skarn_protocol::CODEX_APP_SERVER_PLANE_ID => &["login"],
-        skarn_protocol::GEMINI_CLI_ACP_PLANE_ID => &[],
-        _ => return None,
-    };
-    format_login_command(resolved_exe, args)
+    build_plane_login_command_for_profile(plane_id, resolved_exe, None)
+}
+
+/// Profile-aware interactive login command builder for the host OS shell.
+pub fn build_plane_login_command_for_profile(
+    plane_id: &PlaneId,
+    resolved_exe: &Path,
+    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        format_login_command_powershell(plane_id, resolved_exe, agy_profile, false)
+    }
+    #[cfg(not(windows))]
+    {
+        format_login_command_posix(plane_id, resolved_exe, agy_profile, false)
+    }
 }
 
 /// Optional headless/terminal fallback login command for planes that expose an
-/// alternate login entry point (e.g. `agy acp --login`).
+/// alternate login entry point (for Antigravity: isolated `agy login --no-browser`).
 pub fn build_plane_login_fallback_command(
     plane_id: &PlaneId,
     resolved_exe: &Path,
 ) -> Option<String> {
-    match plane_id.as_str() {
-        skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID => {
-            format_login_command(resolved_exe, &["acp", "--login"])
+    build_plane_login_fallback_command_for_profile(plane_id, resolved_exe, None)
+}
+
+/// Profile-aware headless fallback login command builder for the host OS shell.
+pub fn build_plane_login_fallback_command_for_profile(
+    plane_id: &PlaneId,
+    resolved_exe: &Path,
+    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
+) -> Option<String> {
+    if plane_id.as_str() != skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        format_login_command_powershell(plane_id, resolved_exe, agy_profile, true)
+    }
+    #[cfg(not(windows))]
+    {
+        format_login_command_posix(plane_id, resolved_exe, agy_profile, true)
+    }
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn login_args_for_plane(
+    plane_id: &PlaneId,
+    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
+    fallback: bool,
+) -> Option<Vec<String>> {
+    match (plane_id.as_str(), fallback) {
+        (skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID, false) => {
+            let mut args = vec!["acp".to_owned()];
+            if let Some(profile) = agy_profile {
+                args.extend(crate::plane_discovery::antigravity_acp_profile_args(
+                    profile,
+                ));
+            }
+            args.push("--login".to_owned());
+            Some(args)
         }
+        (skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID, true) => {
+            Some(vec!["login".to_owned(), "--no-browser".to_owned()])
+        }
+        (skarn_protocol::CLAUDE_AGENT_PLANE_ID, false) => {
+            Some(vec!["auth".to_owned(), "login".to_owned()])
+        }
+        (skarn_protocol::CODEX_APP_SERVER_PLANE_ID, false) => Some(vec!["login".to_owned()]),
+        (skarn_protocol::GEMINI_CLI_ACP_PLANE_ID, false) => Some(Vec::new()),
         _ => None,
     }
 }
 
-fn format_login_command(resolved_exe: &Path, args: &[&str]) -> Option<String> {
+/// Format an interactive login command for Windows PowerShell (pure helper for cross-platform tests).
+pub fn format_login_command_powershell(
+    plane_id: &PlaneId,
+    resolved_exe: &Path,
+    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
+    fallback: bool,
+) -> Option<String> {
+    let args = login_args_for_plane(plane_id, agy_profile, fallback)?;
     let clean = skarn_fs::strip_verbatim_path(resolved_exe);
-    let path_str = clean.to_string_lossy();
+    let exe_quoted = ps_single_quote(&clean.to_string_lossy());
+    let mut parts = Vec::new();
+    if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+        if let Some(profile) = agy_profile {
+            for (k, v) in crate::plane_discovery::antigravity_isolated_env(profile) {
+                parts.push(format!("$env:{k}={}", ps_single_quote(&v)));
+            }
+        }
+    }
+    let formatted_args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.contains(' ')
+                || a.contains('\'')
+                || a.contains('\\')
+                || a.contains('/')
+                || a.contains(':')
+            {
+                ps_single_quote(a)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let call = if formatted_args.is_empty() {
+        format!("& {exe_quoted}")
+    } else {
+        format!("& {exe_quoted} {}", formatted_args.join(" "))
+    };
+    if parts.is_empty() {
+        Some(call)
+    } else {
+        parts.push(call);
+        Some(parts.join("; "))
+    }
+}
+
+/// Format an interactive login command for POSIX shells (pure helper for cross-platform tests).
+pub fn format_login_command_posix(
+    plane_id: &PlaneId,
+    resolved_exe: &Path,
+    agy_profile: Option<&crate::plane_discovery::AntigravityProfilePaths>,
+    fallback: bool,
+) -> Option<String> {
+    let args = login_args_for_plane(plane_id, agy_profile, fallback)?;
+    let clean = skarn_fs::strip_verbatim_path(resolved_exe);
+    let exe_quoted = posix_single_quote(&clean.to_string_lossy());
+    let mut env_prefix = Vec::new();
+    if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+        if let Some(profile) = agy_profile {
+            for (k, v) in crate::plane_discovery::antigravity_isolated_env(profile) {
+                let val = if v == "1" {
+                    "1".to_owned()
+                } else {
+                    posix_single_quote(&v)
+                };
+                env_prefix.push(format!("{k}={val}"));
+            }
+        }
+    }
+    let formatted_args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.contains(' ')
+                || a.contains('\'')
+                || a.contains('\\')
+                || a.contains('/')
+                || a.contains(':')
+            {
+                posix_single_quote(a)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let mut tokens = env_prefix;
+    tokens.push(exe_quoted);
+    tokens.extend(formatted_args);
+    Some(tokens.join(" "))
+}
+
+/// Concrete removal plan for an installed external coding plane CLI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UninstallTarget {
+    /// Remove a dedicated per-plane directory recursively (`<root>/<plane>` or dedicated npm `--prefix`).
+    RemoveDirectory(PathBuf),
+    /// Remove only the standalone executable (and its empty plane-specific parent dir if safe).
+    RemoveExecutable {
+        exe: PathBuf,
+        prune_empty_parent: Option<PathBuf>,
+    },
+    /// Remove a globally installed npm package via bounded `npm uninstall -g <pkg>`.
+    GlobalNpmPackage { npm: PathBuf, package_name: String },
+}
+
+impl UninstallTarget {
+    /// Human-readable target shown in the Settings confirmation strip.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::RemoveDirectory(dir) => skarn_fs::display_path(dir),
+            Self::RemoveExecutable { exe, .. } => skarn_fs::display_path(exe),
+            Self::GlobalNpmPackage { package_name, .. } => format!("npm package {package_name}"),
+        }
+    }
+}
+
+fn normalized_cmp_path(path: &Path) -> String {
+    let stripped = skarn_fs::strip_verbatim_path(path);
+    let s = stripped
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
     #[cfg(windows)]
     {
-        let escaped = path_str.replace('\'', "''");
-        if args.is_empty() {
-            Some(format!("& '{escaped}'"))
-        } else {
-            Some(format!("& '{escaped}' {}", args.join(" ")))
-        }
+        s.to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
-        let escaped = path_str.replace('\'', "'\\''");
-        if args.is_empty() {
-            Some(format!("'{escaped}'"))
-        } else {
-            Some(format!("'{escaped}' {}", args.join(" ")))
+        s
+    }
+}
+
+fn is_drive_or_fs_root(path: &Path) -> bool {
+    let clean = skarn_fs::strip_verbatim_path(path);
+    if clean.parent().is_none() {
+        return true;
+    }
+    let norm = normalized_cmp_path(&clean);
+    if norm.is_empty() || norm == "/" {
+        return true;
+    }
+    // Windows drive root (`C:` / `X:` after stripping trailing `/`).
+    let bytes = norm.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn protected_system_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in [
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "WINDIR",
+        "SystemRoot",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(val);
+            if p.is_absolute() {
+                roots.push(p.clone());
+                match var {
+                    "LOCALAPPDATA" => {
+                        roots.push(p.join("Programs"));
+                    }
+                    "APPDATA" => {
+                        roots.push(p.join("npm"));
+                        roots.push(p.join("npm").join("node_modules"));
+                    }
+                    "USERPROFILE" | "HOME" => {
+                        roots.push(p.join(".local"));
+                        roots.push(p.join(".local").join("bin"));
+                        roots.push(p.join(".npm-global"));
+                        roots.push(p.join(".npm-global").join("bin"));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    for fixed in [
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local",
+        "/usr/local/bin",
+        "/usr/local/lib",
+        "/opt",
+        "/lib",
+        "/etc",
+        "/var",
+        "/home",
+        "/Users",
+        "/Applications",
+        "/root",
+    ] {
+        roots.push(PathBuf::from(fixed));
+    }
+    roots
+}
+
+fn has_parent_dir_traversal(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Strictly validate that `dir` is safe to remove recursively as a dedicated per-plane install directory.
+/// Refuses drive roots, home directories, `%LOCALAPPDATA%`, `%APPDATA%`, `Program Files`,
+/// `Windows`, `/usr`, `/usr/local`, `/bin`, `~/.local/bin`, shared `npm`/`tools` parents, and `..` paths.
+pub fn validate_safe_uninstall_dir(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() || has_parent_dir_traversal(dir) {
+        return Err("Refusing to remove non-absolute or traversal path.".to_owned());
+    }
+    let clean = skarn_fs::strip_verbatim_path(dir);
+    let candidate = if clean.exists() {
+        std::fs::canonicalize(&clean)
+            .map(|c| skarn_fs::strip_verbatim_path(&c))
+            .unwrap_or(clean)
+    } else {
+        clean
+    };
+    if is_drive_or_fs_root(&candidate) {
+        return Err("Refusing to remove a drive or filesystem root.".to_owned());
+    }
+    let norm = normalized_cmp_path(&candidate);
+    for protected in protected_system_roots() {
+        if norm == normalized_cmp_path(&protected) {
+            return Err(format!(
+                "Refusing to remove protected system or user directory {}.",
+                skarn_fs::display_path(&candidate)
+            ));
+        }
+    }
+    let leaf = candidate
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        leaf.as_str(),
+        "" | "bin"
+            | "sbin"
+            | "lib"
+            | "npm"
+            | "node_modules"
+            | ".bin"
+            | ".local"
+            | ".npm-global"
+            | "tools"
+            | "programs"
+            | "skarn"
+            | "skarn-tools"
+    ) {
+        return Err(format!(
+            "Refusing to remove shared directory {}.",
+            skarn_fs::display_path(&candidate)
+        ));
+    }
+    Ok(candidate)
+}
+
+fn validate_safe_uninstall_file(exe: &Path) -> Result<PathBuf, String> {
+    if !exe.is_absolute() || has_parent_dir_traversal(exe) {
+        return Err("Refusing to remove non-absolute or traversal executable path.".to_owned());
+    }
+    let clean = skarn_fs::strip_verbatim_path(exe);
+    if is_drive_or_fs_root(&clean) {
+        return Err("Refusing to remove a root path.".to_owned());
+    }
+    if clean.is_dir() {
+        return Err("Expected an executable file, found a directory.".to_owned());
+    }
+    let norm = normalized_cmp_path(&clean);
+    for sys_prefix in [
+        "c:/windows/",
+        "c:/program files/",
+        "c:/program files (x86)/",
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+    ] {
+        if norm.starts_with(sys_prefix) {
+            return Err(format!(
+                "Refusing to remove system executable {}.",
+                skarn_fs::display_path(&clean)
+            ));
+        }
+    }
+    Ok(clean)
+}
+
+fn is_plane_specific_leaf(dir: &Path, plane_id: &PlaneId) -> bool {
+    let Some(bin) = bin_name_for_plane(plane_id) else {
+        return false;
+    };
+    let leaf = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    leaf == bin || leaf == format!("{bin}-cli")
+}
+
+/// Build the strictly validated [`UninstallTarget`] for removing `plane_id`'s local CLI.
+pub fn plan_plane_uninstall(
+    plane_id: &PlaneId,
+    resolved_exe: &Path,
+    custom_install_root: Option<&Path>,
+    npm_path: Option<PathBuf>,
+) -> Result<UninstallTarget, String> {
+    let Some(bin_name) = bin_name_for_plane(plane_id) else {
+        return Err("Uninstall is only supported for external coding planes.".to_owned());
+    };
+    let clean_exe = skarn_fs::strip_verbatim_path(resolved_exe);
+
+    // 1. npm-managed install: dedicated per-plane `--prefix` vs shared global npm prefix.
+    if let Some(pkg) = npm_package_for_plane(plane_id) {
+        if let Some(prefix) = detect_npm_prefix_root(&clean_exe, pkg) {
+            let norm_exe = normalized_cmp_path(&clean_exe);
+            let is_local_bin_layout = norm_exe.contains("/node_modules/.bin/");
+            if is_local_bin_layout
+                && is_plane_specific_leaf(&prefix, plane_id)
+                && validate_safe_uninstall_dir(&prefix).is_ok()
+            {
+                let safe_dir = validate_safe_uninstall_dir(&prefix)?;
+                return Ok(UninstallTarget::RemoveDirectory(safe_dir));
+            }
+            let Some(npm) = npm_path else {
+                return Err(format!(
+                    "Node.js / npm is required to uninstall global package {pkg}."
+                ));
+            };
+            return Ok(UninstallTarget::GlobalNpmPackage {
+                npm,
+                package_name: pkg.to_owned(),
+            });
+        }
+    }
+
+    // 2. Skarn-managed custom install directory (`<custom_install_root>/<plane>`).
+    if is_inside_custom_install_root(&clean_exe, custom_install_root, plane_id) {
+        if let Some(root) = custom_install_root {
+            if let Some(subdir) = plane_install_subdir(plane_id, root) {
+                let safe_dir = validate_safe_uninstall_dir(&subdir)?;
+                return Ok(UninstallTarget::RemoveDirectory(safe_dir));
+            }
+        }
+    }
+
+    // 3. Standalone vendor binary (never delete a shared `bin/` parent).
+    let safe_exe = validate_safe_uninstall_file(&clean_exe)?;
+    let exe_stem = safe_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if exe_stem != bin_name {
+        return Err(format!(
+            "Refusing to remove unexpected binary name {}.",
+            skarn_fs::display_path(&safe_exe)
+        ));
+    }
+    let prune_empty_parent = safe_exe.parent().and_then(|parent| {
+        (is_plane_specific_leaf(parent, plane_id) && validate_safe_uninstall_dir(parent).is_ok())
+            .then(|| parent.to_path_buf())
+    });
+    Ok(UninstallTarget::RemoveExecutable {
+        exe: safe_exe,
+        prune_empty_parent,
+    })
 }
 
 /// Strategy describing how a single plane CLI install executes and resolves.
@@ -839,6 +1261,212 @@ impl PlaneInstaller {
 
         Ok(())
     }
+
+    /// Remove an installed external plane CLI strictly according to [`plan_plane_uninstall`].
+    ///
+    /// Allowed even when `local_only == true` (deleting local files is completely offline).
+    /// Rejects planes with an active streaming turn (`session_busy`) and closes idle
+    /// subprocesses before deleting so Windows releases executable file locks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_uninstall<F>(
+        self: &Arc<Self>,
+        engine: &Arc<crate::sessions::SessionEngine>,
+        log: Arc<EventLog>,
+        plane_id: &PlaneId,
+        resolved_exe: &Path,
+        custom_install_root: Option<PathBuf>,
+        on_uninstalled: F,
+    ) -> Result<(), ProtocolErrorDto>
+    where
+        F: FnOnce(PlaneId) + Send + 'static,
+    {
+        let display_name = managed_plane_display_name(plane_id);
+        let npm_path = find_executable(&["npm"], &[]);
+        let target = plan_plane_uninstall(
+            plane_id,
+            resolved_exe,
+            custom_install_root.as_deref(),
+            npm_path,
+        )
+        .map_err(|msg| ProtocolErrorDto::new("unsafe_uninstall_target", msg, false))?;
+
+        let claimed = engine.try_claim_plane_update(plane_id)?;
+        if !claimed {
+            return Err(ProtocolErrorDto::new(
+                "plane_busy",
+                format!("{display_name} is busy. Wait for the current operation to finish."),
+                false,
+            ));
+        }
+
+        {
+            let mut active = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+            if !active.insert(plane_id.clone()) {
+                engine.planes().finish_plane_update(plane_id);
+                return Ok(());
+            }
+        }
+
+        {
+            let mut map = self.states.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                plane_id.clone(),
+                PlaneInstallState::Uninstalling {
+                    message: format!("Uninstalling {display_name}…"),
+                },
+            );
+        }
+        self.emit_snapshot(&log);
+
+        let installer = Arc::clone(self);
+        let in_flight = Arc::clone(&self.in_flight);
+        let engine_for_task = Arc::clone(engine);
+        let timeout = self.timeout;
+        let pid = plane_id.clone();
+
+        crate::async_rt::spawn(async move {
+            struct ClaimGuard {
+                in_flight: Arc<Mutex<BTreeSet<PlaneId>>>,
+                engine: Arc<crate::sessions::SessionEngine>,
+                pid: PlaneId,
+            }
+            impl Drop for ClaimGuard {
+                fn drop(&mut self) {
+                    self.in_flight
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&self.pid);
+                    self.engine.planes().finish_plane_update(&self.pid);
+                }
+            }
+            let _guard = ClaimGuard {
+                in_flight,
+                engine: Arc::clone(&engine_for_task),
+                pid: pid.clone(),
+            };
+
+            // Release any Windows file locks held by idle persistent subprocesses.
+            engine_for_task.planes().close_all_sessions_for(&pid).await;
+
+            let removal_res: Result<(), (String, Option<String>)> = match target {
+                UninstallTarget::RemoveDirectory(dir) => match validate_safe_uninstall_dir(&dir) {
+                    Ok(safe_dir) => tokio::task::spawn_blocking(move || {
+                        if safe_dir.exists() {
+                            std::fs::remove_dir_all(&safe_dir).map_err(|err| {
+                                (
+                                    format!(
+                                        "Could not remove {}: {err}",
+                                        skarn_fs::display_path(&safe_dir)
+                                    ),
+                                    None,
+                                )
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err((format!("Uninstall task failed: {err}"), None))),
+                    Err(msg) => Err((msg, None)),
+                },
+                UninstallTarget::RemoveExecutable {
+                    exe,
+                    prune_empty_parent,
+                } => match validate_safe_uninstall_file(&exe) {
+                    Ok(safe_exe) => tokio::task::spawn_blocking(move || {
+                        if safe_exe.exists() {
+                            std::fs::remove_file(&safe_exe).map_err(|err| {
+                                (
+                                    format!(
+                                        "Could not remove {}: {err}",
+                                        skarn_fs::display_path(&safe_exe)
+                                    ),
+                                    None,
+                                )
+                            })?;
+                        }
+                        if let Some(parent) = prune_empty_parent {
+                            if validate_safe_uninstall_dir(&parent).is_ok() {
+                                let _ = std::fs::remove_dir(&parent);
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err((format!("Uninstall task failed: {err}"), None))),
+                    Err(msg) => Err((msg, None)),
+                },
+                UninstallTarget::GlobalNpmPackage { npm, package_name } => {
+                    let args = vec![
+                        "uninstall".to_owned(),
+                        "-g".to_owned(),
+                        package_name.clone(),
+                    ];
+                    let cwd = std::env::temp_dir();
+                    match run_bounded_cli_probe(
+                        &npm,
+                        &args,
+                        &cwd,
+                        &[],
+                        timeout,
+                        MAX_INSTALL_OUTPUT_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(out) if out.timed_out => Err((
+                            format!(
+                                "{display_name} uninstall timed out after {}s.",
+                                timeout.as_secs()
+                            ),
+                            sanitize_output_snippet(&out.stdout, &out.stderr),
+                        )),
+                        Ok(out) if out.success => Ok(()),
+                        Ok(out) => {
+                            let snippet = sanitize_output_snippet(&out.stdout, &out.stderr);
+                            let err = concise_install_error(
+                                display_name,
+                                out.exit_code,
+                                snippet.as_deref(),
+                            )
+                            .replace("install failed", "uninstall failed");
+                            Err((err, snippet))
+                        }
+                        Err(err) => Err((
+                            format!("{display_name} uninstall failed to start: {err}"),
+                            None,
+                        )),
+                    }
+                }
+            };
+
+            match removal_res {
+                Ok(()) => {
+                    on_uninstalled(pid.clone());
+                    installer
+                        .states
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&pid);
+                }
+                Err((error, output_snippet)) => {
+                    installer
+                        .states
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            pid,
+                            PlaneInstallState::Failed {
+                                error,
+                                output_snippet,
+                            },
+                        );
+                }
+            }
+            installer.emit_snapshot(&log);
+        });
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -975,20 +1603,55 @@ mod tests {
     }
 
     #[test]
-    fn login_command_quotes_paths_with_spaces_and_uses_exact_subcommands() {
+    fn login_command_quotes_paths_with_spaces_and_uses_isolated_antigravity_profile() {
         let path = if cfg!(windows) {
             PathBuf::from(r"X:\My Tools\agy\agy.exe")
         } else {
             PathBuf::from("/opt/my tools/agy/agy")
         };
-        let agy = build_plane_login_command(&PlaneId::antigravity_acp(), &path).unwrap();
-        assert!(agy.ends_with("login"));
-        assert!(!agy.contains("acp --login"));
-        assert!(agy.contains("My Tools") || agy.contains("my tools"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let profile = crate::plane_discovery::antigravity_profile_paths(tmp.path());
 
-        let agy_fallback =
-            build_plane_login_fallback_command(&PlaneId::antigravity_acp(), &path).unwrap();
-        assert!(agy_fallback.contains("acp --login"));
+        let agy_ps = format_login_command_powershell(
+            &PlaneId::antigravity_acp(),
+            &path,
+            Some(&profile),
+            false,
+        )
+        .unwrap();
+        assert!(agy_ps.contains("$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'"));
+        assert!(agy_ps.contains("$env:AGY_ACP_FORCE_FILE_STORAGE='1'"));
+        assert!(agy_ps.contains("$env:GEMINI_HOME="));
+        assert!(agy_ps.contains("acp --gemini-dir"));
+        assert!(agy_ps.contains("--app-data-dir"));
+        assert!(agy_ps.ends_with("--login"));
+
+        let agy_ps_fallback = format_login_command_powershell(
+            &PlaneId::antigravity_acp(),
+            &path,
+            Some(&profile),
+            true,
+        )
+        .unwrap();
+        assert!(agy_ps_fallback.contains("$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'"));
+        assert!(agy_ps_fallback.contains("$env:GEMINI_HOME="));
+        assert!(agy_ps_fallback.ends_with("login --no-browser"));
+
+        let agy_posix =
+            format_login_command_posix(&PlaneId::antigravity_acp(), &path, Some(&profile), false)
+                .unwrap();
+        assert!(agy_posix.starts_with(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_ACP_FORCE_FILE_STORAGE=1 GEMINI_HOME="
+        ));
+        assert!(agy_posix.contains("acp --gemini-dir"));
+        assert!(agy_posix.contains("--app-data-dir"));
+        assert!(agy_posix.ends_with("--login"));
+
+        let agy_posix_fallback =
+            format_login_command_posix(&PlaneId::antigravity_acp(), &path, Some(&profile), true)
+                .unwrap();
+        assert!(agy_posix_fallback.contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"));
+        assert!(agy_posix_fallback.ends_with("login --no-browser"));
 
         let claude = build_plane_login_command(&PlaneId::claude_agent_cli(), &path).unwrap();
         assert!(claude.contains("auth login"));
@@ -998,6 +1661,127 @@ mod tests {
 
         let gemini = build_plane_login_command(&PlaneId::gemini_cli_acp(), &path).unwrap();
         assert!(!gemini.contains("login"));
+    }
+
+    #[test]
+    fn uninstall_guardrails_refuse_protected_roots_and_remove_dedicated_targets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Protected roots must always be refused.
+        for bad in [
+            if cfg!(windows) {
+                PathBuf::from(r"C:\")
+            } else {
+                PathBuf::from("/")
+            },
+            if cfg!(windows) {
+                PathBuf::from(r"X:\")
+            } else {
+                PathBuf::from("/usr")
+            },
+            if cfg!(windows) {
+                PathBuf::from(r"C:\Windows")
+            } else {
+                PathBuf::from("/usr/local")
+            },
+            if cfg!(windows) {
+                PathBuf::from(r"C:\Program Files")
+            } else {
+                PathBuf::from("/bin")
+            },
+            tmp.path().join("bin"),
+            tmp.path().join("tools"),
+            tmp.path().join("skarn-tools"),
+        ] {
+            assert!(
+                validate_safe_uninstall_dir(&bad).is_err(),
+                "expected protected dir refusal for {}",
+                bad.display()
+            );
+        }
+        if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+            let home = PathBuf::from(home);
+            assert!(validate_safe_uninstall_dir(&home).is_err());
+            assert!(validate_safe_uninstall_dir(&home.join(".local").join("bin")).is_err());
+        }
+
+        // Dedicated custom install root folder for Antigravity is removed recursively.
+        let custom_root = tmp.path().join("custom-root");
+        let agy_dir = custom_root.join("agy");
+        let agy_exe = agy_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(&agy_exe, b"bin").unwrap();
+        let target = plan_plane_uninstall(
+            &PlaneId::antigravity_acp(),
+            &agy_exe,
+            Some(&custom_root),
+            None,
+        )
+        .expect("plan custom dir uninstall");
+        assert!(matches!(target, UninstallTarget::RemoveDirectory(ref p) if p.ends_with("agy")));
+
+        // Standalone vendor binary under shared `bin/` removes ONLY the executable, never `bin/`.
+        let shared_bin = tmp.path().join("agy-vendor").join("bin");
+        let vendor_exe = shared_bin.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::create_dir_all(&shared_bin).unwrap();
+        std::fs::write(&vendor_exe, b"bin").unwrap();
+        let target =
+            plan_plane_uninstall(&PlaneId::antigravity_acp(), &vendor_exe, None, None).unwrap();
+        assert_eq!(
+            target,
+            UninstallTarget::RemoveExecutable {
+                exe: vendor_exe,
+                prune_empty_parent: None,
+            }
+        );
+
+        // Dedicated local npm `--prefix` folder removes the plane prefix directory.
+        let codex_prefix = tmp.path().join("codex");
+        let pkg = codex_prefix
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("package.json");
+        std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        std::fs::write(&pkg, r#"{"name":"@openai/codex"}"#).unwrap();
+        let shim_dir = codex_prefix.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim = shim_dir.join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+        std::fs::write(&shim, "echo ok").unwrap();
+        let target = plan_plane_uninstall(&PlaneId::codex_app_server(), &shim, None, None).unwrap();
+        assert!(matches!(target, UninstallTarget::RemoveDirectory(ref p) if p.ends_with("codex")));
+
+        // Shared global npm prefix uses `npm uninstall -g`.
+        let shared_npm = tmp.path().join("npm");
+        let global_pkg = shared_npm
+            .join("node_modules")
+            .join("@google")
+            .join("gemini-cli")
+            .join("package.json");
+        std::fs::create_dir_all(global_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&global_pkg, r#"{"name":"@google/gemini-cli"}"#).unwrap();
+        let global_shim = shared_npm.join(if cfg!(windows) {
+            "gemini.cmd"
+        } else {
+            "gemini"
+        });
+        std::fs::write(&global_shim, "echo ok").unwrap();
+        let fake_npm = tmp.path().join("npm-bin");
+        std::fs::write(&fake_npm, "npm").unwrap();
+        let target = plan_plane_uninstall(
+            &PlaneId::gemini_cli_acp(),
+            &global_shim,
+            None,
+            Some(fake_npm.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            UninstallTarget::GlobalNpmPackage {
+                npm: fake_npm,
+                package_name: GEMINI_NPM_PACKAGE.to_owned(),
+            }
+        );
     }
 
     #[test]
@@ -1018,5 +1802,88 @@ mod tests {
             )
             .expect_err("local_only must refuse install");
         assert_eq!(err.code, "local_only_mode");
+    }
+
+    #[test]
+    fn uninstall_command_removes_custom_dir_even_in_local_only_and_clears_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = crate::SkarnRuntime::from_settings_path(dir.path().join("settings.json"));
+        let core_id = rt.bootstrap().core_instance_id;
+        let custom_root = dir.path().join("skarn-tools");
+        let agy_dir = custom_root.join("agy");
+        let agy_exe = agy_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(&agy_exe, b"fake-agy").unwrap();
+        ensure_executable_mode(&agy_exe);
+
+        let make_env = |id: &str, payload| skarn_protocol::RequestEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: Some(core_id.clone()),
+            request_id: skarn_protocol::RequestId::new(id).unwrap(),
+            session_id: None,
+            payload,
+        };
+
+        rt.dispatch_result(make_env(
+            "req-setup-uninstall",
+            skarn_protocol::FrontendCommand::SettingsUpdate {
+                patch: skarn_protocol::SettingsPatchDto {
+                    local_only: Some(true),
+                    plane_install_root: Some(skarn_fs::display_path(&custom_root)),
+                    plane_binaries: Some(skarn_protocol::PlaneBinaryOverridesDto {
+                        antigravity: Some(skarn_fs::display_path(&agy_exe)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        ))
+        .expect("configure local_only + custom agy");
+
+        // Seed discovery cache to prove uninstall clears it.
+        rt.plane_updater().discovery_cache().replace(
+            &PlaneId::antigravity_acp(),
+            skarn_protocol::PlaneAuthState::Authenticated,
+            Some("alice@example.com".to_owned()),
+            Vec::new(),
+            Some("Loaded 8 models".to_owned()),
+        );
+
+        let mut rx = rt.subscribe();
+        rt.dispatch_result(make_env(
+            "req-uninstall-agy",
+            skarn_protocol::FrontendCommand::UninstallPlaneCli {
+                plane_id: PlaneId::antigravity_acp(),
+            },
+        ))
+        .expect("uninstall must be allowed in local_only mode");
+
+        // Wait for directory removal and discovery cache clearing.
+        crate::async_rt::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if !agy_dir.exists()
+                        && rt
+                            .plane_updater()
+                            .cached_discovery(&PlaneId::antigravity_acp())
+                            .is_none()
+                    {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
+                }
+            })
+            .await
+            .expect("uninstall should remove custom dir and clear discovery cache");
+        });
+
+        assert!(
+            rt.bootstrap().settings.plane_binaries.antigravity.is_none(),
+            "uninstall must clear plane_binaries override"
+        );
+        assert!(!rt
+            .plane_installs_map()
+            .contains_key(&PlaneId::antigravity_acp()));
     }
 }
