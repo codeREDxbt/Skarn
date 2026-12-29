@@ -176,6 +176,7 @@ impl AcpPlaneSpec {
             approvals: true,
             vision: false,
             worktrees: true,
+            steering: false,
         }
     }
 }

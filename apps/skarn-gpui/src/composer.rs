@@ -40,13 +40,15 @@ use crate::image_preview_window::open_image_preview_window;
 use crate::inspector_pane::render_todo_row;
 use crate::markdown::{syntax_color, tokenize_code_line};
 use crate::runtime_bridge::{
-    format_compact_tokens, format_reply_quote_block, visible_reasoning_levels,
-    ComposerRecoveryState, ComposerWorkMode, ContextTone, InspectorTab, RuntimeBridge, SettingsTab,
+    format_compact_tokens, format_prompt_with_reply_and_snippets, visible_reasoning_levels,
+    ComposerRecoveryState, ComposerWorkMode, ContextTone, InspectorTab, QueuedPrompt,
+    QueuedTextSnippet, RuntimeBridge, SettingsTab,
 };
 use crate::theme::{
-    lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, CONTROL_H_MD, CONTROL_H_SM,
-    FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SIDEBAR_ACCENT_PX,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE, TYPE_BODY, TYPE_META, TYPE_UI,
+    concentric_radius, lh_ui, mono_label, mono_metric, tabular_nums, StudioTheme, CONTROL_H_MD,
+    CONTROL_H_SM, CONTROL_H_XS, FONT_MONO, FONT_UI, RADIUS_1, RADIUS_2, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, SIDEBAR_ACCENT_PX, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_HALF, TYPE_BADGE,
+    TYPE_BODY, TYPE_META, TYPE_UI,
 };
 use crate::toasts::ToastTone;
 use crate::ui::motion::{FrameTickClock, SpringConfig, SpringValue};
@@ -69,14 +71,7 @@ const COMPOSER_INDENT: &str = "  ";
 const COMPOSER_UNDO_LIMIT: usize = 64;
 
 /// Compact attached text snippet created when pasting large logs/scripts (`> 32 KiB` or `> 400 lines`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingTextSnippet {
-    pub id: String,
-    pub filename: String,
-    pub content: String,
-    pub byte_size: usize,
-    pub line_count: usize,
-}
+pub type PendingTextSnippet = QueuedTextSnippet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ComposerUndoEntry {
@@ -706,6 +701,7 @@ actions!(
     composer,
     [
         SendPrompt,
+        QueuePrompt,
         InsertNewline,
         CancelTurn,
         AcceptCompletion,
@@ -734,6 +730,8 @@ pub fn register_keybindings(cx: &mut App) {
     // keybindings (e.g. ToggleSidebar on Ctrl+B) always take precedence.
     cx.bind_keys([
         KeyBinding::new("enter", SendPrompt, Some("Composer")),
+        KeyBinding::new("ctrl-enter", QueuePrompt, Some("Composer")),
+        KeyBinding::new("alt-enter", QueuePrompt, Some("Composer")),
         KeyBinding::new("tab", AcceptCompletion, Some("Composer")),
         KeyBinding::new("shift-tab", ToggleWorkMode, Some("Composer")),
         KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
@@ -1817,17 +1815,40 @@ impl ComposerView {
         });
         let initial_theme_variant = bridge.read(cx).theme_variant;
         cx.observe(&bridge, |this, b, cx| {
-            let (key, t, has_ctx) = b.read_with(cx, |br, _| {
+            let (key, t, has_ctx, has_draft) = b.read_with(cx, |br, _| {
                 (
                     br.composer_observer_key(),
                     br.theme(),
                     br.has_pending_composer_context(),
+                    br.has_pending_composer_draft(),
                 )
             });
             if t.variant != this.last_theme_variant {
                 this.last_theme_variant = t.variant;
                 this.model_search_input
                     .update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
+            if has_draft {
+                if let Some(draft) = b.update(cx, |br, _| br.take_pending_composer_draft()) {
+                    let len = draft.text.len();
+                    this.content = draft.text.into();
+                    this.selected_range = len..len;
+                    this.selection_reversed = false;
+                    this.marked_range = None;
+                    this.pending_images = draft.images;
+                    this.pending_snippets = draft.snippets;
+                    this.undo_stack.clear();
+                    if let Some(reply) = draft.reply_to {
+                        b.update(cx, |br, cx| {
+                            br.set_reply_target(reply.turn_id, reply.full_text, cx);
+                        });
+                    } else {
+                        b.update(cx, |br, cx| br.clear_reply_target(cx));
+                    }
+                    this.last_observer_key = b.read(cx).composer_observer_key();
+                    cx.notify();
+                    return;
+                }
             }
             if has_ctx {
                 if let Some(ctx_block) = b.update(cx, |br, _| br.take_composer_context()) {
@@ -2837,11 +2858,68 @@ impl ComposerView {
         self.replace_text_in_range(None, &normalized, window, cx);
     }
 
-    fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut prompt = self.content.to_string();
+    fn queue_prompt(&mut self, _: &QueuePrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.enqueue_current_prompt(window, cx);
+    }
+
+    fn clear_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = "".into();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.pending_images.clear();
+        self.pending_snippets.clear();
+        self.set_active_popover(None, cx.reduce_motion());
+        self.undo_stack.clear();
+        self.bridge.update(cx, |b, _| {
+            b.reply_target = None;
+            b.pending_composer_focus = false;
+        });
+        window.notify_text_input_changed(&self.focus_handle);
+    }
+
+    fn enqueue_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_text = self.content.to_string();
+        let reply_to = self.bridge.read(cx).active_reply_target().cloned();
         let has_images = !self.pending_images.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
-        if prompt.trim().is_empty() && !has_images && !has_snippets {
+        if raw_text.trim().is_empty() && !has_images && !has_snippets {
+            return;
+        }
+        let is_running = self.bridge.read(cx).is_active_turn_running();
+        if !is_running {
+            self.submit_current_prompt(window, cx);
+            return;
+        }
+        let Some(session_id) = self.bridge.read(cx).active_session_id.clone() else {
+            self.bridge.update(cx, |b, cx| {
+                b.push_toast(
+                    ToastTone::Error,
+                    "No active session",
+                    Some("Draft preserved in composer.".into()),
+                    None,
+                    cx,
+                );
+            });
+            return;
+        };
+        let images = self.pending_images.clone();
+        let snippets = self.pending_snippets.clone();
+        let queued_id = self.bridge.update(cx, |b, cx| {
+            b.enqueue_prompt(session_id, raw_text, reply_to, images, snippets, cx)
+        });
+        if queued_id.is_some() {
+            // Zero-Loss Invariant: clear composer only AFTER the prompt is safely queued.
+            self.clear_composer_draft(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_text = self.content.to_string();
+        let has_images = !self.pending_images.is_empty();
+        let has_snippets = !self.pending_snippets.is_empty();
+        if raw_text.trim().is_empty() && !has_images && !has_snippets {
             return;
         }
         if has_images && !self.bridge.read(cx).active_model_supports_vision() {
@@ -2849,53 +2927,97 @@ impl ComposerView {
             cx.notify();
             return;
         }
-        if let Some(reply) = self.bridge.update(cx, |b, _| b.take_reply_target()) {
-            let quoted = format_reply_quote_block(&reply.full_text);
-            if !quoted.is_empty() {
-                if prompt.trim().is_empty() {
-                    prompt = quoted;
-                } else {
-                    prompt = format!("{quoted}\n\n{prompt}");
+        let reply_to = self.bridge.read(cx).active_reply_target().cloned();
+        let (is_running, can_steer, active_sid) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.is_active_turn_running(),
+                b.can_steer_active_turn(),
+                b.active_session_id.clone(),
+            )
+        });
+        if is_running {
+            let images = self.pending_images.clone();
+            let snippets = self.pending_snippets.clone();
+            if can_steer {
+                let steer_res = self.bridge.update(cx, |b, cx| {
+                    b.steer_turn_with_context(
+                        raw_text.clone(),
+                        reply_to.clone(),
+                        images.clone(),
+                        snippets.clone(),
+                        cx,
+                    )
+                });
+                if steer_res.is_ok() {
+                    // Zero-Loss Invariant: clear only after runtime accepted the steer.
+                    self.clear_composer_draft(window, cx);
+                    cx.notify();
+                    return;
                 }
             }
-        }
-        if has_snippets {
-            let snippets = std::mem::take(&mut self.pending_snippets);
-            let mut appendix = String::new();
-            for snip in snippets {
-                if !appendix.is_empty() || !prompt.trim().is_empty() {
-                    appendix.push_str("\n\n");
+            // Active turn cannot accept live steering (or steer fell back):
+            // auto-enqueue into the per-session Follow-Up Queue instead of dropping!
+            if let Some(sid) = active_sid {
+                let queued_id = self.bridge.update(cx, |b, cx| {
+                    let id = b.enqueue_prompt(sid, raw_text, reply_to, images, snippets, cx);
+                    if id.is_some() {
+                        b.push_toast(
+                            ToastTone::Info,
+                            "Queued for after current turn",
+                            None,
+                            None,
+                            cx,
+                        );
+                    }
+                    id
+                });
+                if queued_id.is_some() {
+                    self.clear_composer_draft(window, cx);
                 }
-                appendix.push_str(&format!(
-                    "Attached snippet `{}` ({}, {} lines):\n```text\n{}\n```",
-                    snip.filename,
-                    format_byte_size(snip.byte_size),
-                    snip.line_count,
-                    snip.content.trim_end_matches('\n')
-                ));
+            } else {
+                self.bridge.update(cx, |b, cx| {
+                    b.push_toast(
+                        ToastTone::Error,
+                        "Could not queue prompt",
+                        Some("No active session. Draft preserved.".into()),
+                        None,
+                        cx,
+                    );
+                });
             }
-            prompt.push_str(&appendix);
+            cx.notify();
+            return;
         }
+        let prompt = format_prompt_with_reply_and_snippets(
+            &raw_text,
+            reply_to.as_ref(),
+            &self.pending_snippets,
+        );
         let attachments = self
             .pending_images
-            .drain(..)
+            .iter()
             .map(|img| img.to_attachment_dto())
             .collect::<Vec<_>>();
-        let is_running = self.bridge.read(cx).is_active_turn_running();
-        self.content = "".into();
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.set_active_popover(None, cx.reduce_motion());
-        self.undo_stack.clear();
-        window.notify_text_input_changed(&self.focus_handle);
-        if is_running {
-            self.bridge
-                .update(cx, |b, cx| b.queue_steering_note(prompt, cx));
-        } else {
-            self.bridge.update(cx, |b, cx| {
-                b.send_prompt_with_attachments(prompt, attachments, cx)
-            });
+        let send_res = self.bridge.update(cx, |b, cx| {
+            b.send_prompt_with_attachments_checked(prompt, attachments, cx)
+        });
+        match send_res {
+            Ok(()) => {
+                // Zero-Loss Invariant: clear only after dispatch succeeded.
+                self.clear_composer_draft(window, cx);
+            }
+            Err(err) => {
+                // Preserve draft, reply_to, images, and snippets intact on failure.
+                self.bridge.update(cx, |b, cx| {
+                    b.push_toast(
+                        ToastTone::Error,
+                        "Message could not be sent",
+                        Some(err),
+                        None,
+                        cx,
+                    );
+                });
+            }
         }
         cx.notify();
     }
@@ -9062,6 +9184,304 @@ impl ComposerView {
             )
     }
 
+    fn render_queued_prompts_strip(
+        &self,
+        t: StudioTheme,
+        session_id: SessionId,
+        queued_prompts: Vec<QueuedPrompt>,
+        is_paused: bool,
+        can_steer: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if queued_prompts.is_empty() {
+            return None;
+        }
+        let total = queued_prompts.len();
+        let inner_btn_r = concentric_radius(RADIUS_SM, SPACE_1);
+        let clear_sid = session_id.clone();
+        let next_sid = session_id.clone();
+        Some(
+            div()
+                .id("composer-queued-prompts")
+                .debug_selector(|| "composer-queued-prompts".to_string())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .when(is_paused, |col| {
+                    col.child(
+                        div()
+                            .id("composer-queue-paused-bar")
+                            .w_full()
+                            .min_w_0()
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
+                            .rounded(px(RADIUS_SM))
+                            .bg(t.warn_well)
+                            .border_1()
+                            .border_color(t.warn.alpha(0.45))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(FONT_MONO)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_BADGE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.warn)
+                                    .child(format!("Queue paused · {total} waiting")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .id("composer-queue-send-next")
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(inner_btn_r))
+                                            .bg(t.surface)
+                                            .border_1()
+                                            .border_color(t.grid_major)
+                                            .tooltip(studio_tooltip(t, "Send next queued prompt"))
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .active(|s| s.bg(t.surface_active))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let sid = next_sid.clone();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.send_next_queued_prompt(&sid, cx);
+                                                });
+                                            }))
+                                            .child(icon(StudioIcon::Play, ICON_XS, t.ink_primary))
+                                            .child(
+                                                div()
+                                                    .text_size(px(TYPE_BADGE))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.ink_primary)
+                                                    .child("Send next"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-queue-clear")
+                                            .h(px(CONTROL_H_XS))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(inner_btn_r))
+                                            .border_1()
+                                            .border_color(t.grid_minor)
+                                            .tooltip(studio_tooltip(t, "Clear all queued prompts"))
+                                            .hover(|s| s.bg(t.err_well))
+                                            .active(|s| s.bg(t.tint_err))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let sid = clear_sid.clone();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.clear_queued_prompts(&sid, cx);
+                                                });
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(TYPE_BADGE))
+                                                    .text_color(t.ink_secondary)
+                                                    .child("Clear"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                })
+                .children(queued_prompts.into_iter().enumerate().map(|(idx, item)| {
+                    let preview = item.preview_text();
+                    let has_reply = item.has_reply();
+                    let img_count = item.images.len();
+                    let snip_count = item.snippets.len();
+                    let item_id_steer = item.id.clone();
+                    let item_id_edit = item.id.clone();
+                    let item_id_remove = item.id.clone();
+                    let sid_steer = session_id.clone();
+                    let sid_edit = session_id.clone();
+                    let sid_remove = session_id.clone();
+                    div()
+                        .id(("queued-prompt-row", idx))
+                        .debug_selector(move || format!("queued-prompt-row-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .min_h(px(CONTROL_H_SM))
+                        .pl(px(SPACE_2))
+                        .pr(px(SPACE_1))
+                        .py(px(SPACE_HALF))
+                        .rounded(px(RADIUS_SM))
+                        .bg(t.elevated)
+                        .border_1()
+                        .border_color(t.grid_minor)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(SPACE_1))
+                                .py(px(1.0))
+                                .rounded(px(RADIUS_1))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.grid_minor)
+                                .child(
+                                    mono_label(TYPE_BADGE, t.ink_secondary)
+                                        .font_features(tabular_nums())
+                                        .child("Queued"),
+                                ),
+                        )
+                        .when(has_reply, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_1))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_1))
+                                    .bg(t.tint_accent)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_HALF))
+                                    .child(icon(StudioIcon::Undo, ICON_XS, t.pyrite))
+                                    .child(mono_label(TYPE_BADGE, t.pyrite).child("Reply")),
+                            )
+                        })
+                        .when(img_count > 0 || snip_count > 0, |row| {
+                            let label = match (img_count, snip_count) {
+                                (i, 0) => format!("{i} img"),
+                                (0, s) => format!("{s} snip"),
+                                (i, s) => format!("{i} img · {s} snip"),
+                            };
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(SPACE_1))
+                                    .py(px(1.0))
+                                    .rounded(px(RADIUS_1))
+                                    .bg(t.surface)
+                                    .child(
+                                        mono_label(TYPE_BADGE, t.ink_muted)
+                                            .font_features(tabular_nums())
+                                            .child(label),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TYPE_META))
+                                .line_height(lh_ui(TYPE_META))
+                                .text_color(t.ink_primary)
+                                .child(preview),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(SPACE_HALF))
+                                .when(can_steer, |actions| {
+                                    actions.child(
+                                        div()
+                                            .id(("queued-prompt-steer", idx))
+                                            .debug_selector(move || {
+                                                format!("queued-prompt-steer-{idx}")
+                                            })
+                                            .w(px(CONTROL_H_XS))
+                                            .h(px(CONTROL_H_XS))
+                                            .flex_shrink_0()
+                                            .rounded(px(inner_btn_r))
+                                            .tooltip(studio_tooltip(t, "Steer now"))
+                                            .hover(|s| s.bg(t.tint_accent))
+                                            .active(|s| s.bg(t.tint_accent_strong))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let sid = sid_steer.clone();
+                                                let qid = item_id_steer.clone();
+                                                this.bridge.update(cx, |b, cx| {
+                                                    b.promote_queued_prompt_to_steer(
+                                                        &sid, &qid, cx,
+                                                    );
+                                                });
+                                            }))
+                                            .child(icon(StudioIcon::Bolt, ICON_XS, t.pyrite)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("queued-prompt-edit", idx))
+                                        .debug_selector(move || format!("queued-prompt-edit-{idx}"))
+                                        .w(px(CONTROL_H_XS))
+                                        .h(px(CONTROL_H_XS))
+                                        .flex_shrink_0()
+                                        .rounded(px(inner_btn_r))
+                                        .tooltip(studio_tooltip(t, "Edit queued prompt"))
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .active(|s| s.bg(t.surface_active))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let sid = sid_edit.clone();
+                                            let qid = item_id_edit.clone();
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.pop_queued_prompt_for_edit(&sid, &qid, cx);
+                                            });
+                                        }))
+                                        .child(icon(StudioIcon::Edit, ICON_XS, t.ink_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("queued-prompt-remove", idx))
+                                        .debug_selector(move || {
+                                            format!("queued-prompt-remove-{idx}")
+                                        })
+                                        .w(px(CONTROL_H_XS))
+                                        .h(px(CONTROL_H_XS))
+                                        .flex_shrink_0()
+                                        .rounded(px(inner_btn_r))
+                                        .tooltip(studio_tooltip(t, "Remove queued prompt"))
+                                        .hover(|s| s.bg(t.err_well))
+                                        .active(|s| s.bg(t.tint_err))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let sid = sid_remove.clone();
+                                            let qid = item_id_remove.clone();
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.remove_queued_prompt(&sid, &qid, cx);
+                                            });
+                                        }))
+                                        .child(icon(StudioIcon::Close, ICON_XS, t.ink_secondary)),
+                                ),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn render_reply_pill(
         &self,
         t: StudioTheme,
@@ -9150,17 +9570,31 @@ impl Render for ComposerView {
         let t = self.theme(cx);
         let reduce_motion = cx.reduce_motion();
         let is_focused = self.focus_handle.is_focused(window);
-        let (is_running, has_text, vision_supported, work_mode, steering_notes, telemetry) =
-            self.bridge.read_with(cx, |b, _| {
-                (
-                    b.is_active_turn_running(),
-                    !self.content.trim().is_empty(),
-                    b.active_model_supports_vision(),
-                    b.work_mode,
-                    b.active_steering_notes().to_vec(),
-                    b.frame_telemetry.clone(),
-                )
-            });
+        let (
+            is_running,
+            can_steer,
+            active_sid,
+            has_text,
+            vision_supported,
+            work_mode,
+            steering_notes,
+            queued_prompts,
+            queue_paused,
+            telemetry,
+        ) = self.bridge.read_with(cx, |b, _| {
+            (
+                b.is_active_turn_running(),
+                b.can_steer_active_turn(),
+                b.active_session_id.clone(),
+                !self.content.trim().is_empty(),
+                b.active_model_supports_vision(),
+                b.work_mode,
+                b.active_steering_notes().to_vec(),
+                b.active_queued_prompts().to_vec(),
+                b.is_active_queue_paused(),
+                b.frame_telemetry.clone(),
+            )
+        });
         // Drive critically damped SNAPPY popover spring strictly while unsettled (0 idle draws at rest).
         let popover_anim_active = if reduce_motion || self.active_popover.is_none() {
             self.popover_spring.snap_to(1.0);
@@ -9183,12 +9617,19 @@ impl Render for ComposerView {
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let recovery_bar = self.render_recovery_bar(t, cx);
         let reply_pill = self.render_reply_pill(t, cx);
+        let queued_prompts_strip = active_sid.and_then(|sid| {
+            self.render_queued_prompts_strip(t, sid, queued_prompts, queue_paused, can_steer, cx)
+        });
         let has_images = !self.pending_images.is_empty();
         let has_snippets = !self.pending_snippets.is_empty();
         let vision_blocked = has_images && !vision_supported;
         let can_send = (has_text || has_images || has_snippets) && !vision_blocked;
         let dynamic_placeholder: SharedString = if is_running {
-            "Send a steering note while running… (Esc stops)".into()
+            if can_steer {
+                "Steer now (Enter) or queue follow-up (Ctrl+Enter)…".into()
+            } else {
+                "Queue follow-up prompt (Enter)… (Esc stops)".into()
+            }
         } else if work_mode == ComposerWorkMode::Plan {
             if self.compact {
                 "Describe goal to plan… (Shift+Tab Build)".into()
@@ -9394,7 +9835,11 @@ impl Render for ComposerView {
                                         .font_family(FONT_MONO)
                                         .text_size(px(TYPE_BADGE))
                                         .text_color(t.pyrite)
-                                        .child("Enter to steer · Esc stop"),
+                                        .child(if can_steer {
+                                            "Enter steer · Ctrl+Enter queue · Esc stop"
+                                        } else {
+                                            "Enter queue · Esc stop"
+                                        }),
                                 )
                             }),
                     )
@@ -9410,10 +9855,12 @@ impl Render for ComposerView {
                                 .children(steering_notes.into_iter().enumerate().map(
                                     |(idx, note)| {
                                         let note_id = note.id.clone();
+                                        let has_reply = note.has_reply();
                                         div()
                                             .id(("steering-chip", idx))
                                             .max_w_full()
-                                            .h(px(22.0))
+                                            .min_w_0()
+                                            .h(px(CONTROL_H_XS))
                                             .pl(px(SPACE_2))
                                             .pr(px(SPACE_1))
                                             .rounded(px(RADIUS_2))
@@ -9425,12 +9872,31 @@ impl Render for ComposerView {
                                             .gap(px(SPACE_1))
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .font_family(FONT_MONO)
                                                     .text_size(px(TYPE_BADGE))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.pyrite)
-                                                    .child("QUEUED"),
+                                                    .child("STEER"),
                                             )
+                                            .when(has_reply, |chip| {
+                                                chip.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_HALF))
+                                                        .child(icon(
+                                                            StudioIcon::Undo,
+                                                            ICON_XS,
+                                                            t.pyrite,
+                                                        ))
+                                                        .child(
+                                                            mono_label(TYPE_BADGE, t.pyrite)
+                                                                .child("Reply"),
+                                                        ),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .min_w_0()
@@ -9473,6 +9939,7 @@ impl Render for ComposerView {
                                 )),
                         )
                     })
+                    .when_some(queued_prompts_strip, |card, strip| card.child(strip))
                     .when_some(recovery_bar, |card, bar| card.child(bar))
                     .when_some(reply_pill, |card, pill| card.child(pill))
                     // Multi-line input trough (auto-grow 44px..=180px, wheel-scrollable, clipped)
@@ -9484,6 +9951,7 @@ impl Render for ComposerView {
                             .track_focus(&self.focus_handle)
                             .cursor(CursorStyle::IBeam)
                             .on_action(cx.listener(Self::send_prompt))
+                            .on_action(cx.listener(Self::queue_prompt))
                             .on_action(cx.listener(Self::accept_completion))
                             .on_action(cx.listener(Self::toggle_work_mode))
                             .on_action(cx.listener(Self::insert_newline))
@@ -9660,12 +10128,66 @@ impl Render for ComposerView {
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap(px(SPACE_1))
-                                        .when(has_text, |grp| {
+                                        .when(can_send, |grp| {
+                                            grp.child(
+                                                div()
+                                                    .id("composer-queue-btn")
+                                                    .debug_selector(|| {
+                                                        "composer-queue-btn".to_string()
+                                                    })
+                                                    .h(px(CONTROL_H_MD))
+                                                    .px(px(if self.compact {
+                                                        SPACE_1
+                                                    } else {
+                                                        SPACE_2
+                                                    }))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(t.surface)
+                                                    .border_1()
+                                                    .border_color(t.grid_major)
+                                                    .tooltip(studio_tooltip(
+                                                        t,
+                                                        if can_steer {
+                                                            "Queue follow-up (Ctrl+Enter)"
+                                                        } else {
+                                                            "Queue follow-up (Enter)"
+                                                        },
+                                                    ))
+                                                    .hover(|s| s.bg(t.surface_hover))
+                                                    .active(|s| s.bg(t.surface_active))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_1))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.enqueue_current_prompt(window, cx);
+                                                    }))
+                                                    .child(icon(
+                                                        StudioIcon::Plus,
+                                                        ICON_XS,
+                                                        t.ink_primary,
+                                                    ))
+                                                    .when(!self.compact, |btn| {
+                                                        btn.child(
+                                                            div()
+                                                                .text_size(px(TYPE_META))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.ink_primary)
+                                                                .child("Queue"),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .when(can_send && can_steer, |grp| {
                                             grp.child(
                                                 div()
                                                     .id("composer-steer-btn")
-                                                    .w(px(28.0))
-                                                    .h(px(28.0))
+                                                    .debug_selector(|| {
+                                                        "composer-steer-btn".to_string()
+                                                    })
+                                                    .w(px(CONTROL_H_MD))
+                                                    .h(px(CONTROL_H_MD))
                                                     .flex_shrink_0()
                                                     .rounded(px(RADIUS_SM))
                                                     .bg(t.pyrite)
@@ -9673,7 +10195,7 @@ impl Render for ComposerView {
                                                     .border_color(t.pyrite)
                                                     .tooltip(studio_tooltip(
                                                         t,
-                                                        "Queue steering note (Enter)",
+                                                        "Steer active turn (Enter)",
                                                     ))
                                                     .hover(|s| s.opacity(0.92))
                                                     .active(|s| s.opacity(0.82))
@@ -9695,8 +10217,8 @@ impl Render for ComposerView {
                                             div()
                                                 .id("composer-stop-btn")
                                                 .relative()
-                                                .w(px(28.0))
-                                                .h(px(28.0))
+                                                .w(px(CONTROL_H_MD))
+                                                .h(px(CONTROL_H_MD))
                                                 .flex_shrink_0()
                                                 .rounded(px(RADIUS_SM))
                                                 .bg(t.err_well)
@@ -9806,6 +10328,7 @@ impl Render for ComposerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_bridge::format_reply_quote_block;
 
     #[test]
     fn detects_at_mentions_and_leading_slash_commands() {
@@ -11746,6 +12269,7 @@ mod tests {
                 approvals: false,
                 vision: false,
                 worktrees: true,
+                steering: false,
             },
             available: true,
             resolved_path: None,
@@ -11781,6 +12305,7 @@ mod tests {
                 approvals: true,
                 vision: false,
                 worktrees: true,
+                steering: false,
             },
             available: false,
             resolved_path: None,
@@ -11802,6 +12327,7 @@ mod tests {
                 approvals: true,
                 vision: false,
                 worktrees: true,
+                steering: false,
             },
             available: false,
             resolved_path: None,
@@ -12752,5 +13278,670 @@ mod tests {
             bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
             0
         );
+    }
+
+    fn make_queue_test_session(
+        sid: skarn_protocol::SessionId,
+        active_req: Option<skarn_protocol::RequestId>,
+        phase: Option<skarn_protocol::AgentPhase>,
+        plane_id: skarn_protocol::PlaneId,
+    ) -> skarn_protocol::AgentSessionLiveDto {
+        let state = phase.map(|state| skarn_protocol::AgentStateDto {
+            request_id: active_req
+                .clone()
+                .unwrap_or_else(|| skarn_protocol::RequestId::new("req_q_state").unwrap()),
+            session_id: sid.clone(),
+            turn_id: skarn_protocol::TurnId::new("t_q_state").unwrap(),
+            state,
+            tool_name: None,
+        });
+        skarn_protocol::AgentSessionLiveDto {
+            session_id: sid,
+            title: "Queue test session".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::Review,
+            durable: true,
+            active_request_id: active_req,
+            active_turn_id: state.as_ref().map(|s| s.turn_id.clone()),
+            state,
+            messages: Vec::new(),
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+            plane_id,
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
+            launch_state: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn reply_while_running_queues_preserves_reply_and_auto_dispatches_on_clean_done(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let sid_1 = skarn_protocol::SessionId::new("sess_q_1").unwrap();
+        let sid_2 = skarn_protocol::SessionId::new("sess_q_2").unwrap();
+        let req_1 = skarn_protocol::RequestId::new("req_q_run_1").unwrap();
+        let running_1 = make_queue_test_session(
+            sid_1.clone(),
+            Some(req_1.clone()),
+            Some(skarn_protocol::AgentPhase::Thinking),
+            skarn_protocol::PlaneId::native_skarn(),
+        );
+        let idle_2 = make_queue_test_session(
+            sid_2.clone(),
+            None,
+            None,
+            skarn_protocol::PlaneId::native_skarn(),
+        );
+
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let cc = composer_cell.clone();
+        let sid_init = sid_1.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(500.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![running_1, idle_2];
+                            b.active_session_id = Some(sid_init);
+                            cx.notify();
+                        });
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let composer = composer_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_reply_target("t_prev".into(), "Original answer text".into(), cx);
+            });
+            composer.update(cx, |c, cx| {
+                c.focus(window, cx);
+                c.content = "Follow up on step 2".into();
+                c.enqueue_current_prompt(window, cx);
+            });
+        });
+        draw(&mut vcx);
+
+        assert!(composer.read_with(&vcx, |c, _| c.content.is_empty()));
+        assert!(bridge.read_with(&vcx, |b, _| b.active_reply_target().is_none()));
+        assert!(vcx.debug_bounds("composer-queued-prompts").is_some());
+        assert!(vcx.debug_bounds("queued-prompt-row-0").is_some());
+        let queued = bridge.read_with(&vcx, |b, _| b.active_queued_prompts().to_vec());
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].has_reply());
+        assert_eq!(queued[0].text, "Follow up on step 2");
+
+        // Switching sessions preserves each session's queue independently.
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(sid_2.clone());
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.active_queued_prompts().is_empty()));
+        assert!(vcx.debug_bounds("composer-queued-prompts").is_none());
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.active_session_id = Some(sid_1.clone());
+                cx.notify();
+            });
+        });
+        draw(&mut vcx);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_queued_prompts().len()),
+            1
+        );
+
+        // Clean turn completion auto-dispatches head queued prompt with exact reply quote block.
+        let done_env = skarn_protocol::EventEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            core_instance_id: skarn_protocol::CoreInstanceId::new("core_q_test").unwrap(),
+            sequence: 99,
+            request_id: Some(req_1.clone()),
+            workspace_id: None,
+            session_id: Some(sid_1.clone()),
+            payload: skarn_protocol::FrontendEvent::AgentTurnDone(
+                skarn_protocol::AgentTurnDoneDto {
+                    request_id: req_1,
+                    session_id: sid_1.clone(),
+                    turn_id: skarn_protocol::TurnId::new("t_q_state").unwrap(),
+                    total_tokens: 10,
+                    cost_usd: 0.0,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: true,
+                    end_message: "Done".into(),
+                    model_id: Some("test/model".into()),
+                    error: None,
+                    context_usage: None,
+                },
+            ),
+        };
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::TurnDone { envelope: done_env }],
+                    cx,
+                );
+            });
+        });
+        draw(&mut vcx);
+
+        let dispatched = bridge.read_with(&vcx, |b, _| b.dispatched_prompts.clone());
+        assert_eq!(dispatched.len(), 1);
+        assert!(
+            dispatched[0].starts_with("> Replying to previous response:\n> Original answer text")
+        );
+        assert!(dispatched[0].ends_with("Follow up on step 2"));
+    }
+
+    #[gpui::test]
+    async fn reply_steer_preserves_reply_on_steerable_turn_and_falls_back_to_queue_when_blocked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let created = runtime
+            .dispatch_result(skarn_protocol::RequestEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: Some(runtime.core_instance_id()),
+                request_id: skarn_protocol::RequestId::new("req_new_steer").unwrap(),
+                workspace_id: None,
+                session_id: None,
+                payload: skarn_protocol::FrontendCommand::NewSession,
+            })
+            .expect("new session");
+        let sid = match created {
+            skarn_protocol::CommandResultDto::NewSession(ns) => ns.session_id,
+            _ => panic!("expected NewSession"),
+        };
+        let req_id = skarn_protocol::RequestId::new("req_steer_active").unwrap();
+        let rt_for_assert = runtime.clone();
+        let sid_for_win = sid.clone();
+        let req_for_win = req_id.clone();
+
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let cc = composer_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(500.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![make_queue_test_session(
+                                sid_for_win.clone(),
+                                Some(req_for_win),
+                                Some(skarn_protocol::AgentPhase::Thinking),
+                                skarn_protocol::PlaneId::native_skarn(),
+                            )];
+                            b.active_session_id = Some(sid_for_win);
+                            cx.notify();
+                        });
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let composer = composer_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        // A. Steerable native turn preserves reply_to inside the steering note.
+        assert!(bridge.read_with(&vcx, |b, _| b.can_steer_active_turn()));
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_reply_target("t_r1".into(), "Original reply".into(), cx);
+            });
+            composer.update(cx, |c, cx| {
+                c.focus(window, cx);
+                c.content = "Focus on tests".into();
+                c.submit_current_prompt(window, cx);
+            });
+        });
+        draw(&mut vcx);
+        assert!(composer.read_with(&vcx, |c, _| c.content.is_empty()));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_steering_notes().len()),
+            1
+        );
+        assert!(bridge.read_with(&vcx, |b, _| b.active_steering_notes()[0].has_reply()));
+        let rt_notes = rt_for_assert.queued_steering_notes(&sid);
+        assert_eq!(rt_notes.len(), 1);
+        assert!(rt_notes[0]
+            .text
+            .contains("> Replying to previous response:"));
+        assert!(rt_notes[0].text.contains("Original reply"));
+        assert!(rt_notes[0].text.contains("Focus on tests"));
+
+        // B. Approval-paused turn cannot steer -> auto-enqueues into Follow-Up Queue with zero loss.
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                if let Some(s) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    s.state = Some(skarn_protocol::AgentStateDto {
+                        request_id: req_id.clone(),
+                        session_id: sid.clone(),
+                        turn_id: skarn_protocol::TurnId::new("t_q_state").unwrap(),
+                        state: skarn_protocol::AgentPhase::AwaitingApproval,
+                        tool_name: Some("write_file".into()),
+                    });
+                }
+                b.set_reply_target("t_r2".into(), "Paused quote".into(), cx);
+            });
+            composer.update(cx, |c, cx| {
+                c.content = "Wait check docs".into();
+                c.submit_current_prompt(window, cx);
+            });
+        });
+        draw(&mut vcx);
+        assert!(!bridge.read_with(&vcx, |b, _| b.can_steer_active_turn()));
+        assert!(composer.read_with(&vcx, |c, _| c.content.is_empty()));
+        let queued = bridge.read_with(&vcx, |b, _| b.active_queued_prompts().to_vec());
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].has_reply());
+        assert_eq!(queued[0].text, "Wait check docs");
+
+        // C. Non-steerable external plane -> auto-enqueues into Follow-Up Queue with zero loss.
+        let ext_plane_id = skarn_protocol::PlaneId::claude_agent_cli();
+        vcx.update(|window, cx| {
+            bridge.update(cx, |b, cx| {
+                b.set_cached_planes_for_test(
+                    vec![PlaneDescriptor {
+                        id: ext_plane_id.clone(),
+                        kind: PlaneKind::ClaudeAgentCli,
+                        display_name: "Claude Agent".into(),
+                        capabilities: PlaneCapabilities {
+                            streaming: true,
+                            checkpoints: false,
+                            approvals: false,
+                            vision: false,
+                            worktrees: true,
+                            steering: false,
+                        },
+                        available: true,
+                        resolved_path: None,
+                        auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                        models: Vec::new(),
+                    }],
+                    cx,
+                );
+                if let Some(s) = b.snapshot.sessions.iter_mut().find(|s| s.session_id == sid) {
+                    s.plane_id = ext_plane_id;
+                    s.state = Some(skarn_protocol::AgentStateDto {
+                        request_id: req_id.clone(),
+                        session_id: sid.clone(),
+                        turn_id: skarn_protocol::TurnId::new("t_q_state").unwrap(),
+                        state: skarn_protocol::AgentPhase::Thinking,
+                        tool_name: None,
+                    });
+                }
+                b.set_reply_target("t_r3".into(), "External quote".into(), cx);
+            });
+            composer.update(cx, |c, cx| {
+                c.content = "Run follow-up after Claude".into();
+                c.submit_current_prompt(window, cx);
+            });
+        });
+        draw(&mut vcx);
+        assert!(!bridge.read_with(&vcx, |b, _| b.can_steer_active_turn()));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_queued_prompts().len()),
+            2
+        );
+        assert!(bridge.read_with(&vcx, |b, _| b.active_queued_prompts()[1].has_reply()));
+    }
+
+    #[gpui::test]
+    async fn cancel_active_turn_pauses_queue_and_edit_restores_text_and_reply(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let created = runtime
+            .dispatch_result(skarn_protocol::RequestEnvelope {
+                protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                core_instance_id: Some(runtime.core_instance_id()),
+                request_id: skarn_protocol::RequestId::new("req_new_cancel_q").unwrap(),
+                workspace_id: None,
+                session_id: None,
+                payload: skarn_protocol::FrontendCommand::NewSession,
+            })
+            .expect("new session");
+        let sid = match created {
+            skarn_protocol::CommandResultDto::NewSession(ns) => ns.session_id,
+            _ => panic!("expected NewSession"),
+        };
+        let req_id = skarn_protocol::RequestId::new("req_cancel_1").unwrap();
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let cc = composer_cell.clone();
+        let sid_init = sid.clone();
+        let req_init = req_id.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(500.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![make_queue_test_session(
+                                sid_init.clone(),
+                                Some(req_init),
+                                Some(skarn_protocol::AgentPhase::Thinking),
+                                skarn_protocol::PlaneId::native_skarn(),
+                            )];
+                            b.active_session_id = Some(sid_init);
+                            cx.notify();
+                        });
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let composer = composer_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        };
+
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let reply = crate::runtime_bridge::ComposerReplyTarget::new(
+                    Some(sid.clone()),
+                    "t_edit".into(),
+                    "Quoted response".into(),
+                );
+                assert!(b
+                    .enqueue_prompt(
+                        sid.clone(),
+                        "Second step".into(),
+                        Some(reply),
+                        Vec::new(),
+                        Vec::new(),
+                        cx,
+                    )
+                    .is_some());
+            });
+        });
+        draw(&mut vcx);
+
+        // Stop active turn + emit cancelled AgentTurnDone -> queue stays paused, never auto-fires.
+        let cancel_env = skarn_protocol::EventEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            core_instance_id: skarn_protocol::CoreInstanceId::new("core_cancel_q").unwrap(),
+            sequence: 1,
+            request_id: Some(req_id.clone()),
+            workspace_id: None,
+            session_id: Some(sid.clone()),
+            payload: skarn_protocol::FrontendEvent::AgentTurnDone(
+                skarn_protocol::AgentTurnDoneDto {
+                    request_id: req_id,
+                    session_id: sid.clone(),
+                    turn_id: skarn_protocol::TurnId::new("t_q_state").unwrap(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: false,
+                    end_message: "Stopped by user".into(),
+                    model_id: Some("test/model".into()),
+                    error: None,
+                    context_usage: None,
+                },
+            ),
+        };
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.stop_active_turn(cx);
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::TurnDone {
+                        envelope: cancel_env,
+                    }],
+                    cx,
+                );
+            });
+        });
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.dispatched_prompts.is_empty()));
+        assert!(bridge.read_with(&vcx, |b, _| b.is_active_queue_paused()));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_queued_prompts().len()),
+            1
+        );
+
+        // Error turn completion also keeps queue paused and does not auto-fire.
+        let err_env = skarn_protocol::EventEnvelope {
+            protocol_version: skarn_protocol::PROTOCOL_VERSION,
+            core_instance_id: skarn_protocol::CoreInstanceId::new("core_err_q").unwrap(),
+            sequence: 2,
+            request_id: Some(skarn_protocol::RequestId::new("req_err_1").unwrap()),
+            workspace_id: None,
+            session_id: Some(sid.clone()),
+            payload: skarn_protocol::FrontendEvent::AgentTurnDone(
+                skarn_protocol::AgentTurnDoneDto {
+                    request_id: skarn_protocol::RequestId::new("req_err_1").unwrap(),
+                    session_id: sid.clone(),
+                    turn_id: skarn_protocol::TurnId::new("t_q_err").unwrap(),
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    num_tools: 0,
+                    approved: 0,
+                    denied: 0,
+                    completed: false,
+                    end_message: "Provider auth error".into(),
+                    model_id: Some("test/model".into()),
+                    error: Some(skarn_protocol::ProtocolErrorDto::new(
+                        "auth_error",
+                        "Provider auth error",
+                        false,
+                    )),
+                    context_usage: None,
+                },
+            ),
+        };
+        vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                let _ = b.apply_runtime_events(
+                    vec![skarn_runtime::RuntimeEvent::TurnDone { envelope: err_env }],
+                    cx,
+                );
+            });
+        });
+        draw(&mut vcx);
+        assert!(bridge.read_with(&vcx, |b, _| b.dispatched_prompts.is_empty()));
+        assert!(bridge.read_with(&vcx, |b, _| b.is_active_queue_paused()));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_queued_prompts().len()),
+            1
+        );
+
+        // Clicking Edit removes from queue and restores exact text + reply_to pill in composer.
+        let edit_btn = vcx
+            .debug_bounds("queued-prompt-edit-0")
+            .expect("edit queued prompt button");
+        vcx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
+        draw(&mut vcx);
+
+        assert!(bridge.read_with(&vcx, |b, _| b.active_queued_prompts().is_empty()));
+        assert_eq!(
+            composer.read_with(&vcx, |c, _| c.content.to_string()),
+            "Second step"
+        );
+        let restored_reply = bridge
+            .read_with(&vcx, |b, _| b.active_reply_target().cloned())
+            .expect("reply restored");
+        assert_eq!(restored_reply.turn_id, "t_edit");
+        assert_eq!(restored_reply.full_text, "Quoted response");
+        assert!(vcx.debug_bounds("composer-reply-pill").is_some());
+    }
+
+    #[gpui::test]
+    async fn idle_composer_with_empty_queue_renders_zero_stray_rows_and_zero_animations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let sid = skarn_protocol::SessionId::new("sess_idle_q").unwrap();
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let sid_init = sid.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(500.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![make_queue_test_session(
+                                sid_init.clone(),
+                                None,
+                                None,
+                                skarn_protocol::PlaneId::native_skarn(),
+                            )];
+                            b.active_session_id = Some(sid_init);
+                            cx.notify();
+                        });
+                        *bc.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| ComposerView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-queued-prompts").is_none());
+        assert!(vcx.debug_bounds("composer-queue-paused-bar").is_none());
+        assert!(vcx.debug_bounds("composer-reply-pill").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.active_animations()),
+            0
+        );
+        let k1 = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        let k2 = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_eq!(k1, k2);
     }
 }

@@ -4512,6 +4512,21 @@ impl SkarnRuntime {
         self.sessions.queued_steering_notes(session_id)
     }
 
+    /// Return `true` only when `session_id` has an active turn on a steer-capable
+    /// plane and is not parked on an approval or interactive question.
+    pub fn can_steer_session(&self, session_id: &skarn_protocol::SessionId) -> bool {
+        self.sessions.can_steer_session(session_id)
+    }
+
+    /// Drain steering notes left unconsumed when the previous turn ended, errored,
+    /// or was cancelled so the UI can preserve them in the Follow-Up Queue.
+    pub fn take_unconsumed_steering_notes(
+        &self,
+        session_id: &skarn_protocol::SessionId,
+    ) -> Vec<crate::sessions::QueuedSteeringNote> {
+        self.sessions.take_unconsumed_steering_notes(session_id)
+    }
+
     /// Apply the process-wide active-model selection.
     ///
     /// The shared Agents preference, the persisted gateway setting, the live

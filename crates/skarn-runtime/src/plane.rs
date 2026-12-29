@@ -695,6 +695,7 @@ mod tests {
                     approvals: true,
                     vision: false,
                     worktrees: false,
+                    steering: false,
                 },
                 available: true,
                 resolved_path: None,

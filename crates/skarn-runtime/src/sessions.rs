@@ -1001,6 +1001,10 @@ pub struct SessionEngine {
     /// Tool records that arrived while the keyring was unavailable. Drained in
     /// arrival order by the next store access; never dropped.
     pending_transcript: Mutex<Vec<PendingTranscriptRecord>>,
+    /// Steering notes left unconsumed when a turn finished, errored, or was
+    /// cancelled, preserved so the frontend can promote them into the Follow-Up
+    /// Queue instead of silently dropping them.
+    unconsumed_steering: Mutex<HashMap<SessionId, Vec<QueuedSteeringNote>>>,
     /// The agent tools' root. The Z3 shell has no folder picker (that lands
     /// in Z4 with the workbench), so `SKARN_WORKSPACE_ROOT` (or legacy `SELORA_WORKSPACE_ROOT`) is the one way // skarn-v1-migration-compat
     /// to point the tools at a real tree today; without it `SendAgent`
@@ -1122,6 +1126,7 @@ impl SessionEngine {
             subagent_cards: Mutex::new(BTreeMap::new()),
             subagent_redaction_keys: Mutex::new(initial_key.into_iter().collect()),
             pending_transcript: Mutex::new(Vec::new()),
+            unconsumed_steering: Mutex::new(HashMap::new()),
             planes,
         }
     }
@@ -2455,6 +2460,10 @@ impl SessionEngine {
             if let Some(session) = inner.sessions.get_mut(session_id) {
                 if session.active_request.as_ref() == Some(request_id) {
                     session.active_request = None;
+                }
+                self.capture_and_clear_steering(session_id, session);
+                if last_error.is_some() {
+                    session.queue_paused = true;
                 }
                 session.last_error = last_error;
                 session.pending_approval = None;
@@ -5939,11 +5948,7 @@ impl SessionEngine {
             }
             if let Some(session) = inner.sessions.get_mut(owner) {
                 session.queue_paused = true;
-                session
-                    .steering_queue
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                self.capture_and_clear_steering(owner, session);
                 // Aborting the turn cleanly cancels any parked interactive question
                 // without waiting for the background loop task to drain.
                 if let Some(question) = session.pending_question.take() {
@@ -6029,6 +6034,72 @@ impl SessionEngine {
         };
         let guard = queue.lock().unwrap_or_else(|p| p.into_inner());
         guard.clone()
+    }
+
+    /// Return `true` only when `session_id` has an active turn on a steer-capable
+    /// plane and is not currently parked on an approval or interactive question.
+    pub fn can_steer_session(&self, session_id: &SessionId) -> bool {
+        let (has_active, is_parked, plane_id) = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = inner.sessions.get(session_id) else {
+                return false;
+            };
+            (
+                session.active_request.is_some(),
+                session.pending_approval.is_some() || session.pending_question.is_some(),
+                session.plane_id.clone(),
+            )
+        };
+        if !has_active || is_parked {
+            return false;
+        }
+        self.planes
+            .resolve_for_session(&plane_id)
+            .is_ok_and(|res| res.plane.descriptor().capabilities.steering)
+    }
+
+    /// Drain any steering notes left unconsumed when the previous turn ended,
+    /// errored, or was cancelled so the UI can preserve them in the Follow-Up Queue.
+    pub fn take_unconsumed_steering_notes(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<QueuedSteeringNote> {
+        self.unconsumed_steering
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id)
+            .unwrap_or_default()
+    }
+
+    /// Pause automatic queue dispatch for `session_id` (used on error/cancel).
+    pub(crate) fn pause_queue(&self, session_id: &SessionId) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.queue_paused = true;
+        }
+    }
+
+    fn capture_and_clear_steering(&self, session_id: &SessionId, session: &ChatSession) {
+        let leftover = {
+            let mut guard = session
+                .steering_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut map = self
+            .unconsumed_steering
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(session_id.clone()).or_default();
+        for note in leftover {
+            if !entry.iter().any(|existing| existing.id == note.id) {
+                entry.push(note);
+            }
+        }
     }
 
     /// The approval gate: the parked card is validated and consumed
@@ -6870,6 +6941,10 @@ impl SessionEngine {
                 if session.active_request.as_ref() == Some(request_id) {
                     session.active_request = None;
                 }
+                self.capture_and_clear_steering(session_id, session);
+                if last_error.is_some() {
+                    session.queue_paused = true;
+                }
                 session.last_error = last_error;
                 if let Some((message_id, text, model_id)) = assistant {
                     push_message(
@@ -6911,11 +6986,10 @@ impl SessionEngine {
                 if session.active_request.as_ref() == Some(request_id) {
                     session.active_request = None;
                 }
-                session
-                    .steering_queue
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                self.capture_and_clear_steering(session_id, session);
+                if last_error.is_some() {
+                    session.queue_paused = true;
+                }
                 session.last_error = last_error;
                 if let Some(usage) = latest_usage {
                     session.latest_usage = Some(usage);
@@ -7350,6 +7424,7 @@ async fn chat_relay(ctx: ChatRelayCtx) {
                 Some(request_id.clone()),
                 session_id.clone(),
             );
+            crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
         }
         Some(Err(error)) => {
             // Keep the partial bubble (the frontend's Retry drops it; the
@@ -7367,6 +7442,7 @@ async fn chat_relay(ctx: ChatRelayCtx) {
             let mut error = to_protocol_error(&error, "");
             error.message = redact_with_keys(&error.message, &keys);
             engine.finish_chat(&request_id, &session_id, assistant, Some(error.clone()));
+            engine.pause_queue(&session_id);
             log.record_session(
                 FrontendEvent::ChatFailed(ChatFailedDto {
                     request_id: request_id.clone(),
@@ -7392,6 +7468,7 @@ async fn chat_relay(ctx: ChatRelayCtx) {
                 ))
             };
             engine.finish_chat(&request_id, &session_id, assistant, None);
+            engine.pause_queue(&session_id);
             log.record_session(
                 FrontendEvent::ChatCompleted(ChatCompletedDto {
                     request_id: request_id.clone(),
@@ -7408,7 +7485,6 @@ async fn chat_relay(ctx: ChatRelayCtx) {
             );
         }
     }
-    crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -7505,6 +7581,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
     let mut delta_seq: u64 = 0;
     let mut last_call: Option<skarn_ai::ToolCall> = None;
     let mut done_seen = false;
+    let mut auto_dispatch_queue = false;
     let mut compacted = false;
     let mut final_text = String::new();
     let mut delta_buffer = SubagentDeltaBuffer::default();
@@ -7958,6 +8035,8 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                     ))
                 };
                 let completed = report.summary.completed && persisted;
+                auto_dispatch_queue =
+                    completed && !matches!(report.end, skarn_ai::TurnEnd::StoppedByUser);
                 let end_message = if persisted {
                     redact_with_keys(&report.end.toast(), &keys)
                 } else {
@@ -8145,6 +8224,7 @@ async fn agent_relay(ctx: AgentRelayCtx) {
                 http_status: raw_http_status,
             })
         };
+        auto_dispatch_queue = summary.completed && turn_error.is_none();
         let assistant = if final_text.is_empty() {
             None
         } else {
@@ -8179,7 +8259,11 @@ async fn agent_relay(ctx: AgentRelayCtx) {
             session_id.clone(),
         );
     }
-    crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
+    if auto_dispatch_queue {
+        crate::async_rt::spawn_blocking(move || engine.kick_queue(log, &session_id));
+    } else {
+        engine.pause_queue(&session_id);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -17684,6 +17768,40 @@ mod tests {
         assert!(engine.cancel_steering_note(&sid, &queued.id));
         assert!(!engine.cancel_steering_note(&sid, &queued.id));
         assert!(engine.queued_steering_notes(&sid).is_empty());
+    }
+
+    #[test]
+    fn can_steer_session_and_unconsumed_steering_survive_turn_end_and_cancel() {
+        let engine = SessionEngine::new(EngineConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            active_model: None,
+            agent: skarn_settings::AgentSettings::default(),
+            key_source: ApiKeySource::Fixed(Some("secret".into())),
+        });
+        let tmp_ws = tempfile::tempdir().expect("tempdir");
+        engine.set_workspace_root(Some(tmp_ws.path().to_path_buf()));
+        let sid = engine.new_session().expect("new session");
+        assert!(!engine.can_steer_session(&sid));
+
+        let req_id = RequestId::new("req_steer_cap").unwrap();
+        {
+            let mut inner = engine.inner.lock().unwrap();
+            let sess = inner.sessions.get_mut(&sid).unwrap();
+            sess.active_request = Some(req_id.clone());
+        }
+        assert!(engine.can_steer_session(&sid));
+
+        let note = engine
+            .queue_steering_note(
+                &sid,
+                "> Replying to previous response:\n> hi\n\ncheck this".into(),
+            )
+            .expect("queued");
+        engine.finish_agent(&req_id, &sid, None, Vec::new(), None, None);
+        let unconsumed = engine.take_unconsumed_steering_notes(&sid);
+        assert_eq!(unconsumed.len(), 1);
+        assert_eq!(unconsumed[0].id, note.id);
+        assert!(engine.take_unconsumed_steering_notes(&sid).is_empty());
     }
 
     #[test]

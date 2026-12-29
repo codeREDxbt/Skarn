@@ -163,6 +163,8 @@ pub struct PlaneCapabilities {
     pub vision: bool,
     #[serde(default)]
     pub worktrees: bool,
+    #[serde(default)]
+    pub steering: bool,
 }
 
 /// Execution isolation mode for a session's workspace.
@@ -184,6 +186,7 @@ impl PlaneCapabilities {
             approvals: true,
             vision: true,
             worktrees: true,
+            steering: true,
         }
     }
 }

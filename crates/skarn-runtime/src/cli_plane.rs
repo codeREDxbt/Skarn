@@ -121,6 +121,7 @@ impl ExternalCliSpec {
             approvals: false,
             vision: false,
             worktrees: true,
+            steering: false,
         }
     }
 }
