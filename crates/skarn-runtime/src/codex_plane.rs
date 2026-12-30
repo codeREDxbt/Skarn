@@ -312,6 +312,7 @@ impl ExecutionPlane for CodexAppServerPlane {
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
             auth_state,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         }
     }
@@ -378,6 +379,8 @@ impl ExecutionPlane for CodexAppServerPlane {
             .remove(&request.payload.session_id);
 
         let spec = self.spec.clone();
+        let spec_for_usage = spec.clone();
+        let cwd_for_usage = workspace_root.clone();
         let shared = Arc::clone(&self.shared);
         let engine_clone = Arc::clone(engine);
         let log = request.log;
@@ -439,6 +442,7 @@ impl ExecutionPlane for CodexAppServerPlane {
                     .insert(session_id.clone(), conn);
             }
 
+            let was_completed = outcome.completed;
             engine_clone.finish_external_turn(
                 &request_id,
                 &session_id,
@@ -464,6 +468,10 @@ impl ExecutionPlane for CodexAppServerPlane {
                 Some(request_id),
                 session_id,
             );
+            // Post-turn TTL-gated usage refresh for Codex (cooldown >= USAGE_CACHE_TTL).
+            if was_completed {
+                spawn_codex_usage_refresh(spec_for_usage, shared, log, false, Some(cwd_for_usage));
+            }
         });
 
         Ok(())
@@ -586,114 +594,139 @@ impl ExecutionPlane for CodexAppServerPlane {
         force: bool,
         workspace_root: Option<PathBuf>,
     ) {
-        if !force {
-            let fresh = self
-                .shared
-                .last_refresh_at
+        spawn_codex_usage_refresh(
+            self.spec.clone(),
+            Arc::clone(&self.shared),
+            log,
+            force,
+            workspace_root,
+        );
+    }
+}
+
+fn spawn_codex_usage_refresh(
+    spec: CodexAppServerSpec,
+    shared: Arc<CodexShared>,
+    log: Arc<crate::state::EventLog>,
+    force: bool,
+    workspace_root: Option<PathBuf>,
+) {
+    if !force {
+        let fresh = shared
+            .last_refresh_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() < USAGE_CACHE_TTL);
+        if fresh {
+            let snapshot = shared
+                .last_usage
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .is_some_and(|at| at.elapsed() < USAGE_CACHE_TTL);
-            if fresh {
-                log.record(
-                    FrontendEvent::PlaneUsageUpdated {
-                        snapshot: self.usage_snapshot(),
-                    },
-                    None,
-                );
-                return;
-            }
-        }
-
-        // If a Codex turn is actively running, avoid spawning a duplicate app-server;
-        // the live turn already listens passively to `account/rateLimits/updated`.
-        let turn_active = !self
-            .shared
-            .cancels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty();
-        if turn_active {
-            log.record(
-                FrontendEvent::PlaneUsageUpdated {
-                    snapshot: self.usage_snapshot(),
-                },
-                None,
-            );
+                .clone()
+                .unwrap_or_else(|| {
+                    PlaneUsageSnapshotDto::unavailable(
+                        spec.id.clone(),
+                        "No usage data yet · click Refresh",
+                    )
+                });
+            log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
             return;
         }
+    }
 
-        {
-            let mut in_flight = self
-                .shared
-                .refresh_in_flight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if *in_flight {
-                return;
-            }
-            *in_flight = true;
-        }
-
-        let spec = self.spec.clone();
-        let shared = Arc::clone(&self.shared);
-        let idle_conn = shared
-            .sessions
+    // If a Codex turn is actively running, avoid spawning a duplicate app-server;
+    // the live turn already listens passively to `account/rateLimits/updated`.
+    let turn_active = !shared
+        .cancels
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty();
+    if turn_active {
+        let snapshot = shared
+            .last_usage
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .next()
-            .map(|(sid, _)| sid.clone())
-            .and_then(|sid| {
-                shared
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&sid)
-                    .map(|c| (sid, c))
+            .clone()
+            .unwrap_or_else(|| {
+                PlaneUsageSnapshotDto::unavailable(
+                    spec.id.clone(),
+                    "No usage data yet · click Refresh",
+                )
             });
-
-        crate::async_rt::spawn(async move {
-            let outcome = probe_codex_rate_limits(&spec, &shared, idle_conn, workspace_root).await;
-            *shared
-                .refresh_in_flight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = false;
-
-            if let Some((sid, conn)) = outcome.reusable_conn {
-                let mut sessions = shared.sessions.lock().unwrap_or_else(|p| p.into_inner());
-                sessions.entry(sid).or_insert(conn);
-            }
-
-            let snapshot = match outcome.snapshot {
-                Some(snap) => {
-                    *shared.last_usage.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(snap.clone());
-                    *shared
-                        .last_refresh_at
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
-                    snap
-                }
-                None => {
-                    let fallback = outcome.error_snapshot.unwrap_or_else(|| {
-                        shared
-                            .last_usage
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                            .unwrap_or_else(|| {
-                                PlaneUsageSnapshotDto::unavailable(
-                                    spec.id.clone(),
-                                    "Rate limits unavailable",
-                                )
-                            })
-                    });
-                    fallback
-                }
-            };
-            log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
-        });
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+        return;
     }
+
+    {
+        let mut in_flight = shared
+            .refresh_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *in_flight {
+            return;
+        }
+        *in_flight = true;
+    }
+
+    let idle_conn = shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .next()
+        .map(|(sid, _)| sid.clone())
+        .and_then(|sid| {
+            shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&sid)
+                .map(|c| (sid, c))
+        });
+
+    crate::async_rt::spawn(async move {
+        let outcome = probe_codex_rate_limits(&spec, &shared, idle_conn, workspace_root).await;
+        *shared
+            .refresh_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = false;
+
+        if let Some((sid, conn)) = outcome.reusable_conn {
+            let mut sessions = shared.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.entry(sid).or_insert(conn);
+        }
+
+        let snapshot = match outcome.snapshot {
+            Some(snap) => {
+                *shared.last_usage.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
+                *shared
+                    .last_refresh_at
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+                snap
+            }
+            None => {
+                *shared
+                    .last_refresh_at
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+                outcome.error_snapshot.unwrap_or_else(|| {
+                    shared
+                        .last_usage
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| {
+                            PlaneUsageSnapshotDto::unavailable(
+                                spec.id.clone(),
+                                "Rate limits unavailable",
+                            )
+                        })
+                })
+            }
+        };
+        log.record(FrontendEvent::PlaneUsageUpdated { snapshot }, None);
+    });
 }
 
 struct CodexProbeOutcome {

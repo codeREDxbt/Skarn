@@ -1312,6 +1312,8 @@ fn settings_view_with_decisions(
         plane_install_root: settings.plane_install_root.clone(),
         default_plane_install_root: app_data_dir
             .map(|d| skarn_fs::display_path(&crate::plane_installer::default_tools_dir(d))),
+        last_execution_plane: settings.last_execution_plane.clone(),
+        startup_mode: settings.startup_mode,
     }
 }
 
@@ -2729,6 +2731,8 @@ pub struct SkarnRuntime {
     plane_updater: Arc<crate::plane_updater::PlaneUpdater>,
     /// Explicit user-triggered one-click installer for external plane CLIs.
     plane_installer: Arc<crate::plane_installer::PlaneInstaller>,
+    /// Piped OAuth login controller for Antigravity (`agy acp --login`); cancels on last drop.
+    plane_login: Arc<crate::plane_installer::PlaneLoginGuard>,
 }
 
 /// How [`SkarnRuntime::launch_workflow`] should open the durable run.
@@ -3067,10 +3071,12 @@ impl SkarnRuntime {
         let plane_updater = Arc::new(crate::plane_updater::PlaneUpdater::new());
         plane_updater.set_user_binary_overrides(&settings.plane_binaries);
         plane_updater.set_app_data_dir(hot_exit_dir.clone());
+        plane_updater.bind_event_log(Arc::clone(&log));
         sessions
             .planes()
             .set_discovery_cache(plane_updater.discovery_cache());
         let plane_installer = Arc::new(crate::plane_installer::PlaneInstaller::new());
+        let plane_login = Arc::new(crate::plane_installer::PlaneLoginGuard::new());
 
         Self {
             log,
@@ -3128,6 +3134,7 @@ impl SkarnRuntime {
             agent_preferences: Arc::new(AgentPreferencesState::default()),
             plane_updater,
             plane_installer,
+            plane_login,
         }
     }
 
@@ -3771,6 +3778,7 @@ impl SkarnRuntime {
             .set_workspace_provider_order(overrides.provider_order);
         self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(Some(root.clone()));
+        self.plane_updater.set_workspace_root(Some(root.clone()));
         let rules_dto = self.sessions.load_and_cache_rules(&root, is_trusted);
         self.record_event(FrontendEvent::RulesLoaded(rules_dto), None);
         *self
@@ -3810,6 +3818,7 @@ impl SkarnRuntime {
         self.sessions.set_workspace_provider_order(None);
         self.refresh_decision_view_in_memory();
         self.sessions().set_workspace_root(None);
+        self.plane_updater.set_workspace_root(None);
         *self
             .workspace
             .lock()
@@ -4192,15 +4201,188 @@ impl SkarnRuntime {
         if !desc.available {
             desc.auth_state = skarn_protocol::PlaneAuthState::NotInstalled;
             desc.models.clear();
+            desc.slash_commands.clear();
             desc.account_label = None;
             return desc;
         }
-        if let Some(cached) = self.plane_updater.cached_discovery(&desc.id) {
-            desc.auth_state = cached.auth_state;
-            desc.models = cached.models;
-            desc.account_label = cached.account_label;
+        let cached = self.plane_updater.cached_discovery(&desc.id);
+        let update = self.plane_updater.update_for(&desc.id);
+        match (cached, update) {
+            (Some(c), Some(u)) => {
+                if c.auth_state != skarn_protocol::PlaneAuthState::Unknown
+                    || u.auth_state == skarn_protocol::PlaneAuthState::Unknown
+                {
+                    desc.auth_state = c.auth_state;
+                    desc.models = c.models;
+                    desc.account_label = c.account_label;
+                    desc.slash_commands = if !c.slash_commands.is_empty() {
+                        c.slash_commands
+                    } else {
+                        u.slash_commands
+                    };
+                } else {
+                    desc.auth_state = u.auth_state;
+                    desc.models = u.available_models;
+                    desc.account_label = u.account_label;
+                    desc.slash_commands = if !u.slash_commands.is_empty() {
+                        u.slash_commands
+                    } else {
+                        c.slash_commands
+                    };
+                }
+            }
+            (Some(c), None) => {
+                desc.auth_state = c.auth_state;
+                desc.models = c.models;
+                desc.account_label = c.account_label;
+                desc.slash_commands = c.slash_commands;
+            }
+            (None, Some(u)) => {
+                desc.auth_state = u.auth_state;
+                desc.models = u.available_models;
+                desc.account_label = u.account_label;
+                desc.slash_commands = u.slash_commands;
+            }
+            (None, None) => {}
+        }
+        if matches!(
+            desc.auth_state,
+            skarn_protocol::PlaneAuthState::AuthRequired
+                | skarn_protocol::PlaneAuthState::NotInstalled
+        ) {
+            desc.models.clear();
+            desc.slash_commands.clear();
+            desc.account_label = None;
         }
         desc
+    }
+    fn plane_descriptor(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> Option<skarn_protocol::PlaneDescriptor> {
+        self.sessions
+            .planes()
+            .get(plane_id)
+            .map(|p| self.enrich_plane_descriptor(p.descriptor()))
+    }
+    fn is_plane_ready(desc: &skarn_protocol::PlaneDescriptor) -> bool {
+        desc.available
+            && !matches!(
+                desc.auth_state,
+                skarn_protocol::PlaneAuthState::AuthRequired
+                    | skarn_protocol::PlaneAuthState::NotInstalled
+            )
+    }
+    /// Resolve `(resolved_plane_id, matched_requested)` for session creation.
+    /// Falls back cleanly to `native_skarn` when the requested or persisted plane
+    /// is unregistered, uninstalled, or `AuthRequired`.
+    fn resolve_session_creation_plane(
+        &self,
+        explicit_plane: Option<&skarn_protocol::PlaneId>,
+    ) -> (skarn_protocol::PlaneId, bool) {
+        let candidate = explicit_plane.cloned().or_else(|| {
+            let raw = self
+                .settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_execution_plane
+                .clone()?;
+            skarn_protocol::PlaneId::new(raw).ok()
+        });
+        let Some(requested) = candidate else {
+            return (skarn_protocol::PlaneId::native_skarn(), true);
+        };
+        if requested.is_native_skarn() {
+            return (skarn_protocol::PlaneId::native_skarn(), true);
+        }
+        if self
+            .plane_descriptor(&requested)
+            .is_some_and(|desc| Self::is_plane_ready(&desc))
+        {
+            (requested, true)
+        } else {
+            (skarn_protocol::PlaneId::native_skarn(), false)
+        }
+    }
+    /// Return the effective default execution plane seeded from persisted
+    /// `settings.last_execution_plane`, falling back to `native_skarn` when
+    /// uninstalled or `AuthRequired`.
+    pub fn effective_default_plane(&self) -> skarn_protocol::PlaneId {
+        self.resolve_session_creation_plane(None).0
+    }
+    /// Persist the last-selected execution plane in `settings.json` without
+    /// creating a session.
+    pub fn set_last_execution_plane(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> Result<BootstrapState, ProtocolErrorDto> {
+        self.apply_settings_update(
+            SettingsPatchDto {
+                last_execution_plane: Some(plane_id.as_str().to_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+    }
+    fn guard_plane_usage_snapshot(
+        &self,
+        mut snap: skarn_protocol::PlaneUsageSnapshotDto,
+    ) -> skarn_protocol::PlaneUsageSnapshotDto {
+        if snap.plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+            let desc = self.plane_descriptor(&snap.plane_id);
+            let is_authenticated = desc
+                .as_ref()
+                .is_some_and(|d| d.auth_state == skarn_protocol::PlaneAuthState::Authenticated);
+            let has_login_prompt = snap
+                .note
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("agy acp --login"));
+            if is_authenticated
+                && (snap.status == skarn_protocol::PlaneUsageStatus::AuthRequired
+                    || has_login_prompt)
+            {
+                snap.status = skarn_protocol::PlaneUsageStatus::Unavailable;
+                snap.groups.clear();
+                if snap.plan_label.is_none() {
+                    snap.plan_label = desc.and_then(|d| {
+                        d.account_label
+                            .filter(|l| !l.eq_ignore_ascii_case("Google OAuth (isolated)"))
+                    });
+                }
+                snap.note = Some("Quota meter unavailable in isolated ACP mode".to_owned());
+            }
+        }
+        snap
+    }
+    fn finalize_new_session(
+        &self,
+        session_id: &SessionId,
+        explicit_plane: Option<skarn_protocol::PlaneId>,
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let (resolved_plane, matched_requested) =
+            self.resolve_session_creation_plane(explicit_plane.as_ref());
+        if !resolved_plane.is_native_skarn() {
+            self.sessions
+                .set_session_plane(session_id, resolved_plane)?;
+        }
+        if matched_requested {
+            if let Some(trimmed_model) =
+                model_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                self.sessions.set_active_session_model(trimmed_model);
+            }
+        }
+        if let Some(effort) = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.sessions
+                .set_session_reasoning_effort(session_id, Some(effort.to_owned()))?;
+        }
+        Ok(())
     }
     /// List all registered execution planes (`NativeSkarn` first, then sorted by id).
     pub fn available_planes(&self) -> Vec<skarn_protocol::PlaneDescriptor> {
@@ -4215,14 +4397,31 @@ impl SkarnRuntime {
         &self,
     ) -> std::collections::BTreeMap<skarn_protocol::PlaneId, skarn_protocol::PlaneUsageSnapshotDto>
     {
-        self.sessions.plane_usage_map()
+        self.sessions
+            .plane_usage_map()
+            .into_iter()
+            .map(|(id, snap)| (id, self.guard_plane_usage_snapshot(snap)))
+            .collect()
     }
     /// Return the current cached, secret-free usage snapshot for a single plane.
     pub fn plane_usage(
         &self,
         plane_id: &skarn_protocol::PlaneId,
     ) -> skarn_protocol::PlaneUsageSnapshotDto {
-        self.sessions.plane_usage(plane_id)
+        self.guard_plane_usage_snapshot(self.sessions.plane_usage(plane_id))
+    }
+    /// Trigger a non-blocking TTL-cached background usage refresh (`force = false`).
+    /// Coalesces with any in-flight probe and honors `USAGE_CACHE_TTL` (60s).
+    pub fn refresh_plane_usage_if_stale(
+        &self,
+        plane_id: &skarn_protocol::PlaneId,
+    ) -> Result<(), ProtocolErrorDto> {
+        self.sessions.refresh_plane_usage(
+            self.event_log(),
+            plane_id,
+            false,
+            self.workspace_root_path(),
+        )
     }
     /// Access the external plane CLI updater (used by offline tests to inject fake CLIs/URLs).
     pub fn plane_updater(&self) -> Arc<crate::plane_updater::PlaneUpdater> {
@@ -4703,6 +4902,8 @@ impl SkarnRuntime {
             && patch.decision_providers.is_none()
             && patch.plane_binaries.is_none()
             && patch.plane_install_root.is_none()
+            && patch.last_execution_plane.is_none()
+            && patch.startup_mode.is_none()
         {
             return Err(ProtocolErrorDto {
                 code: "invalid_settings_patch".into(),
@@ -4796,6 +4997,26 @@ impl SkarnRuntime {
                     }
                 }
                 Some(kept)
+            }
+            None => None,
+        };
+
+        let next_last_execution_plane = match patch.last_execution_plane.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    let parsed =
+                        skarn_protocol::PlaneId::new(trimmed.to_owned()).map_err(|_| {
+                            ProtocolErrorDto::new(
+                                "invalid_settings_plane",
+                                "Execution plane id is invalid.",
+                                false,
+                            )
+                        })?;
+                    Some(Some(parsed.as_str().to_owned()))
+                }
             }
             None => None,
         };
@@ -5014,6 +5235,12 @@ impl SkarnRuntime {
             }
             settings.plane_install_root = sanitized;
         }
+        if let Some(last_plane) = next_last_execution_plane {
+            settings.last_execution_plane = last_plane;
+        }
+        if let Some(mode) = patch.startup_mode {
+            settings.startup_mode = mode;
+        }
         self.layout_store
             .save_settings(&settings)
             .map_err(|error| ProtocolErrorDto {
@@ -5023,6 +5250,12 @@ impl SkarnRuntime {
                 ..Default::default()
             })?;
         drop(_settings_io);
+        if let Some(mode) = patch.startup_mode {
+            *self
+                .startup_mode
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+        }
 
         if plane_binaries_changed {
             self.sessions
@@ -5233,6 +5466,7 @@ impl SkarnRuntime {
                 | FrontendCommand::DeleteSession { .. }
                 | FrontendCommand::CleanupWorktree { .. }
                 | FrontendCommand::RetryMessage { .. }
+                | FrontendCommand::EditMessage { .. }
                 | FrontendCommand::RenameSession { .. }
                 | FrontendCommand::QueueAgent { .. }
                 | FrontendCommand::UpdateQueuedAgent { .. }
@@ -5316,6 +5550,7 @@ impl SkarnRuntime {
                 | FrontendCommand::SendAgent { .. }
                 | FrontendCommand::AgentDecision { .. }
                 | FrontendCommand::RetryMessage { .. }
+                | FrontendCommand::EditMessage { .. }
                 | FrontendCommand::SwitchSession { .. }
                 | FrontendCommand::DeleteSession { .. }
                 | FrontendCommand::CleanupWorktree { .. }
@@ -5469,6 +5704,7 @@ impl SkarnRuntime {
             FrontendCommand::NewSession => {
                 let default_effort = self.agent_preferences.default_reasoning_effort();
                 let session_id = self.sessions.new_session_with_effort(default_effort)?;
+                self.finalize_new_session(&session_id, None, None, None)?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::NewSession(
                     skarn_protocol::NewSessionResultDto { session_id },
@@ -5477,13 +5713,19 @@ impl SkarnRuntime {
             FrontendCommand::CreateSession {
                 isolation,
                 base_ref,
+                plane_id,
+                model_id,
+                reasoning_effort,
             } => {
-                let default_effort = self.agent_preferences.default_reasoning_effort();
+                let default_effort = reasoning_effort
+                    .clone()
+                    .or_else(|| self.agent_preferences.default_reasoning_effort());
                 let session_id = self.sessions.create_session_with_isolation(
                     default_effort,
                     isolation,
                     base_ref,
                 )?;
+                self.finalize_new_session(&session_id, plane_id, model_id, reasoning_effort)?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::NewSession(
                     skarn_protocol::NewSessionResultDto { session_id },
@@ -5657,19 +5899,22 @@ impl SkarnRuntime {
                         false,
                     ));
                 };
-                let agy_profile = if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
                     let profile = crate::plane_discovery::antigravity_profile_paths(
                         &self.hot_exit_app_data_dir(),
                     );
                     let _ = crate::plane_discovery::ensure_antigravity_profile_dirs(&profile);
-                    Some(profile)
-                } else {
-                    None
-                };
+                    self.plane_login.start_antigravity_login(
+                        Arc::clone(&self.plane_updater),
+                        self.event_log(),
+                        exe,
+                        profile,
+                        self.trust.effective_local_only(),
+                    )?;
+                    return Ok(CommandResultDto::Ack(self.command_ack()));
+                }
                 let Some(command) = crate::plane_installer::build_plane_login_command_for_profile(
-                    &plane_id,
-                    &exe,
-                    agy_profile.as_ref(),
+                    &plane_id, &exe, None,
                 ) else {
                     return Err(ProtocolErrorDto::new(
                         "unsupported_plane_login",
@@ -5683,8 +5928,43 @@ impl SkarnRuntime {
                 );
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
+            FrontendCommand::SubmitPlaneLoginCode { plane_id, code } => {
+                if self.trust.effective_local_only() {
+                    return Err(ProtocolErrorDto::new(
+                        "local_only_mode",
+                        "Sign-in is disabled in Local-only privacy mode.",
+                        false,
+                    ));
+                }
+                if plane_id.as_str() != skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                    return Err(ProtocolErrorDto::new(
+                        "unsupported_plane_login",
+                        "Inline code submission is only supported for Antigravity sign-in.",
+                        false,
+                    ));
+                }
+                self.plane_login.submit_code(
+                    &self.plane_updater,
+                    &self.event_log(),
+                    &plane_id,
+                    &code,
+                )?;
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::CancelPlaneLogin { plane_id } => {
+                self.plane_login
+                    .cancel_login(&self.plane_updater, &self.event_log(), &plane_id);
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
             FrontendCommand::UninstallPlaneCli { plane_id } => {
                 // Intentionally allowed when `local_only == true` (removing local files is offline).
+                if plane_id.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                    self.plane_login.cancel_login(
+                        &self.plane_updater,
+                        &self.event_log(),
+                        &plane_id,
+                    );
+                }
                 let display_name = crate::plane_installer::managed_plane_display_name(&plane_id);
                 let Some(exe) = self.plane_updater.resolve_executable(&plane_id) else {
                     return Err(ProtocolErrorDto::new(
@@ -5731,6 +6011,12 @@ impl SkarnRuntime {
                             .apply_binary_overrides(&updated.plane_binaries);
                         plane_updater.set_user_binary_overrides(&updated.plane_binaries);
                         plane_updater.clear_plane_state(&uninstalled_pid);
+                        if uninstalled_pid.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                            let profile = crate::plane_discovery::antigravity_profile_paths(
+                                app_data_cb.as_path(),
+                            );
+                            let _ = crate::plane_discovery::clear_antigravity_usage_home(&profile);
+                        }
                         let last_test = laya_last_self_test
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -5876,6 +6162,23 @@ impl SkarnRuntime {
                 )?;
                 // The retry minted a new request id inside the engine; the
                 // snapshot is how the frontend learns which stream to route.
+                self.publish_chat_bootstrap(Some(request_id));
+                Ok(CommandResultDto::Ack(self.command_ack()))
+            }
+            FrontendCommand::EditMessage {
+                session_id,
+                message_id,
+                content,
+                attachments,
+            } => {
+                self.sessions.edit_message(
+                    self.event_log(),
+                    envelope.session_id,
+                    session_id,
+                    message_id,
+                    content,
+                    attachments,
+                )?;
                 self.publish_chat_bootstrap(Some(request_id));
                 Ok(CommandResultDto::Ack(self.command_ack()))
             }
@@ -6519,6 +6822,10 @@ impl SkarnRuntime {
                     .startup_mode
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+                self.settings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .startup_mode = mode;
                 let snapshot = self.bootstrap();
                 self.record_event(
                     FrontendEvent::BootstrapState(Box::new(snapshot)),
@@ -7812,6 +8119,7 @@ impl SkarnRuntime {
     /// window is allowed to close; a workspace switch calls the same manager
     /// path from `attach_workspace`/`detach_workspace`.
     pub fn shutdown_terminals(&self) -> usize {
+        self.plane_login.cancel_all_sync();
         self.terminals.close_all()
     }
 
@@ -13866,7 +14174,9 @@ mod tests {
             .expect("terminal_created was emitted");
         assert_eq!(
             std::path::PathBuf::from(&created.cwd),
-            std::fs::canonicalize(first.path()).expect("canonical workspace")
+            skarn_fs::strip_verbatim_path(
+                &std::fs::canonicalize(first.path()).expect("canonical workspace")
+            )
         );
         assert!(created.shell == "pwsh" || created.shell == "powershell");
 
@@ -13949,7 +14259,9 @@ mod tests {
             .expect("terminal_created was emitted");
         assert_eq!(
             std::path::PathBuf::from(&created.cwd),
-            std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            skarn_fs::strip_verbatim_path(
+                &std::fs::canonicalize(workspace.path()).expect("canonical workspace")
+            )
         );
         assert_ne!(created.shell, "cmd.exe");
         state.shutdown_terminals();
@@ -14961,6 +15273,10 @@ mod tests {
             after_mode.startup_mode,
             skarn_protocol::StartupMode::AgentsStandalone
         );
+        assert_eq!(
+            after_mode.settings.startup_mode,
+            skarn_protocol::StartupMode::AgentsStandalone
+        );
 
         let persisted = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
         assert_eq!(
@@ -15010,5 +15326,351 @@ mod tests {
             skarn_protocol::StartupMode::AgentsStandalone
         );
         assert!(!reloaded_boot.keep_running_in_tray);
+    }
+
+    struct ReadyMockPlane {
+        id: skarn_protocol::PlaneId,
+        available: Arc<AtomicBool>,
+    }
+
+    impl crate::plane::ExecutionPlane for ReadyMockPlane {
+        fn descriptor(&self) -> skarn_protocol::PlaneDescriptor {
+            let available = self.available.load(Ordering::Acquire);
+            skarn_protocol::PlaneDescriptor {
+                id: self.id.clone(),
+                kind: skarn_protocol::PlaneKind::CustomAcp,
+                display_name: "Mock Ready Plane".into(),
+                capabilities: skarn_protocol::PlaneCapabilities::default(),
+                available,
+                resolved_path: available.then(|| "/opt/mock/bin/mock".into()),
+                auth_state: if available {
+                    skarn_protocol::PlaneAuthState::Unknown
+                } else {
+                    skarn_protocol::PlaneAuthState::NotInstalled
+                },
+                models: Vec::new(),
+                slash_commands: Vec::new(),
+                account_label: None,
+            }
+        }
+
+        fn start_turn(
+            &self,
+            _engine: &Arc<SessionEngine>,
+            _request: crate::plane::PlaneTurnRequest,
+        ) -> Result<(), ProtocolErrorDto> {
+            Ok(())
+        }
+
+        fn cancel_turn(
+            &self,
+            _engine: &SessionEngine,
+            _request: crate::plane::PlaneCancelRequest,
+        ) -> Result<(), ProtocolErrorDto> {
+            Ok(())
+        }
+
+        fn respond_approval(
+            &self,
+            _engine: &SessionEngine,
+            _request: crate::plane::PlaneApprovalRequest,
+        ) -> Result<(), ProtocolErrorDto> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn last_execution_plane_persists_without_ghost_session_and_routes_turn_one_with_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("repo");
+        let settings_path = dir.path().join("settings.json");
+        let state = SkarnRuntime::from_settings_path(settings_path.clone());
+        let mock_id = skarn_protocol::PlaneId::new("mock_ready_plane").unwrap();
+        let mock_available = Arc::new(AtomicBool::new(true));
+        state.sessions().planes().register(Arc::new(ReadyMockPlane {
+            id: mock_id.clone(),
+            available: Arc::clone(&mock_available),
+        }));
+        state.plane_updater().discovery_cache().replace(
+            &mock_id,
+            skarn_protocol::PlaneAuthState::Authenticated,
+            Some("Example Pro".into()),
+            vec![skarn_protocol::PlaneModelOptionDto {
+                id: "mock-model-high".into(),
+                display_name: "Mock Model (High)".into(),
+                description: None,
+                base_id: Some("mock-model".into()),
+                effort: Some("high".into()),
+            }],
+            Some("Loaded 1 model".into()),
+        );
+
+        // Saving last_execution_plane persists to settings.json with zero ghost sessions.
+        let after_save = state
+            .set_last_execution_plane(&mock_id)
+            .expect("save last execution plane");
+        assert_eq!(
+            after_save.settings.last_execution_plane.as_deref(),
+            Some("mock_ready_plane")
+        );
+        assert!(after_save.agent_sessions.is_empty());
+        assert!(after_save.chat.sessions.is_empty());
+        assert_eq!(state.effective_default_plane(), mock_id);
+
+        // Reloading from disk preserves last_execution_plane (and falls back cleanly when unregistered).
+        let reloaded = SkarnRuntime::from_settings_path(settings_path.clone());
+        assert_eq!(
+            reloaded
+                .bootstrap()
+                .settings
+                .last_execution_plane
+                .as_deref(),
+            Some("mock_ready_plane")
+        );
+        assert_eq!(
+            reloaded.effective_default_plane(),
+            skarn_protocol::PlaneId::native_skarn()
+        );
+
+        // Open workspace and create session directly on chosen draft plane + model + effort.
+        let open_env = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: None,
+            core_instance_id: Some(state.bootstrap().core_instance_id),
+            request_id: RequestId::new("req-open-ws").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::OpenFolderAt {
+                root: repo.path().to_string_lossy().into_owned(),
+            },
+        };
+        let ws_id = state
+            .dispatch(open_env)
+            .expect("open workspace")
+            .workspace
+            .id;
+        let create_env = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: Some(ws_id.clone()),
+            core_instance_id: Some(state.bootstrap().core_instance_id),
+            request_id: RequestId::new("req-create-draft").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::CreateSession {
+                isolation: skarn_protocol::WorkspaceIsolation::Direct,
+                base_ref: None,
+                plane_id: Some(mock_id.clone()),
+                model_id: Some("mock-model-high".into()),
+                reasoning_effort: Some("high".into()),
+            },
+        };
+        let created_id = match state
+            .dispatch_result(create_env)
+            .expect("create session on mock plane")
+        {
+            CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let created_summary = state
+            .bootstrap()
+            .agent_sessions
+            .into_iter()
+            .find(|s| s.session_id == created_id)
+            .expect("created session present");
+        assert_eq!(created_summary.plane_id, mock_id);
+        assert_eq!(created_summary.model.as_deref(), Some("mock-model-high"));
+        assert_eq!(created_summary.reasoning_effort.as_deref(), Some("high"));
+
+        // When plane transitions to AuthRequired, fallback returns native_skarn and ignores external model_id.
+        state.plane_updater().discovery_cache().replace(
+            &mock_id,
+            skarn_protocol::PlaneAuthState::AuthRequired,
+            Some("Stale Label".into()),
+            vec![skarn_protocol::PlaneModelOptionDto {
+                id: "stale-model".into(),
+                display_name: "Stale".into(),
+                description: None,
+                base_id: None,
+                effort: None,
+            }],
+            Some("Sign-in required".into()),
+        );
+        let enriched = state.plane_descriptor(&mock_id).expect("descriptor");
+        assert_eq!(
+            enriched.auth_state,
+            skarn_protocol::PlaneAuthState::AuthRequired
+        );
+        assert_eq!(enriched.account_label, None);
+        assert!(enriched.models.is_empty());
+        assert_eq!(
+            state.effective_default_plane(),
+            skarn_protocol::PlaneId::native_skarn()
+        );
+
+        let fallback_env = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            workspace_id: Some(ws_id),
+            core_instance_id: Some(state.bootstrap().core_instance_id),
+            request_id: RequestId::new("req-create-fallback").unwrap(),
+            session_id: None,
+            payload: FrontendCommand::CreateSession {
+                isolation: skarn_protocol::WorkspaceIsolation::Direct,
+                base_ref: None,
+                plane_id: Some(mock_id),
+                model_id: Some("mock-model-high".into()),
+                reasoning_effort: None,
+            },
+        };
+        let fallback_id = match state
+            .dispatch_result(fallback_env)
+            .expect("create fallback session")
+        {
+            CommandResultDto::NewSession(res) => res.session_id,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let fallback_summary = state
+            .bootstrap()
+            .agent_sessions
+            .into_iter()
+            .find(|s| s.session_id == fallback_id)
+            .expect("fallback session present");
+        assert_eq!(
+            fallback_summary.plane_id,
+            skarn_protocol::PlaneId::native_skarn()
+        );
+        assert_ne!(fallback_summary.model.as_deref(), Some("mock-model-high"));
+
+        // Invalid plane id rejected cleanly without modifying settings.
+        let bad_err = state
+            .apply_settings_update(
+                SettingsPatchDto {
+                    last_execution_plane: Some("bad\nid".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("invalid plane id must be rejected");
+        assert_eq!(bad_err.code, "invalid_settings_plane");
+
+        // Clearing with empty string resets last_execution_plane to None.
+        let cleared = state
+            .apply_settings_update(
+                SettingsPatchDto {
+                    last_execution_plane: Some(String::new()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("clear last execution plane");
+        assert_eq!(cleared.settings.last_execution_plane, None);
+        mock_available.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn authenticated_antigravity_usage_guard_never_emits_login_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = SkarnRuntime::from_settings_path(dir.path().join("settings.json"));
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        // Register an available mock Antigravity descriptor so the test is Linux-safe even without `agy` installed.
+        let available = Arc::new(AtomicBool::new(true));
+        state.sessions().planes().register(Arc::new(ReadyMockPlane {
+            id: agy_id.clone(),
+            available,
+        }));
+        state.plane_updater().apply_antigravity_probe_result(
+            &state.event_log(),
+            &agy_id,
+            crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+                account_label: Some("Google AI Pro · Trial".into()),
+                models: Vec::new(),
+                slash_commands: Vec::new(),
+            },
+            None,
+        );
+
+        let stale_auth_snap = skarn_protocol::PlaneUsageSnapshotDto {
+            plane_id: agy_id.clone(),
+            status: skarn_protocol::PlaneUsageStatus::AuthRequired,
+            groups: Vec::new(),
+            credits_label: None,
+            plan_label: None,
+            updated_at_epoch_secs: Some(1_766_910_000),
+            note: Some("Run `agy acp --login` to view quota".to_owned()),
+        };
+        let guarded = state.guard_plane_usage_snapshot(stale_auth_snap);
+        assert_eq!(
+            guarded.status,
+            skarn_protocol::PlaneUsageStatus::Unavailable
+        );
+        assert!(guarded.groups.is_empty());
+        assert_eq!(guarded.plan_label.as_deref(), Some("Google AI Pro · Trial"));
+        assert_eq!(
+            guarded.note.as_deref(),
+            Some("Quota meter unavailable in isolated ACP mode")
+        );
+        assert!(!guarded
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("agy acp --login"));
+    }
+
+    #[test]
+    fn authenticated_isolated_antigravity_usage_passes_zero_percent_and_weekly_windows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = SkarnRuntime::from_settings_path(dir.path().join("settings.json"));
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let available = Arc::new(AtomicBool::new(true));
+        state.sessions().planes().register(Arc::new(ReadyMockPlane {
+            id: agy_id.clone(),
+            available,
+        }));
+        state.plane_updater().apply_antigravity_probe_result(
+            &state.event_log(),
+            &agy_id,
+            crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+                account_label: Some("Example AI Pro · Trial".into()),
+                models: Vec::new(),
+                slash_commands: Vec::new(),
+            },
+            None,
+        );
+
+        let snap = skarn_protocol::PlaneUsageSnapshotDto {
+            plane_id: agy_id,
+            status: skarn_protocol::PlaneUsageStatus::Available,
+            groups: vec![skarn_protocol::UsageGroupDto {
+                name: Some("Gemini Models".into()),
+                windows: vec![
+                    skarn_protocol::UsageWindowDto::new(
+                        skarn_protocol::UsageWindowKind::FiveHour,
+                        "5h",
+                        0.0,
+                        Some(1_798_582_517),
+                        None,
+                    ),
+                    skarn_protocol::UsageWindowDto::new(
+                        skarn_protocol::UsageWindowKind::Weekly,
+                        "7d",
+                        33.44,
+                        Some(1_799_076_530),
+                        None,
+                    ),
+                ],
+            }],
+            credits_label: None,
+            plan_label: Some("Example AI Pro · Trial".into()),
+            updated_at_epoch_secs: Some(1_798_582_200),
+            note: None,
+        };
+        let guarded = state.guard_plane_usage_snapshot(snap.clone());
+        assert_eq!(guarded.status, skarn_protocol::PlaneUsageStatus::Available);
+        assert_eq!(
+            guarded.plan_label.as_deref(),
+            Some("Example AI Pro · Trial")
+        );
+        assert_eq!(guarded.note, None);
+        assert_eq!(guarded.groups.len(), 1);
+        assert_eq!(guarded.groups[0].windows.len(), 2);
+        assert!((guarded.groups[0].windows[0].remaining_percent - 0.0).abs() < 0.01);
+        assert!((guarded.groups[0].windows[1].remaining_percent - 33.44).abs() < 0.01);
     }
 }

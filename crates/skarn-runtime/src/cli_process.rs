@@ -776,6 +776,10 @@ impl ManagedChild {
         })
     }
 
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.as_mut().and_then(|c| c.stdin.take())
     }
@@ -919,6 +923,28 @@ fn taskkill_windows_tree(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _ = cmd.status();
+}
+
+/// Synchronously terminate a live child process tree owned by this runtime.
+/// Callers must clear the stored PID immediately upon reaping so PIDs are never reused.
+pub(crate) fn terminate_pid_tree_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        taskkill_windows_tree(pid);
+    }
+    #[cfg(unix)]
+    {
+        if pid > 1 {
+            // SAFETY: callers only pass unreaped child PIDs spawned with `process_group(0)`.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+    }
 }
 
 /// Sanitize and bound diagnostic text from external CLIs so credentials,

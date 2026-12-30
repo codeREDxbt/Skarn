@@ -1189,6 +1189,9 @@ fn plane_switch_block_reason(
     if !desc.available {
         return Some(plane_cli_hint(desc.kind));
     }
+    if desc.auth_state == skarn_protocol::PlaneAuthState::AuthRequired {
+        return Some("Sign-in required");
+    }
     if is_streaming {
         return Some("Wait for turn to finish");
     }
@@ -1299,8 +1302,50 @@ fn format_usage_reset_time(kind: UsageWindowKind, epoch_secs: i64) -> String {
     }
 }
 
-/// Format one `UsageWindowDto` row label (e.g. `5h · 82% left · resets 18:40 UTC`).
-fn format_usage_window_row(window: &UsageWindowDto) -> String {
+/// Return the brand icon for the composer's execution-plane pill so it matches
+/// the exact brand mark rendered inside the `EXECUTION PLANE` popover.
+fn workspace_pill_brand(plane: &PlaneDescriptor) -> BrandId {
+    brand_for_plane(plane.kind)
+}
+
+fn current_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Format a relative quota reset countdown (`resets in 2d 5h`, `resets in 4h`,
+/// `resets in 12m`, or `resets soon` when `< 1m` or already elapsed).
+fn format_reset_in(reset_at_epoch_secs: i64, now_epoch_secs: i64) -> String {
+    let remaining = reset_at_epoch_secs.saturating_sub(now_epoch_secs);
+    if remaining < 60 {
+        return "resets soon".to_owned();
+    }
+    let total_mins = remaining / 60;
+    if total_mins >= 24 * 60 {
+        let days = total_mins / (24 * 60);
+        let hours = (total_mins % (24 * 60)) / 60;
+        if hours == 0 {
+            format!("resets in {days}d")
+        } else {
+            format!("resets in {days}d {hours}h")
+        }
+    } else if total_mins >= 60 {
+        let hours = total_mins / 60;
+        let mins = total_mins % 60;
+        if mins == 0 {
+            format!("resets in {hours}h")
+        } else {
+            format!("resets in {hours}h {mins}m")
+        }
+    } else {
+        format!("resets in {total_mins}m")
+    }
+}
+
+/// Format one `UsageWindowDto` row label (e.g. `5h · 82% left · resets in 4h 12m`).
+fn format_usage_window_row(window: &UsageWindowDto, now_epoch_secs: i64) -> String {
     let pct = window.remaining_percent.clamp(0.0, 100.0).round() as i32;
     let status_part = if pct <= 0 {
         "Limit reached".to_owned()
@@ -1309,15 +1354,36 @@ fn format_usage_window_row(window: &UsageWindowDto) -> String {
     };
     match window.resets_at_epoch_secs {
         Some(ts) => {
-            let when = format_usage_reset_time(window.kind, ts);
-            format!("{} · {status_part} · resets {when}", window.label)
+            let when = format_reset_in(ts, now_epoch_secs);
+            format!("{} · {status_part} · {when}", window.label)
         }
         None => format!("{} · {status_part}", window.label),
     }
 }
 
+fn is_login_prompt_usage_note(note: &str) -> bool {
+    let lower = note.to_ascii_lowercase();
+    lower.contains("agy acp --login")
+        || lower.contains("agy.exe login")
+        || lower.contains("agy login")
+        || lower.contains("please sign in")
+        || lower.contains("sign in natively to view quota")
+        || lower.contains("run 'agy")
+}
+
 /// Honest single-line fallback text when a plane does not have structured usage windows.
+#[cfg(test)]
 fn usage_fallback_message(snapshot: &PlaneUsageSnapshotDto) -> String {
+    usage_fallback_message_for_plane(snapshot, false)
+}
+
+/// Plane-auth-aware usage fallback text. When the canonical merged plane view is
+/// already authenticated, never emit stale login prompts like
+/// `"Run 'agy acp --login' to view quota"`.
+fn usage_fallback_message_for_plane(
+    snapshot: &PlaneUsageSnapshotDto,
+    plane_is_authenticated: bool,
+) -> String {
     if snapshot.status == PlaneUsageStatus::Unsupported {
         if let Some(note) = snapshot
             .note
@@ -1329,12 +1395,36 @@ fn usage_fallback_message(snapshot: &PlaneUsageSnapshotDto) -> String {
         }
         return "Managed by provider API key".to_owned();
     }
-    if let Some(note) = snapshot
+    let is_antigravity =
+        snapshot.plane_id.as_str() == skarn_protocol::PlaneId::antigravity_acp().as_str();
+    let raw_note = snapshot
         .note
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if plane_is_authenticated {
+        if let Some(note) = raw_note.filter(|n| !is_login_prompt_usage_note(n)) {
+            return note.to_owned();
+        }
+        if snapshot.status == PlaneUsageStatus::AuthRequired
+            || raw_note.is_some_and(is_login_prompt_usage_note)
+        {
+            return if is_antigravity {
+                "Quota meter unavailable in isolated ACP mode".to_owned()
+            } else {
+                "Quota meter unavailable".to_owned()
+            };
+        }
+        if snapshot.status == PlaneUsageStatus::Error {
+            return "Unable to load usage".to_owned();
+        }
+        return if is_antigravity {
+            "Quota meter unavailable in isolated ACP mode".to_owned()
+        } else {
+            "No usage data yet".to_owned()
+        };
+    }
+    if let Some(note) = raw_note {
         return note.to_owned();
     }
     match snapshot.status {
@@ -1362,6 +1452,12 @@ fn workspace_root_basename(root: &str) -> String {
 
 fn should_show_task_peak_pill(has_todos: bool, is_streaming: bool) -> bool {
     has_todos || is_streaming
+}
+
+/// Suppress the top-right streaming pill & pulse while the inline cold-start
+/// launch row above the composer is already showing startup status.
+fn task_peak_effective_streaming(is_streaming: bool, is_launching: bool) -> bool {
+    is_streaming && !is_launching
 }
 
 fn should_animate_task_peak(
@@ -1445,13 +1541,21 @@ fn summarize_todos(todos: &[TodoDto]) -> ActiveTodoSummary {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SlashItemSection {
+    Plane,
+    Skarn,
+}
+
 #[derive(Clone, Debug)]
 struct SlashItem {
     id: &'static str,
     command: String,
     title: String,
     description: String,
+    input_hint: Option<String>,
     badge: &'static str,
+    section: SlashItemSection,
 }
 
 fn builtin_slash_commands() -> Vec<SlashItem> {
@@ -1461,41 +1565,125 @@ fn builtin_slash_commands() -> Vec<SlashItem> {
             command: "/deepen".into(),
             title: "Deepen Reasoning".into(),
             description: "Set reasoning effort to high for deeper analysis".into(),
+            input_hint: None,
             badge: "built-in",
+            section: SlashItemSection::Skarn,
         },
         SlashItem {
             id: "compact",
             command: "/compact".into(),
             title: "Compact Thread".into(),
             description: "Compact conversation history into the active model".into(),
+            input_hint: None,
             badge: "built-in",
+            section: SlashItemSection::Skarn,
         },
         SlashItem {
             id: "plan",
             command: "/plan".into(),
             title: "Plan Mode".into(),
             description: "Switch permission mode to Read-only planning".into(),
+            input_hint: None,
             badge: "built-in",
+            section: SlashItemSection::Skarn,
         },
         SlashItem {
             id: "review",
             command: "/review".into(),
             title: "Review Changes".into(),
             description: "Insert a targeted code-review prompt".into(),
+            input_hint: None,
             badge: "built-in",
+            section: SlashItemSection::Skarn,
         },
         SlashItem {
             id: "new",
             command: "/new".into(),
             title: "New Thread".into(),
             description: "Start a fresh agent session".into(),
+            input_hint: None,
             badge: "built-in",
+            section: SlashItemSection::Skarn,
         },
     ]
 }
 
+#[cfg(test)]
 fn build_slash_items(query: &str, skills: &[SkillSourceDto]) -> Vec<SlashItem> {
-    let mut all = builtin_slash_commands();
+    build_slash_items_with_plane(query, skills, &[], false)
+}
+
+/// Compute the flat direct-child index inside `#composer-slash-scroll` for
+/// `selected_index`, accounting for the fixed `"Slash commands"` header child
+/// at index `0` and any section header children (`Plane` / `Skarn`) above it.
+fn slash_scroll_child_index(items: &[SlashItem], selected_index: usize) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let target = selected_index.min(items.len() - 1);
+    let has_plane_items = items.iter().any(|i| i.section == SlashItemSection::Plane);
+    let has_skarn_items = items.iter().any(|i| i.section == SlashItemSection::Skarn);
+    let has_sections = has_plane_items || has_skarn_items;
+    // Direct child 0 is the "Slash commands" header row.
+    let mut child_ix = 1usize;
+    let mut last_section: Option<SlashItemSection> = None;
+    for (ix, item) in items.iter().enumerate() {
+        if has_sections && last_section != Some(item.section) {
+            last_section = Some(item.section);
+            child_ix += 1;
+        }
+        if ix == target {
+            break;
+        }
+        child_ix += 1;
+    }
+    child_ix
+}
+
+fn build_slash_items_with_plane(
+    query: &str,
+    skills: &[SkillSourceDto],
+    plane_commands: &[skarn_protocol::PlaneSlashCommand],
+    is_external_plane: bool,
+) -> Vec<SlashItem> {
+    let mut all = Vec::new();
+    let mut plane_names_lower = std::collections::HashSet::new();
+
+    if is_external_plane {
+        for cmd in plane_commands {
+            let clean = cmd.name.trim().trim_start_matches('/');
+            if clean.is_empty() {
+                continue;
+            }
+            let key = clean.to_ascii_lowercase();
+            if !plane_names_lower.insert(key) {
+                continue;
+            }
+            let input_hint = cmd
+                .input_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            all.push(SlashItem {
+                id: "plane",
+                command: format!("/{clean}"),
+                title: clean.to_owned(),
+                description: cmd.description.trim().to_owned(),
+                input_hint,
+                badge: "plane",
+                section: SlashItemSection::Plane,
+            });
+        }
+    }
+
+    for builtin in builtin_slash_commands() {
+        let bare = builtin.command.trim_start_matches('/').to_ascii_lowercase();
+        if is_external_plane && plane_names_lower.contains(&bare) {
+            continue;
+        }
+        all.push(builtin);
+    }
     for skill in skills {
         all.push(SlashItem {
             id: "skill",
@@ -1505,7 +1693,9 @@ fn build_slash_items(query: &str, skills: &[SkillSourceDto]) -> Vec<SlashItem> {
                 .description
                 .clone()
                 .unwrap_or_else(|| format!("Attach workspace skill {}", skill.path)),
+            input_hint: None,
             badge: "skill",
+            section: SlashItemSection::Skarn,
         });
     }
     let q = query.trim().to_ascii_lowercase();
@@ -1513,13 +1703,31 @@ fn build_slash_items(query: &str, skills: &[SkillSourceDto]) -> Vec<SlashItem> {
         return all;
     }
     let term = q.strip_prefix('/').unwrap_or(&q);
-    all.into_iter()
-        .filter(|item| {
-            item.command.to_ascii_lowercase().contains(term)
-                || item.title.to_ascii_lowercase().contains(term)
-                || item.description.to_ascii_lowercase().contains(term)
+    let mut ranked: Vec<(u8, SlashItem)> = all
+        .into_iter()
+        .filter_map(|item| {
+            let cmd_lower = item.command.to_ascii_lowercase();
+            let cmd_bare = cmd_lower.strip_prefix('/').unwrap_or(&cmd_lower);
+            let title_lower = item.title.to_ascii_lowercase();
+            let rank = if cmd_bare.starts_with(term) || title_lower.starts_with(term) {
+                0
+            } else if cmd_lower.contains(term) || title_lower.contains(term) {
+                1
+            } else if item.description.to_ascii_lowercase().contains(term)
+                || item
+                    .input_hint
+                    .as_deref()
+                    .is_some_and(|h| h.to_ascii_lowercase().contains(term))
+            {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, item))
         })
-        .collect()
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, item)| item).collect()
 }
 
 /// Detect active `@mention` token immediately before cursor.
@@ -1749,6 +1957,9 @@ pub struct ComposerView {
     tasks_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     context_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     task_popover_scroll: ScrollHandle,
+    slash_popup_scroll: ScrollHandle,
+    saved_draft_before_edit: Option<crate::runtime_bridge::ComposerDraftRestore>,
+    pending_edit_input_sync: bool,
     mention_range: Option<Range<usize>>,
     mention_query: String,
     mention_items: Vec<MentionCandidateDto>,
@@ -1815,18 +2026,55 @@ impl ComposerView {
         });
         let initial_theme_variant = bridge.read(cx).theme_variant;
         cx.observe(&bridge, |this, b, cx| {
-            let (key, t, has_ctx, has_draft) = b.read_with(cx, |br, _| {
-                (
-                    br.composer_observer_key(),
-                    br.theme(),
-                    br.has_pending_composer_context(),
-                    br.has_pending_composer_draft(),
-                )
-            });
+            let (key, t, has_ctx, has_draft, has_edit_load, has_active_edit) =
+                b.read_with(cx, |br, _| {
+                    (
+                        br.composer_observer_key(),
+                        br.theme(),
+                        br.has_pending_composer_context(),
+                        br.has_pending_composer_draft(),
+                        br.has_pending_edit_load(),
+                        br.active_edit_target().is_some(),
+                    )
+                });
             if t.variant != this.last_theme_variant {
                 this.last_theme_variant = t.variant;
                 this.model_search_input
                     .update(cx, |inp, cx| inp.set_theme(t, cx));
+            }
+            if has_edit_load {
+                if let Some(target) = b.update(cx, |br, _| br.take_pending_edit_load()) {
+                    if this.saved_draft_before_edit.is_none() {
+                        let reply_to = b.read(cx).active_reply_target().cloned();
+                        this.saved_draft_before_edit =
+                            Some(crate::runtime_bridge::ComposerDraftRestore {
+                                text: this.content.to_string(),
+                                reply_to,
+                                images: this.pending_images.clone(),
+                                snippets: this.pending_snippets.clone(),
+                            });
+                    }
+                    let len = target.original_text.len();
+                    this.content = target.original_text.into();
+                    this.selected_range = len..len;
+                    this.selection_reversed = false;
+                    this.marked_range = None;
+                    this.scroll_y = px(0.0);
+                    this.scroll_to_caret = true;
+                    this.pending_images.clear();
+                    this.pending_snippets.clear();
+                    this.undo_stack.clear();
+                    this.set_active_popover(None, cx.reduce_motion());
+                    this.pending_edit_input_sync = true;
+                    b.update(cx, |br, _| br.reply_target = None);
+                    this.last_observer_key = b.read(cx).composer_observer_key();
+                    cx.notify();
+                    return;
+                }
+            }
+            if !has_active_edit && this.saved_draft_before_edit.is_some() {
+                // Session switched or edit target cleared externally; discard stale snapshot.
+                this.saved_draft_before_edit = None;
             }
             if has_draft {
                 if let Some(draft) = b.update(cx, |br, _| br.take_pending_composer_draft()) {
@@ -1843,7 +2091,7 @@ impl ComposerView {
                             br.set_reply_target(reply.turn_id, reply.full_text, cx);
                         });
                     } else {
-                        b.update(cx, |br, cx| br.clear_reply_target(cx));
+                        b.update(cx, |br, _| br.reply_target = None);
                     }
                     this.last_observer_key = b.read(cx).composer_observer_key();
                     cx.notify();
@@ -1915,6 +2163,9 @@ impl ComposerView {
             tasks_pill_bounds: Rc::new(Cell::new(None)),
             context_pill_bounds: Rc::new(Cell::new(None)),
             task_popover_scroll: ScrollHandle::new(),
+            slash_popup_scroll: ScrollHandle::new(),
+            saved_draft_before_edit: None,
+            pending_edit_input_sync: false,
             mention_range: None,
             mention_query: String::new(),
             mention_items: Vec::new(),
@@ -1939,6 +2190,27 @@ impl ComposerView {
                 std::cell::RefCell::new(ComposerHudBounds::default()),
             ),
         }
+    }
+
+    fn open_workspace_popover(&mut self, reduce_motion: bool, cx: &mut Context<Self>) {
+        let _ = self.open_workspace_popover_at(reduce_motion, current_epoch_secs(), cx);
+    }
+
+    fn open_workspace_popover_at(
+        &mut self,
+        reduce_motion: bool,
+        now_epoch_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_open = self.active_popover == Some(ActivePopover::Workspace);
+        self.set_active_popover(Some(ActivePopover::Workspace), reduce_motion);
+        if !was_open {
+            let active_plane_id = self.bridge.read(cx).active_session_plane().id;
+            return self.bridge.update(cx, |b, cx| {
+                b.refresh_plane_usage_if_stale_with_cx(active_plane_id, now_epoch_secs, cx)
+            });
+        }
+        false
     }
 
     fn set_active_popover(&mut self, next: Option<ActivePopover>, reduce_motion: bool) {
@@ -2006,8 +2278,16 @@ impl ComposerView {
         }
 
         if let Some((start, query)) = detect_slash_trigger(text, cursor) {
-            let skills = self.bridge.read(cx).available_skills();
-            let items = build_slash_items(&query, &skills);
+            let (skills, plane_commands, is_external_plane) = self.bridge.read_with(cx, |b, _| {
+                let plane = b.active_session_plane();
+                (
+                    b.available_skills(),
+                    b.active_plane_slash_commands(),
+                    !plane.id.is_native_skarn(),
+                )
+            });
+            let items =
+                build_slash_items_with_plane(&query, &skills, &plane_commands, is_external_plane);
             self.slash_range = Some(start..cursor);
             self.slash_query = query;
             self.slash_items = items;
@@ -2915,6 +3195,34 @@ impl ComposerView {
         cx.notify();
     }
 
+    fn cancel_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.saved_draft_before_edit.take();
+        self.bridge.update(cx, |b, cx| b.clear_edit_target(cx));
+        if let Some(draft) = saved {
+            let len = draft.text.len();
+            self.content = draft.text.into();
+            self.selected_range = len..len;
+            self.selection_reversed = false;
+            self.marked_range = None;
+            self.scroll_y = px(0.0);
+            self.scroll_to_caret = true;
+            self.pending_images = draft.images;
+            self.pending_snippets = draft.snippets;
+            self.undo_stack.clear();
+            let reply = draft.reply_to;
+            self.bridge.update(cx, |b, cx| {
+                if let Some(r) = reply {
+                    b.set_reply_target(r.turn_id, r.full_text, cx);
+                } else {
+                    b.clear_reply_target(cx);
+                }
+            });
+            self.set_active_popover(None, cx.reduce_motion());
+            window.notify_text_input_changed(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
     fn submit_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_text = self.content.to_string();
         let has_images = !self.pending_images.is_empty();
@@ -2927,6 +3235,7 @@ impl ComposerView {
             cx.notify();
             return;
         }
+        let edit_target = self.bridge.read(cx).active_edit_target().cloned();
         let reply_to = self.bridge.read(cx).active_reply_target().cloned();
         let (is_running, can_steer, active_sid) = self.bridge.read_with(cx, |b, _| {
             (
@@ -2935,6 +3244,49 @@ impl ComposerView {
                 b.active_session_id.clone(),
             )
         });
+        if let Some(edit) = edit_target {
+            if is_running {
+                self.bridge.update(cx, |b, cx| {
+                    b.push_toast(
+                        ToastTone::Warn,
+                        "Stop the current run before editing an earlier prompt",
+                        None,
+                        None,
+                        cx,
+                    );
+                });
+                return;
+            }
+            let prompt =
+                format_prompt_with_reply_and_snippets(&raw_text, None, &self.pending_snippets);
+            let attachments = self
+                .pending_images
+                .iter()
+                .map(|img| img.to_attachment_dto())
+                .collect::<Vec<_>>();
+            let edit_res = self.bridge.update(cx, |b, cx| {
+                b.edit_message_checked(edit.session_id, edit.message_id, prompt, attachments, cx)
+            });
+            match edit_res {
+                Ok(()) => {
+                    self.saved_draft_before_edit = None;
+                    self.clear_composer_draft(window, cx);
+                }
+                Err(err) => {
+                    self.bridge.update(cx, |b, cx| {
+                        b.push_toast(
+                            ToastTone::Error,
+                            "Prompt could not be updated",
+                            Some(err),
+                            None,
+                            cx,
+                        );
+                    });
+                }
+            }
+            cx.notify();
+            return;
+        }
         if is_running {
             let images = self.pending_images.clone();
             let snippets = self.pending_snippets.clone();
@@ -3043,7 +3395,7 @@ impl ComposerView {
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
-    fn cancel_turn(&mut self, _: &CancelTurn, _window: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_turn(&mut self, _: &CancelTurn, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_popover == Some(ActivePopover::Model) && self.model_flyout_target.is_some() {
             self.model_flyout_target = None;
             self.model_flyout_narrow_in_level2 = false;
@@ -3054,6 +3406,12 @@ impl ComposerView {
         if self.active_popover.is_some() {
             self.set_active_popover(None, cx.reduce_motion());
             cx.notify();
+            return;
+        }
+        if self.pending_trust_prompt_mode.is_none()
+            && self.bridge.read(cx).active_edit_target().is_some()
+        {
+            self.cancel_edit_mode(window, cx);
             return;
         }
         if self.pending_trust_prompt_mode.is_none()
@@ -3090,6 +3448,8 @@ impl ComposerView {
             }
             Some(ActivePopover::Slash) if !self.slash_items.is_empty() => {
                 self.completion_index = self.completion_index.saturating_sub(1);
+                let child_ix = slash_scroll_child_index(&self.slash_items, self.completion_index);
+                self.slash_popup_scroll.scroll_to_item(child_ix);
                 cx.notify();
                 return;
             }
@@ -3112,6 +3472,8 @@ impl ComposerView {
             }
             Some(ActivePopover::Slash) if !self.slash_items.is_empty() => {
                 self.completion_index = (self.completion_index + 1).min(self.slash_items.len() - 1);
+                let child_ix = slash_scroll_child_index(&self.slash_items, self.completion_index);
+                self.slash_popup_scroll.scroll_to_item(child_ix);
                 cx.notify();
                 return;
             }
@@ -4019,7 +4381,7 @@ impl ComposerView {
             has_todos,
             todo_summary,
             is_streaming,
-            launch_info,
+            is_launching,
             inspector_open,
             inspector_tab,
             available_planes,
@@ -4059,21 +4421,41 @@ impl ComposerView {
                 auth_required_planes,
                 effective_root,
             ) = if ws_open {
-                let planes = b.available_planes();
-                let streaming: std::collections::BTreeSet<skarn_protocol::PlaneId> = planes
+                let merged = b.merged_planes();
+                let planes: Vec<PlaneDescriptor> =
+                    merged.iter().map(|m| m.descriptor.clone()).collect();
+                let streaming: std::collections::BTreeSet<skarn_protocol::PlaneId> = merged
                     .iter()
-                    .filter(|p| b.is_plane_streaming(&p.id))
-                    .map(|p| p.id.clone())
+                    .filter(|m| b.is_plane_streaming(&m.descriptor.id))
+                    .map(|m| m.descriptor.id.clone())
                     .collect();
-                let auth_req: std::collections::BTreeSet<skarn_protocol::PlaneId> = planes
+                let auth_req: std::collections::BTreeSet<skarn_protocol::PlaneId> = merged
                     .iter()
-                    .filter(|p| b.is_plane_auth_required(&p.id))
-                    .map(|p| p.id.clone())
+                    .filter(|m| m.is_auth_required())
+                    .map(|m| m.descriptor.id.clone())
+                    .collect();
+                let updates: std::collections::BTreeMap<
+                    skarn_protocol::PlaneId,
+                    PlaneUpdateInfoDto,
+                > = merged
+                    .iter()
+                    .filter_map(|m| m.update_info.clone().map(|u| (m.descriptor.id.clone(), u)))
+                    .collect();
+                let installs: std::collections::BTreeMap<
+                    skarn_protocol::PlaneId,
+                    skarn_protocol::PlaneInstallState,
+                > = merged
+                    .iter()
+                    .filter_map(|m| {
+                        m.install_state
+                            .clone()
+                            .map(|s| (m.descriptor.id.clone(), s))
+                    })
                     .collect();
                 (
                     planes,
-                    b.plane_updates.clone(),
-                    b.plane_installs.clone(),
+                    updates,
+                    installs,
                     streaming,
                     auth_req,
                     b.active_effective_workspace_root().map(str::to_owned),
@@ -4096,7 +4478,7 @@ impl ComposerView {
                 has_todos,
                 todo_summary,
                 b.is_active_turn_running(),
-                b.active_session_launch_state(),
+                b.active_session_launch_state().is_some(),
                 b.inspector_open,
                 b.inspector_tab,
                 available_planes,
@@ -4120,12 +4502,13 @@ impl ComposerView {
         let is_scratch = active_project.is_none();
         let is_git_repo = active_project.as_ref().is_some_and(|p| p.is_git_repo);
         let tasks_inspector_open = inspector_open && inspector_tab == InspectorTab::Tasks;
-        let is_launching = launch_info.is_some();
-        let show_task_peak = should_show_task_peak_pill(has_todos, is_streaming || is_launching);
+        let effective_streaming_for_peak =
+            task_peak_effective_streaming(is_streaming, is_launching);
+        let show_task_peak = should_show_task_peak_pill(has_todos, effective_streaming_for_peak);
         let animate_task_peak = should_animate_task_peak(
             has_todos,
             todo_summary.has_in_progress,
-            is_streaming || is_launching,
+            effective_streaming_for_peak,
             reduce_motion,
         );
         let anim_progress = self.popover_spring.value.clamp(0.0, 1.0);
@@ -4286,7 +4669,7 @@ impl ComposerView {
                                 if this.active_popover == Some(ActivePopover::Workspace) {
                                     this.set_active_popover(None, reduce);
                                 } else {
-                                    this.set_active_popover(Some(ActivePopover::Workspace), reduce);
+                                    this.open_workspace_popover(reduce, cx);
                                     window.focus(&this.focus_handle, cx);
                                 }
                                 cx.notify();
@@ -4316,16 +4699,20 @@ impl ComposerView {
                                         .bg(t.pyrite),
                                 )
                             })
-                            .when(!is_worktree, |pill| {
-                                pill.child(icon(
-                                    if is_git_repo {
-                                        StudioIcon::GitBranch
-                                    } else {
-                                        StudioIcon::Folder
-                                    },
-                                    ICON_SM,
-                                    if is_scratch { t.ink_muted } else { t.pyrite },
-                                ))
+                            .child({
+                                let pill_brand = workspace_pill_brand(&active_plane);
+                                let brand_slug = pill_brand.display_name().to_ascii_lowercase();
+                                div()
+                                    .debug_selector(move || {
+                                        format!("composer-workspace-plane-icon-{brand_slug}")
+                                    })
+                                    .w(px(BRAND_SM))
+                                    .h(px(BRAND_SM))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_brand_icon(pill_brand, BRAND_SM, is_dark))
                             })
                             .child(
                                 div()
@@ -4430,12 +4817,6 @@ impl ComposerView {
             .when(show_task_peak, |strip| {
                 let count_label = if tasks_inspector_open && has_todos {
                     format!("{}/{}", todo_summary.completed, todo_summary.total)
-                } else if !has_todos {
-                    if let Some((ref plane, _)) = launch_info {
-                        crate::ui::launch_title(plane)
-                    } else {
-                        format_task_peak_count_label(&todo_summary, is_streaming)
-                    }
                 } else {
                     format_task_peak_count_label(&todo_summary, is_streaming)
                 };
@@ -4706,8 +5087,16 @@ impl ComposerView {
                                 #[cfg(test)]
                                 let native_label_sink = hud_ws_pop_sink.clone();
 
+                                let row_sel_id = plane.id.clone();
+                                let install_sel_id = plane.id.clone();
+                                let login_sel_id = plane.id.clone();
+                                let setup_sel_id = plane.id.clone();
+                                let auth_badge_sel_id = plane.id.clone();
                                 let row = div()
                                     .id(("composer-plane-row", idx))
+                                    .debug_selector(move || {
+                                        format!("composer-plane-row-{}", row_sel_id.as_str())
+                                    })
                                     .relative()
                                     .w_full()
                                     .min_w_0()
@@ -4725,9 +5114,10 @@ impl ComposerView {
                                     .when(!is_disabled && !is_active, |row| {
                                         row.cursor_pointer().hover(|s| s.bg(t.surface_hover))
                                     })
-                                    .when(is_disabled && !is_active && plane.available, |row| {
-                                        row.opacity(0.62)
-                                    })
+                                    .when(
+                                        is_disabled && !is_active && plane.available && !is_auth_req,
+                                        |row| row.opacity(0.62),
+                                    )
                                     .flex()
                                     .flex_col()
                                     .gap(px(SPACE_1))
@@ -4871,6 +5261,12 @@ impl ComposerView {
                                                                     "composer-plane-install-btn",
                                                                     idx,
                                                                 ))
+                                                                .debug_selector(move || {
+                                                                    format!(
+                                                                        "composer-plane-install-btn-{}",
+                                                                        install_sel_id.as_str()
+                                                                    )
+                                                                })
                                                                 .px(px(SPACE_2))
                                                                 .py(px(SPACE_HALF))
                                                                 .rounded(px(RADIUS_2))
@@ -4956,6 +5352,12 @@ impl ComposerView {
                                                                     "composer-plane-login-btn",
                                                                     idx,
                                                                 ))
+                                                                .debug_selector(move || {
+                                                                    format!(
+                                                                        "composer-plane-login-btn-{}",
+                                                                        login_sel_id.as_str()
+                                                                    )
+                                                                })
                                                                 .px(px(SPACE_2))
                                                                 .py(px(SPACE_HALF))
                                                                 .rounded(px(RADIUS_2))
@@ -4982,6 +5384,10 @@ impl ComposerView {
                                                                     t,
                                                                     if ws_local_only {
                                                                         "Disabled in Local-only privacy mode"
+                                                                    } else if plane.kind
+                                                                        == PlaneKind::AntigravityAcp
+                                                                    {
+                                                                        "Start sign-in flow in Settings"
                                                                     } else {
                                                                         "Open browser sign-in flow in Terminal"
                                                                     },
@@ -5019,6 +5425,12 @@ impl ComposerView {
                                                                     "composer-plane-setup-btn",
                                                                     idx,
                                                                 ))
+                                                                .debug_selector(move || {
+                                                                    format!(
+                                                                        "composer-plane-setup-btn-{}",
+                                                                        setup_sel_id.as_str()
+                                                                    )
+                                                                })
                                                                 .px(px(SPACE_2))
                                                                 .py(px(SPACE_HALF))
                                                                 .rounded(px(RADIUS_2))
@@ -5054,9 +5466,15 @@ impl ComposerView {
                                                     }),
                                             ),
                                     )
-                                    .when(is_auth_req && !is_active, |r| {
+                                    .when(is_auth_req, |r| {
                                         r.child(
                                             div()
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "composer-plane-auth-required-{}",
+                                                        auth_badge_sel_id.as_str()
+                                                    )
+                                                })
                                                 .pl(px(BRAND_MD + SPACE_2))
                                                 .text_size(px(TYPE_BADGE))
                                                 .text_color(t.warn)
@@ -5383,11 +5801,24 @@ impl ComposerView {
                     // Sub-block: Active plane structured usage windows
                     .child({
                         let usage_plane_id = active_plane.id.clone();
+                        let usage_plane_authenticated = active_plane.available
+                            && active_plane.auth_state
+                                == skarn_protocol::PlaneAuthState::Authenticated;
                         let usage_has_windows = active_plane_usage.status
                             == PlaneUsageStatus::Available
                             && !active_plane_usage.groups.is_empty();
+                        let fallback_tier_label = active_plane
+                            .account_label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && !s.contains('@')
+                                    && active_plane.kind == PlaneKind::AntigravityAcp
+                                    && usage_plane_authenticated
+                            });
                         let usage_meta_suffix = match (
-                            active_plane_usage.plan_label.as_deref(),
+                            active_plane_usage.plan_label.as_deref().or(fallback_tier_label),
                             active_plane_usage.credits_label.as_deref(),
                         ) {
                             (Some(plan), Some(cred)) => Some(format!("{plan} · {cred}")),
@@ -5399,14 +5830,19 @@ impl ComposerView {
                             .note
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && !(usage_plane_authenticated && is_login_prompt_usage_note(s))
+                            })
                             .map(str::to_owned);
                         let usage_updated_str = active_plane_usage
                             .updated_at_epoch_secs
                             .map(|ts| format_usage_reset_time(UsageWindowKind::FiveHour, ts));
+                        let now_epoch_secs = current_epoch_secs();
 
                         div()
                             .id("composer-plane-usage-section")
+                            .debug_selector(|| "composer-plane-usage-section".to_string())
                             .px(px(SPACE_2))
                             .py(px(SPACE_1))
                             .flex()
@@ -5435,6 +5871,9 @@ impl ComposerView {
                                             .when_some(usage_meta_suffix, |hdr, meta| {
                                                 hdr.child(
                                                     mono_label(TYPE_BADGE, t.ink_muted)
+                                                        .debug_selector(|| {
+                                                            "composer-plane-usage-meta".to_string()
+                                                        })
                                                         .min_w_0()
                                                         .truncate()
                                                         .child(meta),
@@ -5444,6 +5883,9 @@ impl ComposerView {
                                     .child(
                                         div()
                                             .id("composer-plane-usage-refresh")
+                                        .debug_selector(|| {
+                                            "composer-plane-usage-refresh".to_string()
+                                        })
                                             .px(px(SPACE_1))
                                             .py(px(SPACE_HALF))
                                             .rounded(px(RADIUS_2))
@@ -5473,7 +5915,7 @@ impl ComposerView {
                                                     .text_size(px(TYPE_BADGE))
                                                     .text_color(t.ink_muted)
                                                     .child(if active_usage_refreshing {
-                                                        "Checking…"
+                                                        "Refreshing…"
                                                     } else {
                                                         "Refresh"
                                                     }),
@@ -5481,65 +5923,91 @@ impl ComposerView {
                                     ),
                             )
                             .when(usage_has_windows, |sec| {
-                                sec.children(active_plane_usage.groups.iter().map(|group| {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_1))
-                                        .when_some(group.name.clone(), |g, name| {
-                                            g.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(TYPE_BADGE))
-                                                    .text_color(t.ink_secondary)
-                                                    .child(name),
-                                            )
-                                        })
-                                        .children(group.windows.iter().map(|win| {
-                                            let pct = win.remaining_percent.clamp(0.0, 100.0);
-                                            let bar_color = if pct.round() <= 0.0 {
-                                                t.err
-                                            } else if pct <= 20.0 {
-                                                t.warn
-                                            } else {
-                                                t.ink_secondary
-                                            };
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(SPACE_HALF))
-                                                .child(
+                                sec.children(active_plane_usage.groups.iter().enumerate().map(
+                                    |(group_idx, group)| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_1))
+                                            .when_some(group.name.clone(), |g, name| {
+                                                g.child(
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
                                                         .font_family(FONT_MONO)
                                                         .text_size(px(TYPE_BADGE))
-                                                        .text_color(if pct <= 20.0 {
-                                                            bar_color
-                                                        } else {
-                                                            t.ink_secondary
-                                                        })
-                                                        .font_features(tabular_nums())
-                                                        .child(format_usage_window_row(win)),
+                                                        .text_color(t.ink_secondary)
+                                                        .child(name),
                                                 )
-                                                .child(
+                                            })
+                                            .children(group.windows.iter().enumerate().map(
+                                                |(win_idx, win)| {
+                                                    let pct =
+                                                        win.remaining_percent.clamp(0.0, 100.0);
+                                                    let bar_color = if pct.round() <= 0.0 {
+                                                        t.err
+                                                    } else if pct <= 20.0 {
+                                                        t.warn
+                                                    } else {
+                                                        t.ink_secondary
+                                                    };
+                                                    let row_id = group_idx
+                                                        .saturating_mul(64)
+                                                        .saturating_add(win_idx);
                                                     div()
-                                                        .w_full()
-                                                        .h(px(2.5))
-                                                        .rounded(px(RADIUS_1))
-                                                        .bg(t.surface)
-                                                        .overflow_hidden()
+                                                        .id(("composer-usage-win", row_id))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(SPACE_HALF))
+                                                        .when_some(
+                                                            win.resets_at_epoch_secs,
+                                                            |row, ts| {
+                                                                row.tooltip(studio_tooltip(
+                                                                    t,
+                                                                    format!(
+                                                                        "Resets {}",
+                                                                        format_usage_reset_time(
+                                                                            win.kind, ts
+                                                                        )
+                                                                    ),
+                                                                ))
+                                                            },
+                                                        )
                                                         .child(
                                                             div()
-                                                                .w(relative(pct / 100.0))
-                                                                .h_full()
-                                                                .bg(bar_color),
-                                                        ),
-                                                )
-                                        }))
-                                }))
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .font_family(FONT_MONO)
+                                                                .text_size(px(TYPE_BADGE))
+                                                                .text_color(if pct <= 20.0 {
+                                                                    bar_color
+                                                                } else {
+                                                                    t.ink_secondary
+                                                                })
+                                                                .font_features(tabular_nums())
+                                                                .child(format_usage_window_row(
+                                                                    win,
+                                                                    now_epoch_secs,
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(2.5))
+                                                                .rounded(px(RADIUS_1))
+                                                                .bg(t.surface)
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .w(relative(pct / 100.0))
+                                                                        .h_full()
+                                                                        .bg(bar_color),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                    },
+                                ))
                                 .when_some(
                                     usage_note,
                                     |s, note| {
@@ -5559,12 +6027,18 @@ impl ComposerView {
                             .when(!usage_has_windows, |sec| {
                                 sec.child(
                                     div()
+                                        .debug_selector(|| {
+                                            "composer-plane-usage-fallback".to_string()
+                                        })
+                                        .w_full()
                                         .min_w_0()
-                                        .truncate()
                                         .font_family(FONT_UI)
                                         .text_size(px(TYPE_META))
                                         .text_color(t.ink_muted)
-                                        .child(usage_fallback_message(&active_plane_usage)),
+                                        .child(usage_fallback_message_for_plane(
+                                            &active_plane_usage,
+                                            usage_plane_authenticated,
+                                        )),
                                 )
                             })
                     })
@@ -6801,9 +7275,159 @@ impl ComposerView {
         let items = self.slash_items.clone();
         let active_ix = self.completion_index;
         let query = self.slash_query.clone();
+        let plane_section_label = self.bridge.read_with(cx, |b, _| {
+            let plane = b.active_session_plane();
+            plane_display_label(&plane).to_string()
+        });
+        let has_plane_items = items.iter().any(|i| i.section == SlashItemSection::Plane);
+        let has_skarn_items = items.iter().any(|i| i.section == SlashItemSection::Skarn);
+        let mut rendered_rows = Vec::with_capacity(items.len() + 2);
+        let mut last_section: Option<SlashItemSection> = None;
+        for (ix, item) in items.iter().enumerate() {
+            if last_section != Some(item.section) && (has_plane_items || has_skarn_items) {
+                last_section = Some(item.section);
+                let (sec_id, sec_label, sec_debug) = match item.section {
+                    SlashItemSection::Plane => (
+                        "composer-slash-section-plane",
+                        plane_section_label.clone(),
+                        "composer-slash-section-plane",
+                    ),
+                    SlashItemSection::Skarn => (
+                        "composer-slash-section-skarn",
+                        "Skarn".to_string(),
+                        "composer-slash-section-skarn",
+                    ),
+                };
+                rendered_rows.push(
+                    div()
+                        .id(SharedString::from(format!("{sec_id}-{ix}")))
+                        .debug_selector(move || sec_debug.to_string())
+                        .w_full()
+                        .min_w_0()
+                        .px(px(SPACE_2))
+                        .pt(px(if ix == 0 { SPACE_HALF } else { SPACE_1 }))
+                        .pb(px(SPACE_HALF))
+                        .font_family(FONT_MONO)
+                        .text_size(px(TYPE_BADGE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.ink_muted)
+                        .child(sec_label)
+                        .into_any_element(),
+                );
+            }
+            let selected = ix == active_ix;
+            let ic = match item.id {
+                "plane" => StudioIcon::Spark,
+                "new" => StudioIcon::Plus,
+                "plan" => StudioIcon::Shield,
+                "review" => StudioIcon::GitBranch,
+                "skill" => StudioIcon::Spark,
+                _ => StudioIcon::Terminal,
+            };
+            let cmd_sel = item.title.clone();
+            let hint = item.input_hint.clone();
+            rendered_rows.push(
+                div()
+                    .id(SharedString::from(format!("slash-opt-{ix}")))
+                    .debug_selector(move || format!("slash-opt-command-{cmd_sel}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_1))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if selected {
+                        t.surface_active
+                    } else {
+                        t.surface_floating
+                    })
+                    .hover(|s| s.bg(t.surface_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .on_mouse_down(MouseButton::Left, {
+                        let chosen = item.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.apply_slash(&chosen, window, cx);
+                        })
+                    })
+                    .child(icon(
+                        ic,
+                        ICON_SM,
+                        if selected { t.pyrite } else { t.ink_muted },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(TYPE_META))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if selected {
+                                                t.ink_bright
+                                            } else {
+                                                t.ink_primary
+                                            })
+                                            .child(item.command.clone()),
+                                    )
+                                    .when_some(hint, |r, h| {
+                                        r.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(TYPE_BADGE))
+                                                .text_color(t.ink_muted)
+                                                .child(h),
+                                        )
+                                    }),
+                            )
+                            .when(!item.description.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TYPE_BADGE))
+                                        .text_color(t.ink_muted)
+                                        .child(item.description.clone()),
+                                )
+                            }),
+                    )
+                    .when(item.badge != "plane", |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(SPACE_1))
+                                .py(px(SPACE_HALF))
+                                .rounded(px(RADIUS_2))
+                                .bg(t.surface)
+                                .font_family(FONT_MONO)
+                                .text_size(px(TYPE_BADGE))
+                                .text_color(t.ink_muted)
+                                .child(item.badge),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
 
         let body = div()
             .id("composer-slash-scroll")
+            .track_scroll(&self.slash_popup_scroll)
             .max_h(px(260.0))
             .overflow_y_scroll()
             .flex()
@@ -6845,79 +7469,7 @@ impl ComposerView {
                         .child("No matching commands or skills"),
                 )
             })
-            .children(items.into_iter().enumerate().map(|(ix, item)| {
-                let selected = ix == active_ix;
-                let ic = match item.id {
-                    "new" => StudioIcon::Plus,
-                    "plan" => StudioIcon::Shield,
-                    "review" => StudioIcon::GitBranch,
-                    "skill" => StudioIcon::Spark,
-                    _ => StudioIcon::Terminal,
-                };
-                div()
-                    .id(SharedString::from(format!("slash-opt-{ix}")))
-                    .px(px(SPACE_2))
-                    .py(px(SPACE_1))
-                    .rounded(px(RADIUS_SM))
-                    .bg(if selected {
-                        t.surface_active
-                    } else {
-                        t.surface_floating
-                    })
-                    .hover(|s| s.bg(t.surface_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
-                    .on_click(cx.listener({
-                        let chosen = item.clone();
-                        move |this, _, window, cx| {
-                            this.apply_slash(&chosen, window, cx);
-                        }
-                    }))
-                    .child(icon(
-                        ic,
-                        ICON_SM,
-                        if selected { t.pyrite } else { t.ink_muted },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TYPE_META))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if selected {
-                                        t.ink_bright
-                                    } else {
-                                        t.ink_primary
-                                    })
-                                    .child(item.command.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(TYPE_BADGE))
-                                    .text_color(t.ink_muted)
-                                    .child(item.description.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(SPACE_1))
-                            .py(px(SPACE_HALF))
-                            .rounded(px(RADIUS_2))
-                            .bg(t.surface)
-                            .font_family(FONT_MONO)
-                            .text_size(px(TYPE_BADGE))
-                            .text_color(t.ink_muted)
-                            .child(item.badge),
-                    )
-            }))
+            .children(rendered_rows)
             .into_any_element();
 
         Some(
@@ -7624,10 +8176,7 @@ impl ComposerView {
                                     .text_color(t.ink_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.set_active_popover(
-                                            Some(ActivePopover::Workspace),
-                                            cx.reduce_motion(),
-                                        );
+                                        this.open_workspace_popover(cx.reduce_motion(), cx);
                                         cx.notify();
                                     }))
                                     .child("View Usage")
@@ -7683,10 +8232,9 @@ impl ComposerView {
                         };
                     let (is_models_refreshing, refresh_status_msg) = if is_plane_target {
                         self.bridge.read_with(cx, |b, _| {
-                            (
-                                b.is_plane_models_refreshing(&target_plane_id),
-                                b.plane_refresh_status(&target_plane_id).map(str::to_owned),
-                            )
+                            b.merged_plane(&target_plane_id)
+                                .map(|m| (m.models_refreshing, m.refresh_status))
+                                .unwrap_or((false, None))
                         })
                     } else {
                         (false, None)
@@ -8050,6 +8598,10 @@ impl ComposerView {
                                                                             "Disabled in Local-only privacy mode"
                                                                         } else if is_install {
                                                                             "One-click install into your configured folder"
+                                                                        } else if plane_desc.is_some_and(|p| {
+                                                                            p.kind == PlaneKind::AntigravityAcp
+                                                                        }) {
+                                                                            "Start sign-in flow in Settings"
                                                                         } else {
                                                                             "Open browser sign-in flow in Terminal"
                                                                         },
@@ -9577,6 +10129,79 @@ impl ComposerView {
         )
     }
 
+    fn render_edit_pill(&self, t: StudioTheme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let _target = self.bridge.read(cx).active_edit_target()?;
+        Some(
+            div()
+                .id("composer-edit-pill")
+                .debug_selector(|| "composer-edit-pill".to_string())
+                .relative()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .rounded_r(px(RADIUS_2))
+                .bg(t.surface)
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .child(
+                    div()
+                        .w(px(SIDEBAR_ACCENT_PX))
+                        .flex_shrink_0()
+                        .bg(t.pyrite.alpha(0.85)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .child(icon(StudioIcon::Edit, ICON_SM, t.pyrite))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(TYPE_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink_bright)
+                                .child("Editing prompt"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TYPE_META))
+                                .text_color(t.ink_muted)
+                                .child("· Rewinds conversation to here · Files kept"),
+                        )
+                        .child(
+                            div()
+                                .id("composer-edit-cancel")
+                                .debug_selector(|| "composer-edit-cancel".to_string())
+                                .flex_shrink_0()
+                                .h(px(20.0))
+                                .px(px(SPACE_2))
+                                .rounded(px(RADIUS_1))
+                                .tooltip(studio_tooltip(t, "Cancel edit (Esc)"))
+                                .hover(|s| s.bg(t.surface_hover).text_color(t.ink_primary))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(TYPE_META))
+                                .text_color(t.ink_muted)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_edit_mode(window, cx);
+                                }))
+                                .child("Cancel"),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_reply_pill(
         &self,
         t: StudioTheme,
@@ -9656,6 +10281,10 @@ impl ComposerView {
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = crate::perf::render_scope(crate::perf::PerfView::Composer);
+        if self.pending_edit_input_sync {
+            self.pending_edit_input_sync = false;
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         if self.bridge.read(cx).pending_composer_focus {
             self.bridge.update(cx, |b, _| {
                 b.pending_composer_focus = false;
@@ -9709,8 +10338,10 @@ impl Render for ComposerView {
         } else {
             self.popover_motion_clock.reset();
         }
+        let is_editing = self.bridge.read(cx).active_edit_target().is_some();
         let grounding_strip = self.render_workspace_grounding_strip(t, cx);
         let recovery_bar = self.render_recovery_bar(t, cx);
+        let edit_pill = self.render_edit_pill(t, cx);
         let reply_pill = self.render_reply_pill(t, cx);
         let queued_prompts_strip = active_sid.and_then(|sid| {
             self.render_queued_prompts_strip(t, sid, queued_prompts, queue_paused, can_steer, cx)
@@ -10036,6 +10667,7 @@ impl Render for ComposerView {
                     })
                     .when_some(queued_prompts_strip, |card, strip| card.child(strip))
                     .when_some(recovery_bar, |card, bar| card.child(bar))
+                    .when_some(edit_pill, |card, pill| card.child(pill))
                     .when_some(reply_pill, |card, pill| card.child(pill))
                     // Multi-line input trough (auto-grow 44px..=180px, wheel-scrollable, clipped)
                     .child(
@@ -10360,8 +10992,13 @@ impl Render for ComposerView {
                                     div()
                                         .id("composer-send-btn")
                                         .relative()
-                                        .w(px(28.0))
                                         .h(px(28.0))
+                                        .when(is_editing && !self.compact, |btn| {
+                                            btn.px(px(SPACE_2))
+                                        })
+                                        .when(!(is_editing && !self.compact), |btn| {
+                                            btn.w(px(28.0))
+                                        })
                                         .flex_shrink_0()
                                         .rounded(px(RADIUS_SM))
                                         .bg(if can_send { t.pyrite } else { t.surface_3 })
@@ -10371,7 +11008,14 @@ impl Render for ComposerView {
                                         } else {
                                             t.grid_minor
                                         })
-                                        .tooltip(studio_tooltip(t, "Send message (Enter)"))
+                                        .tooltip(studio_tooltip(
+                                            t,
+                                            if is_editing {
+                                                "Save & Resend (Enter)"
+                                            } else {
+                                                "Send message (Enter)"
+                                            },
+                                        ))
                                         .when(can_send, |btn| {
                                             btn.hover(|s| s.opacity(0.92))
                                                 .active(|s| s.opacity(0.82))
@@ -10380,6 +11024,7 @@ impl Render for ComposerView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .gap(px(SPACE_1))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_current_prompt(window, cx);
                                         }))
@@ -10412,7 +11057,20 @@ impl Render for ComposerView {
                                             } else {
                                                 t.ink_disabled
                                             },
-                                        )),
+                                        ))
+                                        .when(is_editing && !self.compact, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .text_size(px(TYPE_META))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if can_send {
+                                                        t.pyrite_ink
+                                                    } else {
+                                                        t.ink_disabled
+                                                    })
+                                                    .child("Save & Resend"),
+                                            )
+                                        }),
                                 )
                             }),
                     ),
@@ -12370,6 +13028,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         assert_eq!(plane_display_label(&claude), "Claude Agent");
@@ -12407,6 +13066,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         assert_eq!(
@@ -12430,6 +13090,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         assert_eq!(
@@ -12606,12 +13267,12 @@ mod tests {
         );
         assert_eq!(usage_pill_low_quota_token(&healthy), None);
         assert_eq!(
-            format_usage_window_row(&healthy.groups[0].windows[0]),
-            "5h · 82% left · resets 18:40 UTC"
+            format_usage_window_row(&healthy.groups[0].windows[0], 52_080),
+            "5h · 82% left · resets in 4h 12m"
         );
         assert_eq!(
-            format_usage_window_row(&healthy.groups[0].windows[1]),
-            "7d · 91% left · resets Thu 09:00 UTC"
+            format_usage_window_row(&healthy.groups[0].windows[1], 0),
+            "7d · 91% left · resets in 9h"
         );
 
         // Exactly 20% and below surfaces quiet warning token on pill.
@@ -12658,8 +13319,8 @@ mod tests {
             Some(("Limit reached".to_owned(), true))
         );
         assert_eq!(
-            format_usage_window_row(&exhausted.groups[0].windows[0]),
-            "5h · Limit reached · resets 18:40 UTC"
+            format_usage_window_row(&exhausted.groups[0].windows[0], 67_180),
+            "5h · Limit reached · resets soon"
         );
 
         // Unsupported / unavailable never fabricate a pill indicator.
@@ -12671,6 +13332,262 @@ mod tests {
         assert_eq!(
             usage_fallback_message(&unsupported),
             "Managed by provider API key"
+        );
+    }
+
+    #[test]
+    fn format_reset_in_formats_relative_countdown_boundaries() {
+        let base = 1_790_000_000_i64;
+        // Days + hours, exact day boundary, and omitted 0h remainder.
+        assert_eq!(
+            format_reset_in(base + 2 * 86_400 + 5 * 3_600 + 12 * 60, base),
+            "resets in 2d 5h"
+        );
+        assert_eq!(format_reset_in(base + 2 * 86_400, base), "resets in 2d");
+        assert_eq!(
+            format_reset_in(base + 2 * 86_400 + 59 * 60, base),
+            "resets in 2d"
+        );
+        // Hours + minutes, exact hour boundary, and omitted 0m remainder.
+        assert_eq!(
+            format_reset_in(base + 4 * 3_600 + 17 * 60, base),
+            "resets in 4h 17m"
+        );
+        assert_eq!(format_reset_in(base + 4 * 3_600, base), "resets in 4h");
+        assert_eq!(format_reset_in(base + 3_600 + 59, base), "resets in 1h");
+        // Minutes-only.
+        assert_eq!(format_reset_in(base + 59 * 60 + 59, base), "resets in 59m");
+        assert_eq!(format_reset_in(base + 42 * 60, base), "resets in 42m");
+        assert_eq!(format_reset_in(base + 60, base), "resets in 1m");
+        // < 1m, 0s, negative elapsed, and extreme overflow bounds.
+        assert_eq!(format_reset_in(base + 59, base), "resets soon");
+        assert_eq!(format_reset_in(base + 1, base), "resets soon");
+        assert_eq!(format_reset_in(base, base), "resets soon");
+        assert_eq!(format_reset_in(base - 1, base), "resets soon");
+        assert_eq!(format_reset_in(base - 86_400, base), "resets soon");
+        assert_eq!(format_reset_in(i64::MIN, i64::MAX), "resets soon");
+    }
+
+    #[gpui::test]
+    async fn workspace_plane_pill_uses_active_plane_brand_icon_not_folder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let make_plane = |id, kind, display_name: &str| PlaneDescriptor {
+            id,
+            kind,
+            display_name: display_name.to_owned(),
+            capabilities: PlaneCapabilities {
+                streaming: true,
+                checkpoints: false,
+                approvals: true,
+                vision: false,
+                worktrees: true,
+                steering: false,
+            },
+            available: true,
+            resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+            models: Vec::new(),
+            slash_commands: Vec::new(),
+            account_label: None,
+        };
+        let cases = [
+            (
+                make_plane(
+                    skarn_protocol::PlaneId::antigravity_acp(),
+                    PlaneKind::AntigravityAcp,
+                    "Antigravity",
+                ),
+                BrandId::Antigravity,
+            ),
+            (
+                make_plane(
+                    skarn_protocol::PlaneId::native_skarn(),
+                    PlaneKind::NativeSkarn,
+                    "Skarn Native",
+                ),
+                BrandId::Skarn,
+            ),
+            (
+                make_plane(
+                    skarn_protocol::PlaneId::claude_agent_cli(),
+                    PlaneKind::ClaudeAgentCli,
+                    "Claude Agent",
+                ),
+                BrandId::Claude,
+            ),
+            (
+                make_plane(
+                    skarn_protocol::PlaneId::codex_app_server(),
+                    PlaneKind::CodexAppServer,
+                    "Codex",
+                ),
+                BrandId::OpenAi,
+            ),
+            (
+                make_plane(
+                    skarn_protocol::PlaneId::gemini_cli_acp(),
+                    PlaneKind::GeminiCliAcp,
+                    "Gemini CLI",
+                ),
+                BrandId::Gemini,
+            ),
+        ];
+        for (plane, expected_brand) in &cases {
+            assert_eq!(workspace_pill_brand(plane), *expected_brand);
+            assert_eq!(workspace_pill_brand(plane), brand_for_plane(plane.kind));
+        }
+
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, _root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.set_cached_planes_for_test(cases.iter().map(|(p, _)| p.clone()).collect(), cx);
+            b.draft_plane_id = Some(skarn_protocol::PlaneId::antigravity_acp());
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("composer-workspace-plane-icon-antigravity")
+                .is_some(),
+            "plane pill must render Antigravity brand icon"
+        );
+        assert!(vcx
+            .debug_bounds("composer-workspace-plane-icon-skarn")
+            .is_none());
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.draft_plane_id = Some(skarn_protocol::PlaneId::codex_app_server());
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("composer-workspace-plane-icon-openai")
+                .is_some(),
+            "plane pill must switch to Codex/OpenAI brand icon"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn composer_suppresses_duplicate_launch_pill_and_keeps_tasks_clean(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert!(!task_peak_effective_streaming(true, true));
+        assert!(task_peak_effective_streaming(true, false));
+        assert!(!task_peak_effective_streaming(false, true));
+        assert!(!should_show_task_peak_pill(
+            false,
+            task_peak_effective_streaming(true, true)
+        ));
+        assert!(should_show_task_peak_pill(
+            true,
+            task_peak_effective_streaming(true, true)
+        ));
+
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, _root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        let sid = SessionId::new("sess_launch_dedup").expect("sid");
+        let req = skarn_protocol::RequestId::new("req_launch_dedup").expect("req");
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let mut session = make_queue_test_session(
+            sid.clone(),
+            Some(req),
+            Some(skarn_protocol::AgentPhase::Thinking),
+            agy_id.clone(),
+        );
+        session.launch_state = Some(skarn_protocol::PlaneLaunchStateDto {
+            plane_id: agy_id.clone(),
+            stage: skarn_protocol::PlaneLaunchStage::Initializing,
+            started_at_ms: 1_000,
+        });
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            b.snapshot.sessions = vec![session.clone()];
+            b.active_session_id = Some(sid.clone());
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // While the inline launch row is active and there are no todos,
+        // the composer top-right pill stays hidden so "Starting Antigravity…" never appears twice.
+        assert!(
+            vcx.debug_bounds("composer-task-peek-pill").is_none(),
+            "composer top-right pill must not duplicate inline startup status"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // With todos present during launch, the pill shows task progress (not "Starting ...").
+        let todos = vec![
+            make_hud_test_todo("1", "Inspect files", TodoStatusDto::Completed),
+            make_hud_test_todo("2", "Apply patch", TodoStatusDto::InProgress),
+        ];
+        let summary = summarize_todos(&todos);
+        assert_eq!(format_task_peak_count_label(&summary, true), "1/2");
+        assert!(!format_task_peak_count_label(&summary, true).contains("Starting"));
+        bridge.update(&mut vcx, |b, cx| {
+            let mut with_todos = session.clone();
+            with_todos.todos = todos;
+            b.snapshot.sessions = vec![with_todos];
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-task-peek-pill").is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // Settling clears launch state cleanly with zero animations.
+        bridge.update(&mut vcx, |b, cx| {
+            let mut settled = session;
+            settled.launch_state = None;
+            settled.active_request_id = None;
+            settled.state = None;
+            b.snapshot.sessions = vec![settled];
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-task-peek-pill").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
         );
     }
 
@@ -12760,9 +13677,11 @@ mod tests {
             checked_at_epoch_secs: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             available_models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
             models_refreshing: false,
             last_refresh_status: None,
+            login_flow: None,
         };
         assert_eq!(
             format_plane_version_delta(&avail),
@@ -12788,6 +13707,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
@@ -12823,9 +13743,11 @@ mod tests {
                 checked_at_epoch_secs: Some(60_000),
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 available_models: Vec::new(),
+                slash_commands: Vec::new(),
                 account_label: None,
                 models_refreshing: false,
                 last_refresh_status: None,
+                login_flow: None,
             },
         );
         updates.insert(
@@ -12841,9 +13763,11 @@ mod tests {
                 checked_at_epoch_secs: Some(60_000),
                 auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                 available_models: Vec::new(),
+                slash_commands: Vec::new(),
                 account_label: None,
                 models_refreshing: false,
                 last_refresh_status: None,
+                login_flow: None,
             },
         );
 
@@ -12931,6 +13855,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::Authenticated,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         assert_eq!(plane_display_label(&claude_desc), "Claude Agent");
@@ -12946,6 +13871,7 @@ mod tests {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         };
         let (rows, note) = scoped_models_for_target(
@@ -13282,14 +14208,16 @@ mod tests {
         let (_window, mut vcx, root, bridge) =
             open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
 
-        // Force Antigravity unavailable via a missing absolute override so the Setup button renders.
+        // Force Antigravity unavailable via deterministic mock metadata so no real
+        // PlaneUpdater Tokio probe runs on Linux's strict headless test scheduler.
         bridge.update(&mut vcx, |b, cx| {
-            let missing = ws.path().join("no-such-agy").to_string_lossy().into_owned();
-            let _ = b.save_plane_binary_override(
-                skarn_protocol::PlaneId::antigravity_acp(),
-                Some(missing),
-                cx,
+            let agy_missing = make_antigravity_descriptor(
+                false,
+                skarn_protocol::PlaneAuthState::NotInstalled,
+                None,
             );
+            b.set_cached_planes_for_test(vec![PlaneDescriptor::native_skarn(), agy_missing], cx);
+            b.set_plane_updates_for_test(std::collections::BTreeMap::new(), cx);
         });
         vcx.update(|window, cx| {
             root.update(cx, |v, cx| {
@@ -13754,6 +14682,7 @@ mod tests {
                         resolved_path: None,
                         auth_state: skarn_protocol::PlaneAuthState::Authenticated,
                         models: Vec::new(),
+                        slash_commands: Vec::new(),
                         account_label: None,
                     }],
                     cx,
@@ -14054,5 +14983,1370 @@ mod tests {
         let k1 = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
         let k2 = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
         assert_eq!(k1, k2);
+    }
+
+    fn make_antigravity_update_info(
+        auth_state: skarn_protocol::PlaneAuthState,
+        account_label: Option<&str>,
+        models: Vec<skarn_protocol::PlaneModelOptionDto>,
+    ) -> PlaneUpdateInfoDto {
+        PlaneUpdateInfoDto {
+            plane_id: skarn_protocol::PlaneId::antigravity_acp(),
+            installed_version: Some("1.6.5".into()),
+            latest_version: Some("1.6.5".into()),
+            state: PlaneUpdateState::UpToDate,
+            can_self_update: false,
+            manual_command: None,
+            message: None,
+            checked_at_epoch_secs: None,
+            auth_state,
+            available_models: models,
+            slash_commands: Vec::new(),
+            account_label: account_label.map(str::to_owned),
+            models_refreshing: false,
+            last_refresh_status: None,
+            login_flow: None,
+        }
+    }
+
+    fn make_antigravity_descriptor(
+        available: bool,
+        auth_state: skarn_protocol::PlaneAuthState,
+        resolved_path: Option<&str>,
+    ) -> PlaneDescriptor {
+        PlaneDescriptor {
+            id: skarn_protocol::PlaneId::antigravity_acp(),
+            kind: PlaneKind::AntigravityAcp,
+            display_name: "Antigravity".into(),
+            capabilities: PlaneCapabilities {
+                streaming: true,
+                checkpoints: false,
+                approvals: true,
+                vision: false,
+                worktrees: true,
+                steering: false,
+            },
+            available,
+            resolved_path: resolved_path.map(str::to_owned),
+            auth_state,
+            models: Vec::new(),
+            slash_commands: Vec::new(),
+            account_label: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn execution_plane_popover_transitions_cleanly_on_plane_updates_changed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let codex_id = skarn_protocol::PlaneId::codex_app_server();
+        let native_desc = PlaneDescriptor::native_skarn();
+        let codex_missing = PlaneDescriptor {
+            id: codex_id.clone(),
+            kind: PlaneKind::CodexAppServer,
+            display_name: "Codex".into(),
+            capabilities: PlaneCapabilities::default(),
+            available: false,
+            resolved_path: None,
+            auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
+            models: Vec::new(),
+            slash_commands: Vec::new(),
+            account_label: None,
+        };
+        let agy_auth_req = make_antigravity_descriptor(
+            true,
+            skarn_protocol::PlaneAuthState::AuthRequired,
+            Some("agy"),
+        );
+
+        // Start with Antigravity AuthRequired and Codex NotInstalled.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_cached_planes_for_test(vec![native_desc, agy_auth_req, codex_missing], cx);
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::AuthRequired,
+                    None,
+                    Vec::new(),
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        assert!(vcx
+            .debug_bounds("composer-plane-login-btn-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("composer-plane-setup-btn-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("composer-plane-auth-required-antigravity_acp")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("composer-plane-install-btn-codex_app_server")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("composer-plane-setup-btn-codex_app_server")
+            .is_some());
+
+        // Transition Antigravity to Authenticated via plane_updates even with stale AuthRequired usage.
+        let key_before = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_usage_for_test(
+                PlaneUsageSnapshotDto {
+                    plane_id: agy_id.clone(),
+                    status: PlaneUsageStatus::AuthRequired,
+                    groups: Vec::new(),
+                    credits_label: None,
+                    plan_label: None,
+                    updated_at_epoch_secs: None,
+                    note: Some("Run 'agy acp --login' to view quota".into()),
+                },
+                cx,
+            );
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::Authenticated,
+                    Some("Google AI Pro · Trial"),
+                    vec![skarn_protocol::PlaneModelOptionDto {
+                        id: "gemini-helium-high".into(),
+                        display_name: "Gemini Helium High".into(),
+                        description: None,
+                        base_id: Some("gemini-helium".into()),
+                        effort: Some("high".into()),
+                    }],
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        let key_after = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(key_before, key_after);
+
+        let merged = bridge
+            .read_with(&vcx, |b, _| b.merged_plane(&agy_id))
+            .expect("merged antigravity");
+        assert!(merged.is_authenticated());
+        assert!(merged.is_ready());
+        assert!(!merged.is_auth_required());
+        assert_eq!(
+            merged.descriptor.account_label.as_deref(),
+            Some("Google AI Pro · Trial")
+        );
+        assert!(!bridge.read_with(&vcx, |b, _| b.is_plane_auth_required(&agy_id)));
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("composer-plane-login-btn-antigravity_acp")
+                .is_none(),
+            "Authenticated Antigravity row must hide Sign in button"
+        );
+        assert!(
+            vcx.debug_bounds("composer-plane-setup-btn-antigravity_acp")
+                .is_none(),
+            "Authenticated Antigravity row must hide Set up button"
+        );
+        assert!(
+            vcx.debug_bounds("composer-plane-auth-required-antigravity_acp")
+                .is_none(),
+            "Authenticated Antigravity row must hide Sign-in required badge"
+        );
+        assert!(
+            vcx.debug_bounds("composer-plane-row-antigravity_acp")
+                .is_some(),
+            "Authenticated Antigravity row must remain visible and clickable"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn empty_chat_plane_and_model_switch_persists_without_ghost_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let settings_path = settings_dir.path().join("settings.json");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_path.clone(),
+        ));
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(960.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        *bc.borrow_mut() = Some(bridge.clone());
+                        cx.new(|cx| ComposerView::new(bridge, cx))
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let helium_model = skarn_protocol::PlaneModelOptionDto {
+            id: "gemini-helium-high".into(),
+            display_name: "Gemini Helium High".into(),
+            description: None,
+            base_id: Some("gemini-helium".into()),
+            effort: Some("high".into()),
+        };
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.snapshot.sessions.clear();
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::Authenticated,
+                    Some("Google AI Pro · Trial"),
+                    vec![helium_model.clone()],
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+
+        let key_before = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        let res = vcx.update(|_, cx| {
+            bridge.update(cx, |b, cx| {
+                b.select_plane_and_model(agy_id.clone(), "gemini-helium-high".into(), cx)
+            })
+        });
+        assert!(res.is_ok(), "empty-chat plane+model switch must succeed");
+        let key_after = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(key_before, key_after);
+
+        bridge.read_with(&vcx, |b, _| {
+            assert!(b.active_session_id.is_none());
+            assert!(
+                b.snapshot.sessions.is_empty(),
+                "must not create an empty ghost session"
+            );
+            assert!(
+                b.toasts.items().is_empty(),
+                "must emit zero error/warn toasts on empty-chat plane switch"
+            );
+            assert_eq!(b.active_session_plane().id, agy_id);
+            assert_eq!(
+                b.effective_model_id().as_deref(),
+                Some("gemini-helium-high")
+            );
+            assert_eq!(
+                b.bootstrap.settings.last_execution_plane.as_deref(),
+                Some("antigravity_acp")
+            );
+        });
+
+        // Verify persisted fallback: AuthRequired Antigravity falls back to Skarn Native.
+        bridge.update(&mut vcx, |b, cx| {
+            b.draft_plane_id = None;
+            b.draft_model_id = None;
+            b.bootstrap.settings.last_execution_plane = Some("antigravity_acp".into());
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::AuthRequired,
+                    None,
+                    Vec::new(),
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_session_plane().id),
+            skarn_protocol::PlaneId::native_skarn()
+        );
+
+        // Restore Authenticated and verify turn 1 session creation uses draft plane + model.
+        bridge.update(&mut vcx, |b, cx| {
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::Authenticated,
+                    Some("Google AI Pro · Trial"),
+                    vec![helium_model],
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+            b.draft_plane_id = Some(agy_id.clone());
+            b.draft_model_id = Some("gemini-helium-high".into());
+            b.draft_reasoning_effort = Some("high".into());
+            assert_eq!(
+                b.draft_create_session_args(),
+                (
+                    Some(agy_id.clone()),
+                    Some("gemini-helium-high".into()),
+                    Some("high".into()),
+                ),
+                "turn 1 session creation must carry draft plane, model, and effort"
+            );
+            b.create_session_with_isolation(WorkspaceIsolation::Direct, None, cx);
+        });
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+        // Runtime persists the explicit `last_execution_plane` field in settings.json.
+        let saved = skarn_settings::Settings::load_from(&settings_path).expect("load settings");
+        assert_eq!(
+            saved.last_execution_plane.as_deref(),
+            Some("antigravity_acp")
+        );
+    }
+
+    #[gpui::test]
+    async fn isolated_antigravity_usage_renders_tier_metadata_never_prompts_login(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        // Stale AuthRequired usage snapshot must never emit `"Run 'agy acp --login' to view quota"`
+        // when the plane is authenticated.
+        let stale_login_snap = PlaneUsageSnapshotDto {
+            plane_id: agy_id.clone(),
+            status: PlaneUsageStatus::AuthRequired,
+            groups: Vec::new(),
+            credits_label: None,
+            plan_label: None,
+            updated_at_epoch_secs: None,
+            note: Some("Run 'agy acp --login' to view quota".into()),
+        };
+        let msg = usage_fallback_message_for_plane(&stale_login_snap, true);
+        assert_eq!(msg, "Quota meter unavailable in isolated ACP mode");
+        assert!(!msg.contains("agy acp --login"));
+
+        let tier_only_snap = PlaneUsageSnapshotDto {
+            plane_id: agy_id.clone(),
+            status: PlaneUsageStatus::Unavailable,
+            groups: Vec::new(),
+            credits_label: None,
+            plan_label: Some("Google AI Pro · Trial".into()),
+            updated_at_epoch_secs: Some(60_000),
+            note: Some("Quota meter unavailable in isolated ACP mode".into()),
+        };
+        assert_eq!(
+            usage_fallback_message_for_plane(&tier_only_snap, true),
+            "Quota meter unavailable in isolated ACP mode"
+        );
+        assert_eq!(usage_pill_low_quota_token(&tier_only_snap), None);
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::Authenticated,
+                    Some("Google AI Pro · Trial"),
+                    Vec::new(),
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+            b.draft_plane_id = Some(agy_id.clone());
+            b.set_plane_usage_for_test(tier_only_snap, cx);
+        });
+
+        vcx.update(|window, cx| {
+            root.update(cx, |v, _cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), true);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        assert!(vcx.debug_bounds("composer-plane-usage-section").is_some());
+        assert!(vcx.debug_bounds("composer-plane-usage-meta").is_some());
+        assert!(vcx.debug_bounds("composer-plane-usage-fallback").is_some());
+        assert!(vcx.debug_bounds("composer-plane-usage-refresh").is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn plane_slash_commands_merge_filter_insert_and_submit_verbatim(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let cc = composer_cell.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(960.0), px(640.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open window");
+
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let composer = composer_cell.borrow().clone().unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let slash_commands = vec![
+            skarn_protocol::PlaneSlashCommand {
+                name: "swarm".into(),
+                description: "Run parallel agents on a shared board".into(),
+                input_hint: Some("<task>".into()),
+            },
+            skarn_protocol::PlaneSlashCommand {
+                name: "teamwork".into(),
+                description: "Invoke a team of agents".into(),
+                input_hint: None,
+            },
+            skarn_protocol::PlaneSlashCommand {
+                name: "boost".into(),
+                description: "Multi-agent orchestrator for complex tasks".into(),
+                input_hint: None,
+            },
+            skarn_protocol::PlaneSlashCommand {
+                name: "compact".into(),
+                description: "Native ACP compact command".into(),
+                input_hint: None,
+            },
+        ];
+
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.snapshot.sessions.clear();
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            let mut info = make_antigravity_update_info(
+                skarn_protocol::PlaneAuthState::Authenticated,
+                Some("Google AI Pro · Trial"),
+                vec![skarn_protocol::PlaneModelOptionDto {
+                    id: "gemini-helium-high".into(),
+                    display_name: "Gemini Helium High".into(),
+                    description: None,
+                    base_id: Some("gemini-helium".into()),
+                    effort: Some("high".into()),
+                }],
+            );
+            info.slash_commands = slash_commands.clone();
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(agy_id.clone(), info);
+            b.set_plane_updates_for_test(updates, cx);
+            b.draft_plane_id = Some(agy_id.clone());
+            b.draft_model_id = Some("gemini-helium-high".into());
+        });
+
+        // Typing `/` in empty chat lists Antigravity commands under the plane section header,
+        // and plane `compact` overrides Skarn's built-in `compact` without duplication.
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "/".into();
+                v.selected_range = 1..1;
+                v.refresh_completion_triggers(cx);
+                assert_eq!(v.active_popover, Some(ActivePopover::Slash));
+                let compact_items: Vec<_> = v
+                    .slash_items
+                    .iter()
+                    .filter(|i| i.command == "/compact")
+                    .collect();
+                assert_eq!(compact_items.len(), 1);
+                assert_eq!(compact_items[0].section, SlashItemSection::Plane);
+                assert!(v
+                    .slash_items
+                    .iter()
+                    .any(|i| i.command == "/swarm" && i.input_hint.as_deref() == Some("<task>")));
+                assert!(v.slash_items.iter().any(|i| i.command == "/teamwork"));
+                assert!(v.slash_items.iter().any(|i| i.command == "/boost"));
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-slash-section-plane").is_some());
+        assert!(vcx.debug_bounds("composer-slash-section-skarn").is_some());
+        assert!(vcx.debug_bounds("slash-opt-command-swarm").is_some());
+
+        // Prefix filter `/sw` ranks `swarm` first (even when descriptions contain `"switch"`),
+        // `/swa` narrows strictly to `swarm`, and accepting inserts `"/swarm "` (trailing space).
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "/sw".into();
+                v.selected_range = 3..3;
+                v.refresh_completion_triggers(cx);
+                assert_eq!(v.slash_items[0].command, "/swarm");
+                v.content = "/swa".into();
+                v.selected_range = 4..4;
+                v.refresh_completion_triggers(cx);
+                assert_eq!(v.slash_items.len(), 1);
+                assert_eq!(v.slash_items[0].command, "/swarm");
+                v.accept_completion(&AcceptCompletion, window, cx);
+                assert_eq!(v.content.as_ref(), "/swarm ");
+                assert_eq!(v.active_popover, None);
+            });
+        });
+
+        // Submitting `/swarm build X` from empty chat carries the draft Antigravity plane args
+        // and forwards the prompt verbatim with zero local slash-command rejection.
+        bridge.read_with(&vcx, |b, _| {
+            assert_eq!(
+                b.draft_create_session_args(),
+                (
+                    Some(agy_id.clone()),
+                    Some("gemini-helium-high".into()),
+                    None
+                ),
+                "empty-chat send must target draft Antigravity plane and model"
+            );
+        });
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "/swarm build X".into();
+                v.selected_range = v.content.len()..v.content.len();
+                v.refresh_completion_triggers(cx);
+                v.send_prompt(&SendPrompt, window, cx);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert!(
+                b.active_session_id.is_some(),
+                "empty-chat send must create a session for turn 1"
+            );
+            assert_eq!(
+                b.dispatched_prompts.last().map(String::as_str),
+                Some("/swarm build X")
+            );
+            assert!(
+                b.toasts.items().iter().all(|toast| {
+                    let text = format!(
+                        "{} {}",
+                        toast.title,
+                        toast.detail.as_deref().unwrap_or_default()
+                    )
+                    .to_ascii_lowercase();
+                    !text.contains("slash")
+                        && !text.contains("unknown command")
+                        && !text.contains("could not switch execution plane")
+                }),
+                "plane slash command must not be rejected locally"
+            );
+        });
+
+        // Active session: unknown `/custom-cmd` is forwarded verbatim without local rejection.
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "/custom-cmd".into();
+                v.selected_range = v.content.len()..v.content.len();
+                v.refresh_completion_triggers(cx);
+                assert!(v.slash_items.is_empty());
+                v.send_prompt(&SendPrompt, window, cx);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        bridge.read_with(&vcx, |b, _| {
+            assert_eq!(
+                b.dispatched_prompts.last().map(String::as_str),
+                Some("/custom-cmd")
+            );
+            assert!(b.toasts.items().iter().all(|toast| {
+                let text = format!(
+                    "{} {}",
+                    toast.title,
+                    toast.detail.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                !text.contains("slash") && !text.contains("unknown command")
+            }));
+            assert_eq!(b.frame_telemetry.snapshot().active_animations, 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn composer_observer_key_tracks_plane_slash_commands_and_retains_on_empty_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, _root, bridge) =
+            open_hud_test_window(cx, ws.path(), 960.0, 640.0, Vec::new()).await;
+
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            b.draft_plane_id = Some(agy_id.clone());
+        });
+        let key_empty = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+
+        bridge.update(&mut vcx, |b, cx| {
+            let mut info = make_antigravity_update_info(
+                skarn_protocol::PlaneAuthState::Authenticated,
+                Some("Google AI Pro · Trial"),
+                Vec::new(),
+            );
+            info.slash_commands = vec![skarn_protocol::PlaneSlashCommand {
+                name: "swarm".into(),
+                description: "Run swarm".into(),
+                input_hint: None,
+            }];
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(agy_id.clone(), info);
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        let key_with_cmds = bridge.read_with(&vcx, |b, _| b.composer_observer_key());
+        assert_ne!(key_empty, key_with_cmds);
+        assert_eq!(
+            bridge
+                .read_with(&vcx, |b, _| b.active_plane_slash_commands())
+                .len(),
+            1
+        );
+
+        // Empty refresh update while still Authenticated retains cached non-empty slash_commands.
+        bridge.update(&mut vcx, |b, cx| {
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::Authenticated,
+                    Some("Google AI Pro · Trial"),
+                    Vec::new(),
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        assert_eq!(
+            bridge
+                .read_with(&vcx, |b, _| b.active_plane_slash_commands())
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["swarm"]
+        );
+
+        // AuthRequired clears slash_commands immediately.
+        bridge.update(&mut vcx, |b, cx| {
+            let mut updates = std::collections::BTreeMap::new();
+            updates.insert(
+                agy_id.clone(),
+                make_antigravity_update_info(
+                    skarn_protocol::PlaneAuthState::AuthRequired,
+                    None,
+                    Vec::new(),
+                ),
+            );
+            b.set_plane_updates_for_test(updates, cx);
+        });
+        assert!(bridge
+            .read_with(&vcx, |b, _| b.active_plane_slash_commands())
+            .is_empty());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn edit_prompt_enters_composer_edit_mode_restores_draft_and_disables_while_streaming(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct EditTestShell {
+            transcript: Entity<crate::transcript::TranscriptView>,
+            composer: Entity<ComposerView>,
+        }
+        impl Render for EditTestShell {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.transcript.clone()),
+                    )
+                    .child(self.composer.clone())
+            }
+        }
+
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let sid = skarn_protocol::SessionId::new("sess_edit_ui_1").expect("sid");
+        let user_msg_id = skarn_protocol::MessageId::new("m_edit_user_1").expect("user mid");
+        let asst_msg_id = skarn_protocol::MessageId::new("m_edit_asst_1").expect("asst mid");
+        let session = skarn_protocol::AgentSessionLiveDto {
+            session_id: sid.clone(),
+            title: "Edit UI session".into(),
+            created_at: Some(1),
+            updated_at: Some(2),
+            model_id: Some("test/model".into()),
+            mode: AgentModeDto::Review,
+            durable: true,
+            active_request_id: None,
+            active_turn_id: None,
+            state: None,
+            messages: vec![
+                skarn_protocol::MessageDto {
+                    message_id: user_msg_id.clone(),
+                    session_id: sid.clone(),
+                    role: skarn_protocol::MessageRole::User,
+                    text: "Original user prompt".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+                skarn_protocol::MessageDto {
+                    message_id: asst_msg_id,
+                    session_id: sid.clone(),
+                    role: skarn_protocol::MessageRole::Assistant,
+                    text: "Assistant answer".into(),
+                    model_id: Some("test/model".into()),
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                },
+            ],
+            timeline: Vec::new(),
+            approvals: Vec::new(),
+            plan_phase: skarn_protocol::PlanPhaseDto::default(),
+            plan: None,
+            todos: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            branch_name: None,
+            pinned: false,
+            reasoning_effort: None,
+            last_error: None,
+            project_path: None,
+            project_name: None,
+            handoff_events: Vec::new(),
+            context_usage: None,
+            title_is_custom: false,
+            plane_id: skarn_protocol::PlaneId::native_skarn(),
+            workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+            worktree_path: None,
+            worktree_branch: None,
+            base_repo_root: None,
+            launch_state: None,
+        };
+
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bridge_cell_clone = bridge_cell.clone();
+        let composer_cell_clone = composer_cell.clone();
+        let sid_open = sid.clone();
+        let session_for_streaming = session.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            b.snapshot.sessions = vec![session];
+                            b.active_session_id = Some(sid_open.clone());
+                            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                            cx.notify();
+                        });
+                        let transcript =
+                            cx.new(|cx| crate::transcript::TranscriptView::new(bridge.clone(), cx));
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bridge_cell_clone.borrow_mut() = Some(bridge);
+                        *composer_cell_clone.borrow_mut() = Some(composer.clone());
+                        cx.new(|_| EditTestShell {
+                            transcript,
+                            composer,
+                        })
+                    },
+                )
+            })
+            .await
+            .expect("open edit test window");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        let composer = composer_cell.borrow().clone().unwrap();
+
+        // Seed an unsent draft in the composer before clicking Edit.
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "my unsent draft".into();
+                v.selected_range = v.content.len()..v.content.len();
+                cx.notify();
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // 1. Click Edit -> enters Composer edit mode with `Editing prompt` strip and loads prompt.
+        let edit_btn = vcx
+            .debug_bounds("transcript-action-edit")
+            .expect("edit button bounds");
+        vcx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-edit-pill").is_some());
+        assert!(vcx.debug_bounds("composer-edit-cancel").is_some());
+        assert!(vcx.update(|window, cx| composer.read(cx).focus_handle.is_focused(window)));
+        assert_eq!(
+            composer.read_with(&vcx, |v, _| v.content.to_string()),
+            "Original user prompt"
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // 2. Edit text in composer, then click Cancel -> restores unsent draft losslessly.
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "Changed draft while editing".into();
+                cx.notify();
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let cancel_btn = vcx
+            .debug_bounds("composer-edit-cancel")
+            .expect("cancel button bounds");
+        vcx.simulate_click(cancel_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-edit-pill").is_none());
+        assert_eq!(
+            composer.read_with(&vcx, |v, _| v.content.to_string()),
+            "my unsent draft"
+        );
+
+        // 3. Re-enter Edit mode and press Escape -> restores unsent draft losslessly.
+        let edit_btn = vcx
+            .debug_bounds("transcript-action-edit")
+            .expect("edit button bounds");
+        vcx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-edit-pill").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-edit-pill").is_none());
+        assert_eq!(
+            composer.read_with(&vcx, |v, _| v.content.to_string()),
+            "my unsent draft"
+        );
+
+        // 4. While streaming, Edit button is disabled and clicking does not enter edit mode.
+        bridge.update(&mut vcx, |b, cx| {
+            let mut streaming = session_for_streaming;
+            streaming.active_request_id =
+                Some(skarn_protocol::RequestId::new("req_live").expect("req"));
+            b.snapshot.sessions = vec![streaming];
+            b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let edit_btn = vcx
+            .debug_bounds("transcript-action-edit")
+            .expect("edit button bounds while streaming");
+        vcx.simulate_click(edit_btn.center(), gpui::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-edit-pill").is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.active_edit_target().cloned()),
+            None
+        );
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn slash_popup_arrow_navigation_targets_flat_child_index_across_sections(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plane_cmds: Vec<skarn_protocol::PlaneSlashCommand> = (0..6)
+            .map(|i| skarn_protocol::PlaneSlashCommand {
+                name: format!("cmd{i}"),
+                description: format!("Plane command {i}"),
+                input_hint: None,
+            })
+            .collect();
+        let items = build_slash_items_with_plane("", &[], &plane_cmds, true);
+        // Child 0 = "Slash commands" header, child 1 = Plane section header,
+        // children 2..=7 = 6 plane commands, child 8 = Skarn section header, child 9 = first Skarn cmd.
+        assert_eq!(slash_scroll_child_index(&items, 0), 2);
+        assert_eq!(slash_scroll_child_index(&items, 5), 7);
+        assert_eq!(slash_scroll_child_index(&items, 6), 9);
+        assert_eq!(slash_scroll_child_index(&[], 0), 0);
+
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let cc = composer_cell.clone();
+        let agy_open = agy_id.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            let mut agy_desc = make_antigravity_descriptor(
+                                true,
+                                skarn_protocol::PlaneAuthState::Authenticated,
+                                Some("agy"),
+                            );
+                            agy_desc.slash_commands = plane_cmds;
+                            b.set_cached_planes_for_test(
+                                vec![PlaneDescriptor::native_skarn(), agy_desc],
+                                cx,
+                            );
+                            b.draft_plane_id = Some(agy_open.clone());
+                            cx.notify();
+                        });
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open slash scroll test window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let composer = composer_cell.borrow().clone().unwrap();
+        let bridge = bridge_cell.borrow().clone().unwrap();
+
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.content = "/".into();
+                v.selected_range = 1..1;
+                v.refresh_completion_triggers(cx);
+                assert_eq!(v.active_popover, Some(ActivePopover::Slash));
+                assert_eq!(v.completion_index, 0);
+                window.focus(&v.focus_handle, cx);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        // Press Down across all plane rows into the Skarn section (past the 260px viewport).
+        for _ in 0..8 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(composer.read_with(&vcx, |v, _| v.completion_index), 8);
+        let offset_after_down = composer.read_with(&vcx, |v, _| v.slash_popup_scroll.offset().y);
+        assert!(
+            offset_after_down < px(0.0),
+            "expected scroll offset to advance past visible rows, got {offset_after_down:?}"
+        );
+
+        // Re-render must not snap scroll offset back to 0.
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let offset_after_rerender =
+            composer.read_with(&vcx, |v, _| v.slash_popup_scroll.offset().y);
+        assert_eq!(offset_after_rerender, offset_after_down);
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn isolated_antigravity_usage_renders_zero_percent_5h_and_weekly_windows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+            settings_dir.path().join("settings.json"),
+        ));
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let snap = skarn_protocol::PlaneUsageSnapshotDto {
+            plane_id: agy_id.clone(),
+            status: PlaneUsageStatus::Available,
+            groups: vec![skarn_protocol::UsageGroupDto {
+                name: Some("Gemini Models".into()),
+                windows: vec![
+                    skarn_protocol::UsageWindowDto::new(
+                        UsageWindowKind::FiveHour,
+                        "5h",
+                        0.0,
+                        Some(1_798_582_517),
+                        None,
+                    ),
+                    skarn_protocol::UsageWindowDto::new(
+                        UsageWindowKind::Weekly,
+                        "7d",
+                        33.44,
+                        Some(1_799_076_530),
+                        None,
+                    ),
+                ],
+            }],
+            credits_label: None,
+            plan_label: Some("Example AI Pro · Trial".into()),
+            updated_at_epoch_secs: Some(1_798_582_200),
+            note: None,
+        };
+        let now_secs = 1_798_582_200;
+        let row_5h = format_usage_window_row(&snap.groups[0].windows[0], now_secs);
+        let row_7d = format_usage_window_row(&snap.groups[0].windows[1], now_secs);
+        assert_eq!(row_5h, "5h · Limit reached · resets in 5m");
+        assert_eq!(row_7d, "7d · 33% left · resets in 5d 17h");
+        assert!(!row_5h.contains("UTC") && !row_7d.contains("UTC"));
+
+        let bridge_cell: Rc<std::cell::RefCell<Option<Entity<RuntimeBridge>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let composer_cell: Rc<std::cell::RefCell<Option<Entity<ComposerView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let bc = bridge_cell.clone();
+        let cc = composer_cell.clone();
+        let agy_open = agy_id.clone();
+        let snap_open = snap.clone();
+        let window = cx
+            .update(|cx| {
+                let _ = crate::theme::register_studio_fonts(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(900.0), px(720.0)),
+                        })),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        let bridge = cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                        bridge.update(cx, |b, cx| {
+                            let mut agy_desc = make_antigravity_descriptor(
+                                true,
+                                skarn_protocol::PlaneAuthState::Authenticated,
+                                Some("agy"),
+                            );
+                            agy_desc.account_label = Some("Example AI Pro · Trial".into());
+                            b.set_cached_planes_for_test(
+                                vec![PlaneDescriptor::native_skarn(), agy_desc],
+                                cx,
+                            );
+                            b.draft_plane_id = Some(agy_open.clone());
+                            b.set_plane_usage_for_test(snap_open, cx);
+                        });
+                        let composer = cx.new(|cx| ComposerView::new(bridge.clone(), cx));
+                        *bc.borrow_mut() = Some(bridge);
+                        *cc.borrow_mut() = Some(composer.clone());
+                        composer
+                    },
+                )
+            })
+            .await
+            .expect("open usage test window");
+
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let composer = composer_cell.borrow().clone().unwrap();
+        let bridge = bridge_cell.borrow().clone().unwrap();
+        vcx.update(|window, cx| {
+            composer.update(cx, |v, cx| {
+                v.set_active_popover(Some(ActivePopover::Workspace), cx.reduce_motion());
+                cx.notify();
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("composer-plane-usage-section").is_some());
+        assert!(vcx.debug_bounds("composer-plane-usage-meta").is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.plane_usage(&agy_id).status),
+            PlaneUsageStatus::Available
+        );
+        assert!(bridge
+            .read_with(&vcx, |b, _| b.plane_usage(&agy_id).note)
+            .is_none());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_popover_open_refreshes_stale_usage_once_with_zero_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let base = 1_790_000_000_i64;
+        let agy_id = skarn_protocol::PlaneId::antigravity_acp();
+        let make_snap = |updated_at: i64| PlaneUsageSnapshotDto {
+            plane_id: agy_id.clone(),
+            status: PlaneUsageStatus::Available,
+            groups: vec![skarn_protocol::UsageGroupDto {
+                name: Some("Gemini Models".into()),
+                windows: vec![UsageWindowDto::new(
+                    UsageWindowKind::FiveHour,
+                    "5h",
+                    72.0,
+                    Some(updated_at + 7_200),
+                    None,
+                )],
+            }],
+            credits_label: None,
+            plan_label: None,
+            updated_at_epoch_secs: Some(updated_at),
+            note: None,
+        };
+
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        init_dirty_git_workspace(ws.path());
+        let (_window, mut vcx, root, bridge) =
+            open_hud_test_window(cx, ws.path(), 1024.0, 720.0, Vec::new()).await;
+
+        // Seed authenticated Antigravity plane with a stale snapshot (> 60s old).
+        bridge.update(&mut vcx, |b, cx| {
+            b.active_session_id = None;
+            b.set_cached_planes_for_test(
+                vec![
+                    PlaneDescriptor::native_skarn(),
+                    make_antigravity_descriptor(
+                        true,
+                        skarn_protocol::PlaneAuthState::Authenticated,
+                        Some("agy"),
+                    ),
+                ],
+                cx,
+            );
+            b.draft_plane_id = Some(agy_id.clone());
+            b.set_plane_usage_for_test(make_snap(base - 61), cx);
+        });
+        assert!(bridge.read_with(&vcx, |b, _| b.is_plane_usage_stale(&agy_id, base)));
+
+        // 1. Closed -> open triggers exactly one background stale-aware refresh.
+        let triggered_first = vcx.update(|window, cx| {
+            let triggered = root.update(cx, |v, cx| v.open_workspace_popover_at(true, base, cx));
+            window.refresh();
+            let _ = window.draw(cx);
+            triggered
+        });
+        assert!(triggered_first);
+        assert!(bridge.read_with(&vcx, |b, _| b.is_plane_usage_refreshing(&agy_id)));
+        assert!(vcx.debug_bounds("composer-plane-usage-refresh").is_some());
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // 2. Repeated renders and calling open while already open do not re-trigger.
+        let triggered_while_open = vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+            root.update(cx, |v, cx| v.open_workspace_popover_at(true, base, cx))
+        });
+        assert!(!triggered_while_open);
+
+        // 3. Closing and reopening while in flight coalesces cleanly (no duplicate refresh).
+        let triggered_in_flight = vcx.update(|_, cx| {
+            root.update(cx, |v, cx| {
+                v.set_active_popover(None, true);
+                v.open_workspace_popover_at(true, base, cx)
+            })
+        });
+        assert!(!triggered_in_flight);
+
+        // 4. Settling with a fresh snapshot clears refreshing state; reopening within 60s skips.
+        bridge.update(&mut vcx, |b, cx| {
+            b.set_plane_usage_for_test(make_snap(base), cx);
+        });
+        assert!(!bridge.read_with(&vcx, |b, _| b.is_plane_usage_refreshing(&agy_id)));
+        assert!(!bridge.read_with(&vcx, |b, _| b.is_plane_usage_stale(&agy_id, base + 30)));
+        let triggered_fresh = vcx.update(|window, cx| {
+            let triggered = root.update(cx, |v, cx| {
+                v.set_active_popover(None, true);
+                v.open_workspace_popover_at(true, base + 30, cx)
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+            triggered
+        });
+        assert!(!triggered_fresh);
+        assert!(!bridge.read_with(&vcx, |b, _| b.is_plane_usage_refreshing(&agy_id)));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
+
+        // 5. Reopening once the 60s TTL elapses triggers a single refresh again.
+        let triggered_expired = vcx.update(|_, cx| {
+            root.update(cx, |v, cx| {
+                v.set_active_popover(None, true);
+                v.open_workspace_popover_at(true, base + 60, cx)
+            })
+        });
+        assert!(triggered_expired);
+        assert!(bridge.read_with(&vcx, |b, _| b.is_plane_usage_refreshing(&agy_id)));
+        assert_eq!(
+            bridge.read_with(&vcx, |b, _| b.frame_telemetry.snapshot().active_animations),
+            0
+        );
     }
 }

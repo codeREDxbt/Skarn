@@ -1583,6 +1583,44 @@ mod tests {
             StartupSurface::from_cli_args(["--agents".to_string()]),
             Some(StartupSurface::Agents)
         );
+        assert_eq!(
+            StartupSurface::from_startup_mode(
+                skarn_protocol::StartupMode::AgentsStandalone,
+                "editor",
+            ),
+            StartupSurface::Agents
+        );
+        assert_eq!(
+            StartupSurface::from_startup_mode(skarn_protocol::StartupMode::EditorOnly, "agents"),
+            StartupSurface::Editor
+        );
+        assert_eq!(
+            StartupSurface::from_startup_mode(skarn_protocol::StartupMode::EditorSplit, "agents"),
+            StartupSurface::Editor
+        );
+        assert_eq!(
+            StartupSurface::from_startup_mode(skarn_protocol::StartupMode::Both, "agents"),
+            StartupSurface::Both
+        );
+        assert_eq!(
+            StartupSurface::from_startup_mode(skarn_protocol::StartupMode::RestoreLast, "agents"),
+            StartupSurface::Agents
+        );
+        assert!(!StartupSurface::resolve_initial_editor_right_dock_open(
+            StartupSurface::Editor,
+            skarn_protocol::StartupMode::EditorOnly,
+            true,
+        ));
+        assert!(StartupSurface::resolve_initial_editor_right_dock_open(
+            StartupSurface::Editor,
+            skarn_protocol::StartupMode::EditorSplit,
+            true,
+        ));
+        assert!(StartupSurface::resolve_initial_editor_right_dock_open(
+            StartupSurface::Both,
+            skarn_protocol::StartupMode::Both,
+            true,
+        ));
     }
 
     #[gpui::test]

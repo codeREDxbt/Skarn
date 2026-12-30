@@ -640,6 +640,9 @@ fn setup_worktree_runtime() -> (
         payload: FrontendCommand::CreateSession {
             isolation: WorkspaceIsolation::Worktree,
             base_ref: None,
+            plane_id: None,
+            model_id: None,
+            reasoning_effort: None,
         },
     };
     let session_id = match runtime
@@ -1423,6 +1426,7 @@ impl ExecutionPlane for UnavailableTestPlane {
             resolved_path: None,
             auth_state: skarn_protocol::PlaneAuthState::NotInstalled,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         }
     }

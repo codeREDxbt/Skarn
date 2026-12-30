@@ -48,16 +48,23 @@ pub use plane::{
 };
 pub use plane_discovery::{
     antigravity_acp_profile_args, antigravity_isolated_env, antigravity_profile_paths,
-    classify_agy_auth_probe, classify_claude_auth_probe, classify_codex_auth_probe,
-    ensure_antigravity_profile_dirs, evergreen_plane_model_aliases, extract_agy_account_label,
+    antigravity_source_token_fingerprint, antigravity_source_token_path,
+    antigravity_usage_home_env, antigravity_usage_home_stamp_path,
+    antigravity_usage_home_token_path, classify_agy_auth_probe, classify_claude_auth_probe,
+    classify_codex_auth_probe, clear_antigravity_usage_home, ensure_antigravity_profile_dirs,
+    evergreen_plane_model_aliases, extract_acp_account_label, extract_agy_account_label,
     extract_claude_account_label, extract_codex_account_label, humanize_model_slug,
-    parse_acp_available_models, parse_agy_models_output, probe_gemini_local_auth_presence,
-    probe_gemini_local_auth_presence_with_label, probe_plane_auth_state,
-    probe_plane_auth_state_with_label, probe_plane_models, probe_plane_models_detailed,
-    sanitize_account_label, split_model_effort_slug, strip_ansi_codes, truncate_utf8_chars,
-    AntigravityProfilePaths, AuthProbeResult, CachedDiscovery, ModelProbeOutcome,
-    PlaneDiscoveryCache, AGY_ACP_FORCE_FILE_STORAGE_ENV, AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
-    AUTH_PROBE_TIMEOUT, GEMINI_HOME_ENV, MODEL_DISCOVERY_TIMEOUT,
+    parse_acp_available_models, parse_agy_models_output, probe_antigravity_acp,
+    probe_gemini_local_auth_presence, probe_gemini_local_auth_presence_with_label,
+    probe_plane_auth_state, probe_plane_auth_state_with_label, probe_plane_models,
+    probe_plane_models_detailed, redact_emails, sanitize_account_label, sanitize_login_diagnostic,
+    sanitize_probe_diagnostic, split_model_effort_slug, strip_ansi_codes,
+    sync_antigravity_usage_home, truncate_utf8_chars, AgyAcpProbeResult, AntigravityProfilePaths,
+    AuthProbeResult, CachedDiscovery, ModelProbeOutcome, PlaneDiscoveryCache,
+    AGY_ACP_APP_DATA_SUBDIR, AGY_ACP_FORCE_FILE_STORAGE_ENV, AGY_ACP_FORCE_FILE_TOKEN_STORAGE_ENV,
+    AGY_CLI_DISABLE_AUTO_UPDATE_ENV, AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AGY_OAUTH_TOKEN_FILE,
+    AGY_USAGE_HOME_SUBDIR, AGY_USAGE_SOURCE_STAMP_FILE, AUTH_PROBE_TIMEOUT, GEMINI_HOME_ENV,
+    HOME_ENV, MODEL_DISCOVERY_TIMEOUT, USERPROFILE_ENV,
 };
 pub use plane_installer::{
     bin_name_for_plane, build_install_plan, build_plane_login_command,
@@ -68,7 +75,8 @@ pub use plane_installer::{
 };
 pub use plane_installer::{
     build_plane_login_command_for_profile, build_plane_login_fallback_command_for_profile,
-    plan_plane_uninstall, validate_safe_uninstall_dir, UninstallTarget,
+    extract_oauth_url_from_line, plan_plane_uninstall, validate_safe_uninstall_dir,
+    PlaneLoginController, PlaneLoginGuard, PlaneLoginTimeouts, UninstallTarget,
 };
 pub use plane_updater::{
     extract_semver_string, is_newer_version, is_npm_managed_gemini_binary,

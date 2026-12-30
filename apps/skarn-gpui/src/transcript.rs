@@ -333,11 +333,28 @@ fn status_sweep_color(t: StudioTheme, phase_secs: f32) -> gpui::Rgba {
 
 /// Split `Working · Xs · <verb>` so only the single active working verb sweeps.
 fn split_active_status_label(label: &str) -> (&str, &str) {
-    if let Some(pos) = label.rfind(" · ") {
-        let split = pos + " · ".len();
+    let sep = " · ";
+    if label.starts_with("Working · ") {
+        let mut matches = label.match_indices(sep);
+        if let (Some(_), Some((pos, _))) = (matches.next(), matches.next()) {
+            let split = pos + sep.len();
+            return (&label[..split], &label[split..]);
+        }
+    }
+    if let Some(pos) = label.rfind(sep) {
+        let split = pos + sep.len();
         (&label[..split], &label[split..])
     } else {
         ("", label)
+    }
+}
+
+/// Flatten newlines and tabs so single-line status/tool rows always ellipsize cleanly.
+fn single_line_tool_hint(text: &str) -> String {
+    if text.contains('\n') || text.contains('\r') || text.contains('\t') {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text.to_string()
     }
 }
 
@@ -2744,25 +2761,31 @@ impl TranscriptView {
         let (prefix, verb) = split_active_status_label(label);
         let active_color = self.active_status_color(t);
         div()
-            .flex()
-            .items_center()
+            .debug_selector(|| "transcript-active-status-label".to_string())
+            .flex_1()
             .min_w_0()
             .overflow_hidden()
+            .flex()
+            .items_center()
             .font_features(tabular_nums())
             .text_size(px(TYPE_UI))
             .when(!prefix.is_empty(), |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_color(t.ink_muted)
                         .child(prefix.to_string()),
                 )
             })
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .truncate()
                     .text_color(active_color)
-                    .child(verb.to_string()),
+                    .child(single_line_tool_hint(verb)),
             )
             .into_any_element()
     }
@@ -3097,6 +3120,8 @@ impl TranscriptView {
             .group(group_name.clone())
             .relative()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(SPACE_2))
             .py(px(SPACE_1))
             .rounded(px(RADIUS_SM))
@@ -3117,17 +3142,21 @@ impl TranscriptView {
             .gap(px(SPACE_HALF))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
-                            .min_w_0()
-                            .flex_1()
                             .child(icon(
                                 row_icon,
                                 ICON_SM,
@@ -3142,6 +3171,10 @@ impl TranscriptView {
                             .child(
                                 div()
                                     .flex_shrink_0()
+                                    .max_w(gpui::relative(0.62))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
                                     .font_family(FONT_MONO)
                                     .text_size(px(TYPE_META))
                                     .font_weight(FontWeight::MEDIUM)
@@ -3156,18 +3189,28 @@ impl TranscriptView {
                             )
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .debug_selector({
+                                        let cid = tool.call_id.clone();
+                                        move || format!("transcript-tool-row-hint-{cid}")
+                                    })
                                     .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .truncate()
                                     .font_family(FONT_MONO)
                                     .text_size(px(TYPE_META))
                                     .text_color(t.ink_muted)
-                                    .child(tool.target_hint()),
+                                    .child(single_line_tool_hint(&tool.target_hint())),
                             ),
                     )
                     .child(
                         div()
+                            .debug_selector({
+                                let cid = tool.call_id.clone();
+                                move || format!("transcript-tool-row-status-{cid}")
+                            })
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(FONT_MONO)
                             .text_size(px(TYPE_BADGE))
                             .text_color(status_color)
@@ -3191,6 +3234,9 @@ impl TranscriptView {
                     };
                     el.child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .pl(px(SPACE_4))
                             .font_family(FONT_MONO)
                             .text_size(px(TYPE_META))
@@ -3282,7 +3328,13 @@ impl TranscriptView {
                 "subagent-chip-{}",
                 tool.call_id
             )))
+            .debug_selector({
+                let cid = tool.call_id.clone();
+                move || format!("subagent-chip-{cid}")
+            })
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(SPACE_2))
             .py(px(SPACE_1))
             .rounded(px(RADIUS_SM))
@@ -3304,11 +3356,12 @@ impl TranscriptView {
             }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
-                    .min_w_0()
-                    .flex_1()
                     .child(icon(
                         StudioIcon::Spark,
                         ICON_SM,
@@ -3320,19 +3373,23 @@ impl TranscriptView {
                     ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .truncate()
                             .text_size(px(TYPE_UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink_secondary)
-                            .child(mission),
+                            .child(single_line_tool_hint(&mission)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(SPACE_1))
                             .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_PILL))
                             .bg(t.surface.alpha(0.55))
-                            .flex_shrink_0()
                             .text_size(px(TYPE_BADGE))
                             .text_color(t.ink_muted)
                             .child(policy_label),
@@ -3347,6 +3404,8 @@ impl TranscriptView {
                     .when_some(step_ratio, |row, ratio| {
                         row.child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_BADGE))
@@ -3356,6 +3415,8 @@ impl TranscriptView {
                     })
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(SPACE_2))
                             .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_PILL))
@@ -3439,6 +3500,9 @@ impl TranscriptView {
                 div()
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
                     .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(30.0))
                     .px(px(SPACE_3))
                     .flex_shrink_0()
@@ -3456,11 +3520,12 @@ impl TranscriptView {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
-                            .min_w_0()
-                            .flex_1()
                             .child(icon(StudioIcon::ChevronDown, ICON_SM, t.ink_muted))
                             .child(MonolithIndicator::render(
                                 format!("work-monolith-{turn_id}"),
@@ -3477,6 +3542,8 @@ impl TranscriptView {
                                 "live-thinking-collapse-btn-{turn_id}"
                             )))
                             .debug_selector(|| "live-thinking-collapse-btn".to_string())
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(SPACE_2))
                             .py(px(SPACE_HALF))
                             .rounded(px(RADIUS_1))
@@ -3542,6 +3609,8 @@ impl TranscriptView {
                     .children(body_paragraphs.into_iter().enumerate().map(|(pi, para)| {
                         div()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(TYPE_UI))
                             .line_height(lh_ui(TYPE_UI))
                             .text_color(t.ink_muted)
@@ -3575,6 +3644,8 @@ impl TranscriptView {
                 "thinking-steps-{turn_id}-{batch_ix}"
             )))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(px(SPACE_2))
             .py(px(SPACE_HALF))
             .flex()
@@ -3582,6 +3653,9 @@ impl TranscriptView {
             .gap(px(SPACE_1))
             .children(steps.iter().enumerate().map(|(si, step)| {
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_start()
                     .gap(px(SPACE_2))
@@ -3589,14 +3663,20 @@ impl TranscriptView {
                     .line_height(lh_ui(TYPE_UI))
                     .text_color(t.ink_muted)
                     .child(div().flex_shrink_0().text_color(t.ink_disabled).child("·"))
-                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
-                        SharedString::from(format!("think-step-{turn_id}-{batch_ix}-{si}")),
-                        step.clone(),
-                        FONT_UI,
-                        FontWeight::NORMAL,
-                        t.ink_muted,
-                        selection,
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(SelectableText::plain(
+                                SharedString::from(format!("think-step-{turn_id}-{batch_ix}-{si}")),
+                                step.clone(),
+                                FONT_UI,
+                                FontWeight::NORMAL,
+                                t.ink_muted,
+                                selection,
+                            )),
+                    )
             }))
             .into_any_element()
     }
@@ -3604,6 +3684,8 @@ impl TranscriptView {
     fn render_interim_narration(&self, text: &str, t: StudioTheme) -> AnyElement {
         div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .relative()
             .pl(px(SPACE_3))
             .pr(px(SPACE_2))
@@ -3619,6 +3701,9 @@ impl TranscriptView {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_size(px(TYPE_UI))
                     .line_height(lh_ui(TYPE_UI))
                     .text_color(t.ink_muted)
@@ -3660,6 +3745,8 @@ impl TranscriptView {
             )))
             .debug_selector(move || format!("transcript-tool-group-{selector_group_id}"))
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(
@@ -3667,6 +3754,9 @@ impl TranscriptView {
                     .id(SharedString::from(format!(
                         "transcript-tool-group-toggle-{group_id}"
                     )))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(26.0))
                     .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
@@ -3681,11 +3771,12 @@ impl TranscriptView {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
-                            .min_w_0()
-                            .flex_1()
                             .child(
                                 icon(StudioIcon::ChevronRight, ICON_SM, t.ink_muted)
                                     .with_transformation(Transformation::rotate(radians(
@@ -3695,6 +3786,9 @@ impl TranscriptView {
                             .child(icon(group_icon, ICON_SM, t.ink_muted))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .truncate()
                                     .font_family(if is_edit_group { FONT_MONO } else { FONT_UI })
                                     .font_features(tabular_nums())
@@ -3707,10 +3801,11 @@ impl TranscriptView {
                         hdr.when(add > 0 || del > 0, |h| {
                             h.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_1))
-                                    .flex_shrink_0()
                                     .font_family(FONT_MONO)
                                     .font_features(tabular_nums())
                                     .text_size(px(TYPE_BADGE))
@@ -3723,6 +3818,7 @@ impl TranscriptView {
                         hdr.child(
                             div()
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_family(FONT_MONO)
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_BADGE))
@@ -3737,6 +3833,8 @@ impl TranscriptView {
                         .relative()
                         .top(px(3.0 * (1.0 - group_progress)))
                         .opacity(group_progress)
+                        .min_w_0()
+                        .overflow_hidden()
                         .ml(px(SPACE_3))
                         .pl(px(SPACE_3))
                         .py(px(SPACE_HALF))
@@ -3956,6 +4054,8 @@ impl TranscriptView {
             );
             return div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))
@@ -3977,6 +4077,8 @@ impl TranscriptView {
             );
             return div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))
@@ -4016,6 +4118,7 @@ impl TranscriptView {
             return div()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))
@@ -4035,6 +4138,7 @@ impl TranscriptView {
                                     )))
                                     .max_w_full()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .px(px(SPACE_2))
                                     .py(px(SPACE_1))
                                     .rounded(px(RADIUS_2))
@@ -4102,12 +4206,17 @@ impl TranscriptView {
 
         div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 div()
                     .id(SharedString::from(format!("turn-work-trigger-{turn_id}")))
                     .debug_selector(move || format!("turn-work-trigger-{selector_id}"))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(28.0))
                     .px(px(SPACE_2))
                     .rounded(px(RADIUS_SM))
@@ -4122,11 +4231,12 @@ impl TranscriptView {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
-                            .min_w_0()
-                            .flex_1()
                             .child(icon(
                                 if is_expanded {
                                     StudioIcon::ChevronDown
@@ -4157,6 +4267,9 @@ impl TranscriptView {
                                 self.render_active_status_label(label, t)
                             } else {
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .truncate()
                                     .font_features(tabular_nums())
                                     .text_size(px(TYPE_UI))
@@ -4168,6 +4281,8 @@ impl TranscriptView {
                     .when(!work.is_streaming && work.unresolved_issues > 0, |el| {
                         el.child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(SPACE_2))
                                 .py(px(SPACE_HALF))
                                 .rounded(px(RADIUS_2))
@@ -4201,6 +4316,8 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .ml(px(SPACE_3))
                             .pl(px(SPACE_3))
                             .pt(px(SPACE_HALF))
@@ -4228,6 +4345,8 @@ impl TranscriptView {
                 } else {
                     el.child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .ml(px(SPACE_3))
                             .pl(px(SPACE_3))
                             .py(px(SPACE_1))
@@ -4749,6 +4868,7 @@ impl TranscriptView {
                             .id(SharedString::from(format!("turn-file-pill-{turn_id}-{i}")))
                             .max_w_full()
                             .min_w_0()
+                            .overflow_hidden()
                             .h(px(22.0))
                             .px(px(SPACE_2))
                             .rounded(px(RADIUS_2))
@@ -4863,6 +4983,7 @@ impl TranscriptView {
                                 pill.child(
                                     div()
                                         .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_1))
@@ -5144,6 +5265,9 @@ impl TranscriptView {
                 let copy_text = text.clone();
                 let menu_copy_text = text.clone();
                 let menu_reuse_text = text.clone();
+                let edit_msg_id = id.clone();
+                let edit_text = text.clone();
+                let is_turn_running = self.bridge.read(cx).is_active_turn_running();
                 let group_name = SharedString::from(format!("user-msg-{id}"));
                 let rendered_images = self.render_user_images(images, t, cx);
                 let clamped_preview = clamp_user_prompt_preview(text);
@@ -5272,6 +5396,51 @@ impl TranscriptView {
                                     .gap(px(SPACE_1))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("edit-user-{id}")))
+                                            .debug_selector(|| "transcript-action-edit".to_string())
+                                            .opacity(if is_turn_running { 0.45 } else { 0.72 })
+                                            .when(!is_turn_running, |btn| {
+                                                btn.group_hover(group_name.clone(), |s| {
+                                                    s.opacity(1.0)
+                                                })
+                                                .focus_visible(|s| s.opacity(1.0))
+                                                .hover(|s| {
+                                                    s.bg(t.surface.alpha(0.55))
+                                                        .text_color(t.ink_primary)
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.bridge.update(cx, |b, cx| {
+                                                        b.begin_edit_prompt(
+                                                            edit_msg_id.clone(),
+                                                            edit_text.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }))
+                                            })
+                                            .when(is_turn_running, |btn| btn.cursor_not_allowed())
+                                            .tooltip(studio_tooltip(
+                                                t,
+                                                if is_turn_running {
+                                                    "Stop the current run before editing an earlier prompt"
+                                                } else {
+                                                    "Edit prompt & rewind"
+                                                },
+                                            ))
+                                            .h(px(22.0))
+                                            .px(px(SPACE_2))
+                                            .rounded(px(RADIUS_2))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_1))
+                                            .text_size(px(TYPE_META))
+                                            .text_color(t.ink_muted)
+                                            .child(icon(StudioIcon::Edit, ICON_SM, t.ink_muted))
+                                            .child("Edit"),
+                                    )
+                                    .child(
+                                        div()
                                             .id(SharedString::from(format!("copy-user-{id}")))
                                             .debug_selector(|| "transcript-action-copy".to_string())
                                             .opacity(if is_copied { 1.0 } else { 0.72 })
@@ -5372,6 +5541,8 @@ impl TranscriptView {
                 div()
                     .id(SharedString::from(format!("flat-reason-{id}")))
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px(px(SPACE_3))
                     .py(px(SPACE_1))
                     .rounded(px(RADIUS_1))
@@ -5412,14 +5583,20 @@ impl TranscriptView {
                             .text_color(t.ink_muted)
                             .child(format!("{:02}", step_index + 1)),
                     )
-                    .child(div().flex_1().min_w_0().child(SelectableText::plain(
-                        SharedString::from(format!("flat-reason-text-{id}")),
-                        text.clone(),
-                        FONT_UI,
-                        FontWeight::NORMAL,
-                        t.ink_secondary,
-                        Some(&sel_ctx),
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(SelectableText::plain(
+                                SharedString::from(format!("flat-reason-text-{id}")),
+                                text.clone(),
+                                FONT_UI,
+                                FontWeight::NORMAL,
+                                t.ink_secondary,
+                                Some(&sel_ctx),
+                            )),
+                    )
                     .into_any_element()
             }
             TranscriptItem::AssistantBlock {
@@ -5643,6 +5820,9 @@ impl TranscriptView {
                         |el| {
                             el.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_2))
@@ -5862,6 +6042,9 @@ impl TranscriptView {
                         |el| {
                             el.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_2))
@@ -5961,6 +6144,7 @@ impl TranscriptView {
                 div()
                     .w_full()
                     .max_w(px(760.0))
+                    .min_w_0()
                     .when(is_search_match, |el| {
                         el.rounded(px(RADIUS_SM)).bg(if is_active_search_match {
                             t.tint_accent
@@ -6279,10 +6463,7 @@ impl Render for TranscriptView {
                                 .w_full()
                                 .flex_shrink_0()
                                 .px(px(SPACE_5))
-                                .py(px(SPACE_3))
-                                .border_t_1()
-                                .border_color(t.grid_minor)
-                                .bg(t.surface)
+                                .py(px(SPACE_1))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -6290,44 +6471,54 @@ impl Render for TranscriptView {
                                     div()
                                         .w_full()
                                         .max_w(px(760.0))
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(SPACE_3))
+                                        .gap(px(SPACE_2))
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(SPACE_3))
-                                                .min_w_0()
+                                                .gap(px(SPACE_2))
                                                 .child(AgentLaunchEmblem::render(
                                                     "transcript-launch",
                                                     plane.kind,
                                                     t,
-                                                    20.0,
+                                                    14.0,
                                                     phase_secs,
                                                     reduce_motion,
                                                 ))
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(SPACE_2))
-                                                        .min_w_0()
                                                         .child(
                                                             div()
-                                                                .text_size(px(TYPE_UI))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(t.ink_primary)
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .text_size(px(TYPE_META))
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .text_color(t.ink_secondary)
                                                                 .truncate()
                                                                 .child(title),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex_shrink_0()
+                                                                .whitespace_nowrap()
                                                                 .font_family(FONT_MONO)
                                                                 .font_features(tabular_nums())
-                                                                .text_size(px(TYPE_META))
+                                                                .text_size(px(TYPE_BADGE))
                                                                 .text_color(t.ink_muted)
                                                                 .child(meta),
                                                         ),
@@ -6339,27 +6530,29 @@ impl Render for TranscriptView {
                                                 .debug_selector(|| {
                                                     "transcript-launch-stop-btn".into()
                                                 })
-                                                .h(px(22.0))
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .h(px(20.0))
                                                 .px(px(SPACE_2))
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(t.err_well)
-                                                .border_1()
-                                                .border_color(t.err.alpha(0.45))
-                                                .hover(|s| s.bg(t.tint_err))
+                                                .rounded(px(RADIUS_2))
+                                                .hover(|s| {
+                                                    s.bg(t.surface_hover).text_color(t.ink_primary)
+                                                })
+                                                .active(|s| s.bg(t.surface_active))
+                                                .tooltip(studio_tooltip(t, "Stop (Esc)"))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(SPACE_1))
                                                 .text_size(px(TYPE_BADGE))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.err)
+                                                .text_color(t.ink_muted)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.bridge.update(cx, |b, cx| {
                                                         b.stop_active_turn(cx);
                                                     });
                                                     cx.notify();
                                                 }))
-                                                .child(icon(StudioIcon::Stop, ICON_XS, t.err))
+                                                .child(icon(StudioIcon::Stop, ICON_XS, t.ink_muted))
                                                 .child("Stop"),
                                         ),
                                 ),
@@ -13434,6 +13627,304 @@ Final paragraph with café — 🌍.";
                 );
             }
             let _ = root;
+        }
+    }
+
+    #[test]
+    fn split_status_label_and_single_line_hint_preserve_truncation() {
+        assert_eq!(
+            split_active_status_label("Working · 12s"),
+            ("Working · ", "12s")
+        );
+        assert_eq!(
+            split_active_status_label("Working · 12s · Running command ..."),
+            ("Working · 12s · ", "Running command ...")
+        );
+        assert_eq!(
+            split_active_status_label(
+                "Working · 12s · Checking layout · long trailing summary segment"
+            ),
+            (
+                "Working · 12s · ",
+                "Checking layout · long trailing summary segment"
+            )
+        );
+        assert_eq!(
+            single_line_tool_hint("echo first_line\n    echo second_line\tvalue"),
+            "echo first_line echo second_line value"
+        );
+        assert_eq!(
+            single_line_tool_hint("git status --short"),
+            "git status --short"
+        );
+    }
+
+    #[gpui::test]
+    async fn live_tool_row_and_working_header_truncate_without_overflow_or_collision(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use skarn_protocol::AgentStateDto;
+
+        let sid = SessionId::new("sess_tool_overflow").expect("sid");
+        let req = RequestId::new("req_tool_overflow").expect("req");
+        let tid = TurnId::new("t_overflow").expect("tid");
+        let mid_narr = MessageId::new("m_overflow_narr").expect("mid");
+        let narration = concat!(
+            "Inspecting layout · verifying single-line ellipsis truncation ",
+            "across narrow transcript panes"
+        );
+        let long_cmd_args = concat!(
+            r#"{"command":"powershell -NoProfile -Command Get-ChildItem -Recurse "#,
+            r#"-Path /example/very/deeply/nested/directory/with/"#,
+            r#"extremely_long_unbroken_segment_abcdefghijklmnopqrstuvwxyz0123456789"}"#
+        );
+        let multi_cmd_args = concat!(
+            r#"{"command":"echo first_line\necho second_line_with_very_long_path_"#,
+            r#"/example/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/iota/kappa"}"#
+        );
+        let mcp_tool = concat!(
+            "mcp__workspace_server__execute_extremely_long_",
+            "diagnostic_operation"
+        );
+        let mcp_args = concat!(
+            r#"{"command":"check --verbose --strict --target "#,
+            r#"all_workspace_crates_and_binaries"}"#
+        );
+        let subagent_args = concat!(
+            r#"{"mission":"Audit every single layout row across narrow sidebar widths "#,
+            r#"and verify zero horizontal overflow or status collision","policy":"read_only"}"#
+        );
+
+        for width in [260.0_f32, 320.0_f32, 760.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = std::sync::Arc::new(skarn_runtime::SkarnRuntime::from_settings_path(
+                dir.path().join("settings.json"),
+            ));
+            let session = AgentSessionLiveDto {
+                session_id: sid.clone(),
+                title: "Tool overflow regression".into(),
+                created_at: Some(1),
+                updated_at: Some(2),
+                model_id: Some("test/model".into()),
+                mode: AgentModeDto::Review,
+                durable: true,
+                active_request_id: Some(req.clone()),
+                active_turn_id: Some(tid.clone()),
+                state: Some(AgentStateDto {
+                    request_id: req.clone(),
+                    session_id: sid.clone(),
+                    turn_id: tid.clone(),
+                    state: skarn_protocol::AgentPhase::RunningTool,
+                    tool_name: Some("run_command".into()),
+                }),
+                messages: vec![MessageDto {
+                    message_id: MessageId::new("m_u_overflow").unwrap(),
+                    session_id: sid.clone(),
+                    role: MessageRole::User,
+                    text: "Run diagnostic command".into(),
+                    model_id: None,
+                    images: Vec::new(),
+                    context_mentions: Vec::new(),
+                }],
+                timeline: vec![
+                    AgentTimelineEntryDto {
+                        sequence: 1,
+                        event: AgentTimelineEventDto::Message(ChatDeltaDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: tid.clone(),
+                            message_id: mid_narr.clone(),
+                            sequence: 1,
+                            text: narration.into(),
+                        }),
+                    },
+                    AgentTimelineEntryDto {
+                        sequence: 2,
+                        event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: tid.clone(),
+                            call_id: "cmd_long".into(),
+                            tool_name: "run_command".into(),
+                            args_json: long_cmd_args.into(),
+                        }),
+                    },
+                    AgentTimelineEntryDto {
+                        sequence: 3,
+                        event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: tid.clone(),
+                            call_id: "cmd_multi".into(),
+                            tool_name: "run_command".into(),
+                            args_json: multi_cmd_args.into(),
+                        }),
+                    },
+                    AgentTimelineEntryDto {
+                        sequence: 4,
+                        event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: tid.clone(),
+                            call_id: "mcp_long".into(),
+                            tool_name: mcp_tool.into(),
+                            args_json: mcp_args.into(),
+                        }),
+                    },
+                    AgentTimelineEntryDto {
+                        sequence: 5,
+                        event: AgentTimelineEventDto::ToolCallStarted(ToolCallStartedDto {
+                            request_id: req.clone(),
+                            session_id: sid.clone(),
+                            turn_id: tid.clone(),
+                            call_id: "sub_long".into(),
+                            tool_name: "spawn_subagent".into(),
+                            args_json: subagent_args.into(),
+                        }),
+                    },
+                ],
+                approvals: Vec::new(),
+                plan_phase: skarn_protocol::PlanPhaseDto::default(),
+                plan: None,
+                todos: Vec::new(),
+                queue: Vec::new(),
+                subagents: Vec::new(),
+                branch_name: None,
+                pinned: false,
+                reasoning_effort: None,
+                last_error: None,
+                project_path: None,
+                project_name: None,
+                handoff_events: Vec::new(),
+                context_usage: None,
+                title_is_custom: false,
+                plane_id: skarn_protocol::PlaneId::native_skarn(),
+                workspace_isolation: skarn_protocol::WorkspaceIsolation::Direct,
+                worktree_path: None,
+                worktree_branch: None,
+                base_repo_root: None,
+                launch_state: None,
+            };
+
+            let bounds = gpui::Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: gpui::size(px(width), px(520.0)),
+            };
+            let sid_init = sid.clone();
+            let window = cx
+                .update(|cx| {
+                    let _ = crate::theme::register_studio_fonts(cx);
+                    cx.set_reduce_motion(true);
+                    crate::ui::register_context_menu_keybindings(cx);
+                    crate::ui::primitives::register_input_keybindings(cx);
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                            ..Default::default()
+                        },
+                        move |_, cx| {
+                            let bridge =
+                                cx.new(|cx| RuntimeBridge::with_runtime(runtime, false, cx));
+                            bridge.update(cx, |b, cx| {
+                                b.view_mode = TranscriptViewMode::Normal;
+                                b.snapshot.sessions = vec![session];
+                                b.active_session_id = Some(sid_init);
+                                b.transcript_epoch = b.transcript_epoch.wrapping_add(1);
+                                cx.notify();
+                            });
+                            cx.new(|cx| TranscriptView::new(bridge, cx))
+                        },
+                    )
+                })
+                .await
+                .expect("open live tool overflow window");
+
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+
+            let trigger = vcx
+                .debug_bounds("turn-work-trigger-t_overflow")
+                .expect("working header trigger bounds");
+            assert!(
+                f32::from(trigger.left()) >= -0.5 && f32::from(trigger.right()) <= width + 0.5,
+                "trigger@{width}: overflowed pane (trigger={trigger:?})"
+            );
+            assert!(
+                f32::from(trigger.size.height) <= 30.0,
+                "trigger@{width}: wrapped beyond single line (height={:?})",
+                trigger.size.height
+            );
+            let active_lbl = vcx
+                .debug_bounds("transcript-active-status-label")
+                .expect("active status label bounds");
+            assert!(
+                f32::from(active_lbl.right()) <= f32::from(trigger.right()) + 0.5,
+                "active_lbl@{width}: overflowed trigger (lbl={active_lbl:?}, trigger={trigger:?})"
+            );
+
+            for (cid, row_sel, hint_sel, status_sel) in [
+                (
+                    "cmd_long",
+                    "transcript-tool-row-cmd_long",
+                    "transcript-tool-row-hint-cmd_long",
+                    "transcript-tool-row-status-cmd_long",
+                ),
+                (
+                    "cmd_multi",
+                    "transcript-tool-row-cmd_multi",
+                    "transcript-tool-row-hint-cmd_multi",
+                    "transcript-tool-row-status-cmd_multi",
+                ),
+                (
+                    "mcp_long",
+                    "transcript-tool-row-mcp_long",
+                    "transcript-tool-row-hint-mcp_long",
+                    "transcript-tool-row-status-mcp_long",
+                ),
+            ] {
+                let row = vcx
+                    .debug_bounds(row_sel)
+                    .unwrap_or_else(|| panic!("tool row {cid} bounds@{width}"));
+                let hint = vcx
+                    .debug_bounds(hint_sel)
+                    .unwrap_or_else(|| panic!("tool hint {cid} bounds@{width}"));
+                let status = vcx
+                    .debug_bounds(status_sel)
+                    .unwrap_or_else(|| panic!("tool status {cid} bounds@{width}"));
+                assert!(
+                    f32::from(row.left()) >= -0.5 && f32::from(row.right()) <= width + 0.5,
+                    "row {cid}@{width}: overflowed pane (row={row:?})"
+                );
+                assert!(
+                    f32::from(row.size.height) <= 32.0,
+                    "row {cid}@{width}: wrapped beyond single line (height={:?})",
+                    row.size.height
+                );
+                assert!(
+                    f32::from(status.size.width) > 0.0,
+                    "status {cid}@{width}: collapsed to zero width"
+                );
+                assert!(
+                    f32::from(status.right()) <= f32::from(row.right()) + 0.5,
+                    "status {cid}@{width}: overflowed row (status={status:?}, row={row:?})"
+                );
+                assert!(
+                    f32::from(hint.right()) <= f32::from(status.left()) + 0.5,
+                    "hint {cid}@{width}: collided with status (hint={hint:?}, status={status:?})"
+                );
+            }
+
+            let chip = vcx
+                .debug_bounds("subagent-chip-sub_long")
+                .expect("subagent chip bounds");
+            assert!(
+                f32::from(chip.left()) >= -0.5 && f32::from(chip.right()) <= width + 0.5,
+                "subagent chip@{width}: overflowed pane (chip={chip:?})"
+            );
         }
     }
 }

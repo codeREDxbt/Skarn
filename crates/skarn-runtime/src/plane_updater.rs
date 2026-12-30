@@ -32,8 +32,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use skarn_protocol::{
-    FrontendEvent, PlaneAuthState, PlaneId, PlaneModelOptionDto, PlaneUpdateInfoDto,
-    PlaneUpdateState, ProtocolErrorDto,
+    FrontendEvent, PlaneAuthState, PlaneId, PlaneLoginFlowState, PlaneModelOptionDto,
+    PlaneUpdateInfoDto, PlaneUpdateState, ProtocolErrorDto,
 };
 
 use crate::cli_process::{
@@ -133,6 +133,8 @@ pub struct PlaneUpdaterConfig {
     pub probe_timeout: Duration,
     pub metadata_timeout: Duration,
     pub update_timeout: Duration,
+    /// Optional override for isolated `agy acp` auth/model probe timeout (tests).
+    pub acp_probe_timeout: Option<Duration>,
     /// When `true`, skips `PATH` discovery for non-overridden planes (hermetic tests).
     pub only_overridden_planes: bool,
 }
@@ -147,6 +149,7 @@ impl Default for PlaneUpdaterConfig {
             probe_timeout: VERSION_PROBE_TIMEOUT,
             metadata_timeout: METADATA_TIMEOUT,
             update_timeout: UPDATE_COMMAND_TIMEOUT,
+            acp_probe_timeout: None,
             only_overridden_planes: false,
         }
     }
@@ -607,13 +610,144 @@ impl Drop for UpdateClaimGuard {
     }
 }
 
+/// Map an [`crate::plane_discovery::AgyAcpProbeResult`] into `(auth_state, account_label, models, refresh_status)`.
+/// Never falls back to `agy login --status`; surfaces sanitized ACP diagnostics honestly.
+pub(crate) fn resolve_agy_acp_probe_result(
+    result: crate::plane_discovery::AgyAcpProbeResult,
+    prev_account: Option<String>,
+    prev_models: Vec<PlaneModelOptionDto>,
+) -> (
+    PlaneAuthState,
+    Option<String>,
+    Vec<PlaneModelOptionDto>,
+    Option<String>,
+) {
+    match result {
+        crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+            account_label: acp_label,
+            models: acp_models,
+            slash_commands: _,
+        } => {
+            let account_label = acp_label.or(prev_account);
+            if acp_models.is_empty() {
+                (
+                    PlaneAuthState::Authenticated,
+                    account_label,
+                    prev_models,
+                    Some("No models returned".to_owned()),
+                )
+            } else {
+                let status = if acp_models.len() == 1 {
+                    "Loaded 1 model".to_owned()
+                } else {
+                    format!("Loaded {} models", acp_models.len())
+                };
+                (
+                    PlaneAuthState::Authenticated,
+                    account_label,
+                    acp_models,
+                    Some(status),
+                )
+            }
+        }
+        crate::plane_discovery::AgyAcpProbeResult::AuthRequired { reason } => {
+            let status = match reason {
+                Some(msg) if !msg.is_empty() => format!(
+                    "Sign-in required ({})",
+                    crate::plane_discovery::truncate_utf8_chars(&msg, 64)
+                ),
+                _ => "Sign-in required".to_owned(),
+            };
+            (PlaneAuthState::AuthRequired, None, Vec::new(), Some(status))
+        }
+        crate::plane_discovery::AgyAcpProbeResult::TimedOut(timeout) => (
+            PlaneAuthState::Unknown,
+            prev_account,
+            prev_models,
+            Some(format!("ACP probe timed out after {}s", timeout.as_secs())),
+        ),
+        crate::plane_discovery::AgyAcpProbeResult::ProtocolUnavailable { reason } => {
+            let status = match reason {
+                Some(msg) if !msg.is_empty() => format!("ACP probe failed: {msg}"),
+                _ => "ACP probe failed: binary did not speak ACP".to_owned(),
+            };
+            (
+                PlaneAuthState::Unknown,
+                prev_account,
+                prev_models,
+                Some(status),
+            )
+        }
+    }
+}
+
+/// Enforce the single-source-of-truth invariant: `AuthRequired` and `NotInstalled`
+/// never retain stale `account_label`, `models`, or `slash_commands`.
+fn normalize_auth_fields(
+    auth_state: PlaneAuthState,
+    account_label: Option<String>,
+    models: Vec<PlaneModelOptionDto>,
+) -> (Option<String>, Vec<PlaneModelOptionDto>) {
+    if matches!(
+        auth_state,
+        PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+    ) {
+        (None, Vec::new())
+    } else {
+        (account_label, models)
+    }
+}
+
+/// Overlay fresher discovery state onto a cached `PlaneUpdateInfoDto` entry
+/// without clobbering active `Updating` entries, in-flight refresh banners,
+/// or previously cached non-empty `slash_commands`.
+fn sync_discovery_into_entry(
+    entry: &mut PlaneUpdateInfoDto,
+    disc: &crate::plane_discovery::CachedDiscovery,
+) {
+    if entry.state == PlaneUpdateState::Updating {
+        return;
+    }
+    let should_apply =
+        disc.auth_state != PlaneAuthState::Unknown || entry.auth_state == PlaneAuthState::Unknown;
+    if should_apply {
+        let (account_label, models) = normalize_auth_fields(
+            disc.auth_state,
+            disc.account_label.clone(),
+            disc.models.clone(),
+        );
+        entry.auth_state = disc.auth_state;
+        entry.account_label = account_label;
+        entry.available_models = models;
+        if matches!(
+            disc.auth_state,
+            PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+        ) {
+            entry.slash_commands.clear();
+        } else if !disc.slash_commands.is_empty() {
+            entry.slash_commands = disc.slash_commands.clone();
+        }
+    } else if !disc.slash_commands.is_empty() {
+        entry.slash_commands = disc.slash_commands.clone();
+    }
+    if !entry.models_refreshing && disc.last_refresh_status.is_some() {
+        entry.last_refresh_status = disc.last_refresh_status.clone();
+    }
+}
+
 /// Manages non-blocking version checks and explicit one-click updates for
 /// installed external coding plane CLIs.
+///
+/// Lock ordering invariant: always acquire `updates` before `login_flows`,
+/// and `login_flows` before `discovery`.
 pub struct PlaneUpdater {
     config: Mutex<PlaneUpdaterConfig>,
     updates: Mutex<BTreeMap<PlaneId, PlaneUpdateInfoDto>>,
+    login_flows: Mutex<BTreeMap<PlaneId, PlaneLoginFlowState>>,
     discovery: Arc<crate::plane_discovery::PlaneDiscoveryCache>,
     app_data_dir: Mutex<Option<PathBuf>>,
+    workspace_root: Mutex<Option<PathBuf>>,
+    event_log: Mutex<Option<std::sync::Weak<EventLog>>>,
     refreshing_planes: Arc<Mutex<std::collections::BTreeSet<PlaneId>>>,
     check_in_flight: Arc<AtomicBool>,
 }
@@ -629,11 +763,163 @@ impl PlaneUpdater {
         Self {
             config: Mutex::new(PlaneUpdaterConfig::default()),
             updates: Mutex::new(BTreeMap::new()),
+            login_flows: Mutex::new(BTreeMap::new()),
             discovery: Arc::new(crate::plane_discovery::PlaneDiscoveryCache::new()),
             app_data_dir: Mutex::new(None),
+            workspace_root: Mutex::new(None),
+            event_log: Mutex::new(None),
             refreshing_planes: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             check_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Bind an `EventLog` so live `PlaneDiscoveryCache` slash-command updates
+    /// emitted by active ACP sessions broadcast `PlaneUpdatesChanged` immediately.
+    pub fn bind_event_log(self: &Arc<Self>, log: Arc<EventLog>) {
+        *self.event_log.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&log));
+        let weak_updater = Arc::downgrade(self);
+        self.discovery
+            .set_change_listener(Arc::new(move |_plane_id| {
+                if let Some(updater) = weak_updater.upgrade() {
+                    let maybe_log = updater
+                        .event_log
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade);
+                    if let Some(log) = maybe_log {
+                        updater.emit_snapshot(&log);
+                    }
+                }
+            }));
+    }
+
+    /// Track the active workspace root so isolated ACP probes include
+    /// repo-local `.agents/skills/*` slash commands when present.
+    pub fn set_workspace_root(&self, root: Option<PathBuf>) {
+        *self
+            .workspace_root
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = root;
+    }
+
+    /// Update the live login flow state for `plane_id` and broadcast `PlaneUpdatesChanged`.
+    pub fn set_login_flow(&self, log: &EventLog, plane_id: &PlaneId, flow: PlaneLoginFlowState) {
+        {
+            let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+            let mut flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
+            flows.insert(plane_id.clone(), flow.clone());
+            let entry = map
+                .entry(plane_id.clone())
+                .or_insert_with(|| PlaneUpdateInfoDto {
+                    plane_id: plane_id.clone(),
+                    installed_version: None,
+                    latest_version: None,
+                    state: PlaneUpdateState::Unknown,
+                    can_self_update: true,
+                    manual_command: None,
+                    message: None,
+                    checked_at_epoch_secs: None,
+                    auth_state: PlaneAuthState::Unknown,
+                    available_models: Vec::new(),
+                    slash_commands: Vec::new(),
+                    account_label: None,
+                    models_refreshing: false,
+                    last_refresh_status: None,
+                    login_flow: None,
+                });
+            entry.login_flow = Some(flow);
+        }
+        self.emit_snapshot(log);
+    }
+
+    /// Apply a fresh isolated `probe_antigravity_acp` outcome into discovery cache + DTO map
+    /// (optionally transitioning `login_flow` atomically) and broadcast `PlaneUpdatesChanged`.
+    pub fn apply_antigravity_probe_result(
+        &self,
+        log: &EventLog,
+        plane_id: &PlaneId,
+        result: crate::plane_discovery::AgyAcpProbeResult,
+        next_login_flow: Option<PlaneLoginFlowState>,
+    ) {
+        let prev_disc = self.discovery.get(plane_id);
+        let prev_models = prev_disc
+            .as_ref()
+            .map(|d| d.models.clone())
+            .unwrap_or_default();
+        let prev_slash_commands = prev_disc
+            .as_ref()
+            .map(|d| d.slash_commands.clone())
+            .unwrap_or_default();
+        let prev_account = prev_disc.and_then(|d| d.account_label);
+        let incoming_slash_commands = match &result {
+            crate::plane_discovery::AgyAcpProbeResult::Authenticated { slash_commands, .. } => {
+                if slash_commands.is_empty() {
+                    prev_slash_commands
+                } else {
+                    slash_commands.clone()
+                }
+            }
+            crate::plane_discovery::AgyAcpProbeResult::AuthRequired { .. } => Vec::new(),
+            _ => prev_slash_commands,
+        };
+        let (auth_state, account_label, models, refresh_status) =
+            resolve_agy_acp_probe_result(result, prev_account, prev_models);
+        let (account_label, models) = normalize_auth_fields(auth_state, account_label, models);
+        let slash_commands = if matches!(
+            auth_state,
+            PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+        ) {
+            Vec::new()
+        } else {
+            incoming_slash_commands
+        };
+        self.discovery.replace_with_slash_commands(
+            plane_id,
+            auth_state,
+            account_label.clone(),
+            models.clone(),
+            slash_commands.clone(),
+            refresh_status.clone(),
+        );
+        {
+            let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+            let mut flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
+            let login_flow = match next_login_flow {
+                Some(flow) => {
+                    flows.insert(plane_id.clone(), flow.clone());
+                    Some(flow)
+                }
+                None => flows.get(plane_id).cloned(),
+            };
+            let entry = map
+                .entry(plane_id.clone())
+                .or_insert_with(|| PlaneUpdateInfoDto {
+                    plane_id: plane_id.clone(),
+                    installed_version: None,
+                    latest_version: None,
+                    state: PlaneUpdateState::Unknown,
+                    can_self_update: true,
+                    manual_command: None,
+                    message: None,
+                    checked_at_epoch_secs: None,
+                    auth_state: PlaneAuthState::Unknown,
+                    available_models: Vec::new(),
+                    slash_commands: Vec::new(),
+                    account_label: None,
+                    models_refreshing: false,
+                    last_refresh_status: None,
+                    login_flow: None,
+                });
+            entry.auth_state = auth_state;
+            entry.account_label = account_label;
+            entry.available_models = models;
+            entry.slash_commands = slash_commands;
+            entry.models_refreshing = false;
+            entry.last_refresh_status = refresh_status;
+            entry.login_flow = login_flow;
+        }
+        self.emit_snapshot(log);
     }
 
     /// Configure Skarn's platform app-data directory so every `agy` subprocess
@@ -649,10 +935,10 @@ impl PlaneUpdater {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(plane_id);
-        self.updates
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(plane_id);
+        let mut updates = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+        let mut flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
+        updates.remove(plane_id);
+        flows.remove(plane_id);
     }
 
     fn effective_extra_env(
@@ -768,7 +1054,9 @@ impl PlaneUpdater {
         // an active spinner and disable duplicate clicks while the probe runs.
         if !probe_versions {
             let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+            let flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
             for pid in &claimed_refresh {
+                let flow = flows.get(pid).cloned();
                 let entry = map
                     .entry(pid.clone())
                     .or_insert_with(|| PlaneUpdateInfoDto {
@@ -782,13 +1070,16 @@ impl PlaneUpdater {
                         checked_at_epoch_secs: None,
                         auth_state: PlaneAuthState::Unknown,
                         available_models: Vec::new(),
+                        slash_commands: Vec::new(),
                         account_label: None,
                         models_refreshing: false,
                         last_refresh_status: None,
+                        login_flow: flow,
                     });
                 entry.models_refreshing = true;
                 entry.last_refresh_status = Some("Refreshing…".to_owned());
             }
+            drop(flows);
             drop(map);
             self.emit_snapshot(&log);
         }
@@ -801,6 +1092,11 @@ impl PlaneUpdater {
             .clone();
         let app_data_dir = self
             .app_data_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let workspace_root = self
+            .workspace_root
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
@@ -844,17 +1140,30 @@ impl PlaneUpdater {
                 discovered.iter().map(|(pid, _)| pid.clone()).collect();
 
             if target_plane.is_none() {
-                updater.discovery.clear_missing(&installed_set);
+                let mut keep_set = installed_set.clone();
+                let updates_guard = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
+                for (pid, info) in updates_guard.iter() {
+                    if info.state == PlaneUpdateState::Updating {
+                        keep_set.insert(pid.clone());
+                    }
+                }
+                drop(updates_guard);
+                updater.discovery.clear_missing(&keep_set);
             }
 
             let mut set = tokio::task::JoinSet::new();
             for (pid, exe) in discovered {
                 let cfg = config.clone();
                 let app_data_for_task = app_data_dir.clone();
+                let ws_root_for_task = workspace_root.clone();
                 let prev_disc = updater.discovery.get(&pid);
                 let prev_models = prev_disc
                     .as_ref()
                     .map(|d| d.models.clone())
+                    .unwrap_or_default();
+                let prev_slash_commands = prev_disc
+                    .as_ref()
+                    .map(|d| d.slash_commands.clone())
                     .unwrap_or_default();
                 let prev_account = prev_disc.and_then(|d| d.account_label);
                 set.spawn(async move {
@@ -884,69 +1193,138 @@ impl PlaneUpdater {
                     } else {
                         None
                     };
-                    let auth = crate::plane_discovery::probe_plane_auth_state_with_label(
-                        &pid,
-                        &exe,
-                        &env_refs,
-                        crate::plane_discovery::AUTH_PROBE_TIMEOUT,
-                    )
-                    .await;
-                    let auth_state = auth.state;
-                    let account_label = if auth_state == PlaneAuthState::Authenticated {
-                        auth.account_label.or(prev_account)
-                    } else if auth_state == PlaneAuthState::AuthRequired {
-                        None
-                    } else {
-                        prev_account
-                    };
-                    let (models, refresh_status) = if auth_state == PlaneAuthState::Authenticated {
-                        match crate::plane_discovery::probe_plane_models_detailed(
+                    let mut agy_acp_handled = false;
+                    let mut auth_state = PlaneAuthState::Unknown;
+                    let mut account_label: Option<String> = None;
+                    let mut models: Vec<PlaneModelOptionDto> = Vec::new();
+                    let mut slash_commands: Vec<skarn_protocol::PlaneSlashCommand> =
+                        prev_slash_commands.clone();
+                    let mut refresh_status: Option<String> = None;
+
+                    // Antigravity stores isolated `agy acp --login` tokens under
+                    // `<root>/app-data`, which `agy login --status` and `agy models` do not read.
+                    // Probe the unmodified `agy acp` server directly over stdio and never fall
+                    // back to `agy login --status` when an isolated profile is active.
+                    if pid.as_str() == skarn_protocol::ANTIGRAVITY_ACP_PLANE_ID {
+                        if let Some(root) = app_data_for_task.as_deref() {
+                            let profile = crate::plane_discovery::antigravity_profile_paths(root);
+                            let _ =
+                                crate::plane_discovery::ensure_antigravity_profile_dirs(&profile);
+                            let profile_args =
+                                crate::plane_discovery::antigravity_acp_profile_args(&profile);
+                            let acp_timeout = cfg
+                                .acp_probe_timeout
+                                .unwrap_or(crate::plane_discovery::MODEL_DISCOVERY_TIMEOUT);
+                            let res = crate::plane_discovery::probe_antigravity_acp_in_cwd(
+                                &exe,
+                                &profile_args,
+                                &env_refs,
+                                ws_root_for_task.as_deref(),
+                                acp_timeout,
+                            )
+                            .await;
+                            slash_commands = match &res {
+                                crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+                                    slash_commands: fresh,
+                                    ..
+                                } => {
+                                    if fresh.is_empty() {
+                                        prev_slash_commands.clone()
+                                    } else {
+                                        fresh.clone()
+                                    }
+                                }
+                                crate::plane_discovery::AgyAcpProbeResult::AuthRequired {
+                                    ..
+                                } => Vec::new(),
+                                _ => prev_slash_commands.clone(),
+                            };
+                            let (next_auth, next_account, next_models, next_status) =
+                                resolve_agy_acp_probe_result(
+                                    res,
+                                    prev_account.clone(),
+                                    prev_models.clone(),
+                                );
+                            agy_acp_handled = true;
+                            auth_state = next_auth;
+                            account_label = next_account;
+                            models = next_models;
+                            refresh_status = next_status;
+                        }
+                    }
+
+                    if !agy_acp_handled {
+                        let auth = crate::plane_discovery::probe_plane_auth_state_with_label(
                             &pid,
                             &exe,
                             &env_refs,
-                            crate::plane_discovery::MODEL_DISCOVERY_TIMEOUT,
+                            crate::plane_discovery::AUTH_PROBE_TIMEOUT,
                         )
-                        .await
+                        .await;
+                        auth_state = auth.state;
+                        account_label = if auth_state == PlaneAuthState::Authenticated {
+                            auth.account_label.or(prev_account)
+                        } else if auth_state == PlaneAuthState::AuthRequired {
+                            None
+                        } else {
+                            prev_account
+                        };
+                        let (next_models, next_status) = if auth_state
+                            == PlaneAuthState::Authenticated
                         {
-                            crate::plane_discovery::ModelProbeOutcome::Loaded(live) => {
-                                let status = if live.len() == 1 {
-                                    "Loaded 1 model".to_owned()
-                                } else {
-                                    format!("Loaded {} models", live.len())
-                                };
-                                (live, Some(status))
+                            match crate::plane_discovery::probe_plane_models_detailed(
+                                &pid,
+                                &exe,
+                                &env_refs,
+                                crate::plane_discovery::MODEL_DISCOVERY_TIMEOUT,
+                            )
+                            .await
+                            {
+                                crate::plane_discovery::ModelProbeOutcome::Loaded(live) => {
+                                    let status = if live.len() == 1 {
+                                        "Loaded 1 model".to_owned()
+                                    } else {
+                                        format!("Loaded {} models", live.len())
+                                    };
+                                    (live, Some(status))
+                                }
+                                crate::plane_discovery::ModelProbeOutcome::TimedOut(timeout) => (
+                                    prev_models,
+                                    Some(format!(
+                                        "Model refresh timed out after {}s",
+                                        timeout.as_secs()
+                                    )),
+                                ),
+                                crate::plane_discovery::ModelProbeOutcome::Failed(msg) => {
+                                    (prev_models, Some(msg))
+                                }
+                                crate::plane_discovery::ModelProbeOutcome::Unsupported => {
+                                    let resolved = if !prev_models.is_empty() {
+                                        prev_models
+                                    } else {
+                                        crate::plane_discovery::evergreen_plane_model_aliases(&pid)
+                                    };
+                                    let status = if resolved.is_empty() {
+                                        "Connected".to_owned()
+                                    } else if resolved.len() == 1 {
+                                        "Loaded 1 model".to_owned()
+                                    } else {
+                                        format!("Loaded {} models", resolved.len())
+                                    };
+                                    (resolved, Some(status))
+                                }
                             }
-                            crate::plane_discovery::ModelProbeOutcome::TimedOut(timeout) => (
-                                prev_models,
-                                Some(format!(
-                                    "Model refresh timed out after {}s",
-                                    timeout.as_secs()
-                                )),
-                            ),
-                            crate::plane_discovery::ModelProbeOutcome::Failed(msg) => {
-                                (prev_models, Some(msg))
-                            }
-                            crate::plane_discovery::ModelProbeOutcome::Unsupported => {
-                                let resolved = if !prev_models.is_empty() {
-                                    prev_models
-                                } else {
-                                    crate::plane_discovery::evergreen_plane_model_aliases(&pid)
-                                };
-                                let status = if resolved.is_empty() {
-                                    "Connected".to_owned()
-                                } else if resolved.len() == 1 {
-                                    "Loaded 1 model".to_owned()
-                                } else {
-                                    format!("Loaded {} models", resolved.len())
-                                };
-                                (resolved, Some(status))
-                            }
-                        }
-                    } else if auth_state == PlaneAuthState::AuthRequired {
-                        (Vec::new(), Some("Sign-in required".to_owned()))
-                    } else {
-                        (prev_models, Some("Auth check timed out".to_owned()))
-                    };
+                        } else if auth_state == PlaneAuthState::AuthRequired {
+                            (
+                                Vec::new(),
+                                Some("Sign-in required — finish sign-in in Terminal".to_owned()),
+                            )
+                        } else {
+                            (prev_models, Some("Auth check timed out".to_owned()))
+                        };
+                        models = next_models;
+                        refresh_status = next_status;
+                    }
                     (
                         pid,
                         installed,
@@ -954,6 +1332,7 @@ impl PlaneUpdater {
                         auth_state,
                         account_label,
                         models,
+                        slash_commands,
                         refresh_status,
                     )
                 });
@@ -968,19 +1347,41 @@ impl PlaneUpdater {
 
             {
                 let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
-                // Clear `models_refreshing` for any claimed plane that was uninstalled / skipped.
+                let flows = updater
+                    .login_flows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                // Clear `models_refreshing` and stale discovery/auth state for any claimed plane that was uninstalled.
                 for pid in &claimed_refresh {
                     if !installed_set.contains(pid) {
+                        let is_updating = map
+                            .get(pid)
+                            .is_some_and(|e| e.state == PlaneUpdateState::Updating);
+                        if !is_updating {
+                            updater.discovery.remove(pid);
+                        }
                         if let Some(entry) = map.get_mut(pid) {
                             entry.models_refreshing = false;
                             entry.last_refresh_status = Some("Not installed".to_owned());
+                            if !is_updating {
+                                entry.auth_state = PlaneAuthState::NotInstalled;
+                                entry.account_label = None;
+                                entry.available_models.clear();
+                                entry.slash_commands.clear();
+                                entry.installed_version = None;
+                            }
                         }
                     }
                 }
                 if target_plane.is_none() {
-                    map.retain(|pid, info| {
-                        installed_set.contains(pid) || info.state == PlaneUpdateState::Updating
-                    });
+                    let mut keep_set = installed_set.clone();
+                    for (pid, info) in map.iter() {
+                        if info.state == PlaneUpdateState::Updating {
+                            keep_set.insert(pid.clone());
+                        }
+                    }
+                    updater.discovery.clear_missing(&keep_set);
+                    map.retain(|pid, _| keep_set.contains(pid));
                 }
                 for (
                     pid,
@@ -989,16 +1390,10 @@ impl PlaneUpdater {
                     auth_state,
                     account_label,
                     models,
+                    slash_commands,
                     refresh_status,
                 ) in probed
                 {
-                    updater.discovery.replace(
-                        &pid,
-                        auth_state,
-                        account_label.clone(),
-                        models.clone(),
-                        refresh_status.clone(),
-                    );
                     let prev = map.get(&pid).cloned();
                     if prev
                         .as_ref()
@@ -1006,6 +1401,28 @@ impl PlaneUpdater {
                     {
                         continue;
                     }
+                    let (account_label, models) =
+                        normalize_auth_fields(auth_state, account_label, models);
+                    let slash_commands = if matches!(
+                        auth_state,
+                        PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+                    ) {
+                        Vec::new()
+                    } else if slash_commands.is_empty() {
+                        prev.as_ref()
+                            .map(|p| p.slash_commands.clone())
+                            .unwrap_or_default()
+                    } else {
+                        slash_commands
+                    };
+                    updater.discovery.replace_with_slash_commands(
+                        &pid,
+                        auth_state,
+                        account_label.clone(),
+                        models.clone(),
+                        slash_commands.clone(),
+                        refresh_status.clone(),
+                    );
                     let installed = installed
                         .or_else(|| prev.as_ref().and_then(|p| p.installed_version.clone()));
                     let latest = prev.as_ref().and_then(|p| p.latest_version.clone());
@@ -1028,6 +1445,7 @@ impl PlaneUpdater {
                             (Some(_), Some(_)) => (PlaneUpdateState::UpToDate, None, None),
                             _ => (PlaneUpdateState::Unknown, None, None),
                         };
+                    let login_flow = flows.get(&pid).cloned();
                     map.insert(
                         pid.clone(),
                         PlaneUpdateInfoDto {
@@ -1041,9 +1459,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: checked_at,
                             auth_state,
                             available_models: models,
+                            slash_commands,
                             account_label,
                             models_refreshing: false,
                             last_refresh_status: refresh_status,
+                            login_flow,
                         },
                     );
                 }
@@ -1052,12 +1472,26 @@ impl PlaneUpdater {
         });
     }
 
-    /// Return the current cached update map without touching the network or disk.
+    /// Return the current cached update map reconciled with `PlaneDiscoveryCache`
+    /// without touching the network or disk.
     pub fn snapshot(&self) -> BTreeMap<PlaneId, PlaneUpdateInfoDto> {
-        self.updates
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+        for (pid, entry) in map.iter_mut() {
+            if let Some(disc) = self.discovery.get(pid) {
+                sync_discovery_into_entry(entry, &disc);
+            }
+        }
+        map.clone()
+    }
+
+    /// Return the current cached update entry for `plane_id`, reconciled with `PlaneDiscoveryCache`.
+    pub fn update_for(&self, plane_id: &PlaneId) -> Option<PlaneUpdateInfoDto> {
+        let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = map.get_mut(plane_id)?;
+        if let Some(disc) = self.discovery.get(plane_id) {
+            sync_discovery_into_entry(entry, &disc);
+        }
+        Some(entry.clone())
     }
 
     fn emit_snapshot(&self, log: &EventLog) {
@@ -1115,10 +1549,19 @@ impl PlaneUpdater {
             let mut changed = false;
             {
                 let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
+                let flows = updater
+                    .login_flows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 let prev_len = map.len();
-                map.retain(|pid, info| {
-                    installed_set.contains(pid) || info.state == PlaneUpdateState::Updating
-                });
+                let mut keep_set = installed_set.clone();
+                for (pid, info) in map.iter() {
+                    if info.state == PlaneUpdateState::Updating {
+                        keep_set.insert(pid.clone());
+                    }
+                }
+                updater.discovery.clear_missing(&keep_set);
+                map.retain(|pid, _| keep_set.contains(pid));
                 if map.len() != prev_len {
                     changed = true;
                 }
@@ -1145,10 +1588,15 @@ impl PlaneUpdater {
                         .get(pid)
                         .map(|e| e.available_models.clone())
                         .unwrap_or_default();
+                    let prev_slash_commands = map
+                        .get(pid)
+                        .map(|e| e.slash_commands.clone())
+                        .unwrap_or_default();
                     let prev_account = map.get(pid).and_then(|e| e.account_label.clone());
                     let prev_refreshing = map.get(pid).is_some_and(|e| e.models_refreshing);
                     let prev_refresh_status =
                         map.get(pid).and_then(|e| e.last_refresh_status.clone());
+                    let login_flow = flows.get(pid).cloned();
                     map.insert(
                         pid.clone(),
                         PlaneUpdateInfoDto {
@@ -1162,9 +1610,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: prev_checked,
                             auth_state: prev_auth,
                             available_models: prev_models,
+                            slash_commands: prev_slash_commands,
                             account_label: prev_account,
                             models_refreshing: prev_refreshing,
                             last_refresh_status: prev_refresh_status,
+                            login_flow,
                         },
                     );
                     changed = true;
@@ -1202,6 +1652,10 @@ impl PlaneUpdater {
 
             {
                 let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
+                let flows = updater
+                    .login_flows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 for mut info in results {
                     if let Some(current) = map.get(&info.plane_id) {
                         if current.state == PlaneUpdateState::Updating {
@@ -1210,8 +1664,34 @@ impl PlaneUpdater {
                         if current.models_refreshing {
                             info.models_refreshing = true;
                             info.last_refresh_status = current.last_refresh_status.clone();
+                        } else if current.last_refresh_status.is_some() {
+                            info.last_refresh_status = current.last_refresh_status.clone();
+                        }
+                        if current.auth_state != PlaneAuthState::Unknown
+                            || info.auth_state == PlaneAuthState::Unknown
+                        {
+                            let (account_label, models) = normalize_auth_fields(
+                                current.auth_state,
+                                current.account_label.clone(),
+                                current.available_models.clone(),
+                            );
+                            info.auth_state = current.auth_state;
+                            info.account_label = account_label;
+                            info.available_models = models;
+                            if matches!(
+                                current.auth_state,
+                                PlaneAuthState::AuthRequired | PlaneAuthState::NotInstalled
+                            ) {
+                                info.slash_commands.clear();
+                            } else if !current.slash_commands.is_empty() {
+                                info.slash_commands = current.slash_commands.clone();
+                            }
                         }
                     }
+                    if let Some(disc) = updater.discovery.get(&info.plane_id) {
+                        sync_discovery_into_entry(&mut info, &disc);
+                    }
+                    info.login_flow = flows.get(&info.plane_id).cloned();
                     map.insert(info.plane_id.clone(), info);
                 }
             }
@@ -1295,7 +1775,9 @@ impl PlaneUpdater {
             Err(manual_cmd) => {
                 drop(guard);
                 let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+                let flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
                 let prev = map.get(plane_id).cloned();
+                let login_flow = flows.get(plane_id).cloned();
                 map.insert(
                     plane_id.clone(),
                     PlaneUpdateInfoDto {
@@ -1315,13 +1797,19 @@ impl PlaneUpdater {
                             .as_ref()
                             .map(|p| p.available_models.clone())
                             .unwrap_or_default(),
+                        slash_commands: prev
+                            .as_ref()
+                            .map(|p| p.slash_commands.clone())
+                            .unwrap_or_default(),
                         account_label: prev.as_ref().and_then(|p| p.account_label.clone()),
                         models_refreshing: prev.as_ref().is_some_and(|p| p.models_refreshing),
                         last_refresh_status: prev
                             .as_ref()
                             .and_then(|p| p.last_refresh_status.clone()),
+                        login_flow,
                     },
                 );
+                drop(flows);
                 drop(map);
                 self.emit_snapshot(&log);
                 return Ok(());
@@ -1331,7 +1819,9 @@ impl PlaneUpdater {
         // Mark `Updating` before returning so the UI reflects progress immediately.
         let prev_info = {
             let mut map = self.updates.lock().unwrap_or_else(|p| p.into_inner());
+            let flows = self.login_flows.lock().unwrap_or_else(|p| p.into_inner());
             let prev = map.get(plane_id).cloned();
+            let login_flow = flows.get(plane_id).cloned();
             map.insert(
                 plane_id.clone(),
                 PlaneUpdateInfoDto {
@@ -1351,9 +1841,14 @@ impl PlaneUpdater {
                         .as_ref()
                         .map(|p| p.available_models.clone())
                         .unwrap_or_default(),
+                    slash_commands: prev
+                        .as_ref()
+                        .map(|p| p.slash_commands.clone())
+                        .unwrap_or_default(),
                     account_label: prev.as_ref().and_then(|p| p.account_label.clone()),
                     models_refreshing: prev.as_ref().is_some_and(|p| p.models_refreshing),
                     last_refresh_status: prev.as_ref().and_then(|p| p.last_refresh_status.clone()),
+                    login_flow,
                 },
             );
             prev
@@ -1398,11 +1893,15 @@ impl PlaneUpdater {
                 .as_ref()
                 .map(|p| p.available_models.clone())
                 .unwrap_or_default();
+            let prev_slash_commands = prev_info
+                .as_ref()
+                .map(|p| p.slash_commands.clone())
+                .unwrap_or_default();
             let prev_account = prev_info.as_ref().and_then(|p| p.account_label.clone());
             let prev_refresh_status = prev_info
                 .as_ref()
                 .and_then(|p| p.last_refresh_status.clone());
-            let next_info = match run_bounded_cli_probe(
+            let mut next_info = match run_bounded_cli_probe(
                 &update_program,
                 &update_args,
                 &cwd,
@@ -1426,9 +1925,11 @@ impl PlaneUpdater {
                     checked_at_epoch_secs: Some(now_epoch_secs()),
                     auth_state: prev_auth,
                     available_models: prev_models,
+                    slash_commands: prev_slash_commands,
                     account_label: prev_account,
                     models_refreshing: false,
                     last_refresh_status: prev_refresh_status,
+                    login_flow: None,
                 },
                 Ok(output) if output.success => {
                     // Re-probe `<cli> --version` to verify the updated installation truthfully.
@@ -1461,9 +1962,11 @@ impl PlaneUpdater {
                                     checked_at_epoch_secs: Some(now_epoch_secs()),
                                     auth_state: prev_auth,
                                     available_models: prev_models,
+                                    slash_commands: prev_slash_commands,
                                     account_label: prev_account,
                                     models_refreshing: false,
                                     last_refresh_status: prev_refresh_status,
+                                    login_flow: None,
                                 }
                             } else {
                                 PlaneUpdateInfoDto {
@@ -1477,9 +1980,11 @@ impl PlaneUpdater {
                                     checked_at_epoch_secs: Some(now_epoch_secs()),
                                     auth_state: prev_auth,
                                     available_models: prev_models,
+                                    slash_commands: prev_slash_commands,
                                     account_label: prev_account,
                                     models_refreshing: false,
                                     last_refresh_status: prev_refresh_status,
+                                    login_flow: None,
                                 }
                             }
                         }
@@ -1494,9 +1999,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: Some(now_epoch_secs()),
                             auth_state: prev_auth,
                             available_models: prev_models,
+                            slash_commands: prev_slash_commands,
                             account_label: prev_account,
                             models_refreshing: false,
                             last_refresh_status: prev_refresh_status,
+                            login_flow: None,
                         },
                     }
                 }
@@ -1530,9 +2037,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: Some(now_epoch_secs()),
                             auth_state: prev_auth,
                             available_models: prev_models,
+                            slash_commands: prev_slash_commands,
                             account_label: prev_account,
                             models_refreshing: false,
                             last_refresh_status: prev_refresh_status,
+                            login_flow: None,
                         }
                     } else if target_plane_id.as_str() == skarn_protocol::CODEX_APP_SERVER_PLANE_ID
                         && looks_like_codex_self_update_unsupported(&combined_all)
@@ -1554,9 +2063,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: Some(now_epoch_secs()),
                             auth_state: prev_auth,
                             available_models: prev_models,
+                            slash_commands: prev_slash_commands,
                             account_label: prev_account,
                             models_refreshing: false,
                             last_refresh_status: prev_refresh_status,
+                            login_flow: None,
                         }
                     } else {
                         PlaneUpdateInfoDto {
@@ -1578,9 +2089,11 @@ impl PlaneUpdater {
                             checked_at_epoch_secs: Some(now_epoch_secs()),
                             auth_state: prev_auth,
                             available_models: prev_models,
+                            slash_commands: prev_slash_commands,
                             account_label: prev_account,
                             models_refreshing: false,
                             last_refresh_status: prev_refresh_status,
+                            login_flow: None,
                         }
                     }
                 }
@@ -1597,17 +2110,29 @@ impl PlaneUpdater {
                     checked_at_epoch_secs: Some(now_epoch_secs()),
                     auth_state: prev_auth,
                     available_models: prev_models,
+                    slash_commands: prev_slash_commands,
                     account_label: prev_account,
                     models_refreshing: false,
                     last_refresh_status: prev_refresh_status,
+                    login_flow: None,
                 },
             };
 
-            updater
-                .updates
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(target_plane_id, next_info);
+            {
+                let mut map = updater.updates.lock().unwrap_or_else(|p| p.into_inner());
+                let flows = updater
+                    .login_flows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(disc) = updater.discovery.get(&target_plane_id) {
+                    let prev_state = next_info.state;
+                    next_info.state = PlaneUpdateState::Unknown;
+                    sync_discovery_into_entry(&mut next_info, &disc);
+                    next_info.state = prev_state;
+                }
+                next_info.login_flow = flows.get(&target_plane_id).cloned();
+                map.insert(target_plane_id, next_info);
+            }
             updater.emit_snapshot(&log);
         });
 
@@ -1672,6 +2197,10 @@ async fn check_single_plane(
     let last_refresh_status = prev_discovery
         .as_ref()
         .and_then(|d| d.last_refresh_status.clone());
+    let slash_commands = prev_discovery
+        .as_ref()
+        .map(|d| d.slash_commands.clone())
+        .unwrap_or_default();
     let available_models: Vec<PlaneModelOptionDto> =
         prev_discovery.map(|d| d.models).unwrap_or_default();
 
@@ -1687,9 +2216,11 @@ async fn check_single_plane(
             checked_at_epoch_secs: Some(checked_at),
             auth_state,
             available_models,
+            slash_commands,
             account_label,
             models_refreshing: false,
             last_refresh_status,
+            login_flow: None,
         };
     };
 
@@ -1705,9 +2236,11 @@ async fn check_single_plane(
             checked_at_epoch_secs: Some(checked_at),
             auth_state,
             available_models,
+            slash_commands,
             account_label,
             models_refreshing: false,
             last_refresh_status,
+            login_flow: None,
         };
     };
 
@@ -1733,9 +2266,11 @@ async fn check_single_plane(
                 checked_at_epoch_secs: Some(checked_at),
                 auth_state,
                 available_models,
+                slash_commands,
                 account_label,
                 models_refreshing: false,
                 last_refresh_status,
+                login_flow: None,
             };
         }
     };
@@ -1752,9 +2287,11 @@ async fn check_single_plane(
             checked_at_epoch_secs: Some(checked_at),
             auth_state,
             available_models,
+            slash_commands,
             account_label,
             models_refreshing: false,
             last_refresh_status,
+            login_flow: None,
         };
     };
 
@@ -1771,9 +2308,11 @@ async fn check_single_plane(
                 checked_at_epoch_secs: Some(checked_at),
                 auth_state,
                 available_models,
+                slash_commands,
                 account_label,
                 models_refreshing: false,
                 last_refresh_status,
+                login_flow: None,
             }
         } else {
             PlaneUpdateInfoDto {
@@ -1787,9 +2326,11 @@ async fn check_single_plane(
                 checked_at_epoch_secs: Some(checked_at),
                 auth_state,
                 available_models,
+                slash_commands,
                 account_label,
                 models_refreshing: false,
                 last_refresh_status,
+                login_flow: None,
             }
         }
     } else {
@@ -1804,9 +2345,11 @@ async fn check_single_plane(
             checked_at_epoch_secs: Some(checked_at),
             auth_state,
             available_models,
+            slash_commands,
             account_label,
             models_refreshing: false,
             last_refresh_status,
+            login_flow: None,
         }
     }
 }
@@ -2061,5 +2604,347 @@ mod tests {
             }))
             .expect_err("local_only must block login");
         assert_eq!(login_err.code, "local_only_mode");
+
+        let agy_login_err = rt
+            .dispatch_result(make_env(skarn_protocol::FrontendCommand::LoginPlaneCli {
+                plane_id: PlaneId::antigravity_acp(),
+            }))
+            .expect_err("local_only must block antigravity login");
+        assert_eq!(agy_login_err.code, "local_only_mode");
+
+        let submit_err = rt
+            .dispatch_result(make_env(
+                skarn_protocol::FrontendCommand::SubmitPlaneLoginCode {
+                    plane_id: PlaneId::antigravity_acp(),
+                    code: "dummy".to_owned(),
+                },
+            ))
+            .expect_err("local_only must block submit code");
+        assert_eq!(submit_err.code, "local_only_mode");
+    }
+
+    #[cfg(unix)]
+    fn write_unix_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write unix test binary");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod unix test binary");
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_win_ps_shim(dir: &Path, name: &str, ps_body: &str) -> PathBuf {
+        let ps_path = dir.join(format!("{name}.ps1"));
+        let cmd_path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&ps_path, ps_body).expect("write ps1 script");
+        let cmd_body = format!(
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+            ps_path.display()
+        );
+        std::fs::write(&cmd_path, cmd_body).expect("write cmd shim");
+        cmd_path
+    }
+
+    fn wait_for_refresh_done(
+        updater: &Arc<PlaneUpdater>,
+        plane_id: &PlaneId,
+        timeout: Duration,
+    ) -> PlaneUpdateInfoDto {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(info) = updater.snapshot().get(plane_id).cloned() {
+                if !info.models_refreshing
+                    && info.last_refresh_status.as_deref() != Some("Refreshing…")
+                {
+                    return info;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for plane refresh; snapshot={:?}",
+                    updater.snapshot().get(plane_id)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn isolated_antigravity_never_falls_back_to_login_status_on_protocol_error_or_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("invocations.log");
+        let marker_str = marker.to_string_lossy().into_owned();
+
+        #[cfg(unix)]
+        let fake_err = write_unix_exec(
+            tmp.path(),
+            "fake-agy-proto-err",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho \"acp crash for alice@example.com Bearer secret_tok_54321\" >&2\nexit 1\n",
+                marker_str.replace('\'', "'\\''")
+            ),
+        );
+        #[cfg(windows)]
+        let fake_err = write_win_ps_shim(
+            tmp.path(),
+            "fake-agy-proto-err",
+            &format!(
+                "Add-Content -LiteralPath '{}' -Value ($args -join ' ')\n[Console]::Error.WriteLine('acp crash for alice@example.com Bearer secret_tok_54321')\nexit 1\n",
+                marker_str.replace('\'', "''")
+            ),
+        );
+
+        let updater = Arc::new(PlaneUpdater::new());
+        updater.set_app_data_dir(tmp.path().to_path_buf());
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            PlaneId::antigravity_acp(),
+            PlaneCliOverride {
+                executable: Some(fake_err),
+                ..Default::default()
+            },
+        );
+        updater.set_config(PlaneUpdaterConfig {
+            overrides,
+            only_overridden_planes: true,
+            acp_probe_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        });
+        let log = Arc::new(EventLog::new(
+            skarn_protocol::CoreInstanceId::new("test-no-fallback").unwrap(),
+        ));
+
+        // Seed an active login_flow to verify refresh preserves it untouched.
+        let active_flow = PlaneLoginFlowState::AwaitingCode {
+            auth_url: "https://accounts.google.com/o/oauth2/auth?state=keep".to_owned(),
+            message: "Paste code".to_owned(),
+        };
+        updater.set_login_flow(&log, &PlaneId::antigravity_acp(), active_flow.clone());
+
+        updater.refresh_plane_models(Arc::clone(&log), Some(PlaneId::antigravity_acp()));
+        let info = wait_for_refresh_done(
+            &updater,
+            &PlaneId::antigravity_acp(),
+            Duration::from_secs(8),
+        );
+        assert_eq!(info.auth_state, PlaneAuthState::Unknown);
+        assert_eq!(info.login_flow, Some(active_flow));
+        let status = info.last_refresh_status.expect("refresh status");
+        assert!(
+            status.starts_with("ACP probe failed:"),
+            "expected honest ACP failure diagnostic, got {status}"
+        );
+        assert!(!status.contains("Sign-in required"), "got {status}");
+        assert!(
+            !status.contains("alice@example.com"),
+            "leaked email: {status}"
+        );
+        assert!(
+            !status.contains("secret_tok_54321"),
+            "leaked token: {status}"
+        );
+        assert!(
+            status.contains("<email>"),
+            "expected redacted email: {status}"
+        );
+
+        let logged = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(
+            !logged.contains("login --status"),
+            "must NEVER fall back to `agy login --status`; invocations={logged}"
+        );
+
+        // TimedOut case: still NEVER falls back to `agy login --status`.
+        let _ = std::fs::remove_file(&marker);
+        #[cfg(unix)]
+        let fake_hang = write_unix_exec(
+            tmp.path(),
+            "fake-agy-hang",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nsleep 10\n",
+                marker_str.replace('\'', "'\\''")
+            ),
+        );
+        #[cfg(windows)]
+        let fake_hang = write_win_ps_shim(
+            tmp.path(),
+            "fake-agy-hang",
+            &format!(
+                "Add-Content -LiteralPath '{}' -Value ($args -join ' ')\nStart-Sleep -Seconds 10\n",
+                marker_str.replace('\'', "''")
+            ),
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            PlaneId::antigravity_acp(),
+            PlaneCliOverride {
+                executable: Some(fake_hang),
+                ..Default::default()
+            },
+        );
+        updater.set_config(PlaneUpdaterConfig {
+            overrides,
+            only_overridden_planes: true,
+            acp_probe_timeout: Some(Duration::from_millis(350)),
+            ..Default::default()
+        });
+        updater.refresh_plane_models(Arc::clone(&log), Some(PlaneId::antigravity_acp()));
+        let timeout_info = wait_for_refresh_done(
+            &updater,
+            &PlaneId::antigravity_acp(),
+            Duration::from_secs(8),
+        );
+        assert_eq!(timeout_info.auth_state, PlaneAuthState::Unknown);
+        let t_status = timeout_info.last_refresh_status.expect("timeout status");
+        assert!(
+            t_status.starts_with("ACP probe timed out after"),
+            "expected honest timeout diagnostic, got {t_status}"
+        );
+        let logged_after = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(
+            !logged_after.contains("login --status"),
+            "must NEVER fall back to `agy login --status` on timeout; invocations={logged_after}"
+        );
+    }
+
+    #[test]
+    fn discovery_cache_and_plane_updates_stay_in_lockstep_across_auth_and_uninstall() {
+        let updater = Arc::new(PlaneUpdater::new());
+        let log = Arc::new(EventLog::new(
+            skarn_protocol::CoreInstanceId::new("test-sync-lockstep").unwrap(),
+        ));
+        let pid = PlaneId::antigravity_acp();
+        let sample_model = PlaneModelOptionDto {
+            id: "gemini-4-hydrogen-high".into(),
+            display_name: "Gemini 4 Hydrogen (High)".into(),
+            description: None,
+            base_id: Some("gemini-4-hydrogen".into()),
+            effort: Some("high".into()),
+        };
+
+        // Transition to Authenticated populates both PlaneDiscoveryCache and PlaneUpdateInfoDto.
+        updater.apply_antigravity_probe_result(
+            &log,
+            &pid,
+            crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+                account_label: Some("Google AI Pro · Trial".into()),
+                models: vec![sample_model.clone()],
+                slash_commands: vec![skarn_protocol::PlaneSlashCommand {
+                    name: "swarm".into(),
+                    description: "Run parallel agents.".into(),
+                    input_hint: Some("<goal>".into()),
+                }],
+            },
+            Some(PlaneLoginFlowState::Idle),
+        );
+        let disc = updater.cached_discovery(&pid).expect("discovery populated");
+        let dto = updater.update_for(&pid).expect("update dto populated");
+        assert_eq!(disc.auth_state, PlaneAuthState::Authenticated);
+        assert_eq!(dto.auth_state, PlaneAuthState::Authenticated);
+        assert_eq!(disc.account_label.as_deref(), Some("Google AI Pro · Trial"));
+        assert_eq!(dto.account_label.as_deref(), Some("Google AI Pro · Trial"));
+        assert_eq!(disc.models, vec![sample_model.clone()]);
+        assert_eq!(dto.available_models, vec![sample_model.clone()]);
+        assert_eq!(disc.slash_commands.len(), 1);
+        assert_eq!(dto.slash_commands.len(), 1);
+        assert_eq!(dto.slash_commands[0].name, "swarm");
+
+        // Empty slash_commands on an Authenticated refresh retain the cached non-empty list.
+        updater.apply_antigravity_probe_result(
+            &log,
+            &pid,
+            crate::plane_discovery::AgyAcpProbeResult::Authenticated {
+                account_label: Some("Google AI Pro · Trial".into()),
+                models: vec![sample_model.clone()],
+                slash_commands: Vec::new(),
+            },
+            None,
+        );
+        assert_eq!(
+            updater.update_for(&pid).unwrap().slash_commands[0].name,
+            "swarm"
+        );
+
+        // Live listener emits PlaneUpdatesChanged when set_slash_commands changes the cached list.
+        updater.bind_event_log(Arc::clone(&log));
+        updater.discovery_cache().set_slash_commands(
+            &pid,
+            vec![
+                skarn_protocol::PlaneSlashCommand {
+                    name: "swarm".into(),
+                    description: "Run parallel agents.".into(),
+                    input_hint: Some("<goal>".into()),
+                },
+                skarn_protocol::PlaneSlashCommand {
+                    name: "boost".into(),
+                    description: "Multi-agent orchestrator.".into(),
+                    input_hint: None,
+                },
+            ],
+        );
+        let emitted = log.events_after(0);
+        assert!(matches!(
+            emitted.last().map(|e| &e.payload),
+            Some(FrontendEvent::PlaneUpdatesChanged { updates })
+                if updates
+                    .get(&pid)
+                    .is_some_and(|u| u.slash_commands.len() == 2 && u.slash_commands[1].name == "boost")
+        ));
+
+        // Direct discovery_cache mutation (e.g. ACP session/new) reflects immediately in snapshot().
+        let second_model = PlaneModelOptionDto {
+            id: "gemini-helium-medium".into(),
+            display_name: "Gemini Helium (Medium)".into(),
+            description: None,
+            base_id: Some("gemini-helium".into()),
+            effort: Some("medium".into()),
+        };
+        updater.discovery_cache().replace(
+            &pid,
+            PlaneAuthState::Authenticated,
+            Some("Google AI Pro · Trial".into()),
+            vec![sample_model, second_model.clone()],
+            Some("Loaded 2 models".into()),
+        );
+        let snap = updater.snapshot();
+        let synced = snap.get(&pid).expect("synced entry");
+        assert_eq!(synced.available_models.len(), 2);
+        assert_eq!(synced.available_models[1], second_model);
+        assert_eq!(synced.slash_commands.len(), 2);
+
+        // Transition back to AuthRequired clears stale account_label, models, and slash_commands in both stores.
+        updater.apply_antigravity_probe_result(
+            &log,
+            &pid,
+            crate::plane_discovery::AgyAcpProbeResult::AuthRequired {
+                reason: Some("expired".into()),
+            },
+            None,
+        );
+        let disc_after = updater.cached_discovery(&pid).expect("discovery retained");
+        let dto_after = updater.update_for(&pid).expect("update retained");
+        assert_eq!(disc_after.auth_state, PlaneAuthState::AuthRequired);
+        assert_eq!(dto_after.auth_state, PlaneAuthState::AuthRequired);
+        assert_eq!(disc_after.account_label, None);
+        assert_eq!(dto_after.account_label, None);
+        assert!(disc_after.models.is_empty());
+        assert!(dto_after.available_models.is_empty());
+        assert!(disc_after.slash_commands.is_empty());
+        assert!(dto_after.slash_commands.is_empty());
+
+        // Single-plane refresh of an uninstalled plane sets NotInstalled and clears discovery.
+        updater.set_config(PlaneUpdaterConfig {
+            only_overridden_planes: true,
+            ..Default::default()
+        });
+        updater.refresh_plane_models(Arc::clone(&log), Some(pid.clone()));
+        let uninstalled = wait_for_refresh_done(&updater, &pid, Duration::from_secs(5));
+        assert_eq!(uninstalled.auth_state, PlaneAuthState::NotInstalled);
+        assert_eq!(uninstalled.account_label, None);
+        assert!(uninstalled.available_models.is_empty());
+        assert!(uninstalled.slash_commands.is_empty());
+        assert!(updater.cached_discovery(&pid).is_none());
     }
 }

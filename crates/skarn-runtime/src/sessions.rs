@@ -4954,6 +4954,152 @@ impl SessionEngine {
     }
 
     // -----------------------------------------------------------------
+    // EditMessage (conversation-only rewind & resend)
+    // -----------------------------------------------------------------
+
+    /// Rewind the session to `message_id` (dropping that user message and
+    /// every turn after it from the conversation while leaving files on disk
+    /// untouched) and immediately re-send the edited prompt.
+    pub(crate) fn edit_message(
+        self: &Arc<Self>,
+        log: Arc<EventLog>,
+        envelope_session: Option<SessionId>,
+        session_id: SessionId,
+        message_id: MessageId,
+        content: String,
+        attachments: Vec<skarn_protocol::AttachmentDto>,
+    ) -> Result<RequestId, ProtocolErrorDto> {
+        if envelope_session
+            .as_ref()
+            .is_some_and(|session| session != &session_id)
+        {
+            return Err(stale_session());
+        }
+        let has_images = attachments
+            .iter()
+            .any(|a| a.kind == skarn_protocol::AttachmentKindDto::Image);
+        if content.trim().is_empty() && attachments.is_empty() && !has_images {
+            return Err(ProtocolErrorDto {
+                code: "empty_prompt".into(),
+                message: "Edited prompt cannot be empty.".into(),
+                retryable: false,
+                ..Default::default()
+            });
+        }
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sessions
+            .get(&session_id)
+            .is_none_or(|session| session.durable)
+        {
+            let request_id = RequestId::new(Uuid::new_v4().to_string()).expect("uuid is valid");
+            self.edit_durable_message(
+                log,
+                request_id.clone(),
+                session_id,
+                message_id,
+                content,
+                attachments,
+            )?;
+            return Ok(request_id);
+        }
+        let (spec, active_plane_id) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = inner
+                .sessions
+                .get(&session_id)
+                .ok_or_else(|| unknown_session(&session_id))?;
+            if session.active_request.is_some() {
+                return Err(session_busy());
+            }
+            let message = session
+                .messages
+                .iter()
+                .find(|message| message.message_id == message_id)
+                .ok_or_else(|| unknown_message(&message_id))?;
+            if message.role != MessageRole::User {
+                return Err(not_a_user_message(&message_id));
+            }
+            let spec = message.retry.clone().unwrap_or_else(|| RetrySpec::Agent {
+                model_id: session.model.clone(),
+                mode: session.mode,
+                reasoning_effort: session.reasoning_effort.clone(),
+                system_instructions: None,
+                temperature: None,
+            });
+            (spec, session.plane_id.clone())
+        };
+
+        let target = RetryTarget {
+            session_id: session_id.clone(),
+            message_id,
+        };
+        // Reset any remote CLI/ACP handle and truncate locally before dispatching
+        // on external planes (native turns defer truncation inside `send_native_agent_turn`
+        // so key/model preflight failures cannot mutate the transcript).
+        let deferred_target = if !active_plane_id.is_native_skarn() {
+            {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                truncate_for_retry(&mut inner, &target)?;
+            }
+            if let Some(plane) = self.planes.get(&active_plane_id) {
+                plane.close_session(&session_id);
+            }
+            None
+        } else {
+            Some(target)
+        };
+
+        let request_id = RequestId::new(Uuid::new_v4().to_string()).expect("uuid is valid");
+        match spec {
+            RetrySpec::Chat { model_id } => self.send_chat_inner(
+                log,
+                Some(session_id.clone()),
+                request_id.clone(),
+                ChatRequestDto {
+                    session_id,
+                    message: content,
+                    model_id,
+                },
+                deferred_target,
+            )?,
+            RetrySpec::Agent {
+                model_id,
+                mode,
+                reasoning_effort,
+                system_instructions,
+                temperature,
+            } => self.send_agent_inner(
+                log,
+                Some(session_id.clone()),
+                request_id.clone(),
+                skarn_protocol::AgentRequestDto {
+                    session_id,
+                    prompt: content,
+                    model_id,
+                    mode,
+                    reasoning_effort,
+                    system_instructions,
+                    temperature,
+                    editor_context: None,
+                    attachments,
+                    context_mentions: Vec::new(),
+                },
+                deferred_target,
+            )?,
+        }
+        Ok(request_id)
+    }
+
+    // -----------------------------------------------------------------
     // SendChat
     // -----------------------------------------------------------------
 
@@ -6781,6 +6927,100 @@ impl SessionEngine {
                 temperature: None,
                 editor_context: None,
                 attachments: Vec::new(),
+                context_mentions: Vec::new(),
+            },
+        )
+    }
+
+    /// Rewind a durable session strictly to `message_id` (conversation-only;
+    /// files on disk are left untouched), clear stale turn/approval state,
+    /// close any active external plane handle, persist the truncated history,
+    /// and dispatch the edited prompt immediately.
+    fn edit_durable_message(
+        self: &Arc<Self>,
+        log: Arc<EventLog>,
+        request_id: RequestId,
+        session_id: SessionId,
+        message_id: MessageId,
+        content: String,
+        attachments: Vec<skarn_protocol::AttachmentDto>,
+    ) -> Result<(), ProtocolErrorDto> {
+        let store = self.store().ok_or_else(no_workspace)?;
+        let (model, mode, reasoning_effort, active_plane_id) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.active_request.is_some())
+            {
+                return Err(session_busy());
+            }
+            if !inner.sessions.contains_key(&session_id) {
+                let restored = self.load_session_from_disk(&session_id)?;
+                inner.sessions.insert(session_id.clone(), restored);
+            }
+            let session = inner.sessions.get_mut(&session_id).expect("inserted above");
+            let index = session
+                .messages
+                .iter()
+                .position(|message| message.message_id == message_id)
+                .ok_or_else(|| unknown_message(&message_id))?;
+            if session.messages[index].role != MessageRole::User {
+                return Err(not_a_user_message(&message_id));
+            }
+            let loaded = store
+                .load(session_id.as_str())
+                .map_err(|error| session_persistence_error(&error))?
+                .ok_or_else(|| unknown_session(&session_id))?;
+            let durable_index = loaded
+                .transcript
+                .entries
+                .iter()
+                .position(|entry| entry.id() == message_id.as_str())
+                .ok_or_else(|| unknown_message(&message_id))?;
+            let entries = loaded.transcript.entries[..durable_index].to_vec();
+            store
+                .rewrite_transcript(session_id.as_str(), &entries)
+                .map_err(|error| session_persistence_error(&error))?;
+            session.messages =
+                stored_transcript_with_store(Some(&store), Some(session_id.as_str()), &entries);
+            session.durable_entries = session.messages.len();
+            if index <= session.handoff_bridge_after_len {
+                session.handoff_bridge_after_len = 0;
+                session.handoff_bridge_summary = None;
+            }
+            clear_session_turn_state(session);
+            session.updated_at = skarn_ai::now_millis();
+            let model = session.model.clone();
+            let mode = session.mode;
+            let reasoning_effort = session.reasoning_effort.clone();
+            let active_plane_id = session.plane_id.clone();
+            inner.active_session = Some(session_id.clone());
+            (model, mode, reasoning_effort, active_plane_id)
+        };
+        if !active_plane_id.is_native_skarn() {
+            if let Some(plane) = self.planes.get(&active_plane_id) {
+                plane.close_session(&session_id);
+            }
+        }
+        self.flush_session(&session_id);
+        self.send_agent(
+            log,
+            Some(session_id.clone()),
+            request_id,
+            skarn_protocol::AgentRequestDto {
+                session_id: session_id.clone(),
+                prompt: content,
+                model_id: model,
+                mode,
+                reasoning_effort,
+                system_instructions: None,
+                temperature: None,
+                editor_context: None,
+                attachments,
                 context_mentions: Vec::new(),
             },
         )
@@ -9137,6 +9377,15 @@ fn begin_turn<'a>(
     Ok(session)
 }
 
+fn clear_session_turn_state(session: &mut ChatSession) {
+    session.active_request = None;
+    session.pending_approval = None;
+    session.pending_card = None;
+    session.pending_tool_name = None;
+    session.restored_park = false;
+    session.pending_handoff = None;
+}
+
 /// Validate and apply a `RetryMessage` truncation under the engine lock:
 /// remove the named user message and everything after it. Called by the send
 /// paths after their key/model/workspace preflight, so a refused preflight
@@ -9165,7 +9414,7 @@ fn truncate_for_retry(
         session.handoff_bridge_after_len = 0;
         session.handoff_bridge_summary = None;
     }
-    session.pending_handoff = None;
+    clear_session_turn_state(session);
     Ok(())
 }
 
@@ -18024,5 +18273,250 @@ mod tests {
             .expect("set expected branch");
         let loaded = engine.load_session_from_disk(&sid).expect("reload");
         assert_eq!(loaded.branch_name.as_deref(), Some("release/v0.2"));
+    }
+
+    #[test]
+    fn edit_message_rewinds_strictly_clears_turn_state_and_closes_external_plane() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Durable conversation-only rewind (even after side-effecting tool calls; files kept).
+        let root = temp_workspace("edit-msg");
+        seed_session_store(&root, "sess-edit");
+        let durable = skarn_ai::AgentSessionStore::new(&root);
+        let mut prefix = durable.load_transcript("sess-edit").unwrap().entries;
+        let split = prefix
+            .iter()
+            .position(|entry| {
+                matches!(entry, TranscriptEntry::User { content, .. } if content == "second prompt")
+            })
+            .unwrap();
+        prefix.splice(
+            split..split,
+            [
+                TranscriptEntry::ToolCalls {
+                    id: "batch-edit".into(),
+                    timestamp: 1,
+                    calls: vec![skarn_ai::ToolCall {
+                        id: "write-edit".into(),
+                        name: "write_file".into(),
+                        arguments: r#"{"path":"kept.txt","content":"kept"}"#.into(),
+                    }],
+                },
+                TranscriptEntry::Tool {
+                    id: "write-edit-result".into(),
+                    timestamp: 2,
+                    call_id: "write-edit".into(),
+                    ok: true,
+                    content: "written".into(),
+                },
+            ],
+        );
+        durable.rewrite_transcript("sess-edit", &prefix).unwrap();
+        std::fs::write(root.join("kept.txt"), "kept").unwrap();
+
+        let server = mock_gateway(
+            vec![(
+                "edited second prompt",
+                sse(&[
+                    content_chunk("edited answer"),
+                    usage_chunk("stop", 10, 5, 0.001),
+                ]),
+            )],
+            true,
+        );
+        let state = DesktopState::with_settings(gateway_settings(server.uri()));
+        seed_supported_test_model(&state);
+        state.sessions().set_workspace_root(Some(root.clone()));
+        let session = SessionId::new("sess-edit").expect("id");
+        state
+            .sessions()
+            .switch_session(&session)
+            .expect("restore before edit");
+
+        let chat = state.bootstrap().chat;
+        let target_mid = chat
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User && m.text == "second prompt")
+            .expect("second user message")
+            .message_id
+            .clone();
+        let asst_mid = chat
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant && m.text == "second answer old")
+            .expect("second assistant message")
+            .message_id
+            .clone();
+
+        // Empty content with no attachments is rejected cleanly.
+        let empty_err = state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::EditMessage {
+                    session_id: session.clone(),
+                    message_id: target_mid.clone(),
+                    content: "   ".into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .expect_err("empty edit must fail");
+        assert_eq!(empty_err.code, "empty_prompt");
+
+        // Non-user message is rejected cleanly.
+        let role_err = state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::EditMessage {
+                    session_id: session.clone(),
+                    message_id: asst_mid,
+                    content: "edited".into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .expect_err("assistant edit must fail");
+        assert_eq!(role_err.code, "not_a_user_message");
+
+        // Valid edit rewinds strictly from target_mid, keeps kept.txt, and dispatches edited turn.
+        state
+            .dispatch(envelope(
+                &state,
+                FrontendCommand::EditMessage {
+                    session_id: session.clone(),
+                    message_id: target_mid,
+                    content: "edited second prompt".into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .expect("edit accepted");
+        wait_for(&state, |event| {
+            matches!(event.payload, FrontendEvent::AgentTurnDone(_))
+        });
+
+        let transcript = durable.load_transcript("sess-edit").expect("transcript");
+        let user_texts: Vec<&str> = transcript
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["first prompt", "edited second prompt"]);
+        assert!(!transcript.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Assistant { content, .. } if content == "second answer old"
+        )));
+        assert_eq!(
+            std::fs::read_to_string(root.join("kept.txt")).unwrap(),
+            "kept",
+            "conversation-only rewind must leave files on disk untouched"
+        );
+
+        // 2. External plane handle close_session is invoked before dispatching edited turn.
+        struct CloseTrackingPlane {
+            id: PlaneId,
+            closes: Arc<AtomicUsize>,
+            turns: Arc<AtomicUsize>,
+        }
+        impl crate::plane::ExecutionPlane for CloseTrackingPlane {
+            fn descriptor(&self) -> skarn_protocol::PlaneDescriptor {
+                skarn_protocol::PlaneDescriptor {
+                    id: self.id.clone(),
+                    kind: skarn_protocol::PlaneKind::CustomAcp,
+                    display_name: "Fake ACP".into(),
+                    capabilities: skarn_protocol::PlaneCapabilities::default(),
+                    available: true,
+                    resolved_path: None,
+                    auth_state: skarn_protocol::PlaneAuthState::Authenticated,
+                    models: Vec::new(),
+                    account_label: None,
+                    slash_commands: Vec::new(),
+                }
+            }
+            fn start_turn(
+                &self,
+                _engine: &Arc<SessionEngine>,
+                _request: crate::plane::PlaneTurnRequest,
+            ) -> Result<(), ProtocolErrorDto> {
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn cancel_turn(
+                &self,
+                _engine: &SessionEngine,
+                _request: crate::plane::PlaneCancelRequest,
+            ) -> Result<(), ProtocolErrorDto> {
+                Ok(())
+            }
+            fn respond_approval(
+                &self,
+                _engine: &SessionEngine,
+                _request: crate::plane::PlaneApprovalRequest,
+            ) -> Result<(), ProtocolErrorDto> {
+                Ok(())
+            }
+            fn close_session(&self, _session_id: &SessionId) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let ext_id = PlaneId::new("fake_acp_edit").expect("plane id");
+        let closes = Arc::new(AtomicUsize::new(0));
+        let turns = Arc::new(AtomicUsize::new(0));
+        state
+            .sessions()
+            .planes()
+            .register(Arc::new(CloseTrackingPlane {
+                id: ext_id.clone(),
+                closes: Arc::clone(&closes),
+                turns: Arc::clone(&turns),
+            }));
+        let ext_sid = SessionId::new("sess-ext-edit").expect("ext sid");
+        let ext_mid = MessageId::new("m-ext-u1").expect("ext mid");
+        let sessions_arc = state.sessions();
+        {
+            let mut inner = sessions_arc.inner.lock().unwrap();
+            let mut s = ChatSession::new("External edit session".into(), 1);
+            s.durable = false;
+            s.plane_id = ext_id.clone();
+            s.pending_tool_name = Some("stale_tool".into());
+            s.messages.push(StoredMessage {
+                message_id: ext_mid.clone(),
+                role: MessageRole::User,
+                text: "old external prompt".into(),
+                retry: None,
+                tool_calls: None,
+                tool_call_id: None,
+                model_id: None,
+                images: Vec::new(),
+                context_mentions: Vec::new(),
+                ok: true,
+                timestamp: 1,
+            });
+            inner.sessions.insert(ext_sid.clone(), s);
+        }
+        sessions_arc
+            .edit_message(
+                state.event_log(),
+                Some(ext_sid.clone()),
+                ext_sid.clone(),
+                ext_mid,
+                "new external prompt".into(),
+                Vec::new(),
+            )
+            .expect("external edit accepted");
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        let pending_tool = sessions_arc
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&ext_sid)
+            .unwrap()
+            .pending_tool_name
+            .clone();
+        assert_eq!(pending_tool, None);
     }
 }

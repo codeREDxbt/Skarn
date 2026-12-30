@@ -277,6 +277,7 @@ impl ExecutionPlane for ExternalCliPlane {
             resolved_path: resolved.as_deref().map(skarn_fs::display_path),
             auth_state,
             models: Vec::new(),
+            slash_commands: Vec::new(),
             account_label: None,
         }
     }
