@@ -6106,6 +6106,17 @@ impl SessionEngine {
     /// `Stop` (the loop kills bash children via the router's abort handle).
     /// Stopping an unknown or finished request is a silent success — the
     /// terminal event already told the frontend how it ended.
+    pub(crate) fn session_id_for_request(&self, request_id: &RequestId) -> Option<SessionId> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .active
+            .get(request_id)
+            .map(|active| active.session_id().clone())
+    }
+
     pub(crate) fn stop_chat(
         &self,
         request_id: &RequestId,
@@ -7892,6 +7903,16 @@ async fn agent_relay(ctx: AgentRelayCtx) {
 
     while let Some(event) = events_rx.recv().await {
         if engine.fetch_api_key().is_err() {
+            if waiting_cold_first_event {
+                crate::plane::emit_launch_state(
+                    &log,
+                    &session_id,
+                    &request_id,
+                    &skarn_protocol::PlaneId::native_skarn(),
+                    None,
+                    skarn_ai::now_millis(),
+                );
+            }
             failure = Some("Credential store unavailable; turn stopped.");
             delta_buffer.pending.clear();
             if let Some(ActiveRequest::Agent { decisions, .. }) = engine

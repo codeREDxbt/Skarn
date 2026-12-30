@@ -281,7 +281,10 @@ impl AgentsProjection {
                 session.launch_state = None;
                 Some(AgentTimelineEventDto::ToolCallStarted(dto.clone()))
             }
-            ToolResult(dto) => Some(AgentTimelineEventDto::ToolResult(dto.clone())),
+            ToolResult(dto) => {
+                session.launch_state = None;
+                Some(AgentTimelineEventDto::ToolResult(dto.clone()))
+            }
             ChatCompleted(dto) => {
                 session.launch_state = None;
                 session.approvals.retain(|_, approval| {

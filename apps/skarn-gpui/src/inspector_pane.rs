@@ -2183,9 +2183,10 @@ impl Render for InspectorPaneView {
         telemetry.set_todo_pulse_active(active_todo_pulses);
         let active_anim_count = usize::from(width_active);
         telemetry.set_inspector_active(active_anim_count);
-        if active_anim_count > 0 {
+        if active_anim_count > 0 || active_todo_pulses > 0 {
             window.request_animation_frame();
-        } else {
+        }
+        if active_anim_count == 0 {
             self.motion_clock.reset();
         }
 

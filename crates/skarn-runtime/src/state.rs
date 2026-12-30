@@ -5656,7 +5656,10 @@ impl SkarnRuntime {
             FrontendCommand::StopChat {
                 request_id: command_request,
             } => {
-                let target_session = envelope.session_id.clone();
+                let target_session = envelope
+                    .session_id
+                    .clone()
+                    .or_else(|| self.sessions.session_id_for_request(&command_request));
                 self.sessions
                     .stop_chat(&command_request, envelope.session_id)?;
                 if let Some(session_id) = target_session {
@@ -8580,8 +8583,11 @@ pub fn validate_provider_base_url(raw: &str) -> Result<String, ProtocolErrorDto>
 }
 
 fn mask_key(key: &str) -> String {
-    if key.len() > 8 {
-        format!("{}••••{}", &key[..4], &key[key.len().saturating_sub(4)..])
+    let char_count = key.chars().count();
+    if char_count > 8 {
+        let prefix: String = key.chars().take(4).collect();
+        let suffix: String = key.chars().skip(char_count - 4).collect();
+        format!("{prefix}••••{suffix}")
     } else {
         "••••".to_string()
     }
@@ -15731,5 +15737,15 @@ mod tests {
         assert_eq!(guarded.groups[0].windows.len(), 2);
         assert!((guarded.groups[0].windows[0].remaining_percent - 0.0).abs() < 0.01);
         assert!((guarded.groups[0].windows[1].remaining_percent - 33.44).abs() < 0.01);
+    }
+
+    #[test]
+    fn mask_key_handles_non_ascii_and_short_keys_without_panicking() {
+        assert_eq!(mask_key(""), "••••");
+        assert_eq!(mask_key("abcd"), "••••");
+        assert_eq!(mask_key("12345678"), "••••");
+        assert_eq!(mask_key("é€abcdefghij"), "é€ab••••ghij");
+        assert_eq!(mask_key("🔑🚀🔥✨abcde"), "🔑🚀🔥✨••••bcde");
+        assert_eq!(mask_key("日本語テスト文字列1234567890"), "日本語テ••••7890");
     }
 }

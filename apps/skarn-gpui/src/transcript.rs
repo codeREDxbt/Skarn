@@ -6316,10 +6316,7 @@ impl Render for TranscriptView {
                             t,
                             CalloutTone::Accent,
                             "No AI provider configured",
-                            Some(
-                                "Bring your own key. Keys stay in Windows Credential Manager."
-                                    .into(),
-                            ),
+                            Some(crate::settings_modal::SETTINGS_PROVIDERS_KEY_NOTE.into()),
                             Some(
                                 StudioButton::new(
                                     "onboarding-configure-provider",

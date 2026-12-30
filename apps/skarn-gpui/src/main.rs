@@ -1258,7 +1258,7 @@ fn register_global_keybindings(cx: &mut App) {
 
 fn main() {
     skarn_runtime::crash_log::install_panic_hook();
-    let cli_surface = StartupSurface::from_cli_args(std::env::args().skip(1));
+    let (cli_surface, cli_workspace) = StartupSurface::parse_cli_args(std::env::args().skip(1));
 
     application()
         .with_assets(StudioAssetSource)
@@ -1284,6 +1284,9 @@ fn main() {
             init_app_globals(runtime, true, cx);
 
             let bridge = cx.global::<AppServices>().bridge.clone();
+            if let Some(ws_path) = cli_workspace {
+                bridge.update(cx, |b, cx| b.open_folder_at(ws_path, cx));
+            }
             let target = cli_surface.unwrap_or_else(|| bridge.read(cx).preferred_startup_surface());
             match target {
                 StartupSurface::Agents => open_or_focus_agents_window(bridge, cx),

@@ -1187,17 +1187,66 @@ impl StartupSurface {
 
     /// Parse explicit `--agents`, `--editor`, or `--both` CLI overrides.
     pub fn from_cli_args(args: impl IntoIterator<Item = String>) -> Option<Self> {
+        Self::parse_cli_args(args).0
+    }
+
+    /// Parse explicit surface flags (`--agents`, `--editor`, `--both`) and an
+    /// optional positional workspace path (e.g. from `Exec=skarn %F`).
+    /// Existing directories open directly; existing files resolve to their
+    /// parent directory; invalid or nonexistent paths are ignored safely.
+    pub fn parse_cli_args(
+        args: impl IntoIterator<Item = String>,
+    ) -> (Option<Self>, Option<String>) {
         let mut chosen = None;
+        let mut workspace_path = None;
+        let mut after_double_dash = false;
         for arg in args {
-            match arg.as_str() {
-                "--agents" => chosen = Some(Self::Agents),
-                "--editor" => chosen = Some(Self::Editor),
-                "--both" => chosen = Some(Self::Both),
-                _ => {}
+            if !after_double_dash {
+                match arg.as_str() {
+                    "--agents" => {
+                        chosen = Some(Self::Agents);
+                        continue;
+                    }
+                    "--editor" => {
+                        chosen = Some(Self::Editor);
+                        continue;
+                    }
+                    "--both" => {
+                        chosen = Some(Self::Both);
+                        continue;
+                    }
+                    "--" => {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    s if s.starts_with('-') => continue,
+                    _ => {}
+                }
+            }
+            if workspace_path.is_none() {
+                if let Some(resolved) = resolve_cli_workspace_path(Path::new(&arg)) {
+                    workspace_path = Some(resolved);
+                }
             }
         }
-        chosen
+        (chosen, workspace_path)
     }
+}
+
+fn resolve_cli_workspace_path(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let target = if meta.is_dir() {
+        path
+    } else if meta.is_file() {
+        path.parent().filter(|p| !p.as_os_str().is_empty())?
+    } else {
+        return None;
+    };
+    let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    Some(skarn_fs::strip_verbatim_prefix(&canonical.to_string_lossy()).into_owned())
 }
 
 /// Explicit active workspace representation (`None` = `Scratch / No Project` mode).
@@ -2395,6 +2444,7 @@ pub fn build_transcript_items_with_timings(
     }
 
     let session_running = session.active_request_id.is_some()
+        || session.launch_state.is_some()
         || matches!(
             session.state.as_ref().map(|s| s.state),
             Some(AgentPhase::Thinking | AgentPhase::RunningTool | AgentPhase::AwaitingApproval)
@@ -3638,6 +3688,9 @@ pub struct RuntimeBridge {
     // Cached runtime snapshots to keep render()/observer hot paths free of CredReadW,
     // %PATH% scans, and Path::is_dir() syscalls.
     cached_api_key_status: ApiKeyStatusDto,
+    api_key_status_refresh_gen: u64,
+    api_key_status_in_flight: bool,
+    api_key_status_needs_recheck: bool,
     cached_planes: Vec<skarn_protocol::PlaneDescriptor>,
     cached_dir_exists: std::cell::RefCell<HashMap<String, bool>>,
 
@@ -3653,6 +3706,7 @@ pub struct RuntimeBridge {
 
     _event_task: Task<()>,
     _boot_probe_task: Task<()>,
+    _api_key_status_task: Task<()>,
     _connect_task: Task<()>,
     _toast_task: Task<()>,
     _update_task: Task<()>,
@@ -4011,7 +4065,15 @@ impl RuntimeBridge {
                 last_auto_opened_task_turn_key.insert(sid, Self::session_task_turn_key(session));
             }
         }
-        let cached_api_key_status = runtime.api_key_status();
+        let cached_api_key_status = ApiKeyStatusDto {
+            connected: false,
+            has_key: false,
+            source: "none".to_string(),
+            base_url: String::new(),
+            key_hint: None,
+            active_model_id: bootstrap.active_model_id.clone(),
+            last_error: None,
+        };
         let cached_planes = runtime.available_planes();
         let frame_telemetry = Arc::new(crate::ui::motion::FrameTelemetry::new());
         crate::perf::register_telemetry(&frame_telemetry);
@@ -4173,6 +4235,9 @@ impl RuntimeBridge {
             pending_turn_start_ms: HashMap::new(),
             lightbox_image: None,
             cached_api_key_status,
+            api_key_status_refresh_gen: 0,
+            api_key_status_in_flight: false,
+            api_key_status_needs_recheck: false,
             cached_planes,
             cached_dir_exists: std::cell::RefCell::new(HashMap::new()),
             transcript_epoch: 0,
@@ -4185,6 +4250,7 @@ impl RuntimeBridge {
             turn_timer_running: false,
             _event_task: event_task,
             _boot_probe_task: boot_probe_task,
+            _api_key_status_task: Task::ready(()),
             _connect_task: Task::ready(()),
             _toast_task: Task::ready(()),
             _update_task: startup_update_task,
@@ -4197,6 +4263,7 @@ impl RuntimeBridge {
         bridge.draft_plane_id = bridge
             .persisted_last_execution_plane_id()
             .filter(|pid| bridge.merged_plane(pid).is_some_and(|m| m.is_ready()));
+        bridge.refresh_api_key_status_async(cx);
         bridge
     }
 
@@ -5267,12 +5334,51 @@ impl RuntimeBridge {
         cx.notify();
     }
 
-    /// Refresh cached OS-keyring, execution-plane, and directory-existence snapshots.
+    /// Refresh cached execution-plane and directory-existence snapshots.
     /// Never call from `render()` or `cx.observe()`.
+    ///
+    /// Note: `cached_api_key_status` is intentionally NOT refreshed here because
+    /// `runtime.api_key_status()` queries the OS keyring (D-Bus Secret Service on
+    /// Linux), which can block the GPUI UI thread for seconds. Use
+    /// [`Self::refresh_api_key_status_async`] after startup or key mutations.
     pub fn refresh_runtime_caches(&mut self) {
-        self.cached_api_key_status = self.runtime.api_key_status();
         self.cached_planes = self.runtime.available_planes();
         self.cached_dir_exists.borrow_mut().clear();
+    }
+
+    /// Refresh `cached_api_key_status` off the GPUI UI thread.
+    ///
+    /// Deduplicates in-flight calls so a slow/locked D-Bus Secret Service prompt
+    /// never piles up worker threads, and uses a generation counter so a stale
+    /// response can never overwrite a newer post-mutation refresh.
+    pub fn refresh_api_key_status_async(&mut self, cx: &mut Context<Self>) {
+        self.api_key_status_refresh_gen = self.api_key_status_refresh_gen.wrapping_add(1);
+        if self.api_key_status_in_flight {
+            self.api_key_status_needs_recheck = true;
+            return;
+        }
+        self.api_key_status_in_flight = true;
+        self.api_key_status_needs_recheck = false;
+        let gen = self.api_key_status_refresh_gen;
+        let runtime = Arc::clone(&self.runtime);
+        self._api_key_status_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let status = cx
+                    .background_executor()
+                    .spawn(async move { runtime.api_key_status() })
+                    .await;
+                let _ = this.update(cx, |bridge, cx| {
+                    bridge.api_key_status_in_flight = false;
+                    if bridge.api_key_status_refresh_gen == gen {
+                        bridge.cached_api_key_status = status;
+                        cx.notify();
+                    }
+                    if bridge.api_key_status_needs_recheck {
+                        bridge.api_key_status_needs_recheck = false;
+                        bridge.refresh_api_key_status_async(cx);
+                    }
+                });
+            });
     }
 
     fn dir_exists_cached(&self, path: &str) -> bool {
@@ -6156,6 +6262,7 @@ impl RuntimeBridge {
     pub fn is_active_turn_running(&self) -> bool {
         self.active_session().is_some_and(|s| {
             s.active_request_id.is_some()
+                || s.launch_state.is_some()
                 || matches!(
                     s.state.as_ref().map(|st| st.state),
                     Some(AgentPhase::Thinking | AgentPhase::RunningTool)
@@ -8359,6 +8466,7 @@ impl RuntimeBridge {
                 .iter()
                 .find(|s| s.session_id != session_id)
                 .map(|s| s.session_id.clone());
+            self.last_stream_message_id = None;
             self.clear_reply_state();
         }
         if self.active_effective_workspace_root() != prev_root.as_deref() {
@@ -8417,6 +8525,7 @@ impl RuntimeBridge {
                     }
                 }
                 bridge.resync_from_runtime();
+                bridge.refresh_api_key_status_async(cx);
                 cx.notify();
             });
         });
@@ -8433,6 +8542,7 @@ impl RuntimeBridge {
             }
         }
         self.resync_from_runtime();
+        self.refresh_api_key_status_async(cx);
         cx.notify();
     }
 
@@ -9066,6 +9176,7 @@ impl RuntimeBridge {
     pub fn switch_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let prev_root = self.active_effective_workspace_root().map(str::to_owned);
         self.clear_reply_state();
+        self.last_stream_message_id = None;
         self.unread_sessions.remove(&session_id);
         self.active_session_id = Some(session_id.clone());
         let env = self.envelope(
@@ -9224,10 +9335,64 @@ impl RuntimeBridge {
         let Some(session) = self.active_session() else {
             return;
         };
+        let sid = session.session_id.clone();
         let Some(active_req) = session.active_request_id.clone() else {
+            let stuck_launch = session.launch_state.is_some();
+            let stuck_phase = session
+                .state
+                .clone()
+                .filter(|st| matches!(st.state, AgentPhase::Thinking | AgentPhase::RunningTool));
+            if stuck_launch || stuck_phase.is_some() {
+                let clear_launch = skarn_protocol::EventEnvelope {
+                    protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                    workspace_id: None,
+                    core_instance_id: self.runtime.core_instance_id(),
+                    sequence: 0,
+                    request_id: None,
+                    session_id: Some(sid.clone()),
+                    payload: FrontendEvent::PlaneLaunchStateChanged {
+                        session_id: sid.clone(),
+                        request_id: None,
+                        launch_state: None,
+                    },
+                };
+                self.projection.apply(&clear_launch);
+                if let Some(mut st) = stuck_phase {
+                    st.state = AgentPhase::Done;
+                    st.tool_name = None;
+                    let clear_state = skarn_protocol::EventEnvelope {
+                        protocol_version: skarn_protocol::PROTOCOL_VERSION,
+                        workspace_id: None,
+                        core_instance_id: self.runtime.core_instance_id(),
+                        sequence: 0,
+                        request_id: None,
+                        session_id: Some(sid.clone()),
+                        payload: FrontendEvent::AgentStateChanged(st),
+                    };
+                    self.projection.apply(&clear_state);
+                }
+                if let Some(s) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == sid)
+                {
+                    s.launch_state = None;
+                    if let Some(st) = s.state.as_mut() {
+                        if matches!(st.state, AgentPhase::Thinking | AgentPhase::RunningTool) {
+                            st.state = AgentPhase::Done;
+                            st.tool_name = None;
+                        }
+                    }
+                }
+                self.active_turn_anchor.remove(&sid);
+                self.pending_turn_start_ms.remove(&sid);
+                self.last_stream_message_id = None;
+                self.user_cancelled_sessions.remove(&sid);
+                cx.notify();
+            }
             return;
         };
-        let sid = session.session_id.clone();
         self.user_cancelled_sessions.insert(sid.clone());
         if self.queued_prompts.get(&sid).is_some_and(|q| !q.is_empty())
             || self.steering_notes.get(&sid).is_some_and(|n| !n.is_empty())
@@ -12650,93 +12815,33 @@ impl RuntimeBridge {
                 }
             }
             let outcome = worker.await;
-            let mut exit_after_installing = false;
-            let _ = this.update(cx, |bridge, cx| {
-                match outcome {
-                    Ok(Ok(setup_path)) => {
+            let install_path = match outcome {
+                Ok(Ok(setup_path)) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::Installing;
-                        match install_verified_update(&setup_path, &release_url) {
-                            Ok(InstallOutcome::ExitToComplete) => {
-                                bridge.push_toast(
-                                    ToastTone::Ok,
-                                    "Installer started",
-                                    Some("Skarn will restart once the upgrade finishes.".into()),
-                                    None,
-                                    cx,
-                                );
-                                exit_after_installing = true;
-                            }
-                            Ok(InstallOutcome::RestartRequired) => {
-                                bridge.update_status = UpdateStatus::RestartRequired {
-                                    tag: release_tag.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Ok,
-                                    "Update ready",
-                                    Some("Restart Skarn to finish updating.".into()),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            Ok(InstallOutcome::ManualInstall { path, command }) => {
-                                bridge.update_status = UpdateStatus::ManualInstall {
-                                    path,
-                                    command,
-                                    release_url: release_url.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Info,
-                                    "Verified update downloaded",
-                                    Some(
-                                        "Run the install command shown in Settings -> Updates."
-                                            .into(),
-                                    ),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            Err(UpdateError::LaunchBlocked {
-                                message,
-                                release_url,
-                            }) => {
-                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
-                                    message: message.clone(),
-                                    release_url,
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Error,
-                                    "Installer launch blocked",
-                                    Some(message),
-                                    Some(SoundCue::Error),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                let msg = err.message().to_string();
-                                bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
-                                    message: msg.clone(),
-                                    release_url: release_url.clone(),
-                                };
-                                bridge.push_toast(
-                                    ToastTone::Error,
-                                    "Installer launch failed",
-                                    Some(msg),
-                                    Some(SoundCue::Error),
-                                    cx,
-                                );
-                            }
-                        }
-                    }
-                    Ok(Err(UpdateError::LocalOnly)) => {
+                        cx.notify();
+                    });
+                    Some(setup_path)
+                }
+                Ok(Err(UpdateError::LocalOnly)) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::BlockedLocalOnly;
-                    }
-                    Ok(Err(UpdateError::Disabled(msg))) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::Disabled(msg))) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::Disabled(msg);
-                    }
-                    Ok(Err(UpdateError::LaunchBlocked {
-                        message,
-                        release_url,
-                    })) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::LaunchBlocked {
+                    message,
+                    release_url,
+                })) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
                             message: message.clone(),
                             release_url,
@@ -12748,8 +12853,12 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
-                    Ok(Err(UpdateError::Failed(msg))) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(Err(UpdateError::Failed(msg))) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
                             message: msg.clone(),
                             release_url: release_url.clone(),
@@ -12761,8 +12870,12 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
-                    Err(join_err) => {
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(join_err) => {
+                    let _ = this.update(cx, |bridge, cx| {
                         let msg = format!("Update download task failed: {join_err}");
                         bridge.update_status = UpdateStatus::Failed(msg.clone());
                         bridge.push_toast(
@@ -12772,10 +12885,94 @@ impl RuntimeBridge {
                             Some(SoundCue::Error),
                             cx,
                         );
-                    }
+                        cx.notify();
+                    });
+                    None
                 }
-                cx.notify();
-            });
+            };
+            let mut exit_after_installing = false;
+            if let Some(setup_path) = install_path {
+                let release_url_for_worker = release_url.clone();
+                let install_res =
+                    cx.background_executor()
+                        .spawn(async move {
+                            install_verified_update(&setup_path, &release_url_for_worker)
+                        })
+                        .await;
+                let _ = this.update(cx, |bridge, cx| {
+                    match install_res {
+                        Ok(InstallOutcome::ExitToComplete) => {
+                            bridge.push_toast(
+                                ToastTone::Ok,
+                                "Installer started",
+                                Some("Skarn will restart once the upgrade finishes.".into()),
+                                None,
+                                cx,
+                            );
+                            exit_after_installing = true;
+                        }
+                        Ok(InstallOutcome::RestartRequired) => {
+                            bridge.update_status = UpdateStatus::RestartRequired {
+                                tag: release_tag.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Ok,
+                                "Update ready",
+                                Some("Restart Skarn to finish updating.".into()),
+                                None,
+                                cx,
+                            );
+                        }
+                        Ok(InstallOutcome::ManualInstall { path, command }) => {
+                            bridge.update_status = UpdateStatus::ManualInstall {
+                                path,
+                                command,
+                                release_url: release_url.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Info,
+                                "Verified update downloaded",
+                                Some(
+                                    "Run the install command shown in Settings -> Updates.".into(),
+                                ),
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(UpdateError::LaunchBlocked {
+                            message,
+                            release_url,
+                        }) => {
+                            bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                message: message.clone(),
+                                release_url,
+                            };
+                            bridge.push_toast(
+                                ToastTone::Error,
+                                "Installer launch blocked",
+                                Some(message),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.message().to_string();
+                            bridge.update_status = UpdateStatus::FailedWithReleaseUrl {
+                                message: msg.clone(),
+                                release_url: release_url.clone(),
+                            };
+                            bridge.push_toast(
+                                ToastTone::Error,
+                                "Installer launch failed",
+                                Some(msg),
+                                Some(SoundCue::Error),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
             if exit_after_installing {
                 // Allow the Installing callout + toast one brief paint cycle before quitting.
                 cx.background_executor()
@@ -13466,6 +13663,54 @@ mod tests {
     }
 
     #[test]
+    fn cli_args_parse_surface_flags_and_workspace_paths() {
+        assert_eq!(
+            StartupSurface::parse_cli_args(Vec::<String>::new()),
+            (None, None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--editor".to_string()]),
+            (Some(StartupSurface::Editor), None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--both".to_string()]),
+            (Some(StartupSurface::Both), None)
+        );
+        assert_eq!(
+            StartupSurface::parse_cli_args(["--agents".to_string()]),
+            (Some(StartupSurface::Agents), None)
+        );
+
+        let cli_dir = tempfile::tempdir().expect("cli tempdir");
+        let cli_file = cli_dir.path().join("hello.rs");
+        std::fs::write(&cli_file, "fn main() {}\n").expect("write cli file");
+        let expected_dir = skarn_fs::strip_verbatim_prefix(
+            &std::fs::canonicalize(cli_dir.path())
+                .unwrap_or_else(|_| cli_dir.path().to_path_buf())
+                .to_string_lossy(),
+        )
+        .into_owned();
+
+        let (surf_dir, ws_dir) =
+            StartupSurface::parse_cli_args([cli_dir.path().to_string_lossy().to_string()]);
+        assert_eq!(surf_dir, None);
+        assert_eq!(ws_dir.as_deref(), Some(expected_dir.as_str()));
+
+        let (surf_file, ws_file) = StartupSurface::parse_cli_args([
+            "--editor".to_string(),
+            cli_file.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(surf_file, Some(StartupSurface::Editor));
+        assert_eq!(ws_file.as_deref(), Some(expected_dir.as_str()));
+
+        let missing = cli_dir.path().join("does-not-exist-xyz");
+        assert_eq!(
+            StartupSurface::parse_cli_args([missing.to_string_lossy().to_string()]),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn streaming_header_label_switches_from_thinking_to_responding_when_prose_begins() {
         let mut work = TurnWorkSummaryData::from_parts(
             "t_header_lbl",
@@ -13548,5 +13793,43 @@ mod tests {
         assert!(q.all_hovered());
         assert!(q.set_hovered(id, false, now));
         assert!(!q.all_hovered());
+    }
+
+    #[test]
+    fn keyring_status_and_update_install_stay_off_ui_thread() {
+        let src = include_str!("runtime_bridge.rs");
+
+        // 1. `refresh_runtime_caches` must never call `runtime.api_key_status()`.
+        let cache_fn = src
+            .split("pub fn refresh_runtime_caches(&mut self) {")
+            .nth(1)
+            .expect("refresh_runtime_caches exists")
+            .split('}')
+            .next()
+            .expect("refresh_runtime_caches body");
+        assert!(
+            !cache_fn.contains("api_key_status"),
+            "refresh_runtime_caches must not call runtime.api_key_status() synchronously"
+        );
+
+        // 2. `download_and_install_update` must run `install_verified_update` inside
+        //    `background_executor().spawn(...)`, never inside `this.update(...)`.
+        let update_fn = src
+            .split("pub fn download_and_install_update(")
+            .nth(1)
+            .expect("download_and_install_update exists")
+            .split("pub(crate) struct UpdateDownloadProgress")
+            .next()
+            .expect("download_and_install_update body");
+        let spawn_idx = update_fn
+            .find("install_verified_update(")
+            .expect("install_verified_update call");
+        let before = &update_fn[..spawn_idx];
+        assert!(
+            before
+                .rfind("background_executor()")
+                .is_some_and(|bg| before.rfind("this.update(").is_none_or(|upd| bg > upd)),
+            "install_verified_update must execute on background_executor(), not inside this.update()"
+        );
     }
 }

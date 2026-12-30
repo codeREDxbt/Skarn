@@ -1572,6 +1572,16 @@ pub fn bound_summary_to(summary: &str, max_chars: usize) -> String {
     bounded
 }
 
+/// Prefix marking a synthetic compaction-summary system message so subsequent
+/// compactions replace it in place instead of stacking summaries across turns.
+const COMPACTION_SUMMARY_PREFIX: &str =
+    "You are continuing a compacted Skarn coding-agent session. The full history is on \
+     disk; this is the carried-forward state.\n\n";
+
+fn is_compaction_summary(message: &ChatMessage) -> bool {
+    message.role == Role::System && message.content.starts_with(COMPACTION_SUMMARY_PREFIX)
+}
+
 /// Build the summary request (one plain, tool-free round).
 pub fn summary_request(
     model_id: &str,
@@ -1599,8 +1609,16 @@ pub fn summary_request(
     let mut messages = vec![ChatMessage::system(instructions)];
     for message in conversation
         .iter()
-        .filter(|message| message.role != Role::System)
+        .filter(|message| message.role != Role::System || is_compaction_summary(message))
     {
+        if is_compaction_summary(message) {
+            let body = message
+                .content
+                .strip_prefix(COMPACTION_SUMMARY_PREFIX)
+                .unwrap_or(&message.content);
+            messages.push(ChatMessage::user(format!("prior summary:\n{body}")));
+            continue;
+        }
         let mut line = format!("{}: {}", role_label(message.role), message.content);
         if let Some(calls) = &message.tool_calls {
             let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
@@ -1639,9 +1657,7 @@ pub fn compacted_conversation(
         todos_text.push_str("- (none)\n");
     }
     let system = format!(
-        "You are continuing a compacted Skarn coding-agent session. The full history is on \
-         disk; this is the carried-forward state.\n\n\
-         ## Summary of earlier work\n{summary}\n\n\
+        "## Summary of earlier work\n{summary}\n\n\
          ## Open todos\n{todos_text}"
     );
     let history: Vec<&ChatMessage> = conversation
@@ -1663,12 +1679,16 @@ pub fn compacted_conversation(
     {
         carried.remove(0);
     }
+    // Keep only non-compaction base system prompt(s), dropping any previous
+    // compaction summary so summaries never stack across turns.
     let mut compacted: Vec<ChatMessage> = conversation
         .iter()
-        .filter(|message| message.role == Role::System)
+        .filter(|message| message.role == Role::System && !is_compaction_summary(message))
         .cloned()
         .collect();
-    compacted.push(ChatMessage::system(system));
+    compacted.push(ChatMessage::system(format!(
+        "{COMPACTION_SUMMARY_PREFIX}{system}"
+    )));
     compacted.extend(carried);
     compacted
 }
@@ -2268,6 +2288,51 @@ mod tests {
         assert_eq!(compacted[0], original);
         assert!(compacted[1].content.contains("summary"));
         assert_eq!(compacted.last().unwrap().content, "latest");
+    }
+
+    #[test]
+    fn repeated_compaction_replaces_previous_summary_and_rolls_it_into_summary_request() {
+        let original = ChatMessage::system("Base system policy.");
+        let handoff = ChatMessage::system("[Model Handoff] You are now `model-b`.");
+        let first_conversation = vec![
+            original.clone(),
+            handoff.clone(),
+            ChatMessage::user("turn 1"),
+            ChatMessage::assistant("answer 1"),
+            ChatMessage::user("turn 2"),
+        ];
+        let mut after_first = compacted_conversation("first summary", &[], &first_conversation, 1);
+        after_first.push(ChatMessage::assistant("answer 2"));
+        after_first.push(ChatMessage::user("turn 3"));
+
+        let request = summary_request("m", &after_first, &[]);
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains("first summary")),
+            "second summary request must include prior compaction summary"
+        );
+        assert!(
+            !request
+                .messages
+                .iter()
+                .skip(1)
+                .any(|m| m.content.contains("Base system policy.")),
+            "base system prompt must stay excluded from summary request body"
+        );
+
+        let after_second = compacted_conversation("second summary", &[], &after_first, 1);
+        assert_eq!(after_second[0], original);
+        assert_eq!(after_second[1], handoff);
+        let summary_msgs: Vec<&ChatMessage> = after_second
+            .iter()
+            .filter(|m| is_compaction_summary(m))
+            .collect();
+        assert_eq!(summary_msgs.len(), 1, "summaries must never stack");
+        assert!(summary_msgs[0].content.contains("second summary"));
+        assert!(!summary_msgs[0].content.contains("first summary"));
+        assert_eq!(after_second.last().unwrap().content, "turn 3");
     }
 
     struct ScriptedChat {

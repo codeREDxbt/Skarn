@@ -54,15 +54,88 @@ pub fn latest_release_url() -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxInstallKind {
     Tarball,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Deb,
 }
 
-/// Detect whether a Linux executable path belongs to a system `.deb` install
-/// (`/usr/...` or `/bin/...`) or a user-local / portable `.tar.gz` install.
-pub fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
-    if exe_path.starts_with("/usr") || exe_path.starts_with("/bin") {
+/// Pure classifier for Linux install kind so unit tests can cover Debian vs
+/// non-Debian (Arch/Fedora/NixOS) hosts without reading host system files.
+#[cfg(any(target_os = "linux", test))]
+pub fn detect_linux_install_kind_with(
+    exe_path: &Path,
+    has_dpkg_apt: bool,
+    dpkg_owns_exe: bool,
+    is_debian_family: bool,
+) -> LinuxInstallKind {
+    if (exe_path.starts_with("/usr") || exe_path.starts_with("/bin"))
+        && has_dpkg_apt
+        && (dpkg_owns_exe || is_debian_family)
+    {
         LinuxInstallKind::Deb
     } else {
+        LinuxInstallKind::Tarball
+    }
+}
+
+/// Check whether `/etc/os-release` identifies a Debian/Ubuntu family distro.
+#[cfg(target_os = "linux")]
+fn is_debian_family_os_release() -> bool {
+    let Ok(content) = std::fs::read_to_string("/etc/os-release") else {
+        return false;
+    };
+    is_debian_family_text(&content)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_debian_family_text(os_release: &str) -> bool {
+    for line in os_release.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("ID=")
+            .or_else(|| trimmed.strip_prefix("ID_LIKE="))
+        {
+            let value = rest.trim_matches('"').to_ascii_lowercase();
+            if value
+                .split_whitespace()
+                .any(|tok| matches!(tok, "debian" | "ubuntu" | "linuxmint" | "pop"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect whether a Linux executable path belongs to a system `.deb` install
+/// (`/usr/...` or `/bin/...` on a dpkg/apt host) or a portable `.tar.gz` install.
+pub fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
+    #[cfg(target_os = "linux")]
+    {
+        let system_path = exe_path.starts_with("/usr") || exe_path.starts_with("/bin");
+        let has_dpkg_apt = system_path
+            && find_executable_in_path("dpkg").is_some()
+            && find_executable_in_path("apt-get").is_some();
+        let dpkg_owns_exe = if has_dpkg_apt {
+            std::process::Command::new("dpkg")
+                .arg("-S")
+                .arg(exe_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let is_debian_family = has_dpkg_apt && is_debian_family_os_release();
+        detect_linux_install_kind_with(exe_path, has_dpkg_apt, dpkg_owns_exe, is_debian_family)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Off Linux (tests on Windows/macOS), avoid claiming Debian ownership
+        // unless tests explicitly invoke `detect_linux_install_kind_with`.
+        let _ = exe_path;
         LinuxInstallKind::Tarball
     }
 }
@@ -84,9 +157,12 @@ pub fn select_artifact_for_platform(
 }
 
 fn current_linux_install_kind() -> LinuxInstallKind {
-    std::env::current_exe()
-        .map(|p| detect_linux_install_kind(&p))
-        .unwrap_or(LinuxInstallKind::Tarball)
+    static CACHED: std::sync::OnceLock<LinuxInstallKind> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::current_exe()
+            .map(|p| detect_linux_install_kind(&p))
+            .unwrap_or(LinuxInstallKind::Tarball)
+    })
 }
 
 /// Outcome of applying a Minisign-verified update package.
@@ -640,6 +716,39 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Convert a completed `pkexec apt-get install` result into an install outcome.
+#[cfg(any(target_os = "linux", test))]
+fn finish_deb_install_output(
+    artifact: &Path,
+    manual_cmd: &str,
+    output: std::io::Result<std::process::Output>,
+) -> Result<InstallOutcome, UpdateError> {
+    match output {
+        Ok(out) if out.status.success() => Ok(InstallOutcome::RestartRequired),
+        Ok(out) => {
+            let code = out.status.code();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let reason = if matches!(code, Some(126 | 127)) {
+                "Authorization was cancelled or denied.".to_string()
+            } else if !stderr.is_empty() {
+                stderr
+            } else if let Some(c) = code {
+                format!("Package installer exited with status {c}.")
+            } else {
+                "Package installer terminated abnormally.".to_string()
+            };
+            Err(UpdateError::Failed(format!(
+                "Automatic .deb install failed: {reason} Run `{manual_cmd}` manually (package: {}).",
+                artifact.display()
+            )))
+        }
+        Err(_) => Ok(InstallOutcome::ManualInstall {
+            path: artifact.to_path_buf(),
+            command: manual_cmd.to_string(),
+        }),
+    }
+}
+
 /// Apply a verified Linux `.tar.gz` or `.deb` artifact.
 #[cfg(any(target_os = "linux", test))]
 #[allow(dead_code)]
@@ -658,16 +767,14 @@ fn install_linux_update(
     } else if file_name.ends_with(".deb") {
         let manual_cmd = format!("sudo apt install '{}'", artifact.display());
         if let Some(pkexec) = find_executable_in_path("pkexec") {
-            let spawn_res = std::process::Command::new(pkexec)
+            let output = std::process::Command::new(pkexec)
                 .args(["apt-get", "install", "-y", "--"])
                 .arg(artifact)
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-            if spawn_res.is_ok() {
-                return Ok(InstallOutcome::RestartRequired);
-            }
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output();
+            return finish_deb_install_output(artifact, &manual_cmd, output);
         }
         Ok(InstallOutcome::ManualInstall {
             path: artifact.to_path_buf(),
@@ -902,14 +1009,95 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
 
     #[test]
     fn platform_artifact_selection_and_linux_kind_detection() {
+        // Debian/Ubuntu host with dpkg+apt and ownership/distro match -> Deb
         assert_eq!(
-            detect_linux_install_kind(Path::new("/usr/bin/skarn")),
+            detect_linux_install_kind_with(Path::new("/usr/bin/skarn"), true, true, true),
             LinuxInstallKind::Deb
         );
         assert_eq!(
-            detect_linux_install_kind(Path::new("/home/user/.local/skarn.app/bin/skarn")),
+            detect_linux_install_kind_with(Path::new("/usr/bin/skarn"), true, false, true),
+            LinuxInstallKind::Deb
+        );
+        // Arch / Fedora / NixOS host at /usr/bin/skarn without dpkg/apt -> NOT Deb
+        assert_eq!(
+            detect_linux_install_kind_with(Path::new("/usr/bin/skarn"), false, false, false),
             LinuxInstallKind::Tarball
         );
+        assert_eq!(
+            detect_linux_install_kind_with(Path::new("/usr/bin/skarn"), true, false, false),
+            LinuxInstallKind::Tarball
+        );
+        // User-local install stays Tarball even on Debian
+        assert_eq!(
+            detect_linux_install_kind_with(
+                Path::new("/home/user/.local/skarn.app/bin/skarn"),
+                true,
+                false,
+                true
+            ),
+            LinuxInstallKind::Tarball
+        );
+        assert!(is_debian_family_text("ID=ubuntu\nID_LIKE=debian\n"));
+        assert!(!is_debian_family_text("ID=arch\nID_LIKE=archlinux\n"));
+
+        // Non-zero exit code / polkit denial must NOT report RestartRequired.
+        let deb_path = Path::new("/tmp/skarn_0.2.1_amd64.deb");
+        let cmd = "sudo apt install '/tmp/skarn_0.2.1_amd64.deb'";
+        let exit_status = |code: i32| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(code << 8)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(code as u32)
+            }
+        };
+        assert_eq!(
+            finish_deb_install_output(
+                deb_path,
+                cmd,
+                Ok(std::process::Output {
+                    status: exit_status(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }),
+            ),
+            Ok(InstallOutcome::RestartRequired)
+        );
+        let denied = finish_deb_install_output(
+            deb_path,
+            cmd,
+            Ok(std::process::Output {
+                status: exit_status(126),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+        );
+        assert!(
+            matches!(denied, Err(UpdateError::Failed(ref msg)) if msg.contains("cancelled or denied"))
+        );
+        let failed = finish_deb_install_output(
+            deb_path,
+            cmd,
+            Ok(std::process::Output {
+                status: exit_status(1),
+                stdout: Vec::new(),
+                stderr: b"dpkg error".to_vec(),
+            }),
+        );
+        assert!(matches!(failed, Err(UpdateError::Failed(ref msg)) if msg.contains("dpkg error")));
+        let missing = finish_deb_install_output(
+            deb_path,
+            cmd,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "pkexec missing",
+            )),
+        );
+        assert!(matches!(missing, Ok(InstallOutcome::ManualInstall { .. })));
 
         let info = ReleaseInfo {
             tag: "v0.2.1".into(),
@@ -1272,5 +1460,14 @@ trusted comment: tag:v0.2.1 repo:attacker/Skarn
         let res = verify_authenticode(&unsigned);
         let _ = std::fs::remove_file(&unsigned);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn current_linux_install_kind_is_memoized_and_consistent() {
+        let first = current_linux_install_kind();
+        let second = current_linux_install_kind();
+        assert_eq!(first, second);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(first, LinuxInstallKind::Tarball);
     }
 }
