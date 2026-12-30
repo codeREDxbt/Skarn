@@ -5,9 +5,9 @@ All notable changes to Skarn are documented here. This project follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-28
+## [0.2.0] - 2026-12-30
 
-Multi-plane coding-agent release covering PRs #27–#42 (`Skarn-Setup-0.2.0.exe`,
+Multi-plane coding-agent release covering PRs #27–#51 (`Skarn-Setup-0.2.0.exe`,
 `skarn-0.2.0-x86_64-linux.tar.gz`, and `skarn_0.2.0_amd64.deb`). Separate
 `Skarn — Agents` and `Skarn — Editor` windows are preserved, and the in-app
 updater is enabled (`UPDATES_ENABLED = true`) with fail-closed Minisign Ed25519
@@ -54,12 +54,49 @@ remains log-only while SignPath Foundation approval is pending).
   64×64 PNG company logos (`@lobehub/icons-static-png`, light/dark monochrome
   pairs, `THIRD_PARTY_NOTICES.md`), atomic plane+model switching, and
   model/effort forwarding in `cli_plane`, `codex_plane`, and `acp_plane`.
+- **Isolated Antigravity (`agy`) Coding Plane & In-UI OAuth (`b17b3fd`, `c8afaf1`, #50, #51)**:
+  Added file-backed profile isolation, native in-UI OAuth code sign-in
+  (`cx.open_url` + inline paste box) with zero terminal handoff, safe plane
+  uninstall, and live plane auth/model discovery with one-click installation
+  and a responsive Settings modal (`5d4f0ee`, #47).
+- **Isolated Quota Meters & Event-Driven Refresh (`c8afaf1`, #51)**: Added the
+  live isolated `usage-home` quota bridge with relative reset countdowns
+  (`resets in Xh Ym / Xd Yh`) and event-driven, zero-polling usage refresh on
+  popover open (when stale) and post-turn completion (with cooldown and
+  in-flight deduplication) across Antigravity and Codex.
+- **Native ACP `/` Slash-Command Discovery (`c8afaf1`, #51)**: Added
+  `available_commands_update` discovery, verbatim pass-through, and smooth
+  keyboard/mouse-down popup navigation for ACP execution planes.
+- **Empty-Chat Plane Persistence & Switcher UX (`c8afaf1`, #51)**: Added
+  empty-chat execution plane switching and persistence, single-source-of-truth
+  plane sync across Settings and Composer, the active plane brand icon on the
+  composer pill, and transient `"Loaded N models"` notices.
+- **Sent Prompt Editing & Follow-Up Queue (`39bdb83`, `c8afaf1`, #49, #51)**:
+  Added a sent user prompt `Edit` button with conversation-only rewind,
+  lossless draft restore, and external-plane session reset, plus a lossless
+  per-session follow-up prompt queue with reply-aware steering.
+- **Review / Auto / Autopilot Decision Modes (`a08498a`, #48)**: Replaced
+  legacy approval modes with zero-emoji `Review`, `Auto`, and unrestricted
+  `Autopilot` modes with risk-reason explanations.
+- **Startup Mode & Workspace Settings (`0a2d1b3`, `c8afaf1`, #45, #51)**: Added
+  Settings coding planes & Overview panel, restored 120 FPS performance and
+  Markdown readability, and restored `Startup mode` (`Agent only`,
+  `Editor only`, `Both`) in `Settings -> Workspace`.
 
 ### Fixed
 
 - **Claude Agent Piped `stdin` Prompt Delivery (`39f0ca8`, #31)**: Delivered
   `Claude Agent` prompts over piped `stdin` instead of command-line `argv` so
   multiline and large prompts and Windows `.cmd` shims work reliably.
+- **Inline Launch Status & Transcript Tool-Row Truncation (`c8afaf1`, #51)**:
+  Replaced the heavy launch status box with a borderless inline launch status
+  row (removing duplicate status text) and enforced strict single-line flex
+  truncation across transcript tool-call, subagent, and `Working` header rows.
+- **Linux Security Advisory Lockfile Refresh (`c8afaf1`, #51)**: Updated
+  transitive `zbus` (`5.19.2`, `6.11.0`) and `zvariant` (`5.15.2`) entries in
+  `Cargo.lock` to resolve `RUSTSEC-2026-0740` and `RUSTSEC-2026-0741`, and
+  made `level2_aligns_to_top_and_setup_in_settings_opens_target_plane`
+  deterministic under Linux's strict headless test scheduler.
 
 ### Changed
 
